@@ -30,6 +30,10 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/hbm -Mdir %t/hbm/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/hbm/foldsim_sim.sv > %t/hbm/build.log 2>&1
 # RUN: %t/hbm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +cmax=40000000 +lo=700 +hi=700 +stall=20 +vstall=20 +bubble=20 +burst=8 | FileCheck %s
 # RUN: %t/hbm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +cmax=40000000 +lo=5 +hi=900 | FileCheck %s
+# The engines need no cleared region and no cleared RAMs (+vejunk: rows never written read junk, the engines' rings
+# and issue tables start with junk): the simulator zeroes every landing with no write before it; ve5's 30 junk rows
+# and ve3's 2 are read and never shown.
+# RUN: %t/hbm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +cmax=40000000 +lo=700 +hi=700 +stall=20 +vstall=20 +bubble=20 +burst=8 +vejunk | FileCheck %s --check-prefixes=CHECK,JUNK
 # RUN: cd %S/../Driver/Inputs/pp_pack
 # RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/sir --static --modulo --bubbles --min-ii 400 --state-in-ram Leaf::4 --state-in-ram-pp --vmem-sir-engine --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:0 --slr-group-control Leaf > %t/sir.log 2>&1
 # RUN: FileCheck %s --check-prefix=SIRVE < %t/sir/foldsim_sim.mlir
@@ -42,6 +46,7 @@
 # RUN: python3 %S/Inputs/vmem_bind.py %t/sirh/foldsim_sim.json %t/sirh
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/sirh -Mdir %t/sirh/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/sirh/foldsim_sim.sv > %t/sirh/build.log 2>&1
 # RUN: %t/sirh/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=700 +hi=700 +stall=20 +vstall=20 +bubble=20 +burst=8 | FileCheck %s
+# RUN: %t/sirh/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=700 +hi=700 +stall=20 +vstall=20 +bubble=20 +burst=8 +vejunk | FileCheck %s --check-prefixes=CHECK,SIRJUNK
 
 # FW-DAG: vmem-link-engine: 5 late links in 5 rows on 6 engines (3 in each of 2 SLR groups) (0 0 0 | 2 2 1 members), 10 kept on chip
 # FW-DAG: vmem-link-engine: lvl2_model_zout -> node.zin[0+16]: ve4 row 2 bits 0..15, 2 landings a frame (2 forwarded in the ring, 0 through HBM)
@@ -74,3 +79,8 @@
 # SIRWHERE-NEXT: foldsim_sim_slr1( ve1_
 # SIRH: vmem-sir-engine: Leaf_copy1: ve1, a row of 99 bits, the next read {{[0-9]+}} steps on: through HBM (D 4096, L 1024)
 # CHECK: MATCH
+
+# JUNK-DAG: axive5: 30 junk rows read
+# JUNK-DAG: axive3: 2 junk rows read
+# SIRJUNK-DAG: axive0: 2 junk rows read
+# SIRJUNK-DAG: axive1: 2 junk rows read
