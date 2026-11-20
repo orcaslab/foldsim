@@ -1170,17 +1170,7 @@ def assign(units, base, caps, extra=None, paging=False, price_extra=False):
         rounds.append((peak(used), choice, used))
         if peak(used) < best[0]:
             best = (peak(used), choice, used)
-    if POLISH_TIE > 0 and not best[0][0]:
-        # (--state-tie: the rounds whose peak is within POLISH_TIE of the best
-        # are one choice to the cost model, whose calibration errs by more:
-        # of those, the least summed use of the pools on chip, so a cost
-        # change far below the model's error never flips the plan between
-        # two that far apart; a32-X16 11-20, VX_mem_req_pending's 140 LUTs
-        # moved 289 RAMB36 and 350 URAM288 at a 1.1e-5 peak difference.)
-        def total(used):
-            return sum(used[p] / limit[p] for p in pools if limit[p] and p not in offchip)
-        near = [r for r in rounds if r[0][:2] == best[0][:2] and r[0][2] <= best[0][2] + POLISH_TIE]
-        best = min(near, key=lambda r: (round(total(r[2]), 6), r[0][2]))
+    best = pick_round(rounds, best, limit, pools, offchip, POLISH_TIE)
     if best[0][0] and not ONCHIP_FIRST:
         # (The state-home policy's repair is ordered, RAM on chip before HBM;
         # the price search below ignores the order, and over its per-copy
@@ -1339,11 +1329,33 @@ def mw_search(units, base, limit, pools, order, admissible, offchip):
     return choice, used
 
 
+def pick_round(rounds, best, limit, pools, offchip, tie):
+    """assign's kept polish round (--state-tie): `best` (the least peak use;
+    rounds are (peak key, choice, used)) unless tie > 0, when the rounds
+    that place like it with a peak within `tie` of its are one choice to the
+    cost model, whose calibration errs by more: of those, the least summed
+    use of the pools on chip (then the least peak). A cost change far below
+    the model's error so never flips the plan between two far apart (a32-X16
+    11-20: VX_mem_req_pending's 140 LUTs moved 289 RAMB36 and 350 URAM288
+    of the 16-SM A100-32 recipe at a 1.1e-5 peak difference)."""
+    if tie <= 0 or best[0][0]:
+        return best
+
+    def total(used):
+        return sum(used[p] / limit[p] for p in pools if limit[p] and p not in offchip)
+    near = [r for r in rounds if r[0][:2] == best[0][:2] and r[0][2] <= best[0][2] + tie]
+    return min(near, key=lambda r: (round(total(r[2]), 6), r[0][2]))
+
+
 # Rounds of assign's utilization-weighted prices (price_extra), and the pools
 # they leave alone (off chip: HBM traffic and the bubbles it costs).
 POLISH_ROUNDS = 3
 # --state-tie: assign's polished rounds within this much of the best peak use
-# (a fraction of a pool) are ties, broken by the least summed use on chip (0: off).
+# (a fraction of a pool) are ties, broken by the least summed use on chip
+# (pick_round; 0: off). Opt-in: 0.005 (far inside the calibrations' x0.92-1.03
+# error) leaves the 4- and 8-SM LKG plans (s29a4e, s29a8k) unchanged but moves
+# the plans of state-policy, state-model, state-recipe-wins and
+# static-state-hybrid.
 POLISH_TIE = 0.0
 OFFCHIP_POOLS = ('hbm', 'bubbles')
 
