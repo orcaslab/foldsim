@@ -15736,7 +15736,13 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
                                      : b.createOrFold<comb::ConcatOp>(datas);
       stageOfValue[data] = int(k);
       read.getData().replaceAllUsesWith(data);
+      // (Every map keyed by the read's data forgets it before the read is
+      // erased: a later op allocated at its address would else find this
+      // value's capture or pipe -- another width, at random: a32-X16 11-20.)
       stageOfValue.erase(read.getData());
+      captured.erase(read.getData());
+      for (unsigned j = 0; j <= P + 1; ++j)
+        piped.erase({read.getData(), j});
       read.erase();
       ++bankedReads;
       continue;
