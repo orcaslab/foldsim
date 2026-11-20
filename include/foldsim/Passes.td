@@ -824,6 +824,17 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "registers without reset or preset, undefined until written): the "
            "crossing data meets the register through the select's LUT alone. "
            "The same value in every host cycle after the first">,
+    Option<"portsRoomAhead", "ports-room-ahead", "bool", "false",
+           "Each output's room term of the frame's start (go) a register of "
+           "the host cycle before: R(t) = [S(t-1) + 1 < capacity] with S the "
+           "queue's count plus its frames decided and not pushed (count alone "
+           "without modulo frames); S grows by at most one a host cycle and "
+           "the room the start needs is at most S, so R implies it: the same "
+           "tokens in the same target cycles, a frame waiting a host cycle "
+           "longer only while a queue is within one entry of full. The term "
+           "(and its go partial, go-partials) then reads registers, not the "
+           "host cycle's push and pop logic (a folded port's lowest-sendable "
+           "record select: 13 levels at 16 SMs)">,
     Option<"slrGroupOutputs", "slr-group-outputs", "bool", "false",
            "With SLR groups: an output of the simulator (not a folded port) "
            "whose pieces one group's classes produce is built in that group, "

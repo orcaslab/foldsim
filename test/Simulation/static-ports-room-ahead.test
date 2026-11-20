@@ -1,0 +1,39 @@
+# REQUIRES: verilator
+# --ports-room-ahead: each output's room term of the frame's start a register
+# of the host cycle before, [S(t-1) + 1 < capacity] with S the queue's count
+# (plus its decided frames' due tokens with --modulo): S grows by at most one a
+# host cycle, so the register implies the room. The output stalled on its own
+# (+ystall=90/97, the input keeping up) fills the queue: the same MATCH, a few
+# host cycles more (the frame waits while the queue is within one of full); a
+# mutant two entries looser (FOLDSIM_ROOM_MUTANT=1) overfills it and
+# MISMATCHes. Two groups with --go-partials: the room's partial reads the
+# queue's registers, the same MATCH.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem
+# RUN: foldsim --srcs top.f --top Top --out %t/r0 --static --virtual-memories ram --ready-ahead --room-ahead Leaf > %t/r0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/r1 --static --virtual-memories ram --ready-ahead --room-ahead --ports-room-ahead Leaf > %t/r1.log 2>&1
+# RUN: env FOLDSIM_ROOM_MUTANT=1 foldsim --srcs top.f --top Top --out %t/rm --static --virtual-memories ram --ready-ahead --room-ahead --ports-room-ahead Leaf > %t/rm.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/r1.log
+# LOG: ports-room-ahead: 1 output room terms registered a host cycle ahead
+# RUN: FileCheck %s --check-prefix=IR < %t/r1/foldsim_sim.mlir
+# IR: %y_room_ahead = seq.firreg
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -Mdir %t/r0/obj %S/Inputs/tb_vmem.sv top.sv %t/r0/foldsim_sim.sv > %t/r0/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -Mdir %t/r1/obj %S/Inputs/tb_vmem.sv top.sv %t/r1/foldsim_sim.sv > %t/r1/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -Mdir %t/rm/obj %S/Inputs/tb_vmem.sv top.sv %t/rm/foldsim_sim.sv > %t/rm/build.log 2>&1
+# RUN: %t/r0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +ystall=90 | FileCheck %s --check-prefix=R0A
+# RUN: %t/r1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +ystall=90 | FileCheck %s --check-prefix=R1A
+# RUN: %t/r0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +ystall=97 | FileCheck %s --check-prefix=R0B
+# RUN: %t/r1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +ystall=97 | FileCheck %s --check-prefix=R1B
+# RUN: %t/rm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +ystall=97 | FileCheck %s --check-prefix=MUT
+# R0A: {{^}}MATCH 196 cycles in 5332 host cycles
+# R1A: {{^}}MATCH 196 cycles in 5385 host cycles
+# R0B: {{^}}MATCH 196 cycles in 9953 host cycles
+# R1B: {{^}}MATCH 196 cycles in 10383 host cycles
+# MUT: {{^}}MISMATCH
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --virtual-memories ram --ready-ahead --room-ahead --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --advance-partials --go-partials --slr-group-outputs --ports-room-ahead Leaf > %t/g.log 2>&1
+# RUN: FileCheck %s --check-prefix=GLOG < %t/g.log
+# GLOG: ports-room-ahead: 1 output room terms registered a host cycle ahead
+# GLOG: go-partials: 1 terms in 1 partials (group 1 1)
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/g/obj %S/Inputs/tb_vmem.sv top.sv %t/g/foldsim_sim.sv > %t/g/build.log 2>&1
+# RUN: %t/g/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | FileCheck %s --check-prefix=G
+# RUN: %t/g/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +ystall=90 | FileCheck %s --check-prefix=G
+# G: {{^}}MATCH 196 cycles

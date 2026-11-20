@@ -945,6 +945,10 @@ public:
   /// `slr-cross-cofactor` k: a register's next value reading at most k
   /// one-bit values of another partition through logic is expanded over them.
   unsigned slrCrossCofactor = 0;
+  /// `ports-room-ahead`: each output's room term a register of the host cycle
+  /// before (exact; a frame may wait while the queue is within one of full).
+  bool portsRoomAhead = false;
+  unsigned portsRoomAheadBuilt = 0;
   /// `slr-group-outputs`: an unfolded output a group produces built there.
   bool slrGroupOutputs = false;
   /// `slr-cross-select`: a select of crossing data registered a host cycle
@@ -25934,6 +25938,7 @@ LogicalResult StaticFolder::buildSim() {
       if (!isa<hw::ConstantOp>(op))
         tagGroup(op, group);
   };
+  Value roomAheadDue;
   for (auto [k, consumer] : llvm::enumerate(consumers)) {
     if (consumer.cls >= 0)
       continue;
@@ -26061,7 +26066,35 @@ LogicalResult StaticFolder::buildSim() {
       room = comb::ICmpOp::create(b, comb::ICmpPredicate::ult,
                                   comb::AddOp::create(b, count, dueNow),
                                   constant(qWidth, capacity));
+      if (portsRoomAhead)
+        roomAheadDue = due;
     }
+    // `ports-room-ahead`: the room term a register, from the host cycle before:
+    // R(t) = [S(t-1) + 1 < capacity], S = count + due (count alone without
+    // overlapped frames). S grows by at most one a host cycle (a frame decided;
+    // a push moves a token from due to count, a pop takes one), and the room
+    // the decision needs is count + due less this host cycle's push <= S, so
+    // R(t) implies the room: the same tokens in the same target cycles, a
+    // frame waiting a host cycle longer only while the queue is within one
+    // entry of full. The term (and go's partial over it, go-partials) then
+    // reads registers alone, not the push / pop logic of the host cycle.
+    if (portsRoomAhead && capacity >= initCount + 2) {
+      unsigned sw = qWidth + 1;
+      auto widen = [&](Value v) { return b.createOrFold<comb::ConcatOp>(constant(1, 0), v); };
+      Value S = widen(count);
+      if (roomAheadDue)
+        S = comb::AddOp::create(b, S, widen(roomAheadDue));
+      Value rnext = comb::ICmpOp::create(b, comb::ICmpPredicate::ult,
+                                         comb::AddOp::create(b, S, constant(sw, 1)),
+                                         constant(sw, capacity));
+      // (FOLDSIM_ROOM_MUTANT=1, a test's mutant: the bound two entries looser, [S(t-1) < capacity + 1].)
+      static const bool roomMutant = getenv("FOLDSIM_ROOM_MUTANT");
+      if (roomMutant)
+        rnext = comb::ICmpOp::create(b, comb::ICmpPredicate::ult, S, constant(sw, capacity + 1));
+      room = resetReg(rnext, consumer.name + "_room_ahead", initCount + 1 < capacity ? 1 : 0);
+      ++portsRoomAheadBuilt;
+    }
+    roomAheadDue = Value();
     roomTerms.push_back(room);
     if (foldedOut(k)) {
       foldOut[k] = {push, data, queued, capacity};
@@ -26092,6 +26125,9 @@ LogicalResult StaticFolder::buildSim() {
     }
   }
 
+  if (portsRoomAhead)
+    llvm::errs() << "foldsim-fold-static: ports-room-ahead: " << portsRoomAheadBuilt
+                 << " output room terms registered a host cycle ahead\n";
   if (slrGroupOutputs)
     llvm::errs() << "foldsim-fold-static: slr-group-outputs: " << outputsGrouped
                  << " outputs built in their producers' group\n";
@@ -31271,6 +31307,7 @@ void FoldStaticPass::runOnOperation() {
   folder.slrGroupEnv = slrGroupEnv;
   folder.slrEnvHome = slrEnvHome;
   folder.slrCrossCofactor = slrCrossCofactor;
+  folder.portsRoomAhead = portsRoomAhead;
   folder.slrGroupOutputs = slrGroupOutputs;
   folder.slrCrossSelect = slrCrossSelect;
   folder.physicalDomains = physicalDomains;
