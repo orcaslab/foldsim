@@ -533,6 +533,8 @@ def frame_options(a):
         fold += ' vmem-slr-groups=' + ','.join(f'{c}:{g}' for c, g in vmem_slr_map(a.vmem_slr_groups))
     if getattr(a, 'port_plan_out', None):
         fold += f' port-plan-out={os.path.abspath(a.port_plan_out)}'
+    if getattr(a, 'vmem_members_out', None):
+        fold += f' vmem-members-out={os.path.abspath(a.vmem_members_out)}'
     if getattr(a, 'pp_beat_bits', 0):
         fold += f' pp-beat-bits={a.pp_beat_bits}'
     for opt in ('stream_masters', 'stream_master_bits', 'stream_move_bits', 'pp_chunk_min_columns', 'stream_stripe',
@@ -906,7 +908,8 @@ def choose_pages(a, foldsim_opt, flat, passes, out, fold):
     names = sorted({re.sub(r'_copy\d+$', '', c) for c in classes})
     est = foldsim_degree.class_estimates(models, names)
     m = re.search(r'virtual-memories=(\S+)', fold)
-    est = foldsim_degree.split_virtual(est, m.group(1) if m else '')
+    # (`auto` names no memory: the fold picks by size.)
+    est = foldsim_degree.split_virtual(est, m.group(1) if m and m.group(1) != 'auto' else '')
     entries = a.register_state_entries if a.register_state_entries is not None else 2
     spec, frame, res = foldsim_degree.choose_pages(
         cal, est, classes, foldsim_degree.parse_classes(text), ii,
@@ -1154,7 +1157,7 @@ def choose_state(a, foldsim_opt, flat, passes, out, fold):
     cal = json.load(open(path)) if path != 'none' and os.path.exists(path) else None
     names = sorted({re.sub(r'_copy\d+$', '', c) for c in classes})
     m = re.search(r' virtual-memories=(\S+)', fold)
-    pattern = m.group(1) if m else ''
+    pattern = m.group(1) if m and m.group(1) != 'auto' else ''   # (`auto` names no memory: the fold picks by size)
     est = foldsim_degree.split_virtual(foldsim_degree.class_estimates(models, names), pattern)
     entries = a.register_state_entries if a.register_state_entries is not None else 2
     weights = json.load(open(a.vmem_weights)) if a.vmem_weights else None
@@ -2921,6 +2924,10 @@ def build_parser():
     ap.add_argument('--vport-fence-shift', type=int, default=4, metavar='FS',
                     help='with --vport-engines: the ports\' fence sample interval\'s log2 (0: every read waits for '
                          'every earlier write)')
+    ap.add_argument('--vmem-members-out', metavar='JSON',
+                    help='report only: every HBM member (class virtual memories, state-row columns, page columns, '
+                         'folded stores, link streams) as a member record, the input of a device-constant engine '
+                         'placement (foldsim-fold-static vmem-members-out; VMEM/SPLIT.md): a32-X16 11-20')
     ap.add_argument('--port-plan-out', metavar='JSON',
                     help='report only: every HBM member\'s request positions (page engine members as placed, class '
                          'virtual memories\' state passes and issues) in this JSON file, a static-port placement '

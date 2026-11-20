@@ -1048,6 +1048,8 @@ public:
   /// instances' state passes and issues): a static-port placement model's
   /// input. Report only; empty for none.
   std::string portPlanOut;
+  /// `vmem-members-out`: the member records' JSON file (report only).
+  std::string vmemMembersOut;
   /// A memory of `depth` x `width` in a class of `threads` instances is a
   /// virtual memory by size (vmem-auto-bits / vmem-auto-instance-bits).
   bool vmemBySize(uint64_t depth, uint64_t width, unsigned threads) const {
@@ -2208,6 +2210,7 @@ private:
   LogicalResult assignPageEngines();
   void reportPageEngines(raw_ostream &os);
   void writePortPlan();
+  void writeVmemMembers();
   unsigned streamRowBits(const LinkStream &s) const {
     return 1 + s.rowIndexBits(classes[s.pcls].threads()) +
            (s.pages > 1 ? llvm::Log2_32_Ceil(s.pages) : 0) + s.beatBits();
@@ -7252,6 +7255,107 @@ void StaticFolder::writePortPlan() {
     os << "]}";
   }
   os << "]}\n";
+}
+
+/// `vmem-members-out`: one record per HBM member, the boundary between the
+/// memory side (which members, their shapes and slots) and a device-constant
+/// engine set (where and when each rides). Report only.
+///   kind        target_memory | state_row | page_column | folded_store | link
+///   addr        rank: the row is the instance's own (the pass's rank by
+///               position addresses it); dynamic: the copy forms a target
+///               row at its pass; held: as dynamic, the row the previous
+///               target cycle read (vmem-skip-held-reads)
+///   state_slots each instance's state-pass position in the frame
+///   land_slot   where the data is used, relative to the instance's state
+///               slot: -stages for a PP class's rows (its read pass), ii for a
+///               target memory (the instance's next state pass)
+///   write_after positions from the state slot to the write's leaving (the
+///               state pass's write a host cycle on, + vmem-stagger's delay)
+///   copy_out    the copy's first input and output of the member's ports
+///   bits_per_frame  instances x rows a frame x data bits x (read + write)
+void StaticFolder::writeVmemMembers() {
+  std::error_code ec;
+  llvm::raw_fd_ostream os(vmemMembersOut, ec);
+  if (ec) {
+    llvm::errs() << "foldsim-fold-static: vmem-members-out: " << ec.message() << "\n";
+    return;
+  }
+  auto ints = [&](ArrayRef<int> xs) {
+    os << "[";
+    for (auto [i, x] : llvm::enumerate(xs))
+      os << (i ? "," : "") << x;
+    os << "]";
+  };
+  // (FOLDSIM_MEMBERS_MUTANT=1, a test's mutant: each record's first output
+  // one off.)
+  static const bool membersMutant = getenv("FOLDSIM_MEMBERS_MUTANT");
+  auto copyOf = [&](StringRef name) -> unsigned {
+    size_t at = name.rfind("_copy");
+    unsigned n = 0;
+    if (at != StringRef::npos && !name.substr(at + 5).getAsInteger(10, n))
+      return n;
+    return 0;
+  };
+  os << "{\"ii\": " << ii << ", \"decision_lead\": " << decisionLead() << ",\n \"members\": [";
+  bool first = true;
+  unsigned counts[5] = {0, 0, 0, 0, 0};
+  uint64_t bitsAll = 0;
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    for (auto [k, vm] : llvm::enumerate(cls.virtualMemories)) {
+      StringRef nm(vm.name);
+      bool stateRow = nm.starts_with("pps") && nm.ends_with("_rows");
+      const char *kind = vm.fold ? "folded_store" : vm.pages ? "page_column"
+                         : stateRow ? "state_row" : "target_memory";
+      unsigned kindIx = vm.fold ? 3 : vm.pages ? 2 : stateRow ? 1 : 0;
+      ++counts[kindIx];
+      const char *addr = (stateRow || vm.pages) ? "rank" : vm.heldRow ? "held" : "dynamic";
+      // (The rows its row address reaches: the target memory itself is gone
+      // from the copy once virtual.)
+      uint64_t depth = uint64_t(1) << vm.rowWidth;
+      unsigned instances = vm.pages ? vm.instances : cls.threads();
+      unsigned rows = stateRow ? std::max(1u, unsigned(cls.pp)) : 1;
+      uint64_t bpf = uint64_t(instances) * rows * vm.dataWidth * 2;
+      bitsAll += bpf;
+      auto eng = pageEngineOf.find({unsigned(c), unsigned(k)});
+      os << (first ? "\n  " : ",\n  ") << "{\"kind\": \"" << kind << "\", \"class\": \"" << cls.name
+         << "\", \"model\": \"" << modelOf(c) << "\", \"copy\": " << copyOf(cls.name)
+         << ", \"slr_group\": " << (c < slrOf.size() ? slrOf[c] : -1) << ", \"name\": \"" << vm.name
+         << "\", \"row_bits\": " << vm.rowWidth << ", \"data_bits\": " << vm.dataWidth
+         << ", \"mask_bits\": " << vm.maskWidth << ", \"lanes\": " << vm.lanes.size()
+         << ", \"lane_bits\": " << vm.laneBits << ", \"depth\": " << depth
+         << ", \"instances\": " << instances << ", \"rows_a_frame\": " << rows
+         << ", \"read_ports\": 1, \"write_ports\": 1, \"read_first\": " << vm.readFirst
+         << ", \"addr\": \"" << addr << "\", \"state_slots\": ";
+      ints(cls.slot[kState]);
+      os << ", \"stages\": " << cls.stages << ", \"land_slot\": "
+         << (stateRow ? -int(cls.stages) : int(ii)) << ", \"write_after\": " << (1 + vm.delay)
+         << ", \"delay\": " << vm.delay << ", \"delayed\": " << vm.delayed
+         << ", \"beats\": " << (vm.dataWidth + 511) / 512 << ", \"wbeats\": " << vm.wbeats
+         << ", \"lead\": " << (decisionLead() + (vm.delayed ? 1 : 0)) << ", \"ring\": " << vm.ring
+         << ", \"copy_out\": {\"first_input\": " << vm.firstInput << ", \"first_output\": "
+         << vm.firstOutput + (membersMutant ? 1 : 0) << "}, \"bits_per_frame\": " << bpf << ", \"engine\": "
+         << (eng == pageEngineOf.end() ? -1 : int(eng->second.first)) << "}";
+      first = false;
+    }
+  }
+  for (auto [s, ls] : llvm::enumerate(linkStreams)) {
+    if (ls.excluded)
+      continue;
+    ++counts[4];
+    uint64_t bpf = uint64_t(ls.kept) * ls.dw * 2;
+    bitsAll += bpf;
+    os << (first ? "\n  " : ",\n  ") << "{\"kind\": \"link\", \"class\": \"" << classes[ls.rcls].name
+       << "\", \"producer\": \"" << classes[ls.pcls].name << "\", \"slr_group\": "
+       << (ls.rcls < slrOf.size() ? slrOf[ls.rcls] : -1) << ", \"data_bits\": " << ls.dw
+       << ", \"members\": " << ls.kept << ", \"addr\": \"rank\", \"beats\": " << (ls.dw + 511) / 512
+       << ", \"bits_per_frame\": " << bpf << ", \"engine\": " << ls.engine << "}";
+    first = false;
+  }
+  os << "\n ]}\n";
+  llvm::errs() << "foldsim-fold-static: vmem-members-out: " << counts[0] << " target memories, " << counts[1]
+               << " state-row columns, " << counts[2] << " page columns, " << counts[3]
+               << " folded stores, " << counts[4] << " link streams; " << bitsAll
+               << " bits a frame (read + write)\n";
 }
 
 void StaticFolder::reportPageEngines(raw_ostream &os) {
@@ -33801,6 +33905,9 @@ LogicalResult StaticFolder::run() {
   linkKindAsked[0] = linkKindAsked[1] = 0;
   if (failed(buildSim()))
     return failure();
+  // `vmem-members-out`: the member records, the simulator built (report only).
+  if (!vmemMembersOut.empty())
+    writeVmemMembers();
   if (linkKindCost)
     llvm::errs() << "foldsim-fold-static: link-kind-cost: the build asked " << linkKindAsked[1]
                  << " links' kinds of the plan, " << linkKindAsked[0] << " outside it (thresholds)\n";
@@ -33856,7 +33963,9 @@ void FoldStaticPass::runOnOperation() {
   StaticFolder folder(top, netlist, simName, regionBits, report, copies,
                       nest, scheduleOnly, oneCycleLinks, overlapFrames,
                       modulo, interleaveCopies, zeroLatencyLinks, zeroLatencyChains,
-                      shortLead, bubbles, virtualMemories, vmemMergeLanes,
+                      shortLead, bubbles,
+                      StringRef(virtualMemories).trim() == "auto" ? StringRef() : StringRef(virtualMemories),
+                      vmemMergeLanes,
                       vmemSkipHeldReads, stagedEnv,
                       specGroups, specDepth,
                       envSinks, registerStateEntries, slrGroups, slrSites,
@@ -34018,10 +34127,14 @@ void FoldStaticPass::runOnOperation() {
       parts[k].trim().getAsDouble(out[k]);
   }
   folder.vmemAutoBits = vmemAutoBits;
+  // `virtual-memories=auto`: every eligible memory by size (as vmem-auto-bits 1), none by name.
+  if (StringRef(virtualMemories).trim() == "auto")
+    folder.vmemAutoBits = std::max<uint64_t>(folder.vmemAutoBits, 1);
   folder.vmemAutoInstanceBits = vmemAutoInstanceBits;
   folder.vmemCost = vmemCost;
   folder.vmemEngines = vmemEngines;
   folder.portPlanOut = portPlanOut;
+  folder.vmemMembersOut = vmemMembersOut;
   folder.vmemStagger = vmemStagger;
   folder.vportEngines = vportEngines;
   folder.vportFS = vportFenceShift;

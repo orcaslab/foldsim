@@ -397,6 +397,8 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "off-chip">,
     Option<"virtualMemories", "virtual-memories", "std::string", "\"\"",
            "A regex of target memory names (searched in the name and in "
+           "<model>:<name>, as below; `auto`: none by name, every eligible "
+           "memory by size, as vmem-auto-bits 1) -- "
            "<model>:<name>, the class's model, as the storage rules name "
            "it): each such registered-read memory "
            "of a folded class is kept outside the simulator (in HBM, behind "
@@ -470,6 +472,15 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "a member whose writes precede its reads by at least (c + 1) x 2^FS "
            "positions reads in fence class c (at most 15); 0 waits for every "
            "earlier write's B">,
+    Option<"vmemMembersOut", "vmem-members-out", "std::string", "\"\"",
+           "Report only: write every HBM member (each class virtual memory: a "
+           "target memory, a state-row column, a page column or a folded store; "
+           "each HBM link stream) as a member record (kind, class, copy, SLR "
+           "group, widths, depth, instances, address form, state slots, "
+           "landing and write slots, beats, lead, the copy's port indices, "
+           "bits a frame, its engine today) to this JSON file: the input of a "
+           "device-constant engine placement. Nothing in the netlist changes; "
+           "empty: none">,
     Option<"portPlanOut", "port-plan-out", "std::string", "\"\"",
            "Report only: write every HBM member's request positions (each page "
            "engine member's reads and writes as placed; each class virtual "

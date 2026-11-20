@@ -1,0 +1,39 @@
+# REQUIRES: verilator
+# --virtual-memories auto (a32-X16 11-20, VMEM/SPLIT.md): every eligible
+# target memory by size (as vmem-auto-bits 1), none by name: here the leaves'
+# RAM, the same fold as naming it (the same MATCH in the same host cycles).
+# --vmem-members-out: each class virtual memory as a member record (report
+# only); check_members.py holds every record to the copy module it describes
+# (rsp_valid at first_input; rd_valid, rd_inst, rd_row, wr_data from
+# first_output, at their widths). The mutant (FOLDSIM_MEMBERS_MUTANT=1, the
+# first output one off) fails the check.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem
+# RUN: foldsim --srcs top.f --top Top --out %t/n --static --virtual-memories ram --ready-ahead --room-ahead Leaf > /dev/null 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a --static --virtual-memories auto --ready-ahead --room-ahead --vmem-members-out %t/a.json Leaf > %t/a.log 2>&1
+# RUN: env FOLDSIM_MEMBERS_MUTANT=1 foldsim --srcs top.f --top Top --out %t/m --static --virtual-memories auto --ready-ahead --room-ahead --vmem-members-out %t/m.json Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/a.log
+# LOG: vmem-auto-bits: Leaf: 1 virtual memories; 0 kept on chip
+# LOG: vmem-members-out: 1 target memories, 0 state-row columns, 0 page columns, 0 folded stores, 0 link streams; 64 bits a frame
+# RUN: FileCheck %s --check-prefix=REC < %t/a.json
+# REC: "kind": "target_memory", "class": "Leaf", "model": "Leaf", "copy": 0, "slr_group": -1, "name": "ram", "row_bits": 4, "data_bits": 8,
+# REC-SAME: "depth": 16, "instances": 4,
+# REC-SAME: "addr": "dynamic", "state_slots": [0,1,2,3]
+# RUN: python3 %S/../Driver/Inputs/vmem/check_members.py %t/a.json %t/a/foldsim_sim.mlir | FileCheck %s --check-prefix=OK
+# OK: members checked 1: OK
+# RUN: not python3 %S/../Driver/Inputs/vmem/check_members.py %t/m.json %t/m/foldsim_sim.mlir | FileCheck %s --check-prefix=BAD
+# BAD: members checked 1: BAD
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -Mdir %t/n/obj %S/Inputs/tb_vmem.sv top.sv %t/n/foldsim_sim.sv > %t/n/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -Mdir %t/a/obj %S/Inputs/tb_vmem.sv top.sv %t/a/foldsim_sim.sv > %t/a/build.log 2>&1
+# RUN: %t/n/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +stall=20 | grep MATCH > %t/n/r1.txt
+# RUN: %t/a/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +stall=20 | grep MATCH > %t/a/r1.txt
+# RUN: FileCheck %s < %t/a/r1.txt
+# RUN: diff %t/n/r1.txt %t/a/r1.txt
+# CHECK: {{^}}MATCH 196 cycles
+# Copies over two SLR groups: each copy's record (copy, SLR group) checked
+# against its own copy module.
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --virtual-memories auto --ready-ahead --room-ahead --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --vmem-members-out %t/g.json Leaf > %t/g.log 2>&1
+# RUN: FileCheck %s --check-prefix=GREC < %t/g.json
+# GREC: "class": "Leaf", "model": "Leaf", "copy": 0, "slr_group": 0, "name": "ram"
+# GREC: "class": "Leaf_copy1", "model": "Leaf", "copy": 1, "slr_group": 1, "name": "ram"
+# RUN: python3 %S/../Driver/Inputs/vmem/check_members.py %t/g.json %t/g/foldsim_sim.mlir | FileCheck %s --check-prefix=GOK
+# GOK: members checked 2: OK
