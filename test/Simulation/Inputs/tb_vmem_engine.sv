@@ -15,7 +15,9 @@ module tb_vmem_engine;
     localparam D = `TB_D, L = `TB_L;
     reg clk = 0, reset = 1;
     always #1 clk = !clk;
-    reg step, rd_valid, wr_valid;
+    reg step, rd_valid, wr_valid, fw_valid;
+    reg [$clog2(D)-1:0] fw_gap;
+    reg [LANE-1:0] fw_data;
     reg [BW-1:0] rd_beat, wr_beat;
     reg [LANE-1:0] wr_data;
     wire ready, land_valid;
@@ -29,14 +31,18 @@ module tb_vmem_engine;
     reg [LANE-1:0] m_rdata;
     foldsim_vmem_engine #(.LANE(LANE), .BW(BW), .D(D), .L(L), .RQ(`TB_RQ), .WQ(16), .OUT(`TB_OUT), .CW(12)) dut (
         .clk(clk), .reset(reset), .step(step), .rd_valid(rd_valid), .rd_beat(rd_beat), .wr_valid(wr_valid),
-        .wr_beat(wr_beat), .wr_data(wr_data), .wr_strb({(LANE/8){1'b1}}), .ready(ready), .land_valid(land_valid),
+        .wr_beat(wr_beat), .wr_data(wr_data), .wr_strb({(LANE/8){1'b1}}),
+        .fw_valid(fw_valid), .fw_gap(fw_gap), .fw_data(fw_data), .ready(ready), .land_valid(land_valid),
         .land_data(land_data), .base(64'h0),
         .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awaddr(m_awaddr), .m_awlen(m_awlen), .m_wvalid(m_wvalid),
         .m_wready(m_wready), .m_wdata(m_wdata), .m_wstrb(m_wstrb), .m_wlast(m_wlast), .m_bvalid(m_bvalid),
         .m_bready(m_bready), .m_arvalid(m_arvalid), .m_arready(m_arready), .m_araddr(m_araddr), .m_arlen(m_arlen),
         .m_rvalid(m_rvalid), .m_rready(m_rready), .m_rdata(m_rdata));
 
-    int seed, steps, lmax, stall, prd, pwr;
+    int seed, steps, lmax, stall, prd, pwr, pfw;
+    // Landings claimed by step (a read's at its step + L, a forward's at its step + gap): one a step.
+    bit            claimed [int];
+    reg [LANE-1:0] fwd_d [int];
     reg [LANE-1:0] mem [1 << BW];       // the slave's memory
     reg [LANE-1:0] ref_m [1 << BW];     // the reference (step order)
     int            last_rd [1 << BW];   // each row's latest read step
@@ -58,16 +64,21 @@ module tb_vmem_engine;
         if (!$value$plusargs("stall=%d", stall)) stall = 20;
         if (!$value$plusargs("prd=%d", prd)) prd = 70;
         if (!$value$plusargs("pwr=%d", pwr)) pwr = 70;
+        if (!$value$plusargs("pfw=%d", pfw)) pfw = 0;
         void'($urandom(seed));
         for (int i = 0; i < (1 << BW); ++i) begin mem[i] = '0; ref_m[i] = '0; last_rd[i] = -1000000; end
         for (int i = 0; i < (1 << 16); ++i) exp_v[i] = 0;
         step = 0; rd_valid = 0; wr_valid = 0; rd_beat = 0; wr_beat = 0; wr_data = 0;
+        fw_valid = 0; fw_gap = 4; fw_data = 0;
         m_awready = 0; m_wready = 0; m_bvalid = 0; m_arready = 0; m_rvalid = 0; m_rdata = 0;
         aw_seen = 0; w_seen = 0;
         repeat (4) @(posedge clk);
         #0.1 reset = 0;
         while (q < steps + L + 8) begin
             @(negedge clk);
+            if (cycles > 200 * longint'(steps) + 100000) begin
+                $display("FAIL hang: step %0d at cycle %0d", q, cycles); $finish;
+            end
             // Simulator: decide this cycle's step.
             step = ready && (($urandom % 100) >= stall);
             rd_valid = (q < steps) && (($urandom % 100) < prd);
@@ -79,9 +90,21 @@ module tb_vmem_engine;
             // its latest read was issued (the read has landed and been consumed); a read after a write needs
             // no distance (the engine's fence).
             if (q - last_rd[wr_beat] < L) wr_valid = 0;
+            // A forward (no HBM trip) to a later step's landing, gap 4 .. D-1, or a read: one landing a step.
+            fw_valid = (q < steps) && (($urandom % 100) < pfw);
+            fw_gap = 4 + ($urandom % (D - 4));
+            fw_data = {$urandom, $urandom};
+            if (fw_valid && claimed.exists(q + int'(fw_gap))) fw_valid = 0;
+            if (rd_valid && claimed.exists(q + L)) rd_valid = 0;
+            if (fw_valid && rd_valid && int'(fw_gap) == L) rd_valid = 0;
             if (step) begin
                 // Check the landing due now (issued L steps ago).
-                if (q >= L) begin
+                if (fwd_d.exists(q)) begin
+                    landed++;
+                    if (land_data !== fwd_d[q]) begin
+                        errors++; if (errors < 10) $display("step %0d: forwarded land_data %h expected %h", q, land_data, fwd_d[q]);
+                    end
+                end else if (q >= L) begin
                     if (land_valid !== exp_v[(q - L) & 16'hffff]) begin
                         errors++; if (errors < 10) $display("step %0d: land_valid %b expected %b", q, land_valid, exp_v[(q-L)&16'hffff]);
                     end else if (land_valid) begin
@@ -93,6 +116,8 @@ module tb_vmem_engine;
                 end
                 if (wr_valid) begin ref_m[wr_beat] = wr_data; writes++; end
                 exp_v[q & 16'hffff] = rd_valid;
+                if (rd_valid) claimed[q + L] = 1;
+                if (fw_valid) begin claimed[q + int'(fw_gap)] = 1; fwd_d[q + int'(fw_gap)] = fw_data; end
                 if (rd_valid) begin exp_d[q & 16'hffff] = ref_m[rd_beat]; last_rd[rd_beat] = q; reads++; end
                 q++;
             end
@@ -127,11 +152,13 @@ module tb_vmem_engine;
             void'(wq_a.pop_front()); void'(wq_d.pop_front()); void'(wq_t.pop_front());
             m_bvalid <= 1;
         end
-        // R in order.
-        m_rvalid <= 0;
-        if (rq_t.size() > 0 && rq_t[0] <= now) begin
-            m_rdata <= rq_d.pop_front(); void'(rq_t.pop_front());
-            m_rvalid <= 1;
+        // R in order, held until rready (the engine's skid may refuse it).
+        if (!m_rvalid || m_rready) begin
+            m_rvalid <= 0;
+            if (rq_t.size() > 0 && rq_t[0] <= now) begin
+                m_rdata <= rq_d.pop_front(); void'(rq_t.pop_front());
+                m_rvalid <= 1;
+            end
         end
     end
 endmodule

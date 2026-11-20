@@ -25,7 +25,9 @@
 // So no member of the engine needs a buffer, a tag or a table of its own:
 // the landing ring is one memory of D beats indexed by the step (slot
 // q mod D), filled by AXI's answers in any timing and read L steps after
-// the issue. `ready` is low while the beat due at the next step has not
+// the issue. Whether the due beat is in is a count, not a flag: each step
+// writes its slot's {read issued, reads issued before it} (one writer,
+// distributed RAM) and the answers, in order, are counted. `ready` is low while the beat due at the next step has not
 // landed, or a queue has no room: the simulator's position then waits (a
 // bubble), never a wrong beat.
 //
@@ -38,8 +40,8 @@
 //
 // Every size is a parameter of the device (D, L, the queues, the address
 // width), none of the simulated design or its instance count: the engine's
-// area is the same for any target and any N. The reset clears the ring's
-// flags; it is raised only while the engine is idle (no read or
+// area is the same for any target and any N. A reset sweeps the slots (D
+// cycles, `ready` low); it is raised only while the engine is idle (no read or
 // write in flight: the kernel drains before a reset).
 module foldsim_vmem_engine #(
     parameter LANE  = 512,          // beat bits
@@ -63,6 +65,14 @@ module foldsim_vmem_engine #(
     input  wire [BW-1:0]     wr_beat,
     input  wire [LANE-1:0]   wr_data,
     input  wire [LANE/8-1:0] wr_strb,
+    // Forward: a beat of this step that a later step of this engine reads
+    // (fw_gap steps on, 4 <= fw_gap < D) goes into the ring at that step's
+    // slot, with no HBM trip: rows whose next read is closer than the ring
+    // (a short frame: small N) live in the ring itself. The compiler places
+    // at most one landing (an HBM read's or a forward) a slot.
+    input  wire              fw_valid,
+    input  wire [$clog2(D)-1:0] fw_gap,
+    input  wire [LANE-1:0]   fw_data,
     output reg               ready,
     output reg               land_valid,
     output wire [LANE-1:0]   land_data,
@@ -98,10 +108,6 @@ module foldsim_vmem_engine #(
         else       q <= q + SW'(step);
     end
 
-    // Per slot: a read was issued for it (expect) and its beat is in
-    // (landed). Both are flops: set and cleared at different slots in one
-    // cycle (issue, answer, consume).
-    reg [D-1:0] expect_r, landed;
 
     // ---- Writes: the queue (address, data, strobes), drained to AW + W.
     localparam WQW = $clog2(WQ);
@@ -223,24 +229,37 @@ module foldsim_vmem_engine #(
     assign m_arvalid = ar_v;
     assign m_araddr  = {base[63:BW+6], ar_a, 6'b0};
     assign m_arlen   = 8'd0;
-    assign m_rready  = 1'b1;
 
-    // ---- Answers into the ring at their slot (in order: the FIFO's head).
+    // ---- Answers into the ring at their slot (in order: the FIFO's head),
+    // through a four-entry skid: a forward takes the ring's write port
+    // first, and R waits (rready low) while the skid is nearly full.
     (* ram_style = "ultra" *) reg [LANE-1:0] ring [D];
-    reg            r_v;
-    reg  [SW-1:0]  r_slot;
-    reg  [LANE-1:0] r_d;
+    reg  [SW-1:0]   ak_s [4];
+    reg  [LANE-1:0] ak_d [4];
+    reg  [2:0]      ak_n;
+    reg  [1:0]      ak_wp, ak_rp;
+    wire            fw_take = step && fw_valid;
+    wire            ak_pop  = (ak_n != 0) && !fw_take;
+    reg             r_v;
     always @(posedge clk) begin
         if (reset) begin
-            of_rp <= '0; r_v <= 1'b0;
+            of_rp <= '0; ak_n <= '0; ak_wp <= '0; ak_rp <= '0; r_v <= 1'b0;
         end else begin
-            of_rp <= of_rp + (OW_+1)'(m_rvalid);
-            r_v <= m_rvalid;
+            of_rp <= of_rp + (OW_+1)'(m_rvalid && m_rready);
+            ak_wp <= ak_wp + 2'(m_rvalid && m_rready);
+            ak_rp <= ak_rp + 2'(ak_pop);
+            ak_n  <= ak_n + 3'(m_rvalid && m_rready) - 3'(ak_pop);
+            r_v   <= ak_pop;
         end
-        r_slot <= of_m[of_rp[OW_-1:0]];
-        r_d    <= m_rdata;
-        if (r_v) ring[r_slot] <= r_d;
+        if (m_rvalid && m_rready) begin
+            ak_s[ak_wp] <= of_m[of_rp[OW_-1:0]];
+            ak_d[ak_wp] <= m_rdata;
+        end
+        // (The slot of step q + fw_gap is that of the read issued L steps before it.)
+        if (fw_take)     ring[q + fw_gap - SW'(L)] <= fw_data;
+        else if (ak_pop) ring[ak_s[ak_rp]] <= ak_d[ak_rp];
     end
+    assign m_rready = (ak_n < 3'd3);
 
     // ---- Landing. due = q - L and due + 1 are registers (no adder before
     // the flag selects); the ring is read at the next step's due slot.
@@ -257,32 +276,51 @@ module foldsim_vmem_engine #(
     always @(posedge clk) land_q <= ring[due_n];
     assign land_data = land_q;
 
-    // Flags: issue sets expect at q; an answer sets landed at its slot (a
-    // cycle after the ring write: the landing read a cycle later sees it);
-    // the step consumes the due slot (q - L), clearing both.
-    reg  [SW-1:0] l_slot;
+    // Per slot, written at every step (one writer, distributed RAM): a read
+    // was issued at that step, and how many reads were issued before it.
+    // Answers come back in reads' order, so the read has landed once more
+    // answers than that are in the ring: a count, no flag to set or clear
+    // per slot. A reset sweeps the slots to "no read" before the first step.
+    localparam EW = SW + 2;             // {valid, reads before it (SW+1 bits)}
+    reg  [EW-1:0] iss_m [D];
+    reg  [SW:0]   r_issued, r_landed;
+    reg           sweep;
+    reg  [SW-1:0] sw_i;
     reg           l_v;
     always @(posedge clk) begin
-        l_v <= r_v && !reset;
-        l_slot <= r_slot;
+        l_v <= r_v && !reset;   // (an answer written into the ring last cycle)
         if (reset) begin
-            expect_r <= '0; landed <= '0;
+            r_issued <= '0; r_landed <= '0; sweep <= 1'b1; sw_i <= '0;
         end else begin
-            if (l_v) landed[l_slot] <= 1'b1;
-            if (step) begin
-                expect_r[due] <= 1'b0;
-                landed[due] <= 1'b0;
+            r_issued <= r_issued + (SW+1)'(rq_take);
+            r_landed <= r_landed + (SW+1)'(l_v);    // (a cycle after the ring write)
+            if (sweep) begin
+                sw_i <= sw_i + 1'b1;
+                if (sw_i == SW'(D - 1)) sweep <= 1'b0;
             end
-            if (rq_take) expect_r[q] <= 1'b1;
         end
+        if (reset || sweep) iss_m[reset ? q : sw_i] <= '0;
+        else if (step)      iss_m[q] <= {rd_valid, r_issued};
     end
 
     // ready for the next cycle's step: its due slot landed (or none due),
     // and the queues have room for one more of each (the step this cycle
     // may take one too: two of margin). Both candidates (step or not) are
     // looked up from registers; the step picks one.
-    wire ok0 = !expect_r[due]  || landed[due];
-    wire ok1 = !expect_r[due1] || landed[due1];
+    // (The two entries in registers, read a step ahead from the RAM at
+    // due + 2: a slot is written only at its own step, L steps before it is
+    // due, so a copy read early is current.)
+    reg  [EW-1:0] e0, e1;
+    reg  [SW-1:0] due2;
+    always @(posedge clk) begin
+        if (reset || sweep) begin
+            e0 <= '0; e1 <= '0; due2 <= SW'(2) - SW'(L);
+        end else if (step) begin
+            e0 <= e1; e1 <= iss_m[due2]; due2 <= due2 + 1'b1;
+        end
+    end
+    wire ok0 = !e0[EW-1] || $signed(r_landed - e0[SW:0]) > 0;
+    wire ok1 = !e1[EW-1] || $signed(r_landed - e1[SW:0]) > 0;
     reg  rq_ok, wq_ok;
     always @(posedge clk) begin
         if (reset) begin
@@ -291,8 +329,8 @@ module foldsim_vmem_engine #(
             // (rooms a cycle late, so three of margin)
             rq_ok <= (rq_wp - rq_rp) < (RQ - 3);
             wq_ok <= wq_n < (WQ - 3);
-            ready <= (step ? ok1 : ok0) && rq_ok && wq_ok;
-            land_valid <= step ? expect_r[due1] : expect_r[due];
+            ready <= !sweep && (step ? ok1 : ok0) && rq_ok && wq_ok;
+            land_valid <= step ? e1[EW-1] : e0[EW-1];
         end
     end
 endmodule
