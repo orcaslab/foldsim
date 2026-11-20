@@ -1,6 +1,10 @@
 # The shell's unit tests in Verilator: the memory endpoint (rtl/foldsim_mem.sv)
 # against the normative bank model (model/dram_bank_model.h), once per endpoint
-# configuration.
+# configuration; and the kernel's fixed engines (foldsim_afu FOLDSIM_VENGINES,
+# run-vmem_engine): rtl/foldsim_vmem_engine.sv linted at the kernel's parameters
+# (-Wall, warnings fatal), then two of them on one foldsim_vmem_share as the
+# kernel binds them (foldsim_vmem_engine/tb.sv), against a step-ordered
+# reference, a few memory latencies and stalls.
 #
 #   make [VERILATOR=<verilator>] [BUILD_DIR=<dir>] [-j]   build and run them all
 #   make run-<variant>                                     one of them
@@ -57,6 +61,25 @@ $(BUILD_DIR)/%/foldsim_mem: $(TEST_DIR)/main.cpp $(SHELL_DIR)/model/dram_bank_mo
 
 run-%: $(BUILD_DIR)/%/foldsim_mem
 	$<
+
+ENGINE_DIR := $(SHELL_DIR)/test/foldsim_vmem_engine
+ENGINE_LINT := --lint-only -Wall -Wpedantic -Wno-DECLFILENAME -Wno-GENUNNAMED -GD=4096 -GL=1024 \
+               --top-module foldsim_vmem_engine $(RTL_DIR)/foldsim_vmem_engine.sv
+all: run-vmem_engine
+build: $(BUILD_DIR)/vmem_engine/Vtb
+$(BUILD_DIR)/vmem_engine/Vtb: $(ENGINE_DIR)/tb.sv $(RTL_DIR)/foldsim_vmem_engine.sv $(RTL_DIR)/foldsim_vmem_share.sv
+	@mkdir -p $(@D)
+	$(VERILATOR) $(ENGINE_LINT) -GFENCE=0 -GBW=6
+	$(VERILATOR) $(ENGINE_LINT) -GFENCE=3059 -GBW=20
+	MAKEFLAGS= $(VERILATOR) --binary --timing --assert -O2 -Wno-fatal -Wno-lint -Wno-style -DSIMULATION -j $(THREADS) \
+		--top-module tb --Mdir $(@D)/obj_dir -o ../Vtb $(ENGINE_DIR)/tb.sv \
+		$(RTL_DIR)/foldsim_vmem_engine.sv $(RTL_DIR)/foldsim_vmem_share.sv
+
+.PHONY: run-vmem_engine
+run-vmem_engine: $(BUILD_DIR)/vmem_engine/Vtb
+	$< +seed=1
+	$< +seed=2 +lmax=5 +stall=0
+	$< +seed=3 +lmax=900 +stall=40
 
 clean:
 	rm -rf $(BUILD_DIR)

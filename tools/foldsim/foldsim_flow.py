@@ -16,7 +16,11 @@
                channel list): their channels, aperture addresses and repeat
                macro; without hbm_direct they go on the virtual memories'
                masters as controllers after the memories' (vmem_ports.py),
-               each its region after theirs in the kernel's vmem space.
+               each its region after theirs in the kernel's vmem space. The
+               simulator's fixed engines (FOLDSIM_VENGINES: --vmem-sir-engine,
+               --vmem-link-engine) are controllers after those on the same
+               masters (FOLDSIM_VENGINE_REPEAT<q>), each on a master of its SLR
+               group, its region after the ports' (always the MEM binding).
   afu          the kernel's top (rtl/kernel/foldsim_afu.sv.in) with the
                manifest's control binding: [platform.control] names the target
                ports the control endpoint (foldsim_ctrl) drives (reset, start,
@@ -25,7 +29,8 @@
                (a sink for what the endpoint drives, a constant 0 token for what
                it reads). The endpoint's own names write Vortex's foldsim_afu.sv.
   kernel-srcs  the kernel's source list: the shell (rtl/kernel, or --rtl-dir),
-               the simulator, the generated top; for folded memory ports the
+               the simulator, the generated top (with fixed engines,
+               foldsim_vmem_engine); for folded memory ports the
                folded endpoint and the threaded one (--threaded: a
                flow/v80/portfold_gen.sh snapshot).
   cfg          the V80 linker config (flow/platform/gen_platform.py): one
@@ -304,6 +309,9 @@ def kernel_srcs(a):
         files.append(os.path.join(d, 'foldsim_vport.sv'))
     if ctl:
         files.append(os.path.join(d, 'foldsim_vport_ctl.sv'))
+    # Fixed engines (FOLDSIM_VENGINES): a foldsim_vmem_engine each.
+    if re.search(r'^`define FOLDSIM_VENGINES ', text, re.M):
+        files.append(os.path.join(d, 'foldsim_vmem_engine.sv'))
     files += [os.path.join(d, 'foldsim_ctrl.sv'), os.path.abspath(a.afu or os.path.join(gen, 'foldsim_afu.sv'))]
     return '\n'.join([f'+incdir+{d}', f'+incdir+{gen}', os.path.join(gen, 'foldsim_sim.sv')] + files) + '\n'
 

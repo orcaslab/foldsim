@@ -35,6 +35,11 @@
 `define FOLDSIM_VMEM_REGION
 `endif
 `endif
+`ifdef FOLDSIM_VENGINES
+`ifndef FOLDSIM_VMEM_REGION
+`define FOLDSIM_VMEM_REGION
+`endif
+`endif
 
 // The foldsim kernel: the simulator CIRCT composes of Vortex (foldsim_sim, of
 // the target foldsim_target), a memory endpoint on each of its AXI4 ports and
@@ -64,6 +69,11 @@
 // master's foldsim_vmem_share (foldsim_kernel.vh then always shares them:
 // FOLDSIM_VMEM_MASTERS or FOLDSIM_VMEM_ON_PORTS), its region at
 // FOLDSIM_VPORT<p>_BASE after the memories' in the region the runtime places.
+// A simulator with fixed engines (FOLDSIM_VENGINES, foldsim --vmem-sir-engine /
+// --vmem-link-engine: its ve<k>_* ports) has a foldsim_vmem_engine for each,
+// controller N + V + k of the virtual memories' masters' sharing (V the static
+// ports there), on a master of its SLR group (vmem_ports.py), its region after
+// the ports' (FOLDSIM_VENGINE<k>_BASE in the engines' part, aligned to its size).
 module foldsim_afu #(
     parameter C_S_AXI_CONTROL_ADDR_WIDTH = 16,
     parameter C_S_AXI_CONTROL_DATA_WIDTH = 32,
@@ -358,9 +368,15 @@ module foldsim_afu #(
     localparam [63:0] VMEM_MEM_BYTES = 64'd0;
 `endif
 `ifdef FOLDSIM_VPORT_MEM
-    localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + `FOLDSIM_VPORT_REGION_BYTES;
+    localparam [63:0] VMEM_VP_BYTES = `FOLDSIM_VPORT_REGION_BYTES;
 `else
-    localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES;
+    localparam [63:0] VMEM_VP_BYTES = 64'd0;
+`endif
+    // The fixed engines' part after them (FOLDSIM_VENGINE_REGION_BYTES).
+`ifdef FOLDSIM_VENGINES
+    localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + VMEM_VP_BYTES + `FOLDSIM_VENGINE_REGION_BYTES;
+`else
+    localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + VMEM_VP_BYTES;
 `endif
 `ifndef FOLDSIM_VMEM_COUNT
     // (Static ports alone: the memories' controllers' parameters unused.)
@@ -447,7 +463,7 @@ module foldsim_afu #(
     wire        vmem_on, vmem_zero, vmem_move;
     // Each controller is still moving its region (foldsim_vmem `moving`).
     // The memories' controllers (VMEM_MEMS), then the static ports on these
-    // masters.
+    // masters (VMEM_VPS), then the fixed engines (VMEM_VES).
 `ifdef FOLDSIM_VMEM_GROUPS
     localparam VMEM_MEMS  = `FOLDSIM_VMEM_GROUPS;
 `elsif FOLDSIM_VMEM_COUNT
@@ -456,10 +472,16 @@ module foldsim_afu #(
     localparam VMEM_MEMS  = 0;
 `endif
 `ifdef FOLDSIM_VPORT_MEM
-    localparam VMEM_CTRLS = VMEM_MEMS + `FOLDSIM_VPORTS;
+    localparam VMEM_VPS   = `FOLDSIM_VPORTS;
 `else
-    localparam VMEM_CTRLS = VMEM_MEMS;
+    localparam VMEM_VPS   = 0;
 `endif
+`ifdef FOLDSIM_VENGINES
+    localparam VMEM_VES   = `FOLDSIM_VENGINES;
+`else
+    localparam VMEM_VES   = 0;
+`endif
+    localparam VMEM_CTRLS = VMEM_MEMS + VMEM_VPS + VMEM_VES;
     wire [VMEM_CTRLS-1:0] vmem_moving;
     // Each controller's telemetry counters (foldsim_vmem `tel`); the one the
     // control endpoint picks (vmem_tel_sel) registered twice: its index, then
@@ -486,6 +508,11 @@ module foldsim_afu #(
 `ifdef FOLDSIM_VPORT_MEM
     if (1) begin : g_vport_mem
         $error("foldsim_afu: static ports on the virtual memories' masters, and foldsim_kernel.vh shares none");
+    end
+`endif
+`ifdef FOLDSIM_VENGINES
+    if (1) begin : g_vengine_mem
+        $error("foldsim_afu: fixed engines on the virtual memories' masters, and foldsim_kernel.vh shares none");
     end
 `endif
 `endif
@@ -962,6 +989,8 @@ module foldsim_afu #(
 `ifdef FOLDSIM_VMEM_MASTER_OF
     localparam int VMEM_MASTER_OF [VMEM_N] = '{`FOLDSIM_VMEM_MASTER_OF};
 `endif
+    // (k's bits past the controllers' count unused with FOLDSIM_VMEM_MASTER_OF.)
+    /* verilator lint_off UNUSEDSIGNAL */
     function automatic int vmem_master_of(input int k);
 `ifdef FOLDSIM_VMEM_MASTER_OF
         vmem_master_of = VMEM_MASTER_OF[k];
@@ -969,6 +998,7 @@ module foldsim_afu #(
         vmem_master_of = k % VMEM_M;
 `endif
     endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
     // The controllers on master j, and the i-th of them (in controller order).
     function automatic int vmem_sharers(input int j);
         vmem_sharers = 0;
@@ -1497,6 +1527,118 @@ module foldsim_afu #(
     .vp``p``_w_count (vp``p``_w_count)
 `endif
 
+`ifdef FOLDSIM_VENGINES
+    // ---- The fixed engines: a foldsim_vmem_engine each on the simulator's
+    // ve<k>_* ports, controller VMEM_MEMS + VMEM_VPS + k of the virtual
+    // memories' masters' sharing (vmem_ports.py puts it on a master of its SLR
+    // group, FOLDSIM_VENGINE<k>_SLR): its AXI side 512 bits in ap_clk, one id
+    // (0), a beat a burst. Its region is FOLDSIM_VENGINE<k>_BASE in the
+    // engines' part, which starts at the first FOLDSIM_VENGINE_ALIGN boundary
+    // after the memories' and the ports' regions (VMEM_BASE is 4 KiB aligned:
+    // the part reserves the rounding), so each region is aligned to its size,
+    // 2^(ABW + 6) bytes: the engine puts its beat under base's upper bits, its
+    // beat port the low FOLDSIM_VENGINE<k>_ABW bits of the simulator's (its
+    // beats are below ROWS). Both registered (static while requests flow); the
+    // engines take no step until both hold, two cycles after the runtime has
+    // placed the region (ve_on), and none once a move starts. An engine with
+    // requests queued or in flight (not `idle`) holds vmem_moving: STATUS
+    // VMEM_MOVE stays set until every engine has drained (before a reset or a
+    // move).
+    localparam [63:0] VE_ALIGN = `FOLDSIM_VENGINE_ALIGN;
+    reg  [63:0] ve_part;
+    reg  [1:0]  ve_on_q;
+    always @(posedge ap_clk) begin
+        ve_part <= (vmem_base + VMEM_MEM_BYTES + VMEM_VP_BYTES + VE_ALIGN - 64'd1) & ~(VE_ALIGN - 64'd1);
+        ve_on_q <= reset ? 2'b00 : {ve_on_q[0], vmem_on};
+    end
+    wire ve_on = ve_on_q[1] & vmem_on;
+    // (The engines take no zero fill and no move of their own: the runtime
+    // clears the region; a move stops their steps, and they drain.)
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire ve_unused = vmem_zero | vmem_move;
+    /* verilator lint_on UNUSEDSIGNAL */
+`define FOLDSIM_VE_C(k) (VMEM_MEMS + VMEM_VPS + k)
+`define FOLDSIM_VE_AXI(k, s) vmc_``s[`FOLDSIM_VE_C(k)]
+`ifdef SIMULATION
+    // (A beat past the engine's region, ABW bits: the compiler's beats are below ROWS.)
+`define FOLDSIM_VE_CHECK(k) \
+    always @(posedge ap_clk) \
+        if (!reset && ve``k``_step && \
+            ((ve``k``_rd_valid && (ve``k``_rd_beat >> `FOLDSIM_VENGINE``k``_ABW) != 0) || \
+             (ve``k``_wr_valid && (ve``k``_wr_beat >> `FOLDSIM_VENGINE``k``_ABW) != 0))) \
+            $error("foldsim_afu: fixed engine %0d: a beat past its %0d rows", k, `FOLDSIM_VENGINE``k``_ROWS);
+`else
+`define FOLDSIM_VE_CHECK(k)
+`endif
+`define FOLDSIM_VENGINE_INST(k) \
+    wire                                       ve``k``_step, ve``k``_rd_valid, ve``k``_wr_valid, ve``k``_fw_valid; \
+    wire [`FOLDSIM_VENGINE``k``_BW-1:0]        ve``k``_rd_beat, ve``k``_wr_beat; \
+    wire [511:0]                               ve``k``_wr_data, ve``k``_fw_data, ve``k``_land_data; \
+    wire [63:0]                                ve``k``_wr_strb; \
+    wire [$clog2(`FOLDSIM_VENGINE``k``_D)-1:0] ve``k``_fw_gap; \
+    wire                                       ve``k``_ahead, ve``k``_idle, ve``k``_ready, ve``k``_land_valid; \
+    wire                                       ve``k``_ready_ahead = ve_on & ve``k``_ahead; \
+    reg  [63:0]                                ve``k``_base; \
+    always @(posedge ap_clk) \
+        ve``k``_base <= ve_part + `FOLDSIM_VENGINE``k``_BASE; \
+    assign `FOLDSIM_VE_AXI(k, awid) = '0; \
+    assign `FOLDSIM_VE_AXI(k, arid) = '0; \
+    assign vmem_moving[`FOLDSIM_VE_C(k)] = ~ve``k``_idle; \
+    assign vmem_tel[`FOLDSIM_VE_C(k)] = '0; \
+    wire ve``k``_unused = (|`FOLDSIM_VE_AXI(k, bid)) | (|`FOLDSIM_VE_AXI(k, rid)) | `FOLDSIM_VE_AXI(k, rlast) | \
+                          ve``k``_ready | ve``k``_land_valid; \
+    `FOLDSIM_VE_CHECK(k) \
+    foldsim_vmem_engine #( \
+            .D     (`FOLDSIM_VENGINE``k``_D), \
+            .L     (`FOLDSIM_VENGINE``k``_L), \
+            .FENCE (`FOLDSIM_VENGINE``k``_FENCE), \
+            .BW    (`FOLDSIM_VENGINE``k``_ABW) \
+        ) vengine``k ( \
+            .clk (ap_clk), .reset (reset), \
+            .step (ve``k``_step), .rd_valid (ve``k``_rd_valid), \
+            .rd_beat (ve``k``_rd_beat[`FOLDSIM_VENGINE``k``_ABW-1:0]), \
+            .wr_valid (ve``k``_wr_valid), .wr_beat (ve``k``_wr_beat[`FOLDSIM_VENGINE``k``_ABW-1:0]), \
+            .wr_data (ve``k``_wr_data), .wr_strb (ve``k``_wr_strb), \
+            .fw_valid (ve``k``_fw_valid), .fw_gap (ve``k``_fw_gap), .fw_data (ve``k``_fw_data), \
+            .ready (ve``k``_ready), .ready_ahead (ve``k``_ahead), .land_valid (ve``k``_land_valid), \
+            .land_data (ve``k``_land_data), .idle (ve``k``_idle), .base (ve``k``_base), \
+            .m_awvalid (`FOLDSIM_VE_AXI(k, awvalid)), .m_awready (`FOLDSIM_VE_AXI(k, awready)), \
+            .m_awaddr (`FOLDSIM_VE_AXI(k, awaddr)), .m_awlen (`FOLDSIM_VE_AXI(k, awlen)), \
+            .m_wvalid (`FOLDSIM_VE_AXI(k, wvalid)), .m_wready (`FOLDSIM_VE_AXI(k, wready)), \
+            .m_wdata (`FOLDSIM_VE_AXI(k, wdata)), .m_wstrb (`FOLDSIM_VE_AXI(k, wstrb)), \
+            .m_wlast (`FOLDSIM_VE_AXI(k, wlast)), \
+            .m_bvalid (`FOLDSIM_VE_AXI(k, bvalid)), .m_bready (`FOLDSIM_VE_AXI(k, bready)), \
+            .m_arvalid (`FOLDSIM_VE_AXI(k, arvalid)), .m_arready (`FOLDSIM_VE_AXI(k, arready)), \
+            .m_araddr (`FOLDSIM_VE_AXI(k, araddr)), .m_arlen (`FOLDSIM_VE_AXI(k, arlen)), \
+            .m_rvalid (`FOLDSIM_VE_AXI(k, rvalid)), .m_rready (`FOLDSIM_VE_AXI(k, rready)), \
+            .m_rdata (`FOLDSIM_VE_AXI(k, rdata)) \
+        )
+    // (The engine's ready, its landing flag and the sharing's ids and rlast
+    // are not used here; the simulator's beats past ABW bits are zero.)
+    /* verilator lint_off UNUSEDSIGNAL */
+    `FOLDSIM_VENGINE_REPEAT0(FOLDSIM_VENGINE_INST, FOLDSIM_SEMI)
+    `FOLDSIM_VENGINE_REPEAT1(FOLDSIM_VENGINE_INST, FOLDSIM_SEMI)
+    `FOLDSIM_VENGINE_REPEAT2(FOLDSIM_VENGINE_INST, FOLDSIM_SEMI)
+    `FOLDSIM_VENGINE_REPEAT3(FOLDSIM_VENGINE_INST, FOLDSIM_SEMI)
+    `FOLDSIM_VENGINE_REPEAT4(FOLDSIM_VENGINE_INST, FOLDSIM_SEMI)
+    `FOLDSIM_VENGINE_REPEAT5(FOLDSIM_VENGINE_INST, FOLDSIM_SEMI)
+    `FOLDSIM_VENGINE_REPEAT6(FOLDSIM_VENGINE_INST, FOLDSIM_SEMI)
+    `FOLDSIM_VENGINE_REPEAT7(FOLDSIM_VENGINE_INST, FOLDSIM_SEMI)
+    ;
+    /* verilator lint_on UNUSEDSIGNAL */
+`undef FOLDSIM_VENGINE_INST
+`undef FOLDSIM_VE_CHECK
+`undef FOLDSIM_VE_AXI
+`undef FOLDSIM_VE_C
+    // The simulator's side of engine k (its ve<k>_* ports).
+`define FOLDSIM_SIM_VENGINE(k) \
+    .ve``k``_ready_ahead (ve``k``_ready_ahead), .ve``k``_land_data (ve``k``_land_data), \
+    .ve``k``_step (ve``k``_step), .ve``k``_rd_valid (ve``k``_rd_valid), .ve``k``_rd_beat (ve``k``_rd_beat), \
+    .ve``k``_wr_valid (ve``k``_wr_valid), .ve``k``_wr_beat (ve``k``_wr_beat), .ve``k``_wr_data (ve``k``_wr_data), \
+    .ve``k``_wr_strb (ve``k``_wr_strb), .ve``k``_fw_valid (ve``k``_fw_valid), .ve``k``_fw_gap (ve``k``_fw_gap), \
+    .ve``k``_fw_data (ve``k``_fw_data)
+`endif
+
 `ifdef FOLDSIM_PORTS
     // Folded memory ports: one record a port and target cycle each way
     // (PORTFOLD_IFACE.md), served by the folded memory endpoint.
@@ -1608,6 +1750,18 @@ module foldsim_afu #(
 `endif
         ,
 `undef FOLDSIM_SIM_VPORT
+`endif
+`ifdef FOLDSIM_VENGINES
+        `FOLDSIM_VENGINE_REPEAT0(FOLDSIM_SIM_VENGINE, FOLDSIM_COMMA)
+        `FOLDSIM_VENGINE_REPEAT1(FOLDSIM_SIM_VENGINE, FOLDSIM_COMMA)
+        `FOLDSIM_VENGINE_REPEAT2(FOLDSIM_SIM_VENGINE, FOLDSIM_COMMA)
+        `FOLDSIM_VENGINE_REPEAT3(FOLDSIM_SIM_VENGINE, FOLDSIM_COMMA)
+        `FOLDSIM_VENGINE_REPEAT4(FOLDSIM_SIM_VENGINE, FOLDSIM_COMMA)
+        `FOLDSIM_VENGINE_REPEAT5(FOLDSIM_SIM_VENGINE, FOLDSIM_COMMA)
+        `FOLDSIM_VENGINE_REPEAT6(FOLDSIM_SIM_VENGINE, FOLDSIM_COMMA)
+        `FOLDSIM_VENGINE_REPEAT7(FOLDSIM_SIM_VENGINE, FOLDSIM_COMMA)
+        ,
+`undef FOLDSIM_SIM_VENGINE
 `endif
 `ifdef FOLDSIM_PORTS
         // Folded memory ports (foldsim --fold-ports): the record streams.

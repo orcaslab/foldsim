@@ -2305,6 +2305,69 @@ def vmem_slr_map(spec):
     return out
 
 
+# `vmem-sir-engine` / `vmem-link-engine`: the simulator's fixed engines
+# (foldsim_vmem_engine, its ve<k>_* ports), foldsim.vengines entries
+# D:L:FENCE:BW:ROWS[:GROUP] in ve<k>_ order. GROUP: the engine's SLR group (the
+# compiler's, the index of the region's `slrs` and of --vmem-slr-groups'
+# groups); absent or -1 without SLR groups.
+VENGINE_FIELDS = ('D', 'L', 'FENCE', 'BW', 'ROWS', 'GROUP')
+
+
+def vengines_of(sim_text):
+    """[{D, L, FENCE, BW, ROWS, GROUP}] of the simulator's foldsim.vengines (GROUP -1 where absent)."""
+    ves = re.search(r'foldsim\.vengines = \[(.*?)\]', sim_text)
+    out = []
+    for entry in re.findall(r'"([^"]*)"', ves.group(1)) if ves else []:
+        xs = [int(x) for x in entry.split(':')]
+        if len(xs) not in (5, 6):
+            sys.exit(f'foldsim: foldsim.vengines entry {entry!r} is not D:L:FENCE:BW:ROWS[:GROUP]')
+        out.append(dict(zip(VENGINE_FIELDS, xs + [-1] * (6 - len(xs)))))
+    return out
+
+
+def vengine_layout(engines, grouped):
+    """Each engine's region in the kernel's vmem space, after the virtual
+    memories' and the static ports' (where those are on the vmem masters):
+    ROWS beats of 64 bytes, a power of two of at least 4 KiB (ABW: the
+    engine's beat address bits, log2 of the region's beats), aligned to its
+    size (the engine puts its beat under base's upper bits: no adder). The
+    engines' part starts at the first ALIGN boundary (the largest region) at
+    or after the parts before it, the kernel rounding up (VMEM_BASE is 4 KiB
+    aligned): the part reserves ALIGN - 4 KiB for that, then the regions,
+    largest first, so each is aligned once the part is. Sets ABW, BASE (the
+    region's offset in the part) and SLR (GROUP under --vmem-slr-groups,
+    `grouped`, else -1) of each; returns (ALIGN, the part's bytes)."""
+    for e in engines:
+        e['ABW'] = max(6, (max(1, e['ROWS']) - 1).bit_length())
+        if e['ABW'] > e['BW']:
+            sys.exit(f'foldsim: a fixed engine of {e["ROWS"]} rows passes its {e["BW"]}-bit beat port')
+        e['SLR'] = e['GROUP'] if grouped and e['GROUP'] >= 0 else -1
+    if not engines:
+        return 0, 0
+    align = max(1 << (e['ABW'] + 6) for e in engines)
+    off = 0
+    for e in sorted(engines, key=lambda e: -e['ABW']):
+        e['BASE'] = off
+        off += 1 << (e['ABW'] + 6)
+    return align, align - 4096 + off
+
+
+def write_vengines_vh(f, engines, align, region):
+    """foldsim_sim.vh's fixed engines: FOLDSIM_VENGINES, each engine's
+    FOLDSIM_VENGINE<k>_{D,L,FENCE,BW,ROWS,ABW,BASE,SLR} and the part's
+    FOLDSIM_VENGINE_ALIGN and FOLDSIM_VENGINE_REGION_BYTES (vengine_layout)."""
+    if not engines:
+        return
+    f.write(f'`define FOLDSIM_VENGINES {len(engines)}\n')
+    for k, e in enumerate(engines):
+        for key in ('D', 'L', 'FENCE', 'BW', 'ROWS', 'ABW'):
+            f.write(f'`define FOLDSIM_VENGINE{k}_{key} {e[key]}\n')
+        f.write(f"`define FOLDSIM_VENGINE{k}_BASE 64'h{e['BASE']:x}\n")
+        f.write(f'`define FOLDSIM_VENGINE{k}_SLR {e["SLR"]}\n')
+    f.write(f"`define FOLDSIM_VENGINE_ALIGN 64'h{align:x}\n")
+    f.write(f"`define FOLDSIM_VENGINE_REGION_BYTES 64'h{region:x}\n")
+
+
 def page_engine_slr(sched, pairs):
     """{`__pages<k>`: SLR group} of the schedule's page engines under --vmem-slr-groups (`pairs`): the group most of
     its members name (see vmem_slr_of); a static port vp<k> of vport-engines is page engine k."""
@@ -4017,11 +4080,10 @@ def main():
     for entry in re.findall(r'"([^"]*)"', vps.group(1)) if vps else []:
         info['vports'].append(dict(zip(('DW', 'MW', 'TW', 'OW', 'LMAX', 'COPY', 'NEED_IN', 'HZ', 'BYTES', 'ZERO', 'FS', 'KS'),
                                        (int(x) for x in entry.split(':')))))
-    # `vmem-sir-engine`: the fixed engines (foldsim_vmem_engine), in the
-    # simulator's ve<k>_ order: D, L, FENCE, BW and the rows (beats) of each.
-    ves = re.search(r'foldsim\.vengines = \[(.*?)\]', sim_text)
-    info['vengines'] = [dict(zip(('D', 'L', 'FENCE', 'BW', 'ROWS'), (int(x) for x in entry.split(':'))))
-                        for entry in (re.findall(r'"([^"]*)"', ves.group(1)) if ves else [])]
+    # `vmem-sir-engine` / `vmem-link-engine`: the fixed engines (foldsim_vmem_engine), in
+    # the simulator's ve<k>_ order: D, L, FENCE, BW, the rows (beats) and the SLR group
+    # of each; their regions after the ports' (vengine_layout, below).
+    info['vengines'] = vengines_of(sim_text)
     # Each port's region where the kernel binds the ports to its device-memory
     # masters (no direct HBM channels): after the virtual memories' regions in
     # the kernel's vmem space, at FOLDSIM_VPORT<p>_BASE of the ports' part,
@@ -4142,7 +4204,12 @@ def main():
         info['vmem_engines'] = {'mode': a.vmem_engines, 'local': [c for c, _ in placed]}
         print(f'foldsim: --vmem-engines {a.vmem_engines}: {len(placed)} controllers with their copies '
               f'in foldsim_floorplan.tcl', file=sys.stderr)
-    if getattr(a, 'vmem_slr_groups', '') and (info.get('vmem') or info.get('vports')):
+    # The fixed engines' regions and SLR groups (FOLDSIM_VENGINE<k>_SLR: the
+    # engine's GROUP under --vmem-slr-groups, the numbering of the memories'
+    # and ports' groups and of FOLDSIM_VMEM_SLR_NAMES; else -1).
+    info['vengine_align'], info['vengine_region_bytes'] = vengine_layout(
+        info['vengines'], bool(getattr(a, 'vmem_slr_groups', '')))
+    if getattr(a, 'vmem_slr_groups', '') and (info.get('vmem') or info.get('vports') or info['vengines']):
         # Each controller's SLR group (foldsim_sim.vh FOLDSIM_VMEM_[G]<k>_SLR), the
         # kernel's masters by SLR and its floorplan (flow/v80/vmem_ports.py); a
         # static port's (FOLDSIM_VPORT<p>_SLR) its page engine's.
@@ -4191,6 +4258,10 @@ def main():
                 f.write(f'`define FOLDSIM_VPORT{p_}_SLR {g}\n')
             if info.get('vport_slr') and info.get('vmem_slr_names') and not info['vmem']:
                 f.write(f'`define FOLDSIM_VMEM_SLR_NAMES "{" ".join(info["vmem_slr_names"])}"\n')
+        write_vengines_vh(f, info['vengines'], info['vengine_align'], info['vengine_region_bytes'])
+        if (info['vengines'] and info.get('vmem_slr_names') and not info['vmem']
+                and not (info.get('vports') and info.get('vport_slr'))):
+            f.write(f'`define FOLDSIM_VMEM_SLR_NAMES "{" ".join(info["vmem_slr_names"])}"\n')
         if getattr(a, 'mem_endpoint_slr', ''):
             f.write(f'`define FOLDSIM_MEM_ENDPOINT_SLR "{a.mem_endpoint_slr}"\n')
         if info.get('s28'):
