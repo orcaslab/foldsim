@@ -17905,6 +17905,29 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
         if (!autoVirtual(memory, cls)) {
           ++autoKept;
           autoKeptBits += image;
+          // (FOLDSIM_VMEM_AUTO_LOG: each memory kept and why.)
+          static const bool autoLog = getenv("FOLDSIM_VMEM_AUTO_LOG");
+          if (autoLog) {
+            unsigned reads = 0, writes = 0, others = 0;
+            for (auto *user : memory->getUsers())
+              isa<seq::FirMemReadOp>(user) ? ++reads : isa<seq::FirMemWriteOp>(user) ? ++writes : ++others;
+            std::string why;
+            if (memory.getReadLatency() != 1)
+              why += "read latency " + std::to_string(memory.getReadLatency()) + "; ";
+            if (reads != 1 || writes > 1 || others)
+              why += std::to_string(reads) + " reads, " + std::to_string(writes) + " writes" +
+                     (others ? ", " + std::to_string(others) + " other ports" : "") + "; ";
+            unsigned mw = type.getMaskWidth().value_or(1);
+            if (mw > 1 && type.getWidth() % mw)
+              why += "mask lanes " + std::to_string(mw) + " of " + std::to_string(type.getWidth()) + "; ";
+            if (cls.stateGap < decisionLead() + 1)
+              why += "state gap " + std::to_string(cls.stateGap) + " < " + std::to_string(decisionLead() + 1) + "; ";
+            if (why.empty())
+              why = "the HBM round trip within the frame; ";
+            llvm::errs() << "foldsim-fold-static: vmem-auto-bits: kept " << cls.name << ":" << memName << " ("
+                         << type.getDepth() << " x " << type.getWidth() << " x " << threads << " = " << image
+                         << " bits): " << StringRef(why).drop_back(2) << "\n";
+          }
           continue;
         }
         if (vmemCost) {
