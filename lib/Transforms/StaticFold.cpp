@@ -7319,6 +7319,11 @@ void StaticFolder::writePortPlan() {
 ///               state pass's write a host cycle on, + vmem-stagger's delay)
 ///   copy_out    the copy's first input and output of the member's ports
 ///   bits_per_frame  instances x rows a frame x data bits x (read + write)
+///   moved_bits_per_frame  the same in whole power-of-two rows of bytes, as
+///               a controller moves them (x 4 with a ring: the answer's image
+///               row written and read again)
+/// A PP class's rows on page engines (page-engines-pp) are state rows: the
+/// virtual memory's instances there are already instance x row.
 void StaticFolder::writeVmemMembers() {
   std::error_code ec;
   llvm::raw_fd_ostream os(vmemMembersOut, ec);
@@ -7334,7 +7339,7 @@ void StaticFolder::writeVmemMembers() {
   };
   // (FOLDSIM_MEMBERS_MUTANT=1, a test's mutant: each record's first output
   // one off.)
-  static const bool membersMutant = getenv("FOLDSIM_MEMBERS_MUTANT");
+  static const int membersMutant = getenv("FOLDSIM_MEMBERS_MUTANT") ? atoi(getenv("FOLDSIM_MEMBERS_MUTANT")) : 0;
   auto copyOf = [&](StringRef name) -> unsigned {
     size_t at = name.rfind("_copy");
     unsigned n = 0;
@@ -7345,23 +7350,30 @@ void StaticFolder::writeVmemMembers() {
   os << "{\"ii\": " << ii << ", \"decision_lead\": " << decisionLead() << ",\n \"members\": [";
   bool first = true;
   unsigned counts[5] = {0, 0, 0, 0, 0};
-  uint64_t bitsAll = 0;
+  uint64_t bitsAll = 0, movedAll = 0;
   for (auto [c, cls] : llvm::enumerate(classes)) {
     for (auto [k, vm] : llvm::enumerate(cls.virtualMemories)) {
       StringRef nm(vm.name);
       bool stateRow = nm.starts_with("pps") && nm.ends_with("_rows");
-      const char *kind = vm.fold ? "folded_store" : vm.pages ? "page_column"
-                         : stateRow ? "state_row" : "target_memory";
-      unsigned kindIx = vm.fold ? 3 : vm.pages ? 2 : stateRow ? 1 : 0;
+      const char *kind = vm.fold ? "folded_store" : stateRow ? "state_row"
+                         : vm.pages ? "page_column" : "target_memory";
+      unsigned kindIx = vm.fold ? 3 : stateRow ? 1 : vm.pages ? 2 : 0;
       ++counts[kindIx];
       const char *addr = (stateRow || vm.pages) ? "rank" : vm.heldRow ? "held" : "dynamic";
       // (The rows its row address reaches: the target memory itself is gone
       // from the copy once virtual.)
       uint64_t depth = uint64_t(1) << vm.rowWidth;
-      unsigned instances = vm.pages ? vm.instances : cls.threads();
+      // (FOLDSIM_MEMBERS_MUTANT=2, a test's mutant: a paged PP row counted
+      // P times over, as instance x row x P.)
       unsigned rows = stateRow ? std::max(1u, unsigned(cls.pp)) : 1;
+      unsigned instances = !vm.pages ? cls.threads()
+                           : (stateRow && membersMutant != 2) ? vm.instances / rows
+                                                              : vm.instances;
       uint64_t bpf = uint64_t(instances) * rows * vm.dataWidth * 2;
+      uint64_t moveRow = 8 * llvm::PowerOf2Ceil(std::max<uint64_t>(1, llvm::divideCeil(vm.dataWidth, 8)));
+      uint64_t moved = uint64_t(instances) * rows * moveRow * (vm.ring ? 4 : 2);
       bitsAll += bpf;
+      movedAll += moved;
       auto eng = pageEngineOf.find({unsigned(c), unsigned(k)});
       os << (first ? "\n  " : ",\n  ") << "{\"kind\": \"" << kind << "\", \"class\": \"" << cls.name
          << "\", \"model\": \"" << modelOf(c) << "\", \"copy\": " << copyOf(cls.name)
@@ -7379,7 +7391,8 @@ void StaticFolder::writeVmemMembers() {
          << ", \"beats\": " << (vm.dataWidth + 511) / 512 << ", \"wbeats\": " << vm.wbeats
          << ", \"lead\": " << (decisionLead() + (vm.delayed ? 1 : 0)) << ", \"ring\": " << vm.ring
          << ", \"copy_out\": {\"first_input\": " << vm.firstInput << ", \"first_output\": "
-         << vm.firstOutput + (membersMutant ? 1 : 0) << "}, \"bits_per_frame\": " << bpf << ", \"engine\": "
+         << vm.firstOutput + (membersMutant == 1 ? 1 : 0) << "}, \"bits_per_frame\": " << bpf
+         << ", \"moved_bits_per_frame\": " << moved << ", \"engine\": "
          << (eng == pageEngineOf.end() ? -1 : int(eng->second.first)) << "}";
       first = false;
     }
@@ -7389,19 +7402,22 @@ void StaticFolder::writeVmemMembers() {
       continue;
     ++counts[4];
     uint64_t bpf = uint64_t(ls.kept) * ls.dw * 2;
+    uint64_t moved = uint64_t(ls.kept) * 8 * llvm::PowerOf2Ceil(std::max<uint64_t>(1, llvm::divideCeil(ls.dw, 8))) * 2;
     bitsAll += bpf;
+    movedAll += moved;
     os << (first ? "\n  " : ",\n  ") << "{\"kind\": \"link\", \"class\": \"" << classes[ls.rcls].name
        << "\", \"producer\": \"" << classes[ls.pcls].name << "\", \"slr_group\": "
        << (ls.rcls < slrOf.size() ? slrOf[ls.rcls] : -1) << ", \"data_bits\": " << ls.dw
        << ", \"members\": " << ls.kept << ", \"addr\": \"rank\", \"beats\": " << (ls.dw + 511) / 512
-       << ", \"bits_per_frame\": " << bpf << ", \"engine\": " << ls.engine << "}";
+       << ", \"bits_per_frame\": " << bpf << ", \"moved_bits_per_frame\": " << moved
+       << ", \"engine\": " << ls.engine << "}";
     first = false;
   }
   os << "\n ]}\n";
   llvm::errs() << "foldsim-fold-static: vmem-members-out: " << counts[0] << " target memories, " << counts[1]
                << " state-row columns, " << counts[2] << " page columns, " << counts[3]
                << " folded stores, " << counts[4] << " link streams; " << bitsAll
-               << " bits a frame (read + write)\n";
+               << " bits a frame (read + write), " << movedAll << " moved\n";
 }
 
 void StaticFolder::reportPageEngines(raw_ostream &os) {

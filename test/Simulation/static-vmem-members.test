@@ -37,3 +37,19 @@
 # GREC: "class": "Leaf_copy1", "model": "Leaf", "copy": 1, "slr_group": 1, "name": "ram"
 # RUN: python3 %S/../Driver/Inputs/vmem/check_members.py %t/g.json %t/g/foldsim_sim.mlir | FileCheck %s --check-prefix=GOK
 # GOK: members checked 2: OK
+# A PP class's rows on page engines (page-engines-pp) are state rows: 4 Leaf
+# instances (4 state slots) x P 4 rows of 216 bits (3 columns), read and
+# written once a frame: 6,912 data bits, 8,192 moved (256-bit rows). The
+# mutant (FOLDSIM_MEMBERS_MUTANT=2: the engine's instance x row count taken as
+# instances, the rows counted P times over) fails the check.
+# RUN: cd %S/../Driver/Inputs/paged
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/pp --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --page-engines 4 --page-engines-pp --vmem-members-out %t/pp.json Leaf > %t/pp.log 2>&1
+# RUN: env FOLDSIM_MEMBERS_MUTANT=2 FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/ppm --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --page-engines 4 --page-engines-pp --vmem-members-out %t/ppm.json Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=PPLOG < %t/pp.log
+# PPLOG: vmem-members-out: 0 target memories, 1 state-row columns, 0 page columns, 0 folded stores, 0 link streams; 6912 bits a frame (read + write), 8192 moved
+# RUN: FileCheck %s --check-prefix=PPREC < %t/pp.json
+# RUN: not FileCheck %s --check-prefix=PPREC < %t/ppm.json
+# PPREC: "kind": "state_row", "class": "Leaf", {{.*}} "name": "pps0_rows", {{.*}} "data_bits": 216,
+# PPREC-SAME: "instances": 4, "rows_a_frame": 4,
+# PPREC-SAME: "addr": "rank", "state_slots": [{{[0-9]+,[0-9]+,[0-9]+,[0-9]+}}]
+# PPREC-SAME: "bits_per_frame": 6912, "moved_bits_per_frame": 8192,
