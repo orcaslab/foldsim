@@ -606,6 +606,8 @@ def frame_options(a):
         fold += ' slr-cross-select'
     if getattr(a, 'slr_cross_cofactor', None):
         fold += f' slr-cross-cofactor={a.slr_cross_cofactor}'
+    if getattr(a, 'slr_cross_cofactor_outputs', False):
+        fold += ' slr-cross-cofactor-outputs'
     if getattr(a, 'slr_hop_registers', False):
         fold += ' slr-hop-registers'
     if getattr(a, 'slr_group_control', False):
@@ -2929,6 +2931,10 @@ def build_parser():
                     help='with --slr-groups: a select of crossing data (a link read forwarding the crossing write) '
                          'registered a host cycle ahead (foldsim-fold-static slr-cross-select): a32-X16 11-19, the '
                          'forwarding compare put the crossing chunk 2 LUT levels before the read register')
+    ap.add_argument('--slr-cross-cofactor-outputs', action='store_true',
+                    help='with --slr-cross-cofactor: the frame decision partials expanded over their partition '
+                         'instances\' one-bit outputs too, the deepest first (foldsim-fold-static '
+                         'slr-cross-cofactor-outputs; the same function): a32-X16 11-20, vpart 12 levels')
     ap.add_argument('--ports-room-ahead', action='store_true',
                     help='each output\'s room term of the frame start registered from the host cycle before '
                          '(foldsim-fold-static ports-room-ahead; exact, host cycles move only near a full queue): '

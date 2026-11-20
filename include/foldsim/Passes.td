@@ -927,6 +927,15 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "two bits, or three where the cofactors fold (a held register's) "
            "-- not through the AND and the muxes after it. The same function: "
            "no value or host cycle moves. 0: off">,
+    Option<"slrCrossCofactorOutputs", "slr-cross-cofactor-outputs", "bool", "false",
+           "With slr-cross-cofactor: the frame decision's partials (advance-"
+           "and go-partials) also take as late bits the one-bit outputs of "
+           "the instances in their partition (the copies' virtual-memory "
+           "issues, say: their logic runs inside the copy before the "
+           "partial's AND and selects), the deepest first by the logic "
+           "depth of the instance's module, as many as the bound leaves "
+           "after the bits another partition drives. The same function: no "
+           "value or host cycle moves">,
     Option<"physicalDomains", "physical-domains", "bool", "false",
            "Physical domains: the simulator emitted as a tree of modules "
            "that mirrors the class tree. Class c's domain `<sim>_dom_<c>` "

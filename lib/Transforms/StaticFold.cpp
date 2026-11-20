@@ -945,6 +945,9 @@ public:
   /// `slr-cross-cofactor` k: a register's next value reading at most k
   /// one-bit values of another partition through logic is expanded over them.
   unsigned slrCrossCofactor = 0;
+  /// `slr-cross-cofactor-outputs`: the decision's partials expanded over
+  /// their partition's instances' one-bit outputs too (the deepest first).
+  bool slrCrossCofactorOutputs = false;
   /// `ports-room-ahead`: each output's room term a register of the host cycle
   /// before (exact; a frame may wait while the queue is within one of full).
   bool portsRoomAhead = false;
@@ -30267,6 +30270,60 @@ LogicalResult StaticFolder::extractGroups() {
     // their constants, by value) interned, per partition.
     DenseMap<std::pair<Value, unsigned>, Value> memo;
     std::map<std::pair<int, std::vector<std::pair<void *, bool>>>, unsigned> assignIds;
+    // `slr-cross-cofactor-outputs`: an instance output's logic depth in its
+    // module (comb ops from its registers, inputs and instances; wiring,
+    // extracts and concatenations free), per module, memoized.
+    unsigned outputBits = 0;
+    DenseMap<Operation *, SmallVector<unsigned>> outDepths;
+    auto outputDepth = [&](hw::InstanceOp inst, unsigned idx) -> unsigned {
+      auto mod = top.lookupSymbol<hw::HWModuleOp>(inst.getModuleNameAttr().getAttr());
+      if (!mod)
+        return 0;
+      auto [it, fresh] = outDepths.try_emplace(mod.getOperation());
+      if (fresh) {
+        DenseMap<Value, unsigned> depth;
+        auto free = [](Operation *op) {
+          return isa<hw::WireOp, comb::ExtractOp, comb::ConcatOp, comb::ReplicateOp, hw::ConstantOp,
+                     hw::BitcastOp, hw::StructExtractOp, hw::StructCreateOp, hw::ArrayGetOp>(op);
+        };
+        std::function<unsigned(Value)> at = [&](Value v) -> unsigned {
+          if (auto d = depth.find(v); d != depth.end())
+            return d->second;
+          SmallVector<std::pair<Value, bool>> stack{{v, false}};
+          while (!stack.empty()) {
+            auto [x, ready] = stack.back();
+            if (depth.count(x)) {
+              stack.pop_back();
+              continue;
+            }
+            Operation *def = x.getDefiningOp();
+            if (!def || def->getNumRegions() || isa<hw::InstanceOp>(def) ||
+                def->getDialect()->getNamespace() == "seq" || def->getDialect()->getNamespace() == "sv") {
+              depth[x] = 0;
+              stack.pop_back();
+              continue;
+            }
+            if (!ready) {
+              stack.back().second = true;
+              for (Value o : def->getOperands())
+                if (!depth.count(o))
+                  stack.push_back({o, false});
+              continue;
+            }
+            unsigned d = 0;
+            for (Value o : def->getOperands())
+              d = std::max(d, depth.lookup(o));
+            depth[x] = d + (free(def) ? 0 : 1);
+            stack.pop_back();
+          }
+          return depth.lookup(v);
+        };
+        auto *term = mod.getBodyBlock()->getTerminator();
+        for (Value o : term->getOperands())
+          it->second.push_back(at(o));
+      }
+      return idx < it->second.size() ? it->second[idx] : 0;
+    };
     SmallVector<Operation *> regs;
     for (auto &op : body->without_terminator())
       if (isa<seq::FirRegOp, seq::CompRegOp, seq::CompRegClockEnabledOp>(op))
@@ -30290,6 +30347,9 @@ LogicalResult StaticFolder::extractGroups() {
         // The late bits: one-bit values of another partition the cone reads.
         SetVector<Value> late;
         bool wide = false;
+        // `slr-cross-cofactor-outputs`: a partial's one-bit instance outputs.
+        bool partial = slrCrossCofactorOutputs && reg->hasAttr("foldsim.advance_partial");
+        SetVector<Value> outs;
         DenseSet<Operation *> seen{rootDef};
         SmallVector<Operation *> work{rootDef};
         while (!work.empty() && seen.size() <= kConeOps) {
@@ -30305,11 +30365,40 @@ LogicalResult StaticFolder::extractGroups() {
                 wide = true;
               continue;
             }
+            if (partial && def && isa<hw::InstanceOp>(def) && o.getType().isInteger(1))
+              outs.insert(o);
             if (isLogic(def) && seen.insert(def).second)
               work.push_back(def);
           }
         }
         (void)wide;
+        // The deepest outputs (depth >= 2 in their module) in the room the
+        // other partitions' bits leave, the deepest nearest the register
+        // after them.
+        if (partial && !outs.empty() && late.size() < slrCrossCofactor && seen.size() <= kConeOps) {
+          SmallVector<std::pair<unsigned, Value>> ranked;
+          for (Value o : outs) {
+            unsigned d = outputDepth(cast<hw::InstanceOp>(o.getDefiningOp()),
+                                     cast<OpResult>(o).getResultNumber());
+            if (d >= 2)
+              ranked.push_back({d, o});
+            static const bool log = getenv("FOLDSIM_COFACTOR_LOG");
+            if (log) {
+              auto name = reg->getAttrOfType<StringAttr>("name");
+              auto inst = cast<hw::InstanceOp>(o.getDefiningOp());
+              llvm::errs() << "slr-cross-cofactor-outputs: " << (name ? name.getValue() : StringRef("?")) << " reads "
+                           << inst.getInstanceName() << "." << inst.getOutputName(cast<OpResult>(o).getResultNumber())
+                           << " depth " << d << " (" << late.size() << " other bits)\n";
+            }
+          }
+          llvm::stable_sort(ranked, [](auto &x, auto &y) { return x.first > y.first; });
+          for (auto &[d, o] : ranked) {
+            if (late.size() >= slrCrossCofactor)
+              break;
+            late.insert(o);
+            ++outputBits;
+          }
+        }
         if (late.empty())
           continue;
         if (seen.size() > kConeOps || late.size() > slrCrossCofactor) {
@@ -30428,6 +30517,9 @@ LogicalResult StaticFolder::extractGroups() {
     llvm::errs() << "; " << cloned << " ops cloned, " << wires << " kept wires), " << tooMany << " reading more than "
                  << slrCrossCofactor << " left as they are, " << tooLarge << " past "
                  << kConeOps << " ops\n";
+    if (slrCrossCofactorOutputs)
+      llvm::errs() << "foldsim-fold-static: slr-cross-cofactor-outputs: " << outputBits
+                   << " instance output bits among the decision partials' late bits\n";
   }
   // A name for the port of a value: its op's name, if any.
   auto nameOf = [&](Value value) -> std::string {
@@ -31307,6 +31399,7 @@ void FoldStaticPass::runOnOperation() {
   folder.slrGroupEnv = slrGroupEnv;
   folder.slrEnvHome = slrEnvHome;
   folder.slrCrossCofactor = slrCrossCofactor;
+  folder.slrCrossCofactorOutputs = slrCrossCofactorOutputs;
   folder.portsRoomAhead = portsRoomAhead;
   folder.slrGroupOutputs = slrGroupOutputs;
   folder.slrCrossSelect = slrCrossSelect;
