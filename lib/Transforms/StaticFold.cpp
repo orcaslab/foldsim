@@ -29620,13 +29620,22 @@ LogicalResult StaticFolder::buildSim() {
           virtualRoom(v.engine ? std::max<unsigned>(pageEngines[v.k].delayed ? 1 : 0,
                                                     pageEngines[v.k].delay)
                       : !v.stream && classes[v.cls].virtualMemories[v.k].delayed);
-      // (`vport-engines`: the port's read and write room, each; not
-      // registered by `room-ahead`.)
+      // (`vport-engines`: the port's read and write room, each. With
+      // `room-ahead`, registered as a controller's: the free counts a host
+      // cycle old have lost at most that host cycle's requests since (a read,
+      // and a write plus a copy read's write slot), so each asks for two
+      // more; the compare then stays off the decision's AND.)
       if (v.vport) {
-        for (unsigned j : {6u, 7u})
-          terms.push_back(comb::ICmpOp::create(
-              b, comb::ICmpPredicate::uge, body->getArgument(v.firstInput + j),
-              constant(16, j == 7 && !pageEngines[v.k].images.empty() ? 2 * room : room)));
+        for (unsigned j : {6u, 7u}) {
+          unsigned need = j == 7 && !pageEngines[v.k].images.empty() ? 2 * room : room;
+          Value cmp = comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
+                                           body->getArgument(v.firstInput + j),
+                                           constant(16, roomAhead ? need + 2 : need));
+          terms.push_back(roomAhead ? resetReg(cmp, "vproom_ahead" + Twine(&v - simVirtuals.data()) +
+                                                        (j == 6 ? "_r" : "_w"),
+                                               0)
+                                    : cmp);
+        }
         continue;
       }
       // `room-ahead`: the room as `free` showed it a host cycle before,

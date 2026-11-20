@@ -24,6 +24,12 @@
 # RUN: %t/vm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | FileCheck %s
 # RUN: %t/vm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
 # RUN: %t/vm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=600 +stall=30 | FileCheck %s
+# (room-ahead: the ports' room compares registered, two more asked: exact under stalls; VMEM3 11-20)
+# RUN: foldsim --srcs top.f --top Top --out %t/ra --static --virtual-memories 'Leaf:.*' --page-engines 16 --vmem-on-engines --vport-engines --room-ahead Leaf > %t/ra.log 2>&1
+# RUN: grep -c vproom_ahead %t/ra/foldsim_sim.mlir | FileCheck %s --check-prefix=RA
+# RUN: python3 %S/Inputs/vmem_bind.py %t/ra/foldsim_sim.json %t/ra
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DVMEM_DEPTH=16 -DVMEM_ROWS=1024 -I%t/ra -Mdir %t/ra/obj %S/Inputs/tb_vmem_multi.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vport.sv top.sv %t/ra/foldsim_sim.sv > %t/ra/build.log 2>&1
+# RUN: %t/ra/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
 # RUN: cd %S/../Driver/Inputs/paged16 && env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/pp --static --nest --modulo --bubbles --state-in-ram Leaf::4 --state-scratch-bits 4000 --state-in-ram-pp --page-engines 4 --page-engines-pp --pp-beat-bits 144 --vport-engines --vport-hz 8 Leaf > %t/pp.log 2>&1
 # RUN: FileCheck %s --check-prefix=HZ < %t/pp/foldsim_sim.vh
 # RUN: python3 %S/Inputs/vmem_bind.py %t/pp/foldsim_sim.json %t/pp
@@ -72,3 +78,4 @@
 # SV: assign vp0_rd_new = {{.*}}rd_valid;
 # HZ: `define FOLDSIM_VPORT0_HZ 8
 # CHECK: MATCH 196 cycles
+# RA: {{^[1-9][0-9]*$}}
