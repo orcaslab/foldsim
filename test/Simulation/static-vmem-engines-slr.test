@@ -1,27 +1,30 @@
 # REQUIRES: verilator
 # vmem engines under SLR groups (--slr-groups): each group has the device's vmem-link-engines link engines of its
-# own (E a group, a device constant: here 2 x 2 groups = ve0..ve3, ve0/ve1 group 0's, ve2/ve3 group 1's), a late
-# link's member is its reader's group's and goes on that group's engines only; a link whose producer is in another
-# group stays on chip, reported (an engine's rows never cross an SLR boundary). A vmem-sir-engine engine is its PP
-# class's group's. Each engine's program (tables, write queue, read registers) is built in its group's module
-# (foldsim_sim_slr<g>), none of it in the level or another group, and `foldsim.vengines` gives each engine its group
-# as a sixth field (D:L:FENCE:BW:ROWS:GROUP) for the kernel's binding to a master its SLR reaches.
-# Link engines: Driver/Inputs/linkeng with node (the reader) and node_rc_copy1 in group 1, the lvl models in group 0:
-# node_rc_copy1 -> node.zin on group 1's first engine (ve2), the lvl models' links into node refused (cross);
+# own (E a group, a device constant: here 3 x 2 groups = ve0..ve5, ve0..ve2 group 0's, ve3..ve5 group 1's), a late
+# link's member is its reader's group's and goes on that group's engines only. A member whose producer is in another
+# group sends its row data to the engine over registers only: one in the producer's group (x0), one in each group
+# between, the rest in the reader's (G = 2 here: x1 in group 1), every member the same G host cycles (the write's
+# delay 13 + G, the fence D - L - 13 - G = 3057). A vmem-sir-engine engine is its PP class's group's. Each engine's
+# program (tables, write queue, read registers) is built in its group's module (foldsim_sim_slr<g>), none of it in
+# the level or another group, and `foldsim.vengines` gives each engine its group as a sixth field
+# (D:L:FENCE:BW:ROWS:GROUP) for the kernel's binding to a master its SLR reaches.
+# Link engines: Driver/Inputs/linkeng with node (the reader) and node_rc_copy1 in group 1, the lvl models and node_rc
+# in group 0: every member on group 1's engines (ve3..ve5), the lvl models' and node_rc's rows crossing on registers;
 # forwarded (node::8) and through HBM (node::128, latency 700 + stalls + bubbles, 5..900). Before this, every link
 # under SLR groups stayed on chip ("SLR groups, ...") and vengines had five fields.
 # Packed-store engines: Driver/Inputs/pp_pack with Leaf and Leaf_copy1 in groups 0 and 1: ve0 in slr0, ve1 in slr1,
 # forwarded and through HBM.
 # RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/linkeng
-# RUN: foldsim --srcs top.f --top Top --out %t/fw --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::8 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine --vmem-link-engines 2 --slr-groups --slr-count 2 --slr-assign node:1,node_rc:0,node_rc_copy1:1,lvl2_model:0,lvl1_model:0,Top_model:0 --slr-group-control node lvl1 lvl2 > %t/fw.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/fw --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::8 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine --vmem-link-engines 3 --slr-groups --slr-count 2 --slr-assign node:1,node_rc:0,node_rc_copy1:1,lvl2_model:0,lvl1_model:0,Top_model:0 --slr-group-control node lvl1 lvl2 > %t/fw.log 2>&1
 # RUN: FileCheck %s --check-prefix=FW < %t/fw.log
 # RUN: FileCheck %s --check-prefix=VE < %t/fw/foldsim_sim.mlir
 # RUN: awk '/^module /{m=$2} /reg .*ve[0-9]+_/{match($0, /ve[0-9]+_/); print m, substr($0, RSTART, RLENGTH)}' %t/fw/foldsim_sim.sv | sort -u | FileCheck %s --check-prefix=WHERE --implicit-check-not=ve
+# RUN: awk '/^module /{m=$2} /reg .*ve[0-9]+_row[0-9]+_x[0-9]/{match($0, /ve[0-9]+_row[0-9]+_x[0-9]/); print m, substr($0, RSTART, RLENGTH)}' %t/fw/foldsim_sim.sv | sort -u | FileCheck %s --check-prefix=CROSS --implicit-check-not=ve
 # RUN: python3 %S/Inputs/vmem_bind.py %t/fw/foldsim_sim.json %t/fw
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/fw -Mdir %t/fw/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/fw/foldsim_sim.sv > %t/fw/build.log 2>&1
 # RUN: %t/fw/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | FileCheck %s
 # RUN: %t/fw/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +stall=30 +bubble=20 +burst=8 | FileCheck %s
-# RUN: foldsim --srcs top.f --top Top --out %t/hbm --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::128 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine --vmem-link-engines 2 --slr-groups --slr-count 2 --slr-assign node:1,node_rc:0,node_rc_copy1:1,lvl2_model:0,lvl1_model:0,Top_model:0 --slr-group-control node lvl1 lvl2 > %t/hbm.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/hbm --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::128 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine --vmem-link-engines 3 --slr-groups --slr-count 2 --slr-assign node:1,node_rc:0,node_rc_copy1:1,lvl2_model:0,lvl1_model:0,Top_model:0 --slr-group-control node lvl1 lvl2 > %t/hbm.log 2>&1
 # RUN: FileCheck %s --check-prefix=HBM < %t/hbm.log
 # RUN: python3 %S/Inputs/vmem_bind.py %t/hbm/foldsim_sim.json %t/hbm
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/hbm -Mdir %t/hbm/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/hbm/foldsim_sim.sv > %t/hbm/build.log 2>&1
@@ -40,15 +43,32 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/sirh -Mdir %t/sirh/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/sirh/foldsim_sim.sv > %t/sirh/build.log 2>&1
 # RUN: %t/sirh/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=700 +hi=700 +stall=20 +vstall=20 +bubble=20 +burst=8 | FileCheck %s
 
-# FW-DAG: vmem-link-engine: lvl2_model_zout -> node.zin[0+16]: its producer in SLR group 0, its reader in 1: stays on chip
-# FW-DAG: vmem-link-engine: 1 late links in 1 rows on 4 engines (2 in each of 2 SLR groups) (0 0 | 1 0 members)
-# FW-DAG: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve2 row 0 bits 0..15, 30 landings a frame (30 forwarded in the ring, 0 through HBM)
-# VE: foldsim.vengines = ["4096:1024:3059:26:1:0", "4096:1024:3059:26:1:0", "4096:1024:3059:26:32:1", "4096:1024:3059:26:1:1"]
+# FW-DAG: vmem-link-engine: 5 late links in 5 rows on 6 engines (3 in each of 2 SLR groups) (0 0 0 | 2 2 1 members), 10 kept on chip
+# FW-DAG: vmem-link-engine: lvl2_model_zout -> node.zin[0+16]: ve4 row 2 bits 0..15, 2 landings a frame (2 forwarded in the ring, 0 through HBM)
+# FW-DAG: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve5 row 4 bits 0..15, 30 landings a frame (30 forwarded in the ring, 0 through HBM)
+# VE: foldsim.vengines = ["4096:1024:3057:26:1:0", "4096:1024:3057:26:1:0", "4096:1024:3057:26:1:0", "4096:1024:3057:26:6:1", "4096:1024:3057:26:6:1", "4096:1024:3057:26:32:1"]
 # WHERE: foldsim_sim_slr0( ve0_
 # WHERE-NEXT: foldsim_sim_slr0( ve1_
-# WHERE-NEXT: foldsim_sim_slr1( ve2_
+# WHERE-NEXT: foldsim_sim_slr0( ve2_
+# WHERE-NEXT: foldsim_sim_slr0( ve3_
+# WHERE-NEXT: foldsim_sim_slr0( ve4_
 # WHERE-NEXT: foldsim_sim_slr1( ve3_
-# HBM: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve2 row 0 bits 0..15, 30 landings a frame (0 forwarded in the ring, 30 through HBM)
+# WHERE-NEXT: foldsim_sim_slr1( ve4_
+# WHERE-NEXT: foldsim_sim_slr1( ve5_
+# CROSS: foldsim_sim_slr0( ve3_row0_x0
+# CROSS-NEXT: foldsim_sim_slr0( ve3_row1_x0
+# CROSS-NEXT: foldsim_sim_slr0( ve4_row2_x0
+# CROSS-NEXT: foldsim_sim_slr0( ve4_row3_x0
+# CROSS-NEXT: foldsim_sim_slr1( ve3_row0_x1
+# CROSS-NEXT: foldsim_sim_slr1( ve3_row1_x1
+# CROSS-NEXT: foldsim_sim_slr1( ve4_row2_x1
+# CROSS-NEXT: foldsim_sim_slr1( ve4_row3_x1
+# CROSS-NEXT: foldsim_sim_slr1( ve5_row4_x0
+# CROSS-NEXT: foldsim_sim_slr1( ve5_row4_x1
+# HBM-DAG: vmem-link-engine: 6 late links in 4 rows on 6 engines (3 in each of 2 SLR groups) (0 0 0 | 2 1 1 members), 9 kept on chip
+# HBM-DAG: vmem-link-engine: lvl2_model_rout -> node.rin[0+16]: ve3 row 0 bits 0..15, 2 landings a frame (1 forwarded in the ring, 1 through HBM)
+# HBM-DAG: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve5 row 3 bits 0..15, 30 landings a frame (0 forwarded in the ring, 30 through HBM)
+# HBM-DAG: vmem-link-engine: node_rc_zout -> node.zin[0+16]: ve4 row 2 bits 0..15, 30 landings a frame (30 forwarded in the ring, 0 through HBM)
 # SIRVE: foldsim.vengines = ["4096:1024:3072:26:2:0", "4096:1024:3072:26:2:1"]
 # SIRWHERE: foldsim_sim_slr0( ve0_
 # SIRWHERE-NEXT: foldsim_sim_slr1( ve1_

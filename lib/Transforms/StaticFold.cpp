@@ -1640,6 +1640,12 @@ private:
     int group = -1;
   };
   std::vector<LinkEngineSet> vlinkEngines;
+  /// `vmem-link-engine` with SLR groups: the host cycles every member's row
+  /// data takes to its engine (registers: one in its producer's group, one
+  /// in each group between, the rest in its reader's; the same for every
+  /// member, so an engine's write path is one length), and a link engine's
+  /// write delay (kLinkEngineDelay plus them).
+  unsigned linkEngineCross = 0, linkEngineDelay = 0;
   /// `vmem-link-engine`: the late links whose every read is at least
   /// kLinkEngineMinGap steps after the write it reads (forwarded up to D
   /// steps, through HBM from D + the write's delay on), each read landing at
@@ -1647,8 +1653,9 @@ private:
   /// positions apart at least, placed on the first engine whose positions
   /// they leave free; the rest stay on chip, reported. With SLR groups each
   /// group has its own E engines and a member is its reader's group's; a
-  /// link whose producer is in another group stays on chip (an engine's
-  /// traffic never crosses SLRs).
+  /// producer in another group sends its row data there over registers
+  /// only (linkEngineCross), so an engine's traffic crosses no SLR boundary
+  /// through logic.
   void planLinkEngines();
   /// `vmem-link-engine`: engine `e`'s program: its members' read registers
   /// (their `value`) and the engine's simulator-side outputs in port order
@@ -1658,6 +1665,7 @@ private:
   SmallVector<Value> linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, Value clk,
                                        Value reset, Value landData, Value frame0,
                                        Value frames01, ArrayRef<Value> data, StringRef pre);
+
   LogicalResult buildSim();
 
   ModuleOp top;
@@ -21638,6 +21646,10 @@ void StaticFolder::planLinkEngines() {
   linkEngineMembers.clear();
   linkEngineOf.clear();
   vlinkEngines.clear();
+  // (SLR groups: a member's row data comes to its reader's group's engine
+  // over registers, at most a group apart in die order each: G of them.)
+  linkEngineCross = slrOf.empty() ? 0u : std::max(1u, slrGroups);
+  linkEngineDelay = kLinkEngineDelay + linkEngineCross;
   if (!vmemLinkEngine || !ii)
     return;
   // E engines a SLR group (a device constant: the groups are the device's
@@ -21655,7 +21667,7 @@ void StaticFolder::planLinkEngines() {
   // (A write leaves at most `delay` steps after its pass: the copy's host
   // cycle and the four of the decision, the write queue's; a forward's gap
   // at its issue at least 4.)
-  const int delay = int(kLinkEngineDelay), minGap = 4 + delay;
+  const int delay = int(linkEngineDelay), minGap = 4 + delay;
   const int frame = int(ii);
   auto floorDiv = [&](int x) { return x >= 0 ? x / frame : -((-x + frame - 1) / frame); };
   auto mod = [&](int x) { return unsigned(x - floorDiv(x) * frame); };
@@ -21693,12 +21705,8 @@ void StaticFolder::planLinkEngines() {
       continue;
     }
     // (SLR groups: the engine is its reader's group's; a producer in another
-    // group would send its rows over the boundary unregistered.)
-    if (groupOf(producer.cls) != groupOf(use.reader)) {
-      refuse("its producer in SLR group " + Twine(groupOf(producer.cls)) + ", its reader in " +
-             Twine(groupOf(use.reader)));
-      continue;
-    }
+    // group sends its row data there over registers, linkEngineCross host
+    // cycles as every member's, counted in the write's delay.)
     LinkEngineMember m;
     m.producer = use.producer;
     m.low = use.low;
@@ -22026,10 +22034,13 @@ StaticFolder::linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, V
   Value target = nm ? mux(fwdAt, zext(comb::AddOp::create(b, q, table(b, at, gap, SW)), tw),
                           zext(pick(ranks, midx), tw))
                     : constant(tw, 0);
-  Value wvalid = chain(table(b, at, write, 1), 4, "wvalid");
-  Value wkind = chain(fwdAt, 4, "wkind");
-  target = chain(target, 4, "wtarget");
-  Value wdata = nm ? pick(datas, chain(midx, 4, "wmember")) : constant(512, 0);
+  // (SLR groups: each member's data linkEngineCross host cycles later, over
+  // its crossing registers (buildSim): the pass's tables as much later.)
+  unsigned wlat = 4 + linkEngineCross;
+  Value wvalid = chain(table(b, at, write, 1), wlat, "wvalid");
+  Value wkind = chain(fwdAt, wlat, "wkind");
+  target = chain(target, wlat, "wtarget");
+  Value wdata = nm ? pick(datas, chain(midx, wlat, "wmember")) : constant(512, 0);
   unsigned qw = llvm::Log2_32(kSirWriteQueue), ew = 1 + tw + 512;
   auto wq = seq::FirMemOp::create(
       b, seq::FirMemType::get(b.getContext(), kSirWriteQueue, ew, std::optional<size_t>(1)),
@@ -25132,14 +25143,33 @@ LogicalResult StaticFolder::buildSim() {
         for (unsigned mi : eng.members) {
           auto &m = linkEngineMembers[mi];
           SmallVector<Value> pieces;
+          // (Its parts' producer: one class, one group.)
+          int from = slrOf.empty() ? -1 : slrOf[producers[m.producer].cls];
+          Operation *pmark = lastOp();
           for (auto &part : llvm::reverse(m.parts)) {
             auto &producer = producers[part.producer];
             Value bits = asBits(b, copies[producer.cls].getResult(producer.port));
             pieces.push_back(
                 b.createOrFold<comb::ExtractOp>(b.getIntegerType(part.width), bits, part.low));
           }
-          data.push_back(pieces.size() == 1 ? pieces[0]
-                                            : b.createOrFold<comb::ConcatOp>(pieces));
+          Value d = pieces.size() == 1 ? pieces[0] : b.createOrFold<comb::ConcatOp>(pieces);
+          // SLR groups: the row data's crossing registers to the engine's
+          // group (linkEngineCross of them for every member): the first in
+          // its producer's group, then one in each group between (die
+          // order), the rest in the engine's; no logic between, so each
+          // SLR boundary is crossed from a register to a register.
+          if (linkEngineCross) {
+            tagSince(pmark, from);
+            int g = from;
+            for (unsigned r = 0; r < linkEngineCross; ++r) {
+              Value q = copyReg(d, pre + "_row" + Twine(mi) + "_x" + Twine(r));
+              tagGroup(q.getDefiningOp(), g);
+              d = q;
+              if (g != eng.group)
+                g += eng.group > g ? 1 : -1;
+            }
+          }
+          data.push_back(d);
         }
         // (An engine without members: a class of its group's position.)
         unsigned atClass = 0;
@@ -31580,7 +31610,7 @@ LogicalResult StaticFolder::buildSim() {
     for (auto &e : sirEngines)
       ve.push_back(b.getStringAttr(Twine(1u << kSirEngineSW) + ":" + Twine(kSirEngineL) + ":" +
                                    Twine((1u << kSirEngineSW) - kSirEngineL -
-                                         (e.link >= 0 ? kLinkEngineDelay : 0u)) + ":" +
+                                         (e.link >= 0 ? linkEngineDelay : 0u)) + ":" +
                                    Twine(kSirEngineBW) + ":" +
                                    Twine(e.link >= 0 ? std::max(1u, vlinkEngines[e.link].rows)
                                                      : classes[e.cls].threads()) +
