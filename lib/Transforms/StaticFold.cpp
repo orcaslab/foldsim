@@ -6991,7 +6991,7 @@ LogicalResult StaticFolder::assignPageEngines() {
           unsigned bestE = pageEngines.size(), bestD = 0, bestShift = 0, bestGrow = ~0u;
           for (unsigned e2 = 0; e2 < pageEngines.size(); ++e2) {
             auto &eng = pageEngines[e2];
-            if (!own(e2) || (vmemFixed && eng.vmemClass != int(c)))
+            if (!own(e2) || (vmemFixed && (eng.vmemClass != int(c) || !eng.members.empty())))
               continue;
             uint64_t r = 0, w = 0;
             for (auto &[name, width, nr, nw] : eng.traffic) {
@@ -7018,7 +7018,9 @@ LogicalResult StaticFolder::assignPageEngines() {
         } else
         for (; e < pageEngines.size(); ++e) {
           auto &eng = pageEngines[e];
-          if (!own(e) || (vmemFixed && eng.vmemClass != int(c)))
+          // (vmem-fixed: a memory an engine of its own, so that no memory
+          // shares or leaves an engine by where its positions fall at one N.)
+          if (!own(e) || (vmemFixed && (eng.vmemClass != int(c) || !eng.members.empty())))
             continue;
           // (Static ports, `vport-engines`: any order (a member's own wr_pair
           // and rd_new) and any member of no more beats than the port's rows.)
@@ -7045,7 +7047,7 @@ LogicalResult StaticFolder::assignPageEngines() {
           unsigned e2 = 0, d2 = 0;
           for (; e2 < pageEngines.size(); ++e2) {
             auto &eng = pageEngines[e2];
-            if (!own(e2) || (vmemFixed && eng.vmemClass != int(c)) ||
+            if (!own(e2) || (vmemFixed && (eng.vmemClass != int(c) || !eng.members.empty())) ||
                 (vm.dataWidth + 511) / 512 > (std::max(1u, eng.writeWidth) + 511) / 512)
               continue;
             bool found = false;
