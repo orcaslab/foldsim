@@ -1597,12 +1597,15 @@ private:
            std::pair<unsigned, unsigned>>
       linkEngineOf;
   /// `vmem-link-engine`: the device's link engines (vmem-link-engines of
-  /// them, whatever the design and N): each its members, and the positions
-  /// its landings, HBM reads and writes take (one of each a position).
+  /// them a SLR group, whatever the design and N): each its members, and the
+  /// positions its landings, HBM reads and writes take (one of each a
+  /// position); with SLR groups its group (-1 without), the engines of group
+  /// g at [g x E, (g + 1) x E).
   struct LinkEngineSet {
     SmallVector<unsigned> members;
     SmallVector<uint8_t> landUsed, issueUsed, writeUsed;
     unsigned rows = 0;
+    int group = -1;
   };
   std::vector<LinkEngineSet> vlinkEngines;
   /// `vmem-link-engine`: the late links whose every read is at least
@@ -1610,7 +1613,10 @@ private:
   /// steps, through HBM from D + the write's delay on), each read landing at
   /// its own position, a forwarded row read once, the reader's landings two
   /// positions apart at least, placed on the first engine whose positions
-  /// they leave free; the rest stay on chip, reported.
+  /// they leave free; the rest stay on chip, reported. With SLR groups each
+  /// group has its own E engines and a member is its reader's group's; a
+  /// link whose producer is in another group stays on chip (an engine's
+  /// traffic never crosses SLRs).
   void planLinkEngines();
   /// `vmem-link-engine`: engine `e`'s program: its members' read registers
   /// (their `value`) and the engine's simulator-side outputs in port order
@@ -21442,10 +21448,17 @@ void StaticFolder::planLinkEngines() {
   vlinkEngines.clear();
   if (!vmemLinkEngine || !ii)
     return;
-  vlinkEngines.resize(std::max(1u, vmemLinkEngines));
-  for (auto &e : vlinkEngines)
+  // E engines a SLR group (a device constant: the groups are the device's
+  // SLR groups, whatever the design places in them).
+  const unsigned E = std::max(1u, vmemLinkEngines);
+  const unsigned groups = slrOf.empty() ? 1u : std::max(1u, slrGroups);
+  vlinkEngines.resize(E * groups);
+  for (auto [k, e] : llvm::enumerate(vlinkEngines)) {
     for (auto *v : {&e.landUsed, &e.issueUsed, &e.writeUsed})
       v->assign(ii + 1, 0);
+    e.group = slrOf.empty() ? -1 : int(k / E);
+  }
+  auto groupOf = [&](unsigned c) -> int { return slrOf.empty() ? -1 : slrOf[c]; };
   constexpr int D = 1 << kSirEngineSW, L = int(kSirEngineL);
   // (A write leaves at most `delay` steps after its pass: the copy's host
   // cycle and the four of the decision, the write queue's; a forward's gap
@@ -21483,9 +21496,15 @@ void StaticFolder::planLinkEngines() {
       refuse("wider than a beat");
       continue;
     }
-    if (!slrOf.empty() || shortLead || splitDelayP(int(use.producer)) || pc.idleSkip ||
-        rc.idleSkip) {
-      refuse("SLR groups, a short decision lead, split latency or idle skip");
+    if (shortLead || splitDelayP(int(use.producer)) || pc.idleSkip || rc.idleSkip) {
+      refuse("a short decision lead, split latency or idle skip");
+      continue;
+    }
+    // (SLR groups: the engine is its reader's group's; a producer in another
+    // group would send its rows over the boundary unregistered.)
+    if (groupOf(producer.cls) != groupOf(use.reader)) {
+      refuse("its producer in SLR group " + Twine(groupOf(producer.cls)) + ", its reader in " +
+             Twine(groupOf(use.reader)));
       continue;
     }
     LinkEngineMember m;
@@ -21650,6 +21669,7 @@ void StaticFolder::planLinkEngines() {
       auto &op = producers[o.producer];
       if (op.cls != producer.cls || op.atReady != producer.atReady ||
           op.readyLevel != producer.readyLevel || o.width + m.width > 512 ||
+          vlinkEngines[o.engine].group != groupOf(use.reader) ||
           o.land != m.land || o.zero1 != m.zero1 || o.zero2 != m.zero2 ||
           o.issue != m.issue || o.issueRank != m.issueRank || o.write != m.write ||
           o.fwd != m.fwd || o.gap != m.gap)
@@ -21665,10 +21685,12 @@ void StaticFolder::planLinkEngines() {
     if (shared)
       continue;
     m.parts.push_back({m.producer, m.low, m.width, 0, what});
-    // The first engine whose positions its landings, reads and writes
-    // leave free (one of each a position an engine).
+    // The first engine of its group whose positions its landings, reads and
+    // writes leave free (one of each a position an engine).
     int engine = -1;
     for (auto [k, e] : llvm::enumerate(vlinkEngines)) {
+      if (e.group != groupOf(use.reader))
+        continue;
       bool fits = true;
       for (unsigned x = 0; x < ii && fits; ++x)
         fits = !(m.land[x] && e.landUsed[x]) && !(m.issue[x] && e.issueUsed[x]) &&
@@ -21679,7 +21701,9 @@ void StaticFolder::planLinkEngines() {
       }
     }
     if (engine < 0) {
-      refuse("no engine of " + Twine(vlinkEngines.size()) + " has its positions free");
+      std::string in =
+          slrOf.empty() ? "" : " in SLR group " + std::to_string(groupOf(use.reader));
+      refuse("no engine of " + Twine(E) + in + " has its positions free");
       continue;
     }
     auto &e = vlinkEngines[engine];
@@ -21698,9 +21722,12 @@ void StaticFolder::planLinkEngines() {
     ++kept;
   }
   llvm::errs() << "foldsim-fold-static: vmem-link-engine: " << kept << " late links in "
-               << linkEngineMembers.size() << " rows on " << vlinkEngines.size() << " engines (";
+               << linkEngineMembers.size() << " rows on " << vlinkEngines.size() << " engines";
+  if (!slrOf.empty())
+    llvm::errs() << " (" << E << " in each of " << groups << " SLR groups)";
+  llvm::errs() << " (";
   for (auto [k, e] : llvm::enumerate(vlinkEngines))
-    llvm::errs() << (k ? " " : "") << e.members.size();
+    llvm::errs() << (k ? (k % E ? " " : " | ") : "") << e.members.size();
   llvm::errs() << " members), " << refused << " kept on chip\n";
 }
 
@@ -24902,6 +24929,10 @@ LogicalResult StaticFolder::buildSim() {
     for (auto [k, e] : llvm::enumerate(sirEngines)) {
       auto &cls = classes[e.cls];
       std::string pre = ("ve" + Twine(k)).str();
+      // SLR groups: an engine's program (its tables, queue, read registers)
+      // is built in its group's module, beside its members' copies and the
+      // HBM master its SLR reaches.
+      Operation *mark = lastOp();
       if (e.link >= 0) {
         // `vmem-link-engine`: a link engine (linkEngineProgram).
         auto &eng = vlinkEngines[e.link];
@@ -24918,8 +24949,17 @@ LogicalResult StaticFolder::buildSim() {
           data.push_back(pieces.size() == 1 ? pieces[0]
                                             : b.createOrFold<comb::ConcatOp>(pieces));
         }
-        Value at = eng.members.empty() ? controls[0].at3
-                                       : controls[linkEngineMembers[eng.members[0]].reader].at3;
+        // (An engine without members: a class of its group's position.)
+        unsigned atClass = 0;
+        if (!eng.members.empty())
+          atClass = linkEngineMembers[eng.members[0]].reader;
+        else if (eng.group >= 0)
+          for (unsigned c = 0; c < slrOf.size(); ++c)
+            if (slrOf[c] == eng.group) {
+              atClass = c;
+              break;
+            }
+        Value at = controls[atClass].at3;
         auto outs = linkEngineProgram(b, unsigned(e.link), at, hostClock, hostReset,
                                       body->getArgument(e.landIn), notOf(twice), notOf(thrice),
                                       data, pre);
@@ -24932,6 +24972,7 @@ LogicalResult StaticFolder::buildSim() {
                          << " landings a frame (" << m.forwards << " forwarded in the ring, "
                          << m.reads << " through HBM)\n";
         }
+        tagSince(mark, eng.group);
         sirEngineReady.push_back(body->getArgument(e.readyIn));
         sirEngineOutputs.append(outs.begin(), outs.end());
         continue;
@@ -24943,6 +24984,7 @@ LogicalResult StaticFolder::buildSim() {
                                    copies[e.cls].getResult(cls.sirEngineOut + 2), pre);
       if (!outs.land)
         return failure();
+      tagSince(mark, slrOf.empty() ? -1 : slrOf[e.cls]);
       sirLandOf[e.cls]->setValue(outs.land);
       sirEngineReady.push_back(body->getArgument(e.readyIn));
       sirEngineOutputs.append(outs.ports.begin(), outs.ports.end());
@@ -31171,7 +31213,8 @@ LogicalResult StaticFolder::buildSim() {
   results.append(sirEngineOutputs.begin(), sirEngineOutputs.end());
   hw::OutputOp::create(b, results);
   // `vmem-sir-engine`: each engine's D:L:FENCE:BW:rows (its region: a beat a
-  // row), for the kernel's and the testbenches' binding.
+  // row), for the kernel's and the testbenches' binding; with SLR groups a
+  // sixth field, its group (the kernel binds it to a master its SLR reaches).
   if (!sirEngines.empty()) {
     SmallVector<Attribute> ve;
     for (auto &e : sirEngines)
@@ -31180,7 +31223,12 @@ LogicalResult StaticFolder::buildSim() {
                                          (e.link >= 0 ? kLinkEngineDelay : 0u)) + ":" +
                                    Twine(kSirEngineBW) + ":" +
                                    Twine(e.link >= 0 ? std::max(1u, vlinkEngines[e.link].rows)
-                                                     : classes[e.cls].threads())));
+                                                     : classes[e.cls].threads()) +
+                                   (slrOf.empty()
+                                        ? std::string()
+                                        : ":" + std::to_string(e.link >= 0
+                                                                   ? vlinkEngines[e.link].group
+                                                                   : slrOf[e.cls]))));
     sim->setAttr("foldsim.vengines", b.getArrayAttr(ve));
   }
 
