@@ -1167,6 +1167,10 @@ public:
   bool vmemFixed = false;
   /// `vmem-sir-engine`: PP's packed stores on fixed engines (Class::sirEngine).
   bool vmemSirEngine = false;
+  /// `vmem-link-engine`: late links' reads on fixed engines (planLinkEngines),
+  /// `vmem-link-engines` of them.
+  bool vmemLinkEngine = false;
+  unsigned vmemLinkEngines = 4;
   bool ppDirtyWriteback = false;
   /// `pp-idle-skip`: classes whose clean bits are kept (Class::idleTracked)
   /// and that may skip (Class::idleSkip), planned by planIdleSkip.
@@ -1560,6 +1564,62 @@ private:
   SirEngineOut sirEngineProgram(ImplicitLocOpBuilder &b, Class &cls, Value at, Value clk,
                                 Value reset, Value landData, Value frame0, Value frames01,
                                 Value wvalid, Value wdata, Value wmask, StringRef pre);
+  /// `vmem-link-engine`: a late link's reads (a LinkUse: one reader input's
+  /// bits from one producer output) as a member of one of the device's
+  /// fixed link engines. Tables of the frame's position (ii + 1 entries, as
+  /// `table` reads them): the reader's landings (two positions before each
+  /// read pass), the landings that are zero while at most one or two frames
+  /// have started (their write before the first frame), the HBM reads (L
+  /// before their landings) and the rank of the row each reads; the
+  /// producer's passes (its rank counter), the passes whose row is written,
+  /// forwarded, and the forward's gap in steps. `engine` its engine, `base`
+  /// its rows' first HBM row there.
+  struct LinkEngineMember {
+    unsigned producer = 0, low = 0, width = 0, reader = 0, port = 0, at = 0;
+    unsigned rows = 0, forwards = 0, reads = 0, landings = 0, engine = 0, base = 0;
+    std::string what;
+    /// The links sharing its row (the first its own): the same producer
+    /// class and pass, the same landings and writes, each its producer
+    /// output's bits at an offset of the row (`width` all of them).
+    struct Part {
+      unsigned producer, low, width, offset;
+      std::string what;
+    };
+    SmallVector<Part> parts;
+    SmallVector<uint64_t> land, zero1, zero2, issue, issueRank;
+    SmallVector<uint64_t> pass, write, fwd, gap;
+    /// The read register (built with the program, buildSim).
+    Value value;
+  };
+  std::vector<LinkEngineMember> linkEngineMembers;
+  /// (A link's member and its part's offset in the row.)
+  std::map<std::tuple<unsigned, unsigned, unsigned, unsigned, unsigned>,
+           std::pair<unsigned, unsigned>>
+      linkEngineOf;
+  /// `vmem-link-engine`: the device's link engines (vmem-link-engines of
+  /// them, whatever the design and N): each its members, and the positions
+  /// its landings, HBM reads and writes take (one of each a position).
+  struct LinkEngineSet {
+    SmallVector<unsigned> members;
+    SmallVector<uint8_t> landUsed, issueUsed, writeUsed;
+    unsigned rows = 0;
+  };
+  std::vector<LinkEngineSet> vlinkEngines;
+  /// `vmem-link-engine`: the late links whose every read is at least
+  /// kLinkEngineMinGap steps after the write it reads (forwarded up to D
+  /// steps, through HBM from D + the write's delay on), each read landing at
+  /// its own position, a forwarded row read once, the reader's landings two
+  /// positions apart at least, placed on the first engine whose positions
+  /// they leave free; the rest stay on chip, reported.
+  void planLinkEngines();
+  /// `vmem-link-engine`: engine `e`'s program: its members' read registers
+  /// (their `value`) and the engine's simulator-side outputs in port order
+  /// (as SirEngineOut::ports). `at` is the position three host cycles ahead
+  /// (every class's sequencer holds it); `data` each member's producer bits
+  /// at its pass (the copy's output, the pass's host cycle).
+  SmallVector<Value> linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, Value clk,
+                                       Value reset, Value landData, Value frame0,
+                                       Value frames01, ArrayRef<Value> data, StringRef pre);
   LogicalResult buildSim();
 
   ModuleOp top;
@@ -21348,6 +21408,393 @@ StaticFolder::sirEngineProgram(ImplicitLocOpBuilder &b, Class &cls, Value at, Va
   return out;
 }
 
+/// `vmem-link-engine`: positions a landing comes before its reader's read
+/// pass (the read register loads there and holds through the pass).
+static constexpr int kLinkEngineLand = 2;
+
+void StaticFolder::planLinkEngines() {
+  linkEngineMembers.clear();
+  linkEngineOf.clear();
+  vlinkEngines.clear();
+  if (!vmemLinkEngine || !ii)
+    return;
+  vlinkEngines.resize(std::max(1u, vmemLinkEngines));
+  for (auto &e : vlinkEngines)
+    for (auto *v : {&e.landUsed, &e.issueUsed, &e.writeUsed})
+      v->assign(ii + 1, 0);
+  constexpr int D = 1 << kSirEngineSW, L = int(kSirEngineL);
+  // (A write leaves at most `delay` steps after its pass: the copy's host
+  // cycle and the four of the decision, the write queue's; a forward's gap
+  // at its issue at least 4.)
+  const int delay = 5 + int(kSirWriteQueue), minGap = 4 + delay;
+  const int frame = int(ii);
+  auto floorDiv = [&](int x) { return x >= 0 ? x / frame : -((-x + frame - 1) / frame); };
+  auto mod = [&](int x) { return unsigned(x - floorDiv(x) * frame); };
+  std::vector<LinkUse> uses;
+  linkUses(uses);
+  unsigned refused = 0, kept = 0;
+  for (auto &use : uses) {
+    auto &producer = producers[use.producer];
+    if (producer.cls < 0 || !producer.late)
+      continue;
+    auto &pc = classes[producer.cls];
+    auto &rc = classes[use.reader];
+    unsigned pThreads = pc.threads();
+    if (pThreads < 2 || use.readers.empty())
+      continue;  // (one entry: a register, constant)
+    std::string what = (producer.name + " -> " + rc.name + "." + use.input + "[" +
+                        Twine(use.at) + "+" + Twine(use.width) + "]")
+                           .str();
+    auto refuse = [&](const Twine &why) {
+      ++refused;
+      llvm::errs() << "foldsim-fold-static: vmem-link-engine: " << what << ": " << why
+                   << ": stays on chip\n";
+    };
+    // (FOLDSIM_LINK_ENGINE_ONLY=<text>: only the links whose description
+    // holds it, to narrow a mismatch down.)
+    if (const char *only = getenv("FOLDSIM_LINK_ENGINE_ONLY"))
+      if (what.find(only) == std::string::npos)
+        continue;
+    if (use.width > 512) {
+      refuse("wider than a beat");
+      continue;
+    }
+    if (!slrOf.empty() || shortLead || splitDelayP(int(use.producer)) || pc.idleSkip ||
+        rc.idleSkip) {
+      refuse("SLR groups, a short decision lead, split latency or idle skip");
+      continue;
+    }
+    LinkEngineMember m;
+    m.producer = use.producer;
+    m.low = use.low;
+    m.width = use.width;
+    m.reader = use.reader;
+    m.port = use.port;
+    m.at = use.at;
+    m.rows = pThreads;
+    m.what = what;
+    for (auto *v : {&m.land, &m.zero1, &m.zero2, &m.issue, &m.issueRank, &m.pass, &m.write,
+                    &m.fwd, &m.gap})
+      v->assign(ii + 1, 0);
+    auto passOf = [&](unsigned j) {
+      return producer.atReady ? pc.readySlots(producer.readyLevel)[j] : pc.slot[kState][j];
+    };
+    // The producer's passes by position: one a position, ranked in order.
+    SmallVector<unsigned> rank(pThreads, 0);
+    bool ok = true;
+    {
+      SmallVector<std::pair<unsigned, unsigned>> byPos;
+      for (unsigned j = 0; j < pThreads; ++j) {
+        unsigned pm = mod(passOf(j));
+        if (m.pass[pm]) {
+          ok = false;
+          break;
+        }
+        m.pass[pm] = 1;
+        byPos.push_back({pm, j});
+      }
+      llvm::sort(byPos);
+      for (auto [r, e] : llvm::enumerate(byPos))
+        rank[e.second] = unsigned(r);
+    }
+    if (!ok) {
+      refuse("two producer passes at a position");
+      continue;
+    }
+    SmallVector<unsigned> lands(pThreads, 0), fwds(pThreads, 0);
+    SmallVector<int> fwdGap(pThreads, 0);
+    SmallVector<unsigned> at;
+    std::string why;
+    for (auto [i, j] : llvm::zip(use.readers, use.readerRows)) {
+      int p = passOf(unsigned(j));
+      for (int s : streamReadPasses(rc, i)) {
+        int x = s - kLinkEngineLand;
+        // The write the read takes: the producer's last pass at or before
+        // the read pass (its frame's where the schedule puts it first or at
+        // the read's own position, taken now, a late link's order; the
+        // frame before's for a pass after it), landed at least the
+        // forward's least gap after it.
+        int k = floorDiv(s - p), w = p + k * frame, G = x - w;
+        // Frames between the write's and the landing's display: zero while
+        // no more than that many have started (no write before the first).
+        int z = floorDiv(x) - floorDiv(w);
+        bool fwd = G >= minGap && G <= D, hbm = G >= D + delay;
+        static const bool log = getenv("FOLDSIM_LINK_ENGINE_LOG");
+        if (log)
+          llvm::errs() << "vmem-link-engine: " << what << ": reader " << i << " pass " << s
+                       << " row " << j << " pass " << p << ": landing " << x << ", gap " << G
+                       << ", frames back " << z << "\n";
+        if (z < 0 || z > 2) {
+          why = ("a read " + Twine(z) + " frames after its write").str();
+        } else if (!fwd && !hbm) {
+          why = (G < minGap ? "a landing " + Twine(G) + " steps after its write (fewer than " +
+                                  Twine(minGap) + ")"
+                            : "a read " + Twine(G) + " steps after its write (past the ring, " +
+                                  "short of the fence)")
+                    .str();
+        } else if (m.land[mod(x)]) {
+          why = "two landings at a position";
+        } else if (hbm && m.issue[mod(x - L)]) {
+          why = "two reads at a position";
+        }
+        if (!why.empty()) {
+          ok = false;
+          break;
+        }
+        unsigned xm = mod(x);
+        m.land[xm] = 1;
+        m.zero1[xm] = z >= 1;
+        m.zero2[xm] = z >= 2;
+        at.push_back(xm);
+        ++lands[j];
+        ++m.landings;
+        if (fwd) {
+          ++fwds[j];
+          fwdGap[j] = G;
+          ++m.forwards;
+        } else {
+          unsigned im = mod(x - L);
+          m.issue[im] = 1;
+          m.issueRank[im] = rank[j];
+          ++m.reads;
+        }
+      }
+      if (!ok)
+        break;
+    }
+    if (!ok) {
+      refuse(why);
+      continue;
+    }
+    for (unsigned j = 0; j < pThreads && ok; ++j)
+      if (fwds[j] && lands[j] > 1) {
+        ok = false;
+        why = "a forwarded row read twice";
+      }
+    // The read register loads at a landing and holds through its pass: the
+    // next landing at that pass or after.
+    llvm::sort(at);
+    for (size_t k = 0; k < at.size() && ok; ++k) {
+      unsigned next = k + 1 < at.size() ? at[k + 1] : at[0] + ii;
+      if (next - at[k] < unsigned(kLinkEngineLand)) {
+        ok = false;
+        why = "reader passes closer than " + std::to_string(kLinkEngineLand) + " positions";
+      }
+    }
+    if (!ok) {
+      refuse(why);
+      continue;
+    }
+    for (unsigned j = 0; j < pThreads; ++j) {
+      if (!lands[j])
+        continue;
+      unsigned pm = mod(passOf(j));
+      m.write[pm] = 1;
+      m.fwd[pm] = fwds[j] > 0;
+      m.gap[pm] = fwds[j] ? uint64_t(fwdGap[j]) : 0;
+    }
+    // A member of the same producer class and pass whose landings, reads
+    // and writes are this one's, with room in its row: a part of its row
+    // (no engine position of its own).
+    bool shared = false;
+    for (auto [mi, o] : llvm::enumerate(linkEngineMembers)) {
+      auto &op = producers[o.producer];
+      if (op.cls != producer.cls || op.atReady != producer.atReady ||
+          op.readyLevel != producer.readyLevel || o.width + m.width > 512 ||
+          o.land != m.land || o.zero1 != m.zero1 || o.zero2 != m.zero2 ||
+          o.issue != m.issue || o.issueRank != m.issueRank || o.write != m.write ||
+          o.fwd != m.fwd || o.gap != m.gap)
+        continue;
+      o.parts.push_back({m.producer, m.low, m.width, o.width, what});
+      linkEngineOf[{use.reader, use.port, use.at, use.producer, use.low}] = {unsigned(mi),
+                                                                            o.width};
+      o.width += m.width;
+      shared = true;
+      ++kept;
+      break;
+    }
+    if (shared)
+      continue;
+    m.parts.push_back({m.producer, m.low, m.width, 0, what});
+    // The first engine whose positions its landings, reads and writes
+    // leave free (one of each a position an engine).
+    int engine = -1;
+    for (auto [k, e] : llvm::enumerate(vlinkEngines)) {
+      bool fits = true;
+      for (unsigned x = 0; x < ii && fits; ++x)
+        fits = !(m.land[x] && e.landUsed[x]) && !(m.issue[x] && e.issueUsed[x]) &&
+               !(m.write[x] && e.writeUsed[x]);
+      if (fits) {
+        engine = int(k);
+        break;
+      }
+    }
+    if (engine < 0) {
+      refuse("no engine of " + Twine(vlinkEngines.size()) + " has its positions free");
+      continue;
+    }
+    auto &e = vlinkEngines[engine];
+    for (unsigned x = 0; x < ii; ++x) {
+      e.landUsed[x] |= m.land[x];
+      e.issueUsed[x] |= m.issue[x];
+      e.writeUsed[x] |= m.write[x];
+    }
+    m.engine = unsigned(engine);
+    m.base = e.rows;
+    e.rows += m.rows;
+    e.members.push_back(unsigned(linkEngineMembers.size()));
+    linkEngineOf[{use.reader, use.port, use.at, use.producer, use.low}] = {
+        unsigned(linkEngineMembers.size()), 0u};
+    linkEngineMembers.push_back(std::move(m));
+    ++kept;
+  }
+  llvm::errs() << "foldsim-fold-static: vmem-link-engine: " << kept << " late links in "
+               << linkEngineMembers.size() << " rows on " << vlinkEngines.size() << " engines (";
+  for (auto [k, e] : llvm::enumerate(vlinkEngines))
+    llvm::errs() << (k ? " " : "") << e.members.size();
+  llvm::errs() << " members), " << refused << " kept on chip\n";
+}
+
+SmallVector<Value>
+StaticFolder::linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, Value clk,
+                                Value reset, Value landData, Value frame0, Value frames01,
+                                ArrayRef<Value> data, StringRef pre) {
+  auto &eng = vlinkEngines[e];
+  unsigned pw = hw::getBitWidth(at.getType());
+  unsigned aw = std::max(1u, unsigned(llvm::Log2_32_Ceil(std::max(1u, eng.rows))));
+  unsigned nm = eng.members.size();
+  unsigned mw = std::max(1u, unsigned(llvm::Log2_32_Ceil(std::max(1u, nm))));
+  constexpr unsigned SW = kSirEngineSW;
+  auto constant = [&](unsigned w, uint64_t v) -> Value {
+    return hw::ConstantOp::create(b, b.getIntegerType(w), v);
+  };
+  auto reg = [&](Value next, const Twine &name) -> Value {
+    return seq::FirRegOp::create(b, next, clk, b.getStringAttr(pre + "_" + name));
+  };
+  auto resetReg = [&](Value next, const Twine &name, uint64_t init) -> Value {
+    auto type = next.getType();
+    return seq::FirRegOp::create(b, next, clk, b.getStringAttr(pre + "_" + name), reset,
+                                 hw::ConstantOp::create(b, type, init), hw::InnerSymAttr{},
+                                 /*isAsync=*/false, b.getIntegerAttr(type, init));
+  };
+  auto mux = [&](Value c, Value t, Value f) -> Value { return comb::MuxOp::create(b, c, t, f); };
+  auto zext = [&](Value v, unsigned w) -> Value {
+    unsigned vw = hw::getBitWidth(v.getType());
+    return vw >= w ? v : b.createOrFold<comb::ConcatOp>(constant(w - vw, 0), v);
+  };
+  auto chain = [&](Value v, unsigned n, const Twine &name) {
+    for (unsigned k = n; k-- > 0;)
+      v = reg(v, name + Twine(k));
+    return v;
+  };
+  // (An array get of `vals` at `idx`, the first at index 0.)
+  auto pick = [&](ArrayRef<Value> vals, Value idx) -> Value {
+    if (vals.size() == 1)
+      return vals[0];
+    SmallVector<Value> all(vals.begin(), vals.end());
+    while (all.size() < (1u << mw))
+      all.push_back(vals[0]);
+    std::reverse(all.begin(), all.end());
+    return hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, all), idx);
+  };
+  // The engine's tables: its members' merged (their positions are apart).
+  SmallVector<uint64_t> zero1(ii + 1, 0), zero2(ii + 1, 0), issue(ii + 1, 0), issueRow(ii + 1, 0),
+      write(ii + 1, 0), fwd(ii + 1, 0), gap(ii + 1, 0), member(ii + 1, 0);
+  for (auto [k, mi] : llvm::enumerate(eng.members)) {
+    auto &m = linkEngineMembers[mi];
+    for (unsigned x = 0; x < ii; ++x) {
+      zero1[x] |= m.zero1[x];
+      zero2[x] |= m.zero2[x];
+      if (m.issue[x]) {
+        issue[x] = 1;
+        issueRow[x] = m.base + m.issueRank[x];
+      }
+      if (m.write[x]) {
+        write[x] = 1;
+        fwd[x] = m.fwd[x];
+        gap[x] = m.gap[x];
+        member[x] = k;
+      }
+    }
+  }
+  Value step = comb::ICmpOp::create(b, comb::ICmpPredicate::ne, at, constant(pw, ii));
+  auto qEdge = BackedgeBuilder(b, b.getLoc());
+  auto qNext = qEdge.get(b.getIntegerType(SW));
+  Value q = resetReg(qNext, "q", 0);
+  qNext.setValue(comb::AddOp::create(b, q, zext(step, SW)));
+  // The landing, zero where its write is before the first frame; each
+  // member's read register loads it at that member's landings (three host
+  // cycles on, the position's own host cycle) and holds it through the
+  // reader's pass.
+  Value zero = comb::OrOp::create(b, comb::AndOp::create(b, table(b, at, zero1, 1), frame0),
+                                  comb::AndOp::create(b, table(b, at, zero2, 1), frames01));
+  Value v = chain(mux(zero, constant(512, 0), landData), 3, "land");
+  // The writes: each member's rank counter of its producer's passes (from
+  // its first HBM row), the row's HBM row or its forward's target step at
+  // the pass, four host cycles on with the pass's member and bits
+  // (registered a host cycle after the pass), queued, the head issued at a
+  // step.
+  Value midx = nm > 1 ? table(b, at, member, mw) : constant(mw, 0);
+  SmallVector<Value> ranks, datas;
+  for (auto [k, mi] : llvm::enumerate(eng.members)) {
+    auto &m = linkEngineMembers[mi];
+    std::string mp = ("m" + Twine(k)).str();
+    Value landing = table(b, at, m.land, 1);
+    Value en = resetReg(resetReg(resetReg(landing, mp + "_en2", 0), mp + "_en1", 0), mp + "_en0", 0);
+    m.value = seq::CompRegClockEnabledOp::create(
+        b, b.createOrFold<comb::ExtractOp>(b.getIntegerType(m.width), v, 0), clk, en,
+        b.getStringAttr(pre + "_" + mp + "_read"), reset, constant(m.width, 0), Value(),
+        hw::InnerSymAttr());
+    auto cEdge = qEdge.get(b.getIntegerType(aw));
+    Value cnt = resetReg(cEdge, mp + "_rank", 0);
+    Value rank = mux(comb::ICmpOp::create(b, comb::ICmpPredicate::eq, at, constant(pw, 0)),
+                     constant(aw, m.base), cnt);
+    cEdge.setValue(mux(step, comb::AddOp::create(b, rank, zext(table(b, at, m.pass, 1), aw)), cnt));
+    ranks.push_back(rank);
+    datas.push_back(zext(reg(data[k], mp + "_wdata"), 512));
+  }
+  unsigned tw = std::max(aw, SW);
+  Value fwdAt = table(b, at, fwd, 1);
+  Value target = nm ? mux(fwdAt, zext(comb::AddOp::create(b, q, table(b, at, gap, SW)), tw),
+                          zext(pick(ranks, midx), tw))
+                    : constant(tw, 0);
+  Value wvalid = chain(table(b, at, write, 1), 4, "wvalid");
+  Value wkind = chain(fwdAt, 4, "wkind");
+  target = chain(target, 4, "wtarget");
+  Value wdata = nm ? pick(datas, chain(midx, 4, "wmember")) : constant(512, 0);
+  unsigned qw = llvm::Log2_32(kSirWriteQueue), ew = 1 + tw + 512;
+  auto wq = seq::FirMemOp::create(
+      b, seq::FirMemType::get(b.getContext(), kSirWriteQueue, ew, std::optional<size_t>(1)),
+      /*readLatency=*/0, /*writeLatency=*/1, seq::RUW::Undefined, seq::WUW::Undefined,
+      b.getStringAttr(pre + "_wq"), hw::InnerSymAttr{}, seq::FirMemInitAttr{}, StringAttr{},
+      Attribute{});
+  auto tailEdge = qEdge.get(b.getIntegerType(qw + 1));
+  auto headEdge = qEdge.get(b.getIntegerType(qw + 1));
+  Value tail = resetReg(tailEdge, "wq_tail", 0), head = resetReg(headEdge, "wq_head", 0);
+  seq::FirMemWriteOp::create(b, wq, b.createOrFold<comb::ExtractOp>(b.getIntegerType(qw), tail, 0),
+                             clk, wvalid, b.createOrFold<comb::ConcatOp>(ValueRange{wkind, target, wdata}),
+                             Value{});
+  Value any = comb::ICmpOp::create(b, comb::ICmpPredicate::ne, head, tail);
+  Value issueNow = comb::AndOp::create(b, step, any);
+  tailEdge.setValue(comb::AddOp::create(b, tail, zext(wvalid, qw + 1)));
+  headEdge.setValue(comb::AddOp::create(b, head, zext(issueNow, qw + 1)));
+  Value entry = seq::FirMemReadOp::create(
+      b, wq, b.createOrFold<comb::ExtractOp>(b.getIntegerType(qw), head, 0), clk, constant(1, 1));
+  Value wd = b.createOrFold<comb::ExtractOp>(b.getIntegerType(512), entry, 0);
+  Value wt = b.createOrFold<comb::ExtractOp>(b.getIntegerType(tw), entry, 512);
+  Value wk = b.createOrFold<comb::ExtractOp>(b.getIntegerType(1), entry, 512 + tw);
+  Value fwValid = comb::AndOp::create(b, issueNow, wk);
+  Value wrValid = comb::AndOp::create(b, issueNow, comb::XorOp::create(b, wk, constant(1, 1)));
+  Value fwGap = comb::SubOp::create(
+      b, b.createOrFold<comb::ExtractOp>(b.getIntegerType(SW), wt, 0), q);
+  Value wrBeat = zext(b.createOrFold<comb::ExtractOp>(b.getIntegerType(aw), wt, 0), kSirEngineBW);
+  // The HBM reads, L before their landings, at their rows.
+  Value rdValid = comb::AndOp::create(b, step, table(b, at, issue, 1));
+  Value rdBeat = zext(table(b, at, issueRow, aw), kSirEngineBW);
+  return {step,    rdValid, rdBeat, wrValid, wrBeat, wd, constant(64, ~uint64_t(0)),
+          fwValid, fwGap,   wd};
+}
+
 LogicalResult StaticFolder::checkMulticycle(Class &cls) {
   std::string prefix = "fsmc_" + cls.name + "__";
   auto *body = cls.copy.getBodyBlock();
@@ -22986,16 +23433,24 @@ LogicalResult StaticFolder::buildSim() {
   // `vmem-sir-engine`: each engine's simulator side (foldsim_vmem_engine's
   // step, read, write and forward of the step; its ready for the next step
   // and its landing), after every other port.
+  // (`vmem-link-engine`: the late links' members, each an engine after the
+  // packed stores' ones, `link` its member.)
   struct SirEnginePorts {
     unsigned cls, readyIn, landIn;
+    int link = -1;
   };
   SmallVector<SirEnginePorts> sirEngines;
-  for (auto [c, cls] : llvm::enumerate(classes)) {
-    if (!cls.sirEngine)
-      continue;
+  planLinkEngines();
+  SmallVector<std::pair<unsigned, int>> engineOrder;
+  for (auto [c, cls] : llvm::enumerate(classes))
+    if (cls.sirEngine)
+      engineOrder.push_back({unsigned(c), -1});
+  for (unsigned k = 0; k < vlinkEngines.size(); ++k)
+    engineOrder.push_back({0u, int(k)});
+  for (auto [c, link] : engineOrder) {
     std::string name = ("ve" + Twine(sirEngines.size()) + "_").str();
     auto ty = [&](unsigned w) { return IntegerType::get(context, w); };
-    SirEnginePorts e{unsigned(c), unsigned(numIn), unsigned(numIn + 1)};
+    SirEnginePorts e{unsigned(c), unsigned(numIn), unsigned(numIn + 1), link};
     addPort(name + "ready_ahead", i1, true);
     addPort(name + "land_data", ty(512), true);
     addPort(name + "step", i1, false);
@@ -24398,6 +24853,40 @@ LogicalResult StaticFolder::buildSim() {
     for (auto [k, e] : llvm::enumerate(sirEngines)) {
       auto &cls = classes[e.cls];
       std::string pre = ("ve" + Twine(k)).str();
+      if (e.link >= 0) {
+        // `vmem-link-engine`: a link engine (linkEngineProgram).
+        auto &eng = vlinkEngines[e.link];
+        SmallVector<Value> data;
+        for (unsigned mi : eng.members) {
+          auto &m = linkEngineMembers[mi];
+          SmallVector<Value> pieces;
+          for (auto &part : llvm::reverse(m.parts)) {
+            auto &producer = producers[part.producer];
+            Value bits = asBits(b, copies[producer.cls].getResult(producer.port));
+            pieces.push_back(
+                b.createOrFold<comb::ExtractOp>(b.getIntegerType(part.width), bits, part.low));
+          }
+          data.push_back(pieces.size() == 1 ? pieces[0]
+                                            : b.createOrFold<comb::ConcatOp>(pieces));
+        }
+        Value at = eng.members.empty() ? controls[0].at3
+                                       : controls[linkEngineMembers[eng.members[0]].reader].at3;
+        auto outs = linkEngineProgram(b, unsigned(e.link), at, hostClock, hostReset,
+                                      body->getArgument(e.landIn), notOf(twice), notOf(thrice),
+                                      data, pre);
+        for (unsigned mi : eng.members) {
+          auto &m = linkEngineMembers[mi];
+          for (auto &part : m.parts)
+            llvm::errs() << "foldsim-fold-static: vmem-link-engine: " << part.what << ": " << pre
+                         << " row " << mi << " bits " << part.offset << ".."
+                         << part.offset + part.width - 1 << ", " << m.landings
+                         << " landings a frame (" << m.forwards << " forwarded in the ring, "
+                         << m.reads << " through HBM)\n";
+        }
+        sirEngineReady.push_back(body->getArgument(e.readyIn));
+        sirEngineOutputs.append(outs.begin(), outs.end());
+        continue;
+      }
       auto outs = sirEngineProgram(b, cls, controls[e.cls].at3, hostClock, hostReset,
                                    body->getArgument(e.landIn), notOf(twice),
                                    notOf(thrice), copies[e.cls].getResult(cls.sirEngineOut),
@@ -25553,7 +26042,7 @@ LogicalResult StaticFolder::buildSim() {
            syncReads = 0, earlyReads = 0, pagedReads = 0, streamReads = 0,
            stagedDirectReads = 0, singleReads = 0, doubleReads = 0,
            partialStreamReads = 0, partialMaskedReads = 0, ringReads = 0,
-           ringHeld = 0, sharedReads = 0;
+           ringHeld = 0, sharedReads = 0, linkEngineReads = 0;
   uint64_t singleBits = 0, ringBits = 0, ringFullBits = 0;
   // The class readers of each producer: a producer's bits read by several
   // are written to their links from one register of them.
@@ -27083,6 +27572,27 @@ LogicalResult StaticFolder::buildSim() {
         SmallVector<uint64_t> rows;
         SmallVector<bool> takes;
         rowsOf(key, rows, takes);
+        // `vmem-link-engine`: a member of a fixed engine (planLinkEngines):
+        // its read register, loaded at the landing two positions before the
+        // pass (the only source: the read register; one of several: read
+        // as an early read's output, a host cycle ahead, which it holds).
+        if (auto le = linkEngineOf.find({unsigned(c), consumer.port, at, unsigned(key.first),
+                                         key.second});
+            le != linkEngineOf.end()) {
+          auto &m = linkEngineMembers[le->second.first];
+          unsigned off = le->second.second;
+          auto part = llvm::find_if(m.parts, [&](auto &x) { return x.offset == off; });
+          if (part != m.parts.end() && part->width == width && m.value) {
+            sourceData[index] =
+                b.createOrFold<comb::ExtractOp>(b.getIntegerType(width), m.value, off);
+            ++linkEngineReads;
+            if (sources.size() == 1)
+              syncPart = true;
+            continue;
+          }
+          llvm::errs() << "foldsim-fold-static: vmem-link-engine: " << m.what
+                       << ": read as " << width << " bits: built on chip as well\n";
+        }
         // An HBM stream member's read registers, of the reader instances
         // `mine` (two sets in turn for a twoSets stream: the set the slot's
         // pass reads, and the next pass's a host cycle ahead).
@@ -28129,6 +28639,8 @@ LogicalResult StaticFolder::buildSim() {
          << ")";
     if (pagedReads)
       os << "; paged " << pagedReads;
+    if (linkEngineReads)
+      os << "; vmem-link-engine " << linkEngineReads;
     if (streamReads)
       os << "; hbm " << streamReads;
     if (partialStreamReads)
@@ -30616,7 +31128,9 @@ LogicalResult StaticFolder::buildSim() {
     for (auto &e : sirEngines)
       ve.push_back(b.getStringAttr(Twine(1u << kSirEngineSW) + ":" + Twine(kSirEngineL) + ":" +
                                    Twine((1u << kSirEngineSW) - kSirEngineL) + ":" +
-                                   Twine(kSirEngineBW) + ":" + Twine(classes[e.cls].threads())));
+                                   Twine(kSirEngineBW) + ":" +
+                                   Twine(e.link >= 0 ? std::max(1u, vlinkEngines[e.link].rows)
+                                                     : classes[e.cls].threads())));
     sim->setAttr("foldsim.vengines", b.getArrayAttr(ve));
   }
 
@@ -33865,6 +34379,8 @@ void FoldStaticPass::runOnOperation() {
   folder.minII = minII;
   folder.vmemFixed = vmemFixed;
   folder.vmemSirEngine = vmemSirEngine;
+  folder.vmemLinkEngine = vmemLinkEngine;
+  folder.vmemLinkEngines = vmemLinkEngines;
   if (vmemFixed) {
     // The frame at least two stream leads (a prefetch a round trip ahead,
     // after the frame before's write-back): every stream that streams at

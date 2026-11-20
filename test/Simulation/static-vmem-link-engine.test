@@ -1,0 +1,50 @@
+# REQUIRES: verilator
+# vmem-link-engine: a late link's reads (one reader input's bits from one producer output, read in the frame they
+# are written: zero-latency links) as a member of one of the device's fixed link engines (vmem-link-engines of them,
+# 4 by default, whatever the design and N: shell/rtl/foldsim_vmem_engine.sv, ports ve<k>_*, json `vengines`, bound by
+# vmem_bind.py on a vport_axi_model) in place of a memory an entry a producer instance. An engine holds the members
+# whose landings, HBM reads and writes leave each other's positions free (one of each a position); links of one
+# producer class and pass with the same landings and writes share a row (up to 512 bits, a part each).
+# Each read lands two positions before its reader's pass, in a read register that holds it through the pass. The
+# row is written a host cycle after the producer's pass: forwarded into the engine's ring at the landing's step where
+# the landing is at most D = 4,096 steps on, else written to HBM at the pass's rank and read back L = 1,024 steps
+# ahead (D + 13 steps on at least); a link with a read nearer its write stays on chip, reported. Driver/Inputs/linkeng
+# (a small hierarchical target whose ready copies' zout feeds the nodes' zin) against its target from zero state:
+# node::8, every member forwarded; node::128 (a frame of 8,192), members through HBM, forwarded, and both; AXI
+# latency to 900 with stalls, ready stalls, bubbles in bursts. A mutant engine (L one less than the programs')
+# must fail. Two engines: the members that find none free stay on chip. Before this option the zin links were
+# memories of an entry a producer instance (IR-NOT below).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/linkeng
+# RUN: foldsim --srcs top.f --top Top --out %t/fw --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::8 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine node lvl1 lvl2 > %t/fw.log 2>&1
+# RUN: FileCheck %s --check-prefix=FW < %t/fw.log
+# RUN: FileCheck %s --check-prefix=IR < %t/fw/foldsim_sim.mlir
+# RUN: python3 %S/Inputs/vmem_bind.py %t/fw/foldsim_sim.json %t/fw
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/fw -Mdir %t/fw/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/fw/foldsim_sim.sv > %t/fw/build.log 2>&1
+# RUN: %t/fw/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | FileCheck %s
+# RUN: %t/fw/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +stall=30 +bubble=20 +burst=8 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/hbm --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::128 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine node lvl1 lvl2 > %t/hbm.log 2>&1
+# RUN: FileCheck %s --check-prefix=HBM < %t/hbm.log
+# RUN: python3 %S/Inputs/vmem_bind.py %t/hbm/foldsim_sim.json %t/hbm
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/hbm -Mdir %t/hbm/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/hbm/foldsim_sim.sv > %t/hbm/build.log 2>&1
+# RUN: %t/hbm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +cmax=40000000 +lo=700 +hi=700 +stall=20 +vstall=20 +bubble=20 +burst=8 | FileCheck %s
+# RUN: %t/hbm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +cmax=40000000 +lo=5 +hi=900 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/two --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::128 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine --vmem-link-engines 2 node lvl1 lvl2 > %t/two.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWO < %t/two.log
+# Mutant: the engines' lead one less than the programs' (each HBM row lands a step early, in another slot).
+# RUN: mkdir -p %t/mut && cp %t/hbm/vm_ports.svh %t/mut/ && sed 's/\.L(1024)/.L(1023)/' %t/hbm/vm_decl.svh > %t/mut/vm_decl.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/mut -Mdir %t/mut/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/hbm/foldsim_sim.sv > %t/mut/build.log 2>&1
+# RUN: %t/mut/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +cmax=40000000 +lo=50 +hi=50 | FileCheck %s --check-prefix=MUT
+
+# FW: vmem-link-engine: node_rc_zout -> node.zin[0+16]: a landing -1 steps after its write (fewer than 17): stays on chip
+# FW: vmem-link-engine: 5 late links in 5 rows on 4 engines (2 2 1 0 members), 10 kept on chip
+# FW: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve2 row 4 bits 0..15, 30 landings a frame (30 forwarded in the ring, 0 through HBM)
+# IR: ve3_step
+# IR-NOT: node_rc_copy1_zout_to_node_zin
+# HBM: vmem-link-engine: 4 late links in 3 rows on 4 engines (1 1 1 0 members)
+# HBM: vmem-link-engine: lvl2_model_rout -> node.rin[0+16]: ve0 row 0 bits 0..15, 2 landings a frame (1 forwarded in the ring, 1 through HBM)
+# HBM: vmem-link-engine: lvl2_model_zout -> node.zin[0+16]: ve0 row 0 bits 16..31, 2 landings a frame (1 forwarded in the ring, 1 through HBM)
+# HBM: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve2 row 2 bits 0..15, 30 landings a frame (0 forwarded in the ring, 30 through HBM)
+# TWO: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: no engine of 2 has its positions free: stays on chip
+# TWO: vmem-link-engine: {{[0-9]+}} late links in {{[0-9]+}} rows on 2 engines
+# CHECK: MATCH
+# MUT: MISMATCH

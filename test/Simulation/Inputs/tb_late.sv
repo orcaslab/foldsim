@@ -54,6 +54,9 @@ module tb;
 `endif
     .profile_finish());
   int stall = 0, bubble = 0;
+  // +cmax=<host cycles>: the run's cap (TIMEOUT past it; default 2,000,000).
+  int cmax = 2000000;
+  initial void'($value$plusargs("cmax=%d", cmax));
   logic adv;
   initial if (!$value$plusargs("stall=%d", stall)) stall = 0;
   initial if (!$value$plusargs("bubble=%d", bubble)) bubble = 0;
@@ -80,7 +83,7 @@ module tb;
   end
   initial begin
     automatic bit ok = 1;
-    do @(posedge clk); while (iy < T && cyc < 2000000);
+    do @(posedge clk); while (iy < T && cyc < cmax);
     wait (ref_done);
     if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; end
     for (int t = W; t < T; t++)
