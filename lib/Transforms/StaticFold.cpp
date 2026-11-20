@@ -15405,11 +15405,13 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
   };
 
   // The rows' registers become placeholders (their values at their rows).
-  for (auto &write : writes)
-    if (ramRegs.contains(write.reg)) {
-      heldValues.push_back(write.data);
-      heldValues.push_back(write.enable ? write.enable : one);
-    }
+  // (Every write's, not the rows' alone: a stored register's next value or
+  // enable may be a row's register, erased below. 11-20 VMEM3: c1b's
+  // SIGSEGV, a stored register's write built from the erased row register.)
+  for (auto &write : writes) {
+    heldValues.push_back(write.data ? write.data : one);
+    heldValues.push_back(write.enable ? write.enable : one);
+  }
   auto *keeper = UnrealizedConversionCastOp::create(b, TypeRange{}, heldValues)
                      .getOperation();
   for (auto &write : writes) {
@@ -15432,15 +15434,15 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
     write.reg.erase();
     write.reg = {};
   }
-  // (A row's next value may have been another row's register: read back.)
+  // (A write's next value or enable may have been a row's register: read
+  // back.)
   {
     unsigned k = 0;
-    for (auto &write : writes)
-      if (!write.reg) {
-        write.data = keeper->getOperand(k++);
-        write.enable = write.enable ? keeper->getOperand(k) : Value();
-        ++k;
-      }
+    for (auto &write : writes) {
+      write.data = write.data ? keeper->getOperand(k) : Value();
+      write.enable = write.enable ? keeper->getOperand(k + 1) : Value();
+      k += 2;
+    }
   }
   keeper->erase();
   // Every write's next value and enable (the rows' and the stored
