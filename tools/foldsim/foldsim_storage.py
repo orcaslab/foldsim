@@ -1161,13 +1161,26 @@ def assign(units, base, caps, extra=None, paging=False, price_extra=False):
         return (not ok, more, max(used[p] / limit[p] for p in pools
                                   if limit[p] and p not in offchip))
     best = (peak(used), choice, used)
+    rounds = [best]
     for _ in range(POLISH_ROUNDS):
         weight = {p: (max(used[p], 0.0) / limit[p]) ** 2 / limit[p] for p in pools
                   if limit[p] and p not in offchip}
         weight.update({p: 1 / limit[p] for p in offchip if limit[p]})
         choice, used = solve(weight)
+        rounds.append((peak(used), choice, used))
         if peak(used) < best[0]:
             best = (peak(used), choice, used)
+    if POLISH_TIE > 0 and not best[0][0]:
+        # (--state-tie: the rounds whose peak is within POLISH_TIE of the best
+        # are one choice to the cost model, whose calibration errs by more:
+        # of those, the least summed use of the pools on chip, so a cost
+        # change far below the model's error never flips the plan between
+        # two that far apart; a32-X16 11-20, VX_mem_req_pending's 140 LUTs
+        # moved 289 RAMB36 and 350 URAM288 at a 1.1e-5 peak difference.)
+        def total(used):
+            return sum(used[p] / limit[p] for p in pools if limit[p] and p not in offchip)
+        near = [r for r in rounds if r[0][:2] == best[0][:2] and r[0][2] <= best[0][2] + POLISH_TIE]
+        best = min(near, key=lambda r: (round(total(r[2]), 6), r[0][2]))
     if best[0][0] and not ONCHIP_FIRST:
         # (The state-home policy's repair is ordered, RAM on chip before HBM;
         # the price search below ignores the order, and over its per-copy
@@ -1329,6 +1342,9 @@ def mw_search(units, base, limit, pools, order, admissible, offchip):
 # Rounds of assign's utilization-weighted prices (price_extra), and the pools
 # they leave alone (off chip: HBM traffic and the bubbles it costs).
 POLISH_ROUNDS = 3
+# --state-tie: assign's polished rounds within this much of the best peak use
+# (a fraction of a pool) are ties, broken by the least summed use on chip (0: off).
+POLISH_TIE = 0.0
 OFFCHIP_POOLS = ('hbm', 'bubbles')
 
 # assign's exact mode (foldsim_degree.py state --exact): the kinds as a

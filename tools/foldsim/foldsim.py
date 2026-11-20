@@ -965,6 +965,8 @@ def state_policy(a, out):
     cap = foldsim_degree.state_policy(calp, budget, region, rf, ram)
     if a.state_home == 'onchip':
         foldsim_degree.storage.ONCHIP_ONLY = True
+    if getattr(a, 'state_tie', 0.0):
+        foldsim_degree.storage.POLISH_TIE = a.state_tie
     if a.state_home == 'hybrid':
         foldsim_degree.HYBRID_ROW_BITS = a.hybrid_row_bits
     # The HBM the card measured: --hbm-calibration, else the one the region
@@ -3215,6 +3217,11 @@ def build_parser():
                          'by default), its block and ultra RAM within the region\'s margin of it; a copy over '
                          'moves stores to block or ultra RAM first (registered reads), then to HBM; default '
                          '0.75, 0: none')
+    ap.add_argument('--state-tie', type=float, default=0.0, metavar='F',
+                    help='with --state auto: the polished storage choices whose peak pool use is within F '
+                         '(a fraction, e.g. 0.005) of the best are ties, broken by the least summed use on chip, '
+                         'so that a cost change far below the calibration error never flips the plan '
+                         '(0: off, the least peak alone): a32-X16 11-20')
     ap.add_argument('--state-home', choices=('any', 'onchip', 'hybrid'), default='any',
                     help="with --state auto: onchip: the policy never moves state off chip (no virtual memories or "
                          "pages in HBM chosen; the HBM tier's relief is not admissible), e.g. the rule that up to 16 "
