@@ -6990,6 +6990,20 @@ LogicalResult StaticFolder::assignPageEngines() {
               slack = std::min(slack, dist - int(decisionLead()) - 2);
             }
           maxShift = unsigned(std::clamp(slack, 0, 64));
+          // (A port with an image asks twice the room for its writes, a
+          // copy's write slot beside each write: its delay -- the stagger
+          // and the prefetches' shift -- at most what keeps that room, and
+          // room-ahead's two, within an idle port's queue (kStaggerRoom + 2
+          // entries). Past it the room term could never hold: the position
+          // waited for ever (T7 N = 48 with room-ahead: 34 of 32).)
+          int cap = (int(kStaggerRoom) + 2 - (roomAhead ? 2 : 0)) / 4 - (decisionLead() + 1);
+          if (cap < 0) {
+            copyRing = false;
+            prefAt.clear();
+          } else {
+            most = std::min(most, unsigned(cap));
+            maxShift = std::min(maxShift, unsigned(cap));
+          }
         }
         auto prefFree = [&](PageEngine &eng, unsigned d, unsigned t) {
           return llvm::none_of(prefAt, [&](unsigned p) {
