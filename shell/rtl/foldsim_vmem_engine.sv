@@ -330,7 +330,7 @@ module foldsim_vmem_engine #(
     // answers than that are in the ring: a count, no flag to set or clear
     // per slot. A reset sweeps the slots to "no read" before the first step.
     localparam EW = SW + 2;             // {valid, reads before it (SW+1 bits)}
-    reg  [EW-1:0] iss_m [D];
+    (* ram_style = "block" *) reg [EW-1:0] iss_m [D];
     reg  [SW:0]   r_issued, r_landed;
     reg           sweep;
     reg  [SW-1:0] sw_i;
@@ -347,9 +347,12 @@ module foldsim_vmem_engine #(
                 if (sw_i == SW'(D - 1)) sweep <= 1'b0;
             end
         end
-        if (reset || sweep) iss_m[reset ? q : sw_i] <= '0;
-        else if (step)      iss_m[q] <= {rd_valid, r_issued};
     end
+    // (The table's one write port as wires, then a plain write: block RAM.)
+    wire          iss_we = reset || sweep || step;
+    wire [SW-1:0] iss_wa = reset ? q : sweep ? sw_i : q;
+    wire [EW-1:0] iss_wd = (reset || sweep) ? '0 : {rd_valid, r_issued};
+    always @(posedge clk) if (iss_we) iss_m[iss_wa] <= iss_wd;
 
     // ready for the next cycle's step: its due slot landed (or none due),
     // and the queues have room for one more of each (the step this cycle
@@ -358,15 +361,22 @@ module foldsim_vmem_engine #(
     // (The two entries in registers, read a step ahead from the RAM at
     // due + 2: a slot is written only at its own step, L steps before it is
     // due, so a copy read early is current.)
-    reg  [EW-1:0] e0, e1;
+    // (e1 is the RAM's own output register, read on a step with no reset
+    // or sweep on it, so the 4 K-entry table maps to block RAM: it reads as
+    // none until the first step after a sweep.)
+    reg  [EW-1:0] e0, iss_rd;
+    wire [EW-1:0] e1;
+    reg           iss_ok;
     reg  [SW-1:0] due2;
     always @(posedge clk) begin
+        if (step) iss_rd <= iss_m[due2];
         if (reset || sweep) begin
-            e0 <= '0; e1 <= '0; due2 <= SW'(2) - SW'(L);
+            e0 <= '0; iss_ok <= 1'b0; due2 <= SW'(2) - SW'(L);
         end else if (step) begin
-            e0 <= e1; e1 <= iss_m[due2]; due2 <= due2 + 1'b1;
+            e0 <= e1; iss_ok <= 1'b1; due2 <= due2 + 1'b1;
         end
     end
+    assign e1 = iss_ok ? iss_rd : '0;
     wire ok0 = !e0[EW-1] || $signed(r_landed - e0[SW:0]) > 0;
     wire ok1 = !e1[EW-1] || $signed(r_landed - e1[SW:0]) > 0;
     reg  rq_ok, wq_ok;
