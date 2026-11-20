@@ -1042,6 +1042,20 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "most the lead's ceiling) with one pending bit a slot, the links "
            "entries of the engine's schedule (tables of the position); whole "
            "rows (no beats). Needs page-engines">,
+    Option<"vmemFixed", "vmem-fixed", "bool", "false",
+           "The fixed virtual-memory shell (VMEM): every HBM engine, ring and "
+           "window is sized by the device and the class list, never by the "
+           "instance count or the schedule's positions, so that the same "
+           "netlist structure serves every N. Engines are structural (no "
+           "first fit across kinds): a link engine a (reader class, producer "
+           "class) pair, a target-memory engine of its own; landing rings at "
+           "the lead's ceiling; state windows at the class's dense-spacing "
+           "ceiling; the frame at least vmem-min-frame host cycles. Needs "
+           "page-engines and link-engines">,
+    Option<"vmemMinFrame", "vmem-min-frame", "unsigned", "0",
+           "With vmem-fixed: the shortest frame (host cycles; 0: twice the "
+           "stream lead plus 64), so that every prefetch leads by a round "
+           "trip at every N: the same streams at every instance count">,
     Option<"linkHbmRowBits", "link-hbm-row-bits", "unsigned", "512",
            "HBM link streams: the most bits of a stream's row (its "
            "controller's data width, 8 to 4096): a wider word is cut into "

@@ -1145,6 +1145,10 @@ public:
   /// ring, the links entries of its schedule (decoded tables of the
   /// position), not a ring, pointers and pending bits a stream.
   bool linkEngines = false;
+  /// `vmem-fixed`: the fixed virtual-memory shell (VMEM): engines, rings and
+  /// windows sized by the device and the class list, never by the instance
+  /// count or the schedule's positions.
+  bool vmemFixed = false;
   bool ppDirtyWriteback = false;
   /// `pp-idle-skip`: classes whose clean bits are kept (Class::idleTracked)
   /// and that may skip (Class::idleSkip), planned by planIdleSkip.
@@ -1943,6 +1947,8 @@ private:
   /// `link-engines`: the streams placed off their engine (their writes
   /// found no free positions there).
   unsigned linkEngineOff = 0;
+  /// `vmem-fixed`: each link engine's producer class (its first member's).
+  std::map<int, unsigned> linkEngineProducer;
   /// The engines layoutLinkEngines made (one a reader class; the rest of
   /// linkEngineList are the classes' next engines, made by the placement).
   unsigned linkEngineLaid = 0;
@@ -2048,6 +2054,12 @@ private:
     int group = -1;
     /// `link-engines`: a link engine's (its reader class's streams alone).
     bool linkOnly = false;
+    /// `vmem-fixed`: an engine made for a class's virtual memories (a
+    /// target RAM's), which only that class's virtual memories join: the
+    /// engines then follow the class list, not the positions free at one N.
+    int vmemClass = -1;
+    /// `vmem-fixed`: an engine made for a class's PP row chunks.
+    int ppClass = -1;
     /// (class, virtual memory) of each column it carries, then the HBM link
     /// streams it carries (their members after the columns).
     SmallVector<std::pair<unsigned, unsigned>> members;
@@ -4881,25 +4893,29 @@ void StaticFolder::layoutLinkEngines(std::vector<LinkStream> &streams) {
   // members the class's streams in their order; a member's landings of a
   // pass after those of the members before it (its laid-out needs at most).
   linkEngineList.clear();
-  std::map<unsigned, unsigned> byReader;
+  std::map<std::pair<unsigned, unsigned>, unsigned> byReader;
+  std::map<unsigned, unsigned> readerSpan;
   for (auto [k, st] : llvm::enumerate(streams)) {
     st.linkEngine = -1;
     st.landOff = st.landSpan = 0;
     if (st.excluded || !st.maxNeed)
       continue;
-    auto [it, fresh] = byReader.try_emplace(st.rcls, unsigned(linkEngineList.size()));
+    auto [it, fresh] = byReader.try_emplace(
+        {st.rcls, 0u}, unsigned(linkEngineList.size()));
     if (fresh)
       linkEngineList.emplace_back().rcls = st.rcls;
     auto &le = linkEngineList[it->second];
     st.linkEngine = int(it->second);
-    st.landOff = le.span;
-    le.span += st.maxNeed;
+    st.landOff = readerSpan[st.rcls];
+    readerSpan[st.rcls] += st.maxNeed;
     le.pingPong &= st.twoSets && st.maxNeed == 1;
     le.streams.push_back(unsigned(k));
   }
-  for (auto &le : linkEngineList)
+  for (auto &le : linkEngineList) {
+    le.span = readerSpan[le.rcls];
     for (unsigned k : le.streams)
       streams[k].landSpan = le.span;
+  }
   linkEngineLaid = unsigned(linkEngineList.size());
 }
 
@@ -4914,8 +4930,11 @@ void StaticFolder::layoutStreamsOf(function_ref<bool(const LinkUse &)> pick,
   std::vector<SmallVector<const LinkUse *>> usesOf;
   for (auto &use : uses) {
     auto &producer = producers[use.producer];
+    // (vmem-fixed: a link of one entry streams too, so that the streams are
+    // the class list's at every N, not only where the count gives a link
+    // several entries.)
     if (producer.cls < 0 || producer.late || classes[producer.cls].threads() < 2 ||
-        use.rows.size() < 2 || !slrOf.empty() || shortLead || !pick(use))
+        use.rows.size() < (vmemFixed ? 1u : 2u) || !slrOf.empty() || shortLead || !pick(use))
       continue;
     auto key = std::make_tuple(unsigned(producer.cls), use.reader, producer.atReady,
                                producer.atReady ? producer.readyLevel : 0u);
@@ -5800,6 +5819,10 @@ LogicalResult StaticFolder::planStreams() {
       }
       slots = std::max({slots, rate, std::max(8u, unsigned(llvm::PowerOf2Ceil(decisionLead() + 3)))});
       le.slots = std::min(slots, ceiling);
+      // (vmem-fixed: the ceiling itself, a constant of the device's round
+      // trip: the ring is the same at every N.)
+      if (vmemFixed)
+        le.slots = ceiling;
       // (FOLDSIM_LINK_ENGINE_SLOTS: a ring of that many slots, for the
       // tests' mutation: too few let a response overwrite a landing not
       // yet read.)
@@ -6112,6 +6135,7 @@ LogicalResult StaticFolder::assignPageEngines() {
   pageEngineOf.clear();
   pageRowsOf.clear();
   linkEngineOff = 0;
+  linkEngineProducer.clear();
   linkEngineList.resize(linkEngineLaid);
   for (auto &le : linkEngineList)
     le.pageEngine = le.next = -1;
@@ -6289,8 +6313,12 @@ LogicalResult StaticFolder::assignPageEngines() {
         if (!vm.pages || !StringRef(vm.name).starts_with("pps"))
           continue;
         unsigned e = 0;
+        // (vmem-fixed: a PP chunk on an engine of its class's chunks only:
+        // a class's chunks share positions, so each takes its own, and no
+        // other kind joins it at an N where its positions happen to be free.)
         for (; e < pageEngines.size(); ++e)
-          if (own(e) && llvm::none_of(rq, [&](unsigned q) { return pageEngines[e].reads[q]; }) &&
+          if (own(e) && (!vmemFixed || pageEngines[e].ppClass == int(c)) &&
+              llvm::none_of(rq, [&](unsigned q) { return pageEngines[e].reads[q]; }) &&
               llvm::none_of(wr, [&](unsigned q) { return pageEngines[e].writes[q]; }))
             break;
         if (getenv("FOLDSIM_PPE_LOG")) {
@@ -6308,6 +6336,7 @@ LogicalResult StaticFolder::assignPageEngines() {
             return netlist.emitError("page engines: ")
                    << pageEngineCap << " engines cannot carry the PP rows of " << cls.name;
           newEngine();
+          pageEngines.back().ppClass = int(c);
         }
         auto &eng = pageEngines[e];
         uint64_t r0 = eng.taken(false), w0 = eng.taken(true);
@@ -6391,6 +6420,7 @@ LogicalResult StaticFolder::assignPageEngines() {
       int sw = 0;
       while (sw <= maxW && !writesFit(sw))
         ++sw;
+
       // (Else each page at the first free position after the one before,
       // each moved at most the room past the lead, the last by the
       // producer's next pass: an irregular table, still exact.)
@@ -6415,6 +6445,17 @@ LogicalResult StaticFolder::assignPageEngines() {
         }
         if (perPage.size() == st.writePasses.size() * st.pages)
           sw = 0;
+      }
+      // (vmem-fixed with FOLDSIM_VF_PAIRS: an engine's writes from one
+      // producer class, another producer's member on the class's next engine
+      // at every N. Off by default: under hbm-round-trip the next engine's
+      // landings are not exact yet (VMEM doc §5, open issue).)
+      if (vmemFixed && getenv("FOLDSIM_VF_PAIRS")) {
+        auto [it, fresh] = linkEngineProducer.try_emplace(e, st.pcls);
+        if (!fresh && it->second != st.pcls) {
+          sw = maxW + 1;
+          perPage.clear();
+        }
       }
       if (sw > maxW) {
         if (getenv("FOLDSIM_LINK_ENGINE_LOG"))
@@ -6950,7 +6991,7 @@ LogicalResult StaticFolder::assignPageEngines() {
           unsigned bestE = pageEngines.size(), bestD = 0, bestShift = 0, bestGrow = ~0u;
           for (unsigned e2 = 0; e2 < pageEngines.size(); ++e2) {
             auto &eng = pageEngines[e2];
-            if (!own(e2))
+            if (!own(e2) || (vmemFixed && eng.vmemClass != int(c)))
               continue;
             uint64_t r = 0, w = 0;
             for (auto &[name, width, nr, nw] : eng.traffic) {
@@ -6977,7 +7018,7 @@ LogicalResult StaticFolder::assignPageEngines() {
         } else
         for (; e < pageEngines.size(); ++e) {
           auto &eng = pageEngines[e];
-          if (!own(e))
+          if (!own(e) || (vmemFixed && eng.vmemClass != int(c)))
             continue;
           // (Static ports, `vport-engines`: any order (a member's own wr_pair
           // and rd_new) and any member of no more beats than the port's rows.)
@@ -7004,7 +7045,8 @@ LogicalResult StaticFolder::assignPageEngines() {
           unsigned e2 = 0, d2 = 0;
           for (; e2 < pageEngines.size(); ++e2) {
             auto &eng = pageEngines[e2];
-            if (!own(e2) || (vm.dataWidth + 511) / 512 > (std::max(1u, eng.writeWidth) + 511) / 512)
+            if (!own(e2) || (vmemFixed && eng.vmemClass != int(c)) ||
+                (vm.dataWidth + 511) / 512 > (std::max(1u, eng.writeWidth) + 511) / 512)
               continue;
             bool found = false;
             for (unsigned t = 0; t <= most && !found; ++t) {
@@ -7045,6 +7087,7 @@ LogicalResult StaticFolder::assignPageEngines() {
                    << cls.name << ":" << vm.name;
           newEngine();
           pageEngines.back().readFirst = vm.readFirst;
+          pageEngines.back().vmemClass = int(c);
           ++made;
         }
         auto &eng = pageEngines[e];
@@ -16409,6 +16452,11 @@ void StaticFolder::ppPrefetches(const Class &cls, unsigned w,
     if (cls.ppStreamed.empty() || cls.ppStreamed[i])
       order.push_back(i);
   unsigned n = order.size();
+  // (A window of more slots than streamed instances, vmem-fixed's ceiling:
+  // each instance keeps its own slot, its previous occupant itself a frame
+  // before.)
+  bool own = w >= n;
+  w = std::min(w, std::max(1u, n));
   llvm::sort(order, [&](unsigned x, unsigned y) {
     return cls.slot[kState][x] < cls.slot[kState][y];
   });
@@ -16428,6 +16476,11 @@ void StaticFolder::ppPrefetches(const Class &cls, unsigned w,
   int lead = INT_MAX;
   for (unsigned k = 0; k < n; ++k)
     lead = std::min(lead, stateAt(int(k)) - stateAt(int(k) - int(w)));
+  // (A slot of its own: the previous occupant is the instance itself a
+  // frame before, so the prefetch must follow that pass's write: at most a
+  // frame less the write's registers.)
+  if (own)
+    lead = std::min(lead, int(ii) - 3);
   SmallVector<uint8_t> taken(ii, 0);
   bool clash = lead <= 0;
   for (unsigned k = 0; k < n && !clash; ++k)
@@ -16513,7 +16566,34 @@ LogicalResult StaticFolder::chooseStreamWindows() {
     SmallVector<int> pf;
     cls.pageWindow = 0;
     unsigned fits = 0;
-    for (unsigned w = 1; w <= std::min(cap, n - 1); ++w) {
+    // vmem-fixed: the window at the class's ceiling, a constant of its pass
+    // count P and the device's round trip (a copy passes an instance at
+    // most every P positions, so a prefetch leading by the stream lead has
+    // at most lead / P slots ahead of it), whatever the instance count: the
+    // same window memory at every N (slots past the instances unused).
+    if (vmemFixed) {
+      unsigned W = unsigned(llvm::PowerOf2Ceil(
+          std::max<uint64_t>(1, llvm::divideCeil(uint64_t(streamLead()) + 8, std::max(1u, P)))));
+      if (n > W && n % W)
+        return netlist.emitError("vmem-fixed: ")
+               << cls.name << ": " << n << " streamed instances not a multiple of its window's " << W
+               << " slots";
+      ppPrefetches(cls, W, pf);
+      bool ok = true;
+      for (unsigned i = 0; ok && i < all; ++i) {
+        if (!streams(i))
+          continue;
+        int s = cls.slot[kState][i], r = s - int(cls.stages);
+        ok = pf[i] + 4 <= r && pf[i] + int(ii) >= s + 3;
+      }
+      if (ok)
+        cls.pageWindow = W;
+      else
+        llvm::errs() << "foldsim-fold-static: vmem-fixed: warning: " << cls.name
+                     << ": the window's ceiling of " << W
+                     << " slots does not fit the schedule; searched as without vmem-fixed\n";
+    }
+    for (unsigned w = 1; !cls.pageWindow && w <= std::min(cap, n - 1); ++w) {
       if (n % w)
         continue;
       ppPrefetches(cls, w, pf);
@@ -16636,7 +16716,9 @@ LogicalResult StaticFolder::chooseStreamWindows() {
     // bound the frame: the class whose spreading lowers that bound the most,
     // one at a time, while it binds (controllers only where the bandwidth
     // needs them).
-    SmallVector<bool> spreadOf(chunkBits.size(), false);
+    // (vmem-fixed: every class spread, whatever binds at this N: the chunks,
+    // and so the engines, are the class list's.)
+    SmallVector<bool> spreadOf(chunkBits.size(), vmemFixed);
     auto mastersOf = [&](ArrayRef<bool> choice, uint64_t &total) {
       // (stream-stripe S: a controller's bits over S masters in turn.)
       SmallVector<uint64_t> m(gStreamMasters, 0);
@@ -17485,9 +17567,16 @@ void StaticFolder::planClassRing(
     if (*llvm::max_element(insts[i].uses) != insts[i].uses.front())
       return refuse("a ready pass after its state pass");
   }
+  // (vmem-fixed: the ring at its ceiling, a constant of the class's pass
+  // count and the lead: a copy starts an instance at most every P positions,
+  // so at most (lead + 8) / P prefetches are live, whatever the count.)
+  unsigned fixedEntries =
+      vmemFixed ? unsigned(llvm::PowerOf2Ceil(std::max<uint64_t>(
+                      2, llvm::divideCeil(uint64_t(ringLead()) + 8, std::max(1u, cls.pp)))))
+                : 0u;
   auto plan = std::make_shared<foldsim::RingPlan>(
       foldsim::planRing(insts, ii, ringLead(), decisionLead() + 2, decisionLead() + 2,
-                        vmemRingEntries));
+                        std::max(vmemRingEntries, fixedEntries), fixedEntries));
   if (!plan->ok)
     return refuse(plan->why);
   unsigned rings = 0;
@@ -33298,6 +33387,15 @@ void FoldStaticPass::runOnOperation() {
   folder.pageEnginesPP = pageEnginesPP;
   folder.ppBeatBits = ppBeatBits;
   folder.minII = minII;
+  folder.vmemFixed = vmemFixed;
+  if (vmemFixed) {
+    // The frame at least two stream leads (a prefetch a round trip ahead,
+    // after the frame before's write-back): every stream that streams at
+    // one N streams at every N.
+    unsigned lead = hbmRoundTrip ? unsigned(hbmRoundTrip) + 16 : 64;
+    unsigned floor = vmemMinFrame ? unsigned(vmemMinFrame) : 2 * lead + 64;
+    folder.minII = std::max(folder.minII, floor);
+  }
   folder.slrSerializeSpecs.assign(slrSerialize.begin(), slrSerialize.end());
   folder.readyChoice = readyChoice;
   folder.stagedLinkMemories = stagedLinks && stagedLinkMemories;

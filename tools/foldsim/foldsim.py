@@ -547,6 +547,10 @@ def frame_options(a):
         fold += ' link-pending-counts'
     if getattr(a, 'link_engines', False):
         fold += ' link-engines'
+    if getattr(a, 'vmem_fixed', False):
+        fold += ' vmem-fixed'
+    if getattr(a, 'vmem_min_frame', 0):
+        fold += f' vmem-min-frame={a.vmem_min_frame}'
     if getattr(a, 'link_hbm_beat_rows', False):
         fold += ' link-hbm-beat-rows'
     if getattr(a, 'link_landing_block', 0):
@@ -2835,6 +2839,11 @@ def build_parser():
                     help='the HBM link streams of a reader class share one fixed stream engine (one page engine, '
                          'one request sequencer, one landing ring sized by the round trip and its rate); needs '
                          '--page-engines (foldsim-fold-static link-engines)')
+    ap.add_argument('--vmem-fixed', action='store_true',
+                    help='the fixed virtual-memory shell: engines, rings and windows sized by the device and the class '
+                         'list, never by N (foldsim-fold-static vmem-fixed); with --page-engines and --link-engines')
+    ap.add_argument('--vmem-min-frame', type=int, default=0, metavar='HC',
+                    help='with --vmem-fixed: the shortest frame (0: twice the stream lead + 64)')
     ap.add_argument('--link-pending-counts', action='store_true',
                     help='with --link-hbm-beat-bits: a pending bit a landing slot, its beats counted in distributed '
                          'RAM, not a pending bit a beat in flops (foldsim-fold-static link-pending-counts)')

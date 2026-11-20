@@ -78,10 +78,12 @@ struct RingPlan {
 /// entry's landed bit cleared before that use's decision); one prefetch a
 /// position; a prefetch's entry its rank in the frame's
 /// prefetches mod R, R the smallest power of two (at least the window) with
-/// which no two live prefetches share an entry, at most `maxEntries`.
+/// which no two live prefetches share an entry, at most `maxEntries`; at
+/// least `minEntries` (vmem-fixed: the ring's ceiling, more entries than
+/// prefetches a frame allowed: each its own).
 RingPlan planRing(llvm::ArrayRef<RingInstance> instances, unsigned ii,
                   unsigned lead, unsigned minGap, unsigned useGap,
-                  unsigned maxEntries);
+                  unsigned maxEntries, unsigned minEntries = 0);
 
 } // namespace foldsim
 

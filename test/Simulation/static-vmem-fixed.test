@@ -1,0 +1,38 @@
+# REQUIRES: verilator
+# --vmem-fixed (VMEM fixed shell): engines, rings and windows sized by the device and the class list, never by the
+# frame or the instance count. Driver/Inputs/linkengine (Unit, Vnit, Reader, HBM mailboxes on link engines):
+# - frames of 192 and 384 host cycles (vmem-min-frame): the same engines, the same rings (the engine list identical),
+#   both exact against the target (answers 1 to 60 host cycles on, stalls, bubbles, `free` low at times);
+# - hbm-round-trip 800: the frame at least twice the stream lead plus 64 (1,696), every landing ring at the lead's
+#   ceiling (1,024 slots, not the 512 of its rate), exact at latencies 1 to 800 and at 700 throughout.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/linkengine
+# RUN: foldsim --srcs top.f --top Top --out %t/f192 --static --nest --modulo --compact-links --csf-mailbox-hbm --bubbles --page-engines 8 --link-engines --vmem-fixed --vmem-min-frame 192 Unit Vnit Reader > %t/f192.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f384 --static --nest --modulo --compact-links --csf-mailbox-hbm --bubbles --page-engines 8 --link-engines --vmem-fixed --vmem-min-frame 384 Unit Vnit Reader > %t/f384.log 2>&1
+# RUN: FileCheck %s --check-prefix=F192 < %t/f192.log
+# RUN: FileCheck %s --check-prefix=F384 < %t/f384.log
+# RUN: grep -E '^    link engine ' %t/f192.log > %t/e192.txt
+# RUN: grep -E '^    link engine ' %t/f384.log > %t/e384.txt
+# RUN: diff %t/e192.txt %t/e384.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/f192 -DVM1 -DVM2 -DVM3 -DVM4 -DBUBBLES -Mdir %t/f192/obj %S/Inputs/tb_mailbox_hbm.sv top.sv %t/f192/foldsim_sim.sv > %t/f192/build.log 2>&1
+# RUN: %t/f192/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 +lo=1 +hi=20 +full=20 +bubble=20 | FileCheck %s
+# RUN: %t/f192/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +lo=1 +hi=60 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/f384 -DVM1 -DVM2 -DVM3 -DVM4 -DBUBBLES -Mdir %t/f384/obj %S/Inputs/tb_mailbox_hbm.sv top.sv %t/f384/foldsim_sim.sv > %t/f384/build.log 2>&1
+# RUN: %t/f384/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 +lo=1 +hi=20 +full=20 +bubble=20 | FileCheck %s
+# RUN: %t/f384/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +lo=1 +hi=60 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/rt --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --page-engines 4 --hbm-round-trip 800 --link-kinds Unit:Reader:hbm,Vnit:Reader:hbm,Reader:Unit:hbm,Reader:Vnit:hbm --link-engines --vmem-fixed Unit Vnit Reader > %t/rt.log 2>&1
+# RUN: FileCheck %s --check-prefix=RT < %t/rt.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/rt -DVM1 -DVM2 -DBUBBLES -Mdir %t/rt/obj %S/Inputs/tb_linkhbm.sv top.sv %t/rt/foldsim_sim.sv > %t/rt/build.log 2>&1
+# RUN: %t/rt/obj/Vtb +verilator+rand+reset+2 +verilator+seed+9 +lo=1 +hi=800 | FileCheck %s
+# RUN: %t/rt/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +lo=700 +hi=700 | FileCheck %s
+
+# CHECK: {{^}}MATCH 196 cycles
+# CHECK-NOT: PROTOCOL
+# F192: II = 192
+# F192: link engines: 5 engines (3 reader classes, 2 more for write conflicts), 5 streams on them
+# F384: II = 384
+# F384: link engines: 5 engines (3 reader classes, 2 more for write conflicts), 5 streams on them
+# RT: II = 1696
+# RT: link engines: 3 engines (3 reader classes, 0 more for write conflicts), 4 streams on them
+# RT-DAG: link engine Reader 2 3 815 1024 32
+# RT-DAG: link engine Unit 1 1 816 1024 32
+# RT-DAG: link engine Vnit 1 1 816 1024 16
