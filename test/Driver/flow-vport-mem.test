@@ -50,9 +50,12 @@
 # VH-NOT: DIRECT
 # CFG: {{^}}sp=foldsim_afu_0.m_axi_mem_3:MEM{{$}}
 # CFG-NOT: {{m_axi_mem_4|hbm}}
-# TOP: {{^}}localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + 64'h40000000;
+# TOP: {{^}}localparam [63:0] VMEM_VP_BYTES = 64'h40000000;
+# TOP-NEXT: {{^}}localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + VMEM_VP_BYTES;
 # TOP: {{^}}localparam VMEM_MEMS = 2;
-# TOP-NEXT: {{^}}localparam VMEM_CTRLS = VMEM_MEMS + 4;
+# TOP-NEXT: {{^}}localparam VMEM_VPS = 4;
+# TOP-NEXT: {{^}}localparam VMEM_VES = 0;
+# TOP-NEXT: {{^}}localparam VMEM_CTRLS = VMEM_MEMS + VMEM_VPS + VMEM_VES;
 # TOP: {{^}}localparam VP_ASYNC = 0, VP_ALIGNED = 0, VP_BURST = 1, VP_RD_OUT = 0, VP_WR_OUT = 0, VP_WRITES = VMEM_WRITES_OUT;
 # TOP: {{^}}vp0_base <= vmem_base + VMEM_MEM_BYTES + 64'h0;
 # TOP-NEXT: {{^}}assign vmc_awid[VMEM_MEMS + 0] = '0;
@@ -74,7 +77,7 @@
 # VH2-NEXT: {{^}}`define FOLDSIM_VPORT_REPEAT0(f,s) `f(0) `s `f(1){{$}}
 # TOP2: {{^}}localparam [63:0] VMEM_MEM_BYTES = 64'd0;
 # TOP2: {{^}}localparam VMEM_MEMS = 0;
-# TOP2-NEXT: {{^}}localparam VMEM_CTRLS = VMEM_MEMS + 2;
+# TOP2-NEXT: {{^}}localparam VMEM_VPS = 2;
 # TOP2-NOT: {{foldsim_vmem |foldsim_vport_ctl}}
 # TOP2: {{^}}vp1_base <= vmem_base + VMEM_MEM_BYTES + 64'h10000000;
 # SLR: {{^}}`define FOLDSIM_VMEM_REPEAT(f,s) `f(1, 0) `s `f(2, 1){{$}}

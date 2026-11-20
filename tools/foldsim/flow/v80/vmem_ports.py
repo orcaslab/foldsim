@@ -80,6 +80,14 @@ SLR (FOLDSIM_VMEM_SLR_NAMES), for the implementation's floorplan
 (foldsim_floorplan.tcl, flow floorplan.tcl). A static port on these masters
 takes its group from FOLDSIM_VPORT<p>_SLR (its page engine's members' group),
 its port bits 2 DW + OW, its cell vport<p>.
+
+Fixed engines (foldsim --vmem-sir-engine / --vmem-link-engine: FOLDSIM_VENGINES
+in foldsim_sim.vh, a foldsim_vmem_engine each) are controllers too, numbered
+after the static ports on these masters (engine k is controller N + V + k, V
+the static ports here: 0 where they are direct), and like them always share
+their masters, one id (0), a beat a burst. FOLDSIM_VENGINE_REPEAT<q>(f,s)
+lists them, `f(k)` 8 a part (parts 0-7: at most 64). Engine k's SLR group is
+FOLDSIM_VENGINE<k>_SLR, its port bits 2 x 512 + ABW, its cell vengine<k>.
 """
 
 import argparse
@@ -104,6 +112,8 @@ PART_SIZE = 8
 PARTS = 16
 # FOLDSIM_VPORT_REPEAT<q>: the static ports on these masters, 8 a part, at most VPORT_PARTS parts.
 VPORT_PARTS = 32
+# FOLDSIM_VENGINE_REPEAT<q>: the fixed engines, 8 a part, VENGINE_PARTS parts.
+VENGINE_PARTS = 8
 
 
 def vmem_count(sim_vh):
@@ -133,6 +143,12 @@ def port_masters(sim_vh, mem_ports):
 def vport_count(sim_vh):
     with open(sim_vh) as f:
         m = re.search(r'^`define FOLDSIM_VPORTS (\d+)\s*$', f.read(), re.M)
+    return int(m.group(1)) if m else 0
+
+
+def vengine_count(sim_vh):
+    with open(sim_vh) as f:
+        m = re.search(r'^`define FOLDSIM_VENGINES (\d+)\s*$', f.read(), re.M)
     return int(m.group(1)) if m else 0
 
 
@@ -170,7 +186,7 @@ def vmem_widths(sim_vh):
         return {k: int(w) for k, w in re.findall(r'^`define FOLDSIM_VMEM_(G?\d+)_DW (\d+)\s*$', f.read(), re.M)}
 
 
-def vmem_slr(sim_vh, groups, nm=0, nv=0):
+def vmem_slr(sim_vh, groups, nm=0, nv=0, ne=0):
     """Each controller's SLR group from foldsim_sim.vh (FOLDSIM_VMEM_<k>_SLR, or
     FOLDSIM_VMEM_G<g>_SLR with groups; -1: none named) and the groups' SLR
     names (FOLDSIM_VMEM_SLR_NAMES); (None, None) without them."""
@@ -181,24 +197,31 @@ def vmem_slr(sim_vh, groups, nm=0, nv=0):
     # (Static ports on the masters: controllers nm + p.)
     at.update({nm + int(p): int(s) for p, s in re.findall(r'^`define FOLDSIM_VPORT(\d+)_SLR (-?\d+)\s*$', text, re.M)
                if int(p) < nv})
+    # (Fixed engines: controllers nm + nv + k.)
+    at.update({nm + nv + int(k): int(s) for k, s in re.findall(r'^`define FOLDSIM_VENGINE(\d+)_SLR (-?\d+)\s*$', text, re.M)
+               if int(k) < ne})
     if not at:
         return None, None
     m = re.search(r'^`define FOLDSIM_VMEM_SLR_NAMES "([^"]*)"\s*$', text, re.M)
     return at, (m.group(1).split() if m else None)
 
 
-def port_bits(sim_vh, groups, n, nm=None):
+def port_bits(sim_vh, groups, n, nm=None, nv=None):
     """Each controller's port bits (its members' read and write data, row and
-    instance: foldsim_sll_check's weight)."""
+    instance: foldsim_sll_check's weight); a fixed engine's (after the nv
+    static ports) its write and landing beats and its beat address."""
     with open(sim_vh) as f:
         text = f.read()
     d = dict(re.findall(r'^`define FOLDSIM_VMEM_(\w+) (\d+)\s*$', text, re.M))
     vp = dict(re.findall(r'^`define FOLDSIM_VPORT(\w+) (\d+)\s*$', text, re.M))
     nm = n if nm is None else nm
+    nv = n - nm if nv is None else nv
+    ve = dict(re.findall(r'^`define FOLDSIM_VENGINE(\d+)_ABW (\d+)\s*$', text, re.M))
+    ebits = lambda k: 2 * 512 + int(ve.get(str(k), 0))
     bits = lambda k: 2 * int(d.get(f'{k}_DW', 0)) + int(d.get(f'{k}_AW', 0)) + int(d.get(f'{k}_IW', 0))
     pbits = lambda p: 2 * int(vp.get(f'{p}_DW', 0)) + int(vp.get(f'{p}_OW', 0))
-    return [(sum(bits(str(k)) for k in groups[c]) if groups is not None else bits(str(c))) if c < nm else pbits(c - nm)
-            for c in range(n)]
+    return [(sum(bits(str(k)) for k in groups[c]) if groups is not None else bits(str(c))) if c < nm else
+            pbits(c - nm) if c < nm + nv else ebits(c - nm - nv) for c in range(n)]
 
 
 def split_masters(weights, total):
@@ -252,7 +275,7 @@ def masters_by_slr(slr, bits, n, m):
     return of, [g for g, p in zip(keys, per) for _ in range(p)]
 
 
-def floorplan(slr, names, of, mslr, groups, nm=None):
+def floorplan(slr, names, of, mslr, groups, nm=None, nv=None):
     """The Tcl assigning each controller and each master's share to its
     group's SLR (names: the groups' SLRs, else fs_slr<g>, the placer's
     choice); an unnamed group's are left to the placer."""
@@ -261,9 +284,11 @@ def floorplan(slr, names, of, mslr, groups, nm=None):
     # vport controllers, g_vp's foldsim_vport_ctl; memory k's: vmem_<k> or vport_<k>.)
     mem = ((lambda k: f'.*/g_vg{k}[./](g_vp[./])?(vmem|group|vport)$') if groups is not None
            else (lambda k: f'.*/(vmem|vport)_{k}$'))
-    # (Static port p on the masters, controller nm + p: its foldsim_vport vport<p>.)
+    # (Static port p on the masters, controller nm + p: its foldsim_vport vport<p>; fixed engine e,
+    # controller nm + nv + e: its foldsim_vmem_engine vengine<e>.)
     nm = len(of) if nm is None else nm
-    cell = lambda k: mem(k) if k < nm else f'.*/vport{k - nm}$'
+    nv = len(of) - nm if nv is None else nv
+    cell = lambda k: mem(k) if k < nm else f'.*/vport{k - nm}$' if k < nm + nv else f'.*/vengine{k - nm - nv}$'
     out = ['# Virtual-memory controllers and their masters\' shares in their SLR group (vmem_ports.py --floorplan).']
     for k in range(len(of)):
         if slr.get(k, -1) >= 0:
@@ -313,6 +338,8 @@ def main():
                     help='S28: the masters of a region on MEM (SLR2; default 8)')
     a = ap.parse_args()
     if s28_regions(a.sim_vh) is not None:
+        if vengine_count(a.sim_vh):
+            sys.exit('vmem_ports.py: fixed engines (FOLDSIM_VENGINES) beside S28 regions: not bound')
         if a.port_masters:
             print(port_masters(a.sim_vh, a.mem_ports))
             return
@@ -320,7 +347,8 @@ def main():
     groups = vmem_groups(a.sim_vh)
     nm = len(groups) if groups is not None else vmem_count(a.sim_vh)
     nv = 0 if a.direct_vports else vport_count(a.sim_vh)
-    n = nm + nv
+    ne = vengine_count(a.sim_vh)
+    n = nm + nv + ne
     p = port_masters(a.sim_vh, a.mem_ports)
     room = MAX_MASTERS - p
     m = min(n, room if a.vmem_masters is None else a.vmem_masters)
@@ -331,10 +359,10 @@ def main():
                  f'need {p + m} device-memory masters; the kernel has at most {MAX_MASTERS}')
     if a.cache_rows and (a.cache_rows < 2 or a.cache_rows & (a.cache_rows - 1)):
         sys.exit('vmem_ports.py: --cache-rows is 0 or a power of two of at least 2')
-    slr, names = vmem_slr(a.sim_vh, groups, nm, nv) if n else (None, None)
+    slr, names = vmem_slr(a.sim_vh, groups, nm, nv, ne) if n else (None, None)
     of = mslr = None
     k_stream, stream_of = stream_masters(a.sim_vh, groups, nm)
-    if k_stream and slr is None and not nv and a.vmem_masters is None and k_stream < nm:
+    if k_stream and slr is None and not nv and not ne and a.vmem_masters is None and k_stream < nm:
         # (foldsim --stream-masters: the controllers on K masters by their bits a frame.)
         if k_stream > room:
             sys.exit(f'vmem_ports.py: --stream-masters {k_stream} beside {p} memory-port masters; the kernel has at '
@@ -342,12 +370,12 @@ def main():
         m, of, mslr = k_stream, stream_of, [-1] * k_stream
     if slr is not None and 0 < m < n:
         # (A master at least for each group with controllers: m grows to the groups.)
-        of, mslr = masters_by_slr(slr, port_bits(a.sim_vh, groups, n, nm), n, m)
+        of, mslr = masters_by_slr(slr, port_bits(a.sim_vh, groups, n, nm, nv), n, m)
         m = len(mslr)
         if m > room:
             sys.exit(f'vmem_ports.py: {m} SLR groups of controllers need a master each beside {p} memory-port '
                      f'masters; the kernel has at most {MAX_MASTERS}')
-        if m == n and not nv:
+        if m == n and not nv and not ne:
             of = mslr = None
     if a.sp:
         tags, level = {}, []
@@ -387,7 +415,7 @@ def main():
     if a.floorplan:
         if slr is None:
             sys.exit('vmem_ports.py: --floorplan: foldsim_sim.vh gives no SLR group (foldsim --vmem-slr-groups)')
-        print(floorplan(slr, names, of or list(range(n)), mslr or [], groups, nm))
+        print(floorplan(slr, names, of or list(range(n)), mslr or [], groups, nm, nv))
         return
     if of is not None:
         port = lambda k: p + of[k]
@@ -396,8 +424,8 @@ def main():
     def masters():
         if m == 0:
             print('`define FOLDSIM_VMEM_ON_PORTS')
-        # (Static ports on the masters: always shared, even one controller a master.)
-        if 0 < m < n or (m and nv):
+        # (Static ports and fixed engines on the masters: always shared, even one controller a master.)
+        if 0 < m < n or (m and (nv or ne)):
             print(f'`define FOLDSIM_VMEM_MASTERS {m}')
             print('`define FOLDSIM_VMEM_MASTER_REPEAT(f,s) '
                   + ' `s '.join(f'`f({p + j}, {j})' for j in range(m)))
@@ -411,6 +439,12 @@ def main():
             print(f'`define FOLDSIM_VPORT_REPEAT{q}(f,s) ' + ('`s ' if q and xs else '') + ' `s '.join(xs))
         if nv > 8 * VPORT_PARTS:
             sys.exit(f'vmem_ports.py: {nv} static ports; the kernel lists at most {8 * VPORT_PARTS}')
+        # The fixed engines, 8 a line: `f(k), parts 0-7.
+        for q in range(VENGINE_PARTS) if ne else ():
+            xs = [f'`f({e})' for e in range(8 * q, min(8 * q + 8, ne))]
+            print(f'`define FOLDSIM_VENGINE_REPEAT{q}(f,s) ' + ('`s ' if q and xs else '') + ' `s '.join(xs))
+        if ne > 8 * VENGINE_PARTS:
+            sys.exit(f'vmem_ports.py: {ne} fixed engines; the kernel lists at most {8 * VENGINE_PARTS}')
     if nm == 0:
         masters()
         return
