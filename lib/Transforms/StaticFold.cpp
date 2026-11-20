@@ -30487,7 +30487,14 @@ LogicalResult StaticFolder::buildSim() {
             fence.push_back(comb::MuxOp::create(b, rdValid[m], constant(4, cls), constant(4, 0)));
           if (!least && !rf)
             fresh.push_back(rdValid[m]);
-          if (rf && m < eng.members.size())
+          // (A page column or PP row is read at its fetch and its pass
+          // waits for the landing before the pass's write leaves: no read of
+          // the row is outstanding at its write, so the write needs no pair,
+          // which would hold it behind every read taken before it.)
+          bool pagesMember =
+              m < eng.members.size() &&
+              classes[eng.members[m].first].virtualMemories[eng.members[m].second].pages;
+          if (rf && m < eng.members.size() && !pagesMember)
             pair.push_back(wrValid[m]);
         }
         auto orOr = [&](SmallVector<Value> &xs, unsigned w) -> Value {
