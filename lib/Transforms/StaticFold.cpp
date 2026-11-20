@@ -17202,12 +17202,37 @@ LogicalResult StaticFolder::buildPPStream(
   // Each slot's instance, recorded as its prefetch starts: a response's slot
   // is the one holding its instance (a slot holds one instance at a time),
   // a compare a slot, not a table of the instances.
+  // Each slot starts (power-up and reset) holding its first occupant, the
+  // streamed instance first in state-pass order of those whose slot it is,
+  // so that no two slots ever hold one instance; a slot no instance has
+  // (vmem-fixed's ceiling: a window of more slots than streamed instances)
+  // is never compared. (11-20 VMEM3: such slots held instance 0 from
+  // power-up, and a response of instance 0 ORed their indices into a slot
+  // not its own: its pass waited for ever.)
   SmallVector<Value> slotInst;
+  SmallVector<unsigned> slotIndex;
   if (idxWidth && slotBits) {
+    SmallVector<int> occupant(cls.pageWindow, -1);
+    SmallVector<unsigned> order;
+    for (unsigned i = 0; i < threads; ++i)
+      if (cls.ppStreamed.empty() || cls.ppStreamed[i])
+        order.push_back(i);
+    llvm::stable_sort(order, [&](unsigned x, unsigned y) {
+      return cls.slot[kState][x] < cls.slot[kState][y];
+    });
+    for (unsigned i : order)
+      if (cls.windowSlot[i] < cls.pageWindow && occupant[cls.windowSlot[i]] < 0)
+        occupant[cls.windowSlot[i]] = int(i);
     Value startInst2 = reg(offChip3[1], "pps_start_inst2");
     for (unsigned w = 0; w < cls.pageWindow; ++w) {
+      if (occupant[w] < 0)
+        continue;
       auto next = edges.get(bits(idxWidth));
-      Value held = reg(next, "pps_slot_inst" + Twine(w));
+      Value first = constant(idxWidth, uint64_t(occupant[w]));
+      Value held = keep(seq::FirRegOp::create(b, next, hostClock,
+                                              b.getStringAttr("pps_slot_inst" + Twine(w)), hostReset,
+                                              first, hw::InnerSymAttr{}, /*isAsync=*/false,
+                                              b.getIntegerAttr(bits(idxWidth), occupant[w])));
       Value here = resetReg(comb::AndOp::create(
                           b, offChip3[0],
                           comb::AndOp::create(
@@ -17219,6 +17244,7 @@ LogicalResult StaticFolder::buildPPStream(
                       "pps_slot_set2_" + Twine(w));
       next.setValue(comb::MuxOp::create(b, here, startInst2, held));
       slotInst.push_back(held);
+      slotIndex.push_back(w);
     }
   }
   Value first2 = resetReg(first3, "pps_first2");
@@ -17324,7 +17350,8 @@ LogicalResult StaticFolder::buildPPStream(
       Value acc = constant(slotBits, 0);
       for (unsigned w = 0; w < hit.size(); ++w)
         acc = comb::OrOp::create(
-            b, acc, comb::MuxOp::create(b, hit[w], constant(slotBits, w), constant(slotBits, 0)));
+            b, acc, comb::MuxOp::create(b, hit[w], constant(slotBits, slotIndex[w]),
+                                        constant(slotBits, 0)));
       rspSlot = acc;
     } else {
       rspSlot = ppStreamSlot(cls, b, rspInstance);
