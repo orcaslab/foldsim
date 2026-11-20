@@ -29,7 +29,7 @@ module tb_vmem_engine;
     wire [LANE-1:0] m_wdata;
     wire [LANE/8-1:0] m_wstrb;
     reg [LANE-1:0] m_rdata;
-    foldsim_vmem_engine #(.LANE(LANE), .BW(BW), .D(D), .L(L), .RQ(`TB_RQ), .WQ(16), .OUT(`TB_OUT), .CW(12)) dut (
+    foldsim_vmem_engine #(.LANE(LANE), .BW(BW), .D(D), .L(L), .RQ(`TB_RQ), .WQ(16), .OUT(`TB_OUT), .CW(12), .FENCE(`ifdef TB_FENCE `TB_FENCE `else 0 `endif)) dut (
         .clk(clk), .reset(reset), .step(step), .rd_valid(rd_valid), .rd_beat(rd_beat), .wr_valid(wr_valid),
         .wr_beat(wr_beat), .wr_data(wr_data), .wr_strb({(LANE/8){1'b1}}),
         .fw_valid(fw_valid), .fw_gap(fw_gap), .fw_data(fw_data), .ready(ready), .land_valid(land_valid),
@@ -46,6 +46,8 @@ module tb_vmem_engine;
     reg [LANE-1:0] mem [1 << BW];       // the slave's memory
     reg [LANE-1:0] ref_m [1 << BW];     // the reference (step order)
     int            last_rd [1 << BW];   // each row's latest read step
+    int            last_wr [1 << BW];   // each row's latest write step
+    localparam FEN = `ifdef TB_FENCE `TB_FENCE `else 0 `endif;
     // Expected landings by step (valid, data), a ring deeper than L.
     reg            exp_v [1 << 16];
     reg [LANE-1:0] exp_d [1 << 16];
@@ -66,7 +68,7 @@ module tb_vmem_engine;
         if (!$value$plusargs("pwr=%d", pwr)) pwr = 70;
         if (!$value$plusargs("pfw=%d", pfw)) pfw = 0;
         void'($urandom(seed));
-        for (int i = 0; i < (1 << BW); ++i) begin mem[i] = '0; ref_m[i] = '0; last_rd[i] = -1000000; end
+        for (int i = 0; i < (1 << BW); ++i) begin mem[i] = '0; ref_m[i] = '0; last_rd[i] = -1000000; last_wr[i] = -1000000; end
         for (int i = 0; i < (1 << 16); ++i) exp_v[i] = 0;
         step = 0; rd_valid = 0; wr_valid = 0; rd_beat = 0; wr_beat = 0; wr_data = 0;
         fw_valid = 0; fw_gap = 4; fw_data = 0;
@@ -96,6 +98,9 @@ module tb_vmem_engine;
             fw_data = {$urandom, $urandom};
             if (fw_valid && claimed.exists(q + int'(fw_gap))) fw_valid = 0;
             if (rd_valid && claimed.exists(q + L)) rd_valid = 0;
+            // FENCE > 0 (the compiler's guarantee): a row is read from HBM only FENCE or more steps after its
+            // last write (a nearer one is forwarded); this step's write counts as a write now.
+            if (FEN > 0 && rd_valid && (q - last_wr[rd_beat] < FEN || (wr_valid && wr_beat == rd_beat))) rd_valid = 0;
             if (fw_valid && rd_valid && int'(fw_gap) == L) rd_valid = 0;
             if (step) begin
                 // Check the landing due now (issued L steps ago).
@@ -114,7 +119,7 @@ module tb_vmem_engine;
                         end
                     end
                 end
-                if (wr_valid) begin ref_m[wr_beat] = wr_data; writes++; end
+                if (wr_valid) begin ref_m[wr_beat] = wr_data; last_wr[wr_beat] = q; writes++; end
                 exp_v[q & 16'hffff] = rd_valid;
                 if (rd_valid) claimed[q + L] = 1;
                 if (fw_valid) begin claimed[q + int'(fw_gap)] = 1; fwd_d[q + int'(fw_gap)] = fw_data; end

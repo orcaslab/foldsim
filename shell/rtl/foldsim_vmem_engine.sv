@@ -52,6 +52,12 @@ module foldsim_vmem_engine #(
     parameter WQ    = 64,           // writes waiting for AW / W
     parameter OUT   = 1024,         // reads on AXI without their answer
     parameter CW    = 16,           // write / B counter bits (wraps)
+    // Fence age (steps): a read waits for the B of every write taken FENCE
+    // or more steps before it (0: every write taken before it, its own
+    // step's too). The compiler guarantees that a row read from HBM was last
+    // written at least FENCE steps earlier (a nearer row is forwarded), so
+    // the reads do not wait for the writes streaming beside them.
+    parameter FENCE = 0,
     localparam SW   = $clog2(D)
 ) (
     input  wire              clk,
@@ -106,6 +112,13 @@ module foldsim_vmem_engine #(
     always @(posedge clk) begin
         if (reset) q <= '0;
         else       q <= q + SW'(step);
+    end
+    // Steps since the reset, saturating at D (the fence's history is valid
+    // FENCE steps after it).
+    reg  [SW:0]   sweep_done_steps;
+    always @(posedge clk) begin
+        if (reset)                                         sweep_done_steps <= '0;
+        else if (step && sweep_done_steps != (SW+1)'(D))   sweep_done_steps <= sweep_done_steps + 1'b1;
     end
 
 
@@ -162,6 +175,29 @@ module foldsim_vmem_engine #(
     assign m_wlast   = 1'b1;
     assign m_bready  = 1'b1;
 
+    // The writes a read issued now must see: all taken so far (FENCE 0), or
+    // those taken at least FENCE steps ago: the write count FENCE steps back,
+    // kept a step (one writer, distributed RAM), read FENCE steps later.
+    wire [CW-1:0] need_now;
+    if (FENCE == 0) begin : g_fence_all
+        assign need_now = w_taken + CW'(wq_take);
+    end else begin : g_fence_age
+        // (The write count sampled every FS steps, at steps k * FS: a read at
+        // step q needs the sample at the first multiple of FS at or after
+        // q - FENCE: it counts every write FENCE or more steps old, and a
+        // few younger ones at most (waiting longer is safe). FENCE >= FS,
+        // so that sample was taken before this step.)
+        localparam FS = 64, FW = $clog2(D / FS);
+        reg [CW-1:0] wh_m [D / FS];
+        always @(posedge clk) if (step && q[$clog2(FS)-1:0] == '0) wh_m[q[SW-1 -: FW]] <= w_taken;
+        /* verilator lint_off UNUSEDSIGNAL */
+        wire [SW-1:0] back = q - SW'(FENCE) + SW'(FS - 1);
+        /* verilator lint_on UNUSEDSIGNAL */
+        assign need_now = (32'(sweep_done_steps) < FENCE) ? '0 : wh_m[back[SW-1 -: FW]];
+        if (FENCE < FS || FENCE >= D) begin : g_bad
+            $error("foldsim_vmem_engine: FENCE must be in [64, D)");
+        end
+    end
     // ---- Reads: the queue (address, the writes taken before it, its
     // slot) in block RAM, read ahead into a three-entry head so that one
     // read a cycle can leave. The head has a registered fence flag (every
@@ -173,7 +209,7 @@ module foldsim_vmem_engine #(
     reg  [RQW:0]   rq_wp, rq_rp;
     wire           rq_take = step && rd_valid;
     always @(posedge clk) begin
-        if (rq_take) rq_m[rq_wp[RQW-1:0]] <= {rd_beat, w_taken + CW'(wq_take), q};
+        if (rq_take) rq_m[rq_wp[RQW-1:0]] <= {rd_beat, need_now, q};
     end
     reg            m_v;                 // a RAM read issued last cycle
     reg  [RQE-1:0] m_q;
@@ -333,4 +369,15 @@ module foldsim_vmem_engine #(
             land_valid <= step ? e1[EW-1] : e0[EW-1];
         end
     end
+`ifdef SIMULATION
+    // Contracts the compiler keeps (checked in simulation): a forward's gap
+    // in [4, D); one landing a slot: no forward into the slot of a step whose
+    // read was issued (its slot's entry valid when the forward is taken).
+    always @(posedge clk) if (!reset && step && fw_valid) begin
+        if (fw_gap < 4)
+            $error("foldsim_vmem_engine: forward gap %0d below 4", fw_gap);
+        if (rd_valid && fw_gap == SW'(L))
+            $error("foldsim_vmem_engine: a forward and a read land at one step");
+    end
+`endif
 endmodule
