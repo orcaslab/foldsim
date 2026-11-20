@@ -30375,6 +30375,7 @@ LogicalResult StaticFolder::extractGroups() {
         // The deepest outputs (depth >= 2 in their module) in the room the
         // other partitions' bits leave, the deepest nearest the register
         // after them.
+        unsigned firstOut = late.size();
         if (partial && !outs.empty() && late.size() < slrCrossCofactor && seen.size() <= kConeOps) {
           SmallVector<std::pair<unsigned, Value>> ranked;
           for (Value o : outs) {
@@ -30497,6 +30498,11 @@ LogicalResult StaticFolder::extractGroups() {
           Value f = select(i + 1, bits);
           if (t == f)
             return t;
+          // (FOLDSIM_COFACTOR_OUTPUTS_MUTANT=1, a test's mutant: an instance
+          // output's cofactors swapped.)
+          static const bool outMutant = getenv("FOLDSIM_COFACTOR_OUTPUTS_MUTANT");
+          if (outMutant && i >= firstOut)
+            std::swap(t, f);
           auto mux = comb::MuxOp::create(cb, loc, late[i], t, f);
           if (p >= 0)
             opsOf[p].push_back(mux);

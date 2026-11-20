@@ -1,0 +1,30 @@
+# REQUIRES: verilator
+# --slr-cross-cofactor-outputs (a32-X16 11-20): a frame-decision partial
+# (advance- and go-partials) is expanded over its partition's instances'
+# one-bit outputs too, the deepest first, in the room the other partitions'
+# bits leave: here each copy's virtual-memory issue (the leaf's read enable,
+# four logic levels deep in the copy) meets the partial through the select
+# alone. The same function: the same MATCH in the same host cycles; the
+# mutant (an output's cofactors swapped) MISMATCHes.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_cofo
+# RUN: foldsim --srcs top.f --top Top --out %t/c0 --static --virtual-memories ram --ready-ahead --room-ahead --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --advance-partials --go-partials Leaf > /dev/null 2>&1
+# RUN: env FOLDSIM_COFACTOR_LOG=1 foldsim --srcs top.f --top Top --out %t/c1 --static --virtual-memories ram --ready-ahead --room-ahead --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --advance-partials --go-partials --slr-cross-cofactor 8 --slr-cross-cofactor-outputs Leaf > %t/c1.log 2>&1
+# RUN: env FOLDSIM_COFACTOR_OUTPUTS_MUTANT=1 foldsim --srcs top.f --top Top --out %t/cm --static --virtual-memories ram --ready-ahead --room-ahead --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --advance-partials --go-partials --slr-cross-cofactor 8 --slr-cross-cofactor-outputs Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/c1.log
+# LOG: slr-cross-cofactor-outputs: vpart_s0 reads Leaf_copy."vm0_rd_valid" depth 4
+# LOG: slr-cross-cofactor-outputs: vpart_s0 reads Leaf_copy."vm0_rd_inst" depth 0
+# LOG: slr-cross-cofactor-outputs: 4 instance output bits among the decision partials' late bits
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/c0/obj %S/Inputs/tb_vmem.sv top.sv %t/c0/foldsim_sim.sv > %t/c0/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/c1/obj %S/Inputs/tb_vmem.sv top.sv %t/c1/foldsim_sim.sv > %t/c1/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/cm/obj %S/Inputs/tb_vmem.sv top.sv %t/cm/foldsim_sim.sv > %t/cm/build.log 2>&1
+# RUN: %t/c0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | grep MATCH > %t/c0/r1.txt
+# RUN: %t/c1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | grep MATCH > %t/c1/r1.txt
+# RUN: %t/c0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/c0/r2.txt
+# RUN: %t/c1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/c1/r2.txt
+# RUN: FileCheck %s < %t/c1/r1.txt
+# RUN: FileCheck %s < %t/c1/r2.txt
+# RUN: diff %t/c0/r1.txt %t/c1/r1.txt
+# RUN: diff %t/c0/r2.txt %t/c1/r2.txt
+# CHECK: {{^}}MATCH 196 cycles
+# RUN: %t/cm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | FileCheck %s --check-prefix=MUT
+# MUT: MISMATCH
