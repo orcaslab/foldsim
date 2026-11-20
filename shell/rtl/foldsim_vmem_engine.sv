@@ -80,6 +80,11 @@ module foldsim_vmem_engine #(
     input  wire [$clog2(D)-1:0] fw_gap,
     input  wire [LANE-1:0]   fw_data,
     output reg               ready,
+    // ready_ahead: a step at the next host cycle may be taken, whether or not
+    // this cycle steps (both candidate due slots landed, room for two more
+    // of each request), from registers alone: a simulator that decides a
+    // cycle ahead of its step gates that decision with it.
+    output wire              ready_ahead,
     output reg               land_valid,
     output wire [LANE-1:0]   land_data,
 
@@ -358,6 +363,7 @@ module foldsim_vmem_engine #(
     wire ok0 = !e0[EW-1] || $signed(r_landed - e0[SW:0]) > 0;
     wire ok1 = !e1[EW-1] || $signed(r_landed - e1[SW:0]) > 0;
     reg  rq_ok, wq_ok;
+    assign ready_ahead = !sweep && ok0 && ok1 && rq_ok && wq_ok;
     always @(posedge clk) begin
         if (reset) begin
             ready <= 1'b0; land_valid <= 1'b0; rq_ok <= 1'b0; wq_ok <= 1'b0;

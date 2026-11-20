@@ -1052,6 +1052,15 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "the lead's ceiling; state windows at the class's dense-spacing "
            "ceiling; the frame at least vmem-min-frame host cycles. Needs "
            "page-engines and link-engines">,
+    Option<"vmemSirEngine", "vmem-sir-engine", "bool", "false",
+           "A PP class's packed stores (the registers its rows leave out, a "
+           "row an instance on chip) as a member of a fixed engine "
+           "(foldsim_vmem_engine, ports ve<k>_*): the row lands at the "
+           "instance's read pass and is written a host cycle after its "
+           "state pass, forwarded through the engine's ring when the next "
+           "read is within the ring (a frame of at most D = 4096 steps), "
+           "else written to HBM and read back L = 1024 steps ahead (a frame "
+           "of at least D + 5). No storage indexed by the instance">,
     Option<"vmemMinFrame", "vmem-min-frame", "unsigned", "0",
            "With vmem-fixed: the shortest frame (host cycles; 0: twice the "
            "stream lead plus 64), so that every prefetch leads by a round "
