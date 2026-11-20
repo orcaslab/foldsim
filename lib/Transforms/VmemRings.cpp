@@ -17,7 +17,7 @@ static int floorDiv(int x, int d) { return x >= 0 ? x / d : -((-x + d - 1) / d);
 
 RingPlan foldsim::planRing(llvm::ArrayRef<RingInstance> instances, unsigned ii,
                            unsigned lead, unsigned minGap, unsigned useGap,
-                           unsigned maxEntries) {
+                           unsigned maxEntries, unsigned minEntries) {
   RingPlan plan;
   int frame = int(ii);
   auto wrap = [&](int p) { return unsigned(((p % frame) + frame) % frame); };
@@ -130,8 +130,12 @@ RingPlan foldsim::planRing(llvm::ArrayRef<RingInstance> instances, unsigned ii,
   });
   // R a power of two: an entry is then a digit of the rank, which a slot
   // decoder (slot-segments) reads off the position without a table.
-  for (unsigned r = std::max(2u, unsigned(llvm::PowerOf2Ceil(plan.window)));
-       r <= std::max(2u, unsigned(llvm::PowerOf2Ceil(std::min(n, maxEntries)))); r *= 2) {
+  unsigned rFirst = std::max({2u, unsigned(llvm::PowerOf2Ceil(plan.window)),
+                              unsigned(llvm::PowerOf2Ceil(minEntries))});
+  unsigned rLast = std::max(2u, unsigned(llvm::PowerOf2Ceil(std::min(n, maxEntries))));
+  if (minEntries)
+    rLast = std::max(rLast, unsigned(llvm::PowerOf2Ceil(minEntries)));
+  for (unsigned r = rFirst; r <= rLast; r *= 2) {
     bool clash = false;
     for (unsigned a = 0; a < n && !clash; ++a)
       for (unsigned c = a + r; c < n && !clash; c += r)

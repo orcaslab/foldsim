@@ -507,6 +507,8 @@ def frame_options(a):
         fold += f' link-ultra-depth={a.link_ultra_depth}'
     if getattr(a, 'link_hbm_lead', 0):
         fold += f' link-hbm-lead={a.link_hbm_lead}'
+    if getattr(a, 'hbm_round_trip', 0):
+        fold += f' hbm-round-trip={a.hbm_round_trip}'
     if getattr(a, 'page_engines_pp', False):
         fold += ' page-engines-pp'
     if getattr(a, 'vmem_on_engines', False):
@@ -533,8 +535,24 @@ def frame_options(a):
         fold += f' port-plan-out={os.path.abspath(a.port_plan_out)}'
     if getattr(a, 'pp_beat_bits', 0):
         fold += f' pp-beat-bits={a.pp_beat_bits}'
+    for opt in ('stream_masters', 'stream_master_bits', 'stream_move_bits', 'pp_chunk_min_columns', 'stream_stripe',
+                'pp_chunk_columns'):
+        if getattr(a, opt, 0):
+            fold += f" {opt.replace('_', '-')}={getattr(a, opt)}"
     if getattr(a, 'link_hbm_beat_bits', 0):
         fold += f' link-hbm-beat-bits={a.link_hbm_beat_bits}'
+    if getattr(a, 'pp_dirty_writeback', False):
+        fold += ' pp-dirty-writeback'
+    if getattr(a, 'pp_idle_skip', False):
+        fold += ' pp-idle-skip'
+    if getattr(a, 'link_pending_counts', False):
+        fold += ' link-pending-counts'
+    if getattr(a, 'link_engines', False):
+        fold += ' link-engines'
+    if getattr(a, 'vmem_fixed', False):
+        fold += ' vmem-fixed'
+    if getattr(a, 'vmem_min_frame', 0):
+        fold += f' vmem-min-frame={a.vmem_min_frame}'
     if getattr(a, 'link_hbm_beat_rows', False):
         fold += ' link-hbm-beat-rows'
     if getattr(a, 'link_landing_block', 0):
@@ -710,6 +728,8 @@ def frame_options(a):
         fold += f' csf-mailbox-hbm-row-bits={a.csf_mailbox_hbm_row_bits}'
     if getattr(a, 'csf_mailbox_hbm_lead', 0):
         fold += f' csf-mailbox-hbm-lead={a.csf_mailbox_hbm_lead}'
+    if getattr(a, 'csf_mailbox_hbm_budget', 0):
+        fold += f' csf-mailbox-hbm-budget={a.csf_mailbox_hbm_budget}'
     if getattr(a, 'csf_mailboxes', False):
         fold += ' csf-mailboxes'
         if getattr(a, 'csf_mailbox_latency', 1) != 1:
@@ -1363,7 +1383,14 @@ def slr_options(a, foldsim_opt, models, fold, out):
     of = {c: re.sub(r'_copy\d+$', '', c) for c in classes}
     est = foldsim_degree.class_estimates(models, sorted(set(of.values())))
     # Each copy's state as that schedule keeps it (paged copies in page RAMs).
-    sites = {c: round(foldsim_degree.copy_sites(cal, est[of[c]], of[c], n, entries, info.get(c), ii))
+    # State-in-RAM classes (--state-in-ram globs on the model name) keep their
+    # registers in RAM rows; memories homed in HBM by size keep no store.
+    sir_globs = [x.split(':')[0] for x in (getattr(a, 'state_in_ram', '') or '').split(',') if x]
+    def is_sir(c):
+        return any(fnmatch.fnmatchcase(of[c], g) for g in sir_globs)
+    auto = (getattr(a, 'vmem_auto_bits', 0) or 0, getattr(a, 'vmem_auto_instance_bits', 0) or 0)
+    sites = {c: round(foldsim_degree.copy_sites(cal, foldsim_degree.offchip_memories(est[of[c]], n, *auto), of[c], n,
+                                                entries, info.get(c), ii, sir=is_sir(c)))
              for c, n in classes.items()}
     if a.slr_sites:
         # Measured: each copy's LUTs in a generated netlist of the same recipe
@@ -1478,8 +1505,10 @@ def slr_options(a, foldsim_opt, models, fold, out):
                     + ','.join(f'{c}:{s}' for c, s in sites.items()))
         opts += (''
                 + f' slr-sll-budget={slr_region_sll_budget(a.slr_region)}')
-        # (--slr-adjacent: the level's group is a fixed end of the classes' port bits)
-        if getattr(a, 'slr_adjacent', False) and level is not None:
+        # The level's group (--slr-level): a fixed end of the bits between the
+        # classes and the level (the environment, its controllers, the frame
+        # control), priced over the boundaries to it (and --slr-adjacent's end).
+        if level is not None:
             opts += f' slr-level-group={level}'
     else:
         capacity = a.slr_capacity or round(foldsim_degree.PLACE_MARGIN *
@@ -1488,10 +1517,18 @@ def slr_options(a, foldsim_opt, models, fold, out):
               + ', '.join(f'{c} {s}' for c, s in sites.items()), file=sys.stderr)
         opts = (f' slr-groups={a.slr_count} slr-capacity={capacity} slr-sites='
                 + ','.join(f'{c}:{s}' for c, s in sites.items()))
+        level = slr_level_group(getattr(a, 'slr_level', None), None, a.slr_count)
+        if level is not None:
+            opts += f' slr-level-group={level}'
     if a.slr_assign:
         opts += f' slr-assign={a.slr_assign}'
     if a.slr_serialize:
         opts += f' slr-serialize={a.slr_serialize}'
+    # The level ports the build measures (the SLL model's supplement for a later
+    # build: --slr-sll-measured), and those of earlier builds.
+    opts += f' slr-sll-export={out("foldsim_sll_ports.json")}'
+    if getattr(a, 'slr_sll_measured', None):
+        opts += ' slr-sll-measured=' + ','.join(os.path.abspath(p) for p in a.slr_sll_measured)
     return opts
 
 
@@ -2295,6 +2332,49 @@ def page_engine_slr(sched, pairs):
     return engines
 
 
+def vmem_outstanding(info, sched, round_trip):
+    """--hbm-round-trip: the reads a controller keeps in flight (foldsim_vmem OUTSTANDING, the kernel's
+    VMEM_OUTSTANDING; foldsim_vmem_stripe's read order), by Little's law: its reads a host cycle (the busiest page
+    engine's reads a frame / II, the schedule's `page engine traffic`; at least 1/4) times the round trip and a
+    margin of 1/4, a power of two of 128 to 4,096. A constant of the round trip and the engines' rate, never of the
+    instance count: info['vmem_outstanding'], FOLDSIM_VMEM_OUTSTANDING."""
+    m = re.search(r'II = (\d+)', sched)
+    ii = int(m.group(1)) if m else 0
+    reads = [int(x) for x in re.findall(r'^\s+page engine traffic \d+: reads (\d+)', sched, re.M)]
+    rate = max([r / ii for r in reads] + [0.25]) if ii else 1.0
+    need = rate * round_trip * 1.25
+    n = 128
+    while n < need and n < 4096:
+        n *= 2
+    info['vmem_outstanding'] = n
+    print(f'foldsim: --hbm-round-trip {round_trip}: {n} reads in flight a controller (Little: {rate:.2f} reads a '
+          f'host cycle x {round_trip}, + 1/4)', file=sys.stderr)
+
+
+def stream_master_of(info, sched, k, move_bits=32, stripe=1):
+    """--stream-masters K: each controller's master (info's vmem_groups, else vmem: `master`), the heaviest first
+    on the least loaded master (longest processing time). A controller's weight is its bits a frame: a page engine
+    (class `__pages<e>`), the schedule's `page engine traffic <e>: reads R writes W` times its row (at least
+    `move_bits`); any other, one row a frame (they are light: the class memories' traffic is the target's)."""
+    traffic = {f'__pages{m.group(1)}': int(m.group(2)) + int(m.group(3))
+               for m in re.finditer(r'^\s+page engine traffic (\d+): reads (\d+) writes (\d+)', sched, re.M)}
+    ctrls = info.get('vmem_groups') or info['vmem']
+    weight = [max(8 * c['row_bytes'], move_bits) * traffic.get(c['class'], 1) for c in ctrls]
+    load = [0] * k
+    s = max(1, min(stripe, k))
+    for i in sorted(range(len(ctrls)), key=lambda i: -weight[i]):
+        # (--stream-stripe S: the S least loaded masters, the controller's bits split over them.)
+        js = sorted(range(k), key=lambda j: (load[j], j))[:s]
+        ctrls[i]['master'] = js[0]
+        if s > 1:
+            ctrls[i]['masters'] = js
+        for j in js:
+            load[j] += -(-weight[i] // s)
+    info['stream_masters'] = {'k': k, 'stripe': s, 'bits': load}
+    print(f'foldsim: --stream-masters {k}: {len(ctrls)} controllers, bits a frame on the busiest master '
+          f'{max(load)} (mean {sum(load) // k})', file=sys.stderr)
+
+
 def vmem_slr_of(info, sched, pairs):
     """Each controller's SLR group under --vmem-slr-groups (`pairs`, [(class,
     group)]), in the kernel's controller order (info['vmem_groups'], else
@@ -2754,6 +2834,13 @@ def build_parser():
                          'register (foldsim-fold-static; 0: none)')
     ap.add_argument('--link-ultra-depth', type=int, default=0, metavar='N',
                     help='as --link-block-depth, in ultra RAM (foldsim-fold-static; 0: none)')
+    ap.add_argument('--hbm-round-trip', type=int, default=0, metavar='N',
+                    help='with --static: the HBM round trip in host cycles that every off-chip read is issued ahead '
+                         'of its use by (the card\'s loaded latency, ~700 at 200 MHz with every port busy): streamed '
+                         'state rows prefetch that far ahead (landing windows sized by the streamed instances\' '
+                         'spacing, constant in the instance count), link and mailbox streams request that far ahead, '
+                         'and a link whose room is shorter stays on chip (foldsim-fold-static hbm-round-trip; 0: the '
+                         'built-in leads)')
     ap.add_argument('--link-hbm-lead', type=int, default=0, metavar='N',
                     help='with --static and hbm link kinds: the most positions a stream row\'s request '
                          'precedes its landing, the memory\'s round trip in host cycles and a margin '
@@ -2761,6 +2848,46 @@ def build_parser():
     ap.add_argument('--pp-beat-bits', type=int, default=0, metavar='N',
                     help='with --page-engines-pp: streamed PP rows as beats of at most N bits, '
                          'drained from a row buffer (foldsim-fold-static pp-beat-bits)')
+    ap.add_argument('--pp-dirty-writeback', action='store_true',
+                    help='state-in-ram-pp rows streamed from HBM: a pass writes only the bytes of its row that changed, '
+                         'none where none did (foldsim-fold-static pp-dirty-writeback)')
+    ap.add_argument('--pp-idle-skip', action='store_true',
+                    help='with --pp-dirty-writeback: a streamed PP instance whose rows and producers\' rows did not '
+                         'change in the frame before skips its prefetch, pass and writes (foldsim-fold-static '
+                         'pp-idle-skip)')
+    ap.add_argument('--link-engines', action='store_true',
+                    help='the HBM link streams of a reader class share one fixed stream engine (one page engine, '
+                         'one request sequencer, one landing ring sized by the round trip and its rate); needs '
+                         '--page-engines (foldsim-fold-static link-engines)')
+    ap.add_argument('--vmem-fixed', action='store_true',
+                    help='the fixed virtual-memory shell: engines, rings and windows sized by the device and the class '
+                         'list, never by N (foldsim-fold-static vmem-fixed); with --page-engines and --link-engines')
+    ap.add_argument('--vmem-min-frame', type=int, default=0, metavar='HC',
+                    help='with --vmem-fixed: the shortest frame (0: twice the stream lead + 64)')
+    ap.add_argument('--link-pending-counts', action='store_true',
+                    help='with --link-hbm-beat-bits: a pending bit a landing slot, its beats counted in distributed '
+                         'RAM, not a pending bit a beat in flops (foldsim-fold-static link-pending-counts)')
+    ap.add_argument('--stream-masters', type=int, default=0, metavar='K',
+                    help='the device-memory masters the HBM state streams spread over (foldsim-fold-static '
+                         'stream-masters; 0: its default, 8). With K, each controller also gets a master '
+                         '(foldsim_sim.json `master`, foldsim_sim.vh FOLDSIM_VMEM_[G]<k>_MASTER): the heaviest '
+                         'first on the least loaded, by its bits a frame (the schedule\'s page engine traffic)')
+    ap.add_argument('--stream-master-bits', type=int, default=0, metavar='B',
+                    help="a master's usable HBM bits a host cycle, read and write together (foldsim-fold-static "
+                         'stream-master-bits; 0: its default, 1,024)')
+    ap.add_argument('--stream-move-bits', type=int, default=0, metavar='B',
+                    help='the fewest bits a row transfer moves on a master, its beat (foldsim-fold-static '
+                         'stream-move-bits; 0: its default, 32)')
+    ap.add_argument('--stream-stripe', type=int, default=0, metavar='S',
+                    help="with --stream-masters: each controller's rows interleaved over S masters by row index "
+                         '(foldsim-fold-static stream-stripe; the kernel binds the controller through '
+                         'foldsim_vmem_stripe): foldsim_sim.json `masters` of each controller')
+    ap.add_argument('--pp-chunk-columns', type=int, default=0, metavar='N',
+                    help="a streamed PP class's row chunks: at most N 72-bit columns each (foldsim-fold-static "
+                         'pp-chunk-columns; 0: its default, 56)')
+    ap.add_argument('--pp-chunk-min-columns', type=int, default=0, metavar='N',
+                    help="a spread PP class's chunks: at least N 72-bit columns each (foldsim-fold-static "
+                         'pp-chunk-min-columns; 0: its default, 7)')
     ap.add_argument('--vmem-stagger', type=int, default=0, metavar='D',
                     help='with --vmem-on-engines: a target RAM\'s requests may leave up to D positions after its '
                          'pass (held in registers) so a copy\'s memories share engines at successive positions '
@@ -2953,6 +3080,11 @@ def build_parser():
                     help='with --slr-groups: links may be block or ultra RAM too, in their reader\'s group '
                          '(foldsim-fold-static slr-link-rams); else every link of a grouped fold is distributed '
                          'RAM or registers')
+    ap.add_argument('--slr-sll-measured', action='append', default=[], metavar='JSON',
+                    help='with --slr-groups: foldsim_sll_ports.json of an earlier build of the design (repeatable; a '
+                         'later one wins for the classes it measured): its measured ports between the level and the '
+                         'classes that the SLL model has no items for (the virtual memories\' ports, read rings, '
+                         'environment frames) join the model the group search and its budget use')
     ap.add_argument('--slr-level', default=None, metavar='auto|G|none',
                     help='with --slr-groups: the floorplan puts the simulator level (its cells outside the groups) '
                          'and the shell environment beside it with group G (auto: the group of the region\'s SLR '
@@ -3121,6 +3253,10 @@ def build_parser():
     ap.add_argument('--csf-mailbox-hbm-lead', type=int, default=0, metavar='N',
                     help='with --csf-mailbox-hbm: the most positions a mailbox stream\'s request precedes its landing '
                          '(foldsim-fold-static csf-mailbox-hbm-lead; 0: its default, 112)')
+    ap.add_argument('--csf-mailbox-hbm-budget', type=int, default=0, metavar='BITS',
+                    help='with --csf-mailbox-hbm: the link bits the device keeps on chip (a device constant): links '
+                         'stay on chip, smallest first, while they fit; only the rest stream through HBM mailboxes '
+                         '(foldsim-fold-static csf-mailbox-hbm-budget; 0: every offered link streams)')
     ap.add_argument('--csf-mailbox-hbm', action='store_true',
                     help='constant-shell fold: reader-indexed link mailboxes in HBM, as HBM link streams of reader '
                          'rows (foldsim-fold-static csf-mailbox-hbm)')
@@ -4047,6 +4183,13 @@ def main():
         info['vport_slr'] = [engines.get(f'__pages{p_}', -1) for p_ in range(len(info.get('vports') or []))]
         if region:
             info['vmem_slr_names'] = [s_['name'] for s_ in json.load(open(region)).get('slrs', [])]
+    if getattr(a, 'hbm_round_trip', 0) and info.get('vmem'):
+        sched = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
+        vmem_outstanding(info, sched, a.hbm_round_trip)
+    if getattr(a, 'stream_masters', 0) and info.get('vmem'):
+        sched = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
+        stream_master_of(info, sched, a.stream_masters, getattr(a, 'stream_move_bits', 0) or 32,
+                         getattr(a, 'stream_stripe', 0) or 1)
     with open(out('foldsim_sim.json'), 'w') as f:
         json.dump(info, f, indent=1)
     # The kernel's view of it: how many classes report their finishes, bit c
@@ -4125,6 +4268,16 @@ def main():
                     if 'cache_rows' in v:
                         f.write(f'`define FOLDSIM_VMEM_G{g}_CACHE_ROWS {v["cache_rows"]}\n')
             ctrls = info.get('vmem_groups') or info['vmem']
+            if 'vmem_outstanding' in info:
+                f.write(f'`define FOLDSIM_VMEM_OUTSTANDING {info["vmem_outstanding"]}\n')
+            if 'master' in ctrls[0]:
+                key = 'G' if 'vmem_groups' in info else ''
+                f.write(f'`define FOLDSIM_VMEM_STREAM_MASTERS {info["stream_masters"]["k"]}\n')
+                f.write(f'`define FOLDSIM_VMEM_STREAM_STRIPE {info["stream_masters"].get("stripe", 1)}\n')
+                for k, c in enumerate(ctrls):
+                    f.write(f'`define FOLDSIM_VMEM_{key}{k}_MASTER {c["master"]}\n')
+                    if 'masters' in c:
+                        f.write(f'`define FOLDSIM_VMEM_{key}{k}_MASTERS ' + ', '.join(str(j) for j in c['masters']) + '\n')
             if 'slr_group' in ctrls[0]:
                 key = 'G' if 'vmem_groups' in info else ''
                 for k, c in enumerate(ctrls):

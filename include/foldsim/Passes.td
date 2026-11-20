@@ -614,8 +614,12 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "larger than every SLR is named (its own cut is not known); and "
            "the wires between each pair of classes">,
     Option<"slrSllBudget", "slr-sll-budget", "uint64_t", "0",
-           "With slr-groups and slr-capacities, the most link bits an "
-           "assignment may put over any one SLR boundary (its SLLs; 0: any)">,
+           "With slr-groups and slr-capacities, the most bits an assignment "
+           "may put over any one SLR boundary (its SLLs; 0: any), as the SLL "
+           "model counts the build's group ports: the links' crossing "
+           "registers (serialized, per reading group), the producers' "
+           "controls, the environment, the virtual memories' controllers and "
+           "the HBM link streams' engines (the level in slr-level-group)">,
     Option<"slrAdjacent", "slr-adjacent", "bool", "false",
            "With slr-groups and slr-capacities (group g on the region's g-th "
            "SLR): no link between groups more than one SLR apart. Such a link "
@@ -625,10 +629,12 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "prunes it">,
     Option<"slrLevelGroup", "slr-level-group", "int", "-1",
            "With slr-groups: the group the simulator level and the "
-           "environment sit with (the driver's --slr-level): a class's bits to "
-           "and from the netlist's ports (its memory and token channels) are a "
-           "link to that group in the assignment's cut, and with slr-adjacent a "
-           "class with any is kept within one SLR of it. -1: unknown (ignored)">,
+           "environment sit with (the driver's --slr-level): the SLL model's "
+           "bits between a class and the level (its environment channels, its "
+           "memories' controllers, its controls) cross the boundaries to that "
+           "group; with slr-adjacent a class with netlist port bits is kept "
+           "within one SLR of it (and they rank its cut). -1: unknown (the "
+           "level's bits not counted)">,
     ListOption<"slrSerialize", "slr-serialize", "std::string",
                "With slr-groups, the links between groups of the given classes "
                "(globs; a copy goes by its class's name) carried over k host "
@@ -809,6 +815,17 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "than in one register whose route crosses k boundaries; an "
            "slr-serialize class's chunk register is followed by one in each "
            "group between (its links k - 1 host cycles later)">,
+    Option<"slrSllExport", "slr-sll-export", "std::string", "\"\"",
+           "With slr-groups: after the build, a JSON file of the group ports "
+           "between the level and the groups, each by the classes whose ops "
+           "use it (their domains), for slr-sll-measured">,
+    ListOption<"slrSllMeasured", "slr-sll-measured", "std::string",
+               "With slr-groups: slr-sll-export files of earlier builds of the "
+               "design: their measured ports between the level and the classes "
+               "that the SLL model has no items for (the virtual memories' "
+               "ports, read rings, environment frames) join the model, each to "
+               "its classes' groups (a later file wins for the classes it "
+               "measured: every class in a group there)">,
     Option<"slrGroupPorts", "slr-group-ports", "bool", "false",
            "With SLR groups and fold-ports: the folded port bundles' outputs "
            "(their link reads and queues) and the request records' memories "
@@ -968,6 +985,21 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "(\"<uram>,<ramb36>,<luts>\": URAM288, RAMB36, logic and other "
            "LUTRAM LUTs), as a first fold built it "
            "(foldsim_link_kinds.py); 0,0,0: links alone">,
+    Option<"hbmRoundTrip", "hbm-round-trip", "unsigned", "0",
+           "The HBM round trip every off-chip read must be issued ahead of "
+           "its use, in host cycles (the card's loaded latency and a margin; "
+           "0: the built-in leads, 64 for streamed state rows, 48 / 112 for "
+           "link and mailbox streams). Streamed state rows prefetch at least "
+           "this far ahead of their first pass (a landing window of as many "
+           "slots as the spacing of the streamed instances needs: constant "
+           "in the instance count, since both the streamed instances and the "
+           "frame grow with it); link and mailbox streams request their rows "
+           "this far ahead plus the decision lead and a margin, where the "
+           "schedule's room allows; a link whose room is shorter stays on "
+           "chip (it is read the same frame it is written); vmem and "
+           "fold-store rings re-read their answers this far ahead, their "
+           "tables of reads in flight sized by each ring's read rate times "
+           "it (vmem-ring-flight unset)">,
     Option<"linkHbmLead", "link-hbm-lead", "unsigned", "48",
            "HBM link streams (link-kinds kind hbm): the most positions a "
            "row's request precedes its landing (the memory's round trip in "
@@ -990,6 +1022,43 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "this many 72-bit columns a chunk (56: 4,032 bits, a row of 8 "
            "beats; 7: 504 bits, a beat, so that every chunk is one page-engine "
            "lane and a row's chunks stripe over engines at the same positions)">,
+    Option<"streamMasters", "stream-masters", "unsigned", "8",
+           "The kernel's device-memory masters the HBM state streams spread "
+           "over (K: 8 vNoC MEM ports; up to 64 direct HBM ports on asl9): "
+           "the bandwidth model's master count and the most chunks a streamed "
+           "PP class spreads over">,
+    Option<"streamMasterBits", "stream-master-bits", "unsigned", "1024",
+           "Usable HBM bits a host cycle of one such master, read and write "
+           "together (1,024: 8 masters x 10,240 b/hc at 0.8; a direct port: "
+           "160 at its 2,000 + 2,000 MB/s reservation, 1,024 raw at 200 MHz)">,
+    Option<"streamMoveBits", "stream-move-bits", "unsigned", "32",
+           "The fewest bits one row transfer moves on a master (its beat: "
+           "256 for a 256-bit direct port), for the bandwidth model">,
+    Option<"ppDirtyWriteback", "pp-dirty-writeback", "bool", "false",
+           "state-in-ram-pp rows streamed from HBM: a pass writes only the "
+           "bytes of its row that changed (its new row against the row it "
+           "read, the window's copy of HBM's), and no write where none did: "
+           "HBM keeps the equal bytes it holds">,
+    Option<"ppIdleSkip", "pp-idle-skip", "bool", "false",
+           "With pp-dirty-writeback: a streamed state-in-ram-pp instance whose "
+           "rows did not change in its pass of the frame before, and whose "
+           "producers' rows did not either (so its inputs are the frame "
+           "before's), skips its prefetch, its pass and its writes: a clean "
+           "bit an instance and frame parity, decided a round trip ahead. "
+           "Only classes whose whole state streams, with no late outputs, "
+           "memories or outputs to the environment, and only instances whose "
+           "every input is an early link of such a class (or a constant), "
+           "decided after the producers' passes of the frame before">,
+    Option<"streamStripe", "stream-stripe", "unsigned", "1",
+           "Each controller's rows interleaved over this many of the "
+           "stream-masters by their index (row x instances + instance, mod S: "
+           "the kernel's address interleave, foldsim_vmem_stripe), so that a "
+           "controller moves S masters' bits a host cycle; the bandwidth "
+           "model spreads each chunk's bits over S masters">,
+    Option<"ppChunkMinColumns", "pp-chunk-min-columns", "unsigned", "7",
+           "A spread PP class's chunks: at least this many 72-bit columns "
+           "each (7: a 512-bit beat), so at most ceil(columns / this) chunks, "
+           "and at most stream-masters">,
     Option<"linkHbmBeatBits", "link-hbm-beat-bits", "unsigned", "0",
            "HBM link streams on their own controllers: a row wider than this "
            "many bits moves as beats (at most 8) of a controller this wide, "
@@ -1010,6 +1079,38 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "and a beat wide, not a row wide), read beat by beat into the "
            "members' registers from beats - 1 positions before the landing's "
            "own position">,
+    Option<"linkPendingCounts", "link-pending-counts", "bool", "false",
+           "With link-hbm-beat-bits: a stream of beats keeps a pending bit "
+           "a landing slot (set at its first beat's request, cleared when "
+           "its last beat lands), its landed beats counted in distributed "
+           "RAM (a count a slot, written by the responses, and the count at "
+           "the slot's request, written by the requests: the difference is "
+           "the beats landed), not a pending bit a slot's beat in flops: "
+           "slots bits, not slots x 2^beat bits">,
+    Option<"linkEngines", "link-engines", "bool", "false",
+           "The HBM link streams of a reader class (one SLR group: a class "
+           "lives in one) share one fixed stream engine: one page engine of "
+           "their own, one request sequencer (a request a position: the "
+           "members' landings of a pass in turn, at distinct positions, each "
+           "requested one lead before it, the engine's lead), one landing "
+           "ring (as deep as its requests in flight need: a power of two, at "
+           "most the lead's ceiling) with one pending bit a slot, the links "
+           "entries of the engine's schedule (tables of the position); whole "
+           "rows (no beats). Needs page-engines">,
+    Option<"vmemFixed", "vmem-fixed", "bool", "false",
+           "The fixed virtual-memory shell (VMEM): every HBM engine, ring and "
+           "window is sized by the device and the class list, never by the "
+           "instance count or the schedule's positions, so that the same "
+           "netlist structure serves every N. Engines are structural (no "
+           "first fit across kinds): a link engine a (reader class, producer "
+           "class) pair, a target-memory engine of its own; landing rings at "
+           "the lead's ceiling; state windows at the class's dense-spacing "
+           "ceiling; the frame at least vmem-min-frame host cycles. Needs "
+           "page-engines and link-engines">,
+    Option<"vmemMinFrame", "vmem-min-frame", "unsigned", "0",
+           "With vmem-fixed: the shortest frame (host cycles; 0: twice the "
+           "stream lead plus 64), so that every prefetch leads by a round "
+           "trip at every N: the same streams at every instance count">,
     Option<"linkHbmRowBits", "link-hbm-row-bits", "unsigned", "512",
            "HBM link streams: the most bits of a stream's row (its "
            "controller's data width, 8 to 4096): a wider word is cut into "
@@ -1633,6 +1734,11 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "to 4096): a reader's lanes, or a reader group's slice of a "
            "producer's word (the bits several groups read at the same offset "
            "in every slice), so that a reader pass lands one row">,
+    Option<"csfMailboxHbmBudget", "csf-mailbox-hbm-budget", "uint64_t", "0",
+           "With csf-mailbox-hbm: the link bits the device keeps on chip (a "
+           "device constant): offered links stay on chip, smallest first, "
+           "while their banked entries fit; only the rest stream through HBM "
+           "mailboxes. 0: every offered link streams">,
     Option<"csfMailboxHbmLead", "csf-mailbox-hbm-lead", "unsigned", "112",
            "With csf-mailbox-hbm: the most positions a mailbox stream's row "
            "request precedes its landing (the HBM round trip at its worst, "

@@ -231,7 +231,12 @@ endmodule
 module tb;
   localparam T = 200, W = 4;
   function automatic logic [7:0] stim_x(int t);
+`ifdef STIM_X_SLOW
+    // (A token held STIM_X_SLOW target cycles: an input that rarely changes.)
+    logic [31:0] v = 32'(t / `STIM_X_SLOW) * 32'h9e3779b9;
+`else
     logic [31:0] v = 32'(t) * 32'h9e3779b9;
+`endif
     v ^= v >> 15; v *= 32'h2c1b3c6d; v ^= v >> 12;
     return v[7:0];
   endfunction
@@ -314,9 +319,14 @@ module tb;
   end
   initial begin
     automatic bit ok = 1;
-    do @(posedge clk); while (iy < T && cyc < 400000);
+    // (The host cycles allowed: +cmax=, default 400,000; past them the run is a
+    // TIMEOUT and nothing else is printed: $finish does not stop this block
+    // at once under --timing.)
+    automatic int cmax = 400000;
+    void'($value$plusargs("cmax=%d", cmax));
+    do @(posedge clk); while (iy < T && cyc < cmax);
     wait (ref_done);
-    if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; end
+    if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; forever #1; end
     for (int t = W; t < T; t++)
       if (ok && sim_y[t] !== ref_y[t]) begin
         $display("MISMATCH cycle %0d: %h, target %h", t, sim_y[t], ref_y[t]); ok = 0;
