@@ -559,6 +559,10 @@ def frame_options(a):
         fold += f' vmem-min-frame={a.vmem_min_frame}'
     if getattr(a, 'vmem_sir_engine', False):
         fold += ' vmem-sir-engine'
+    if getattr(a, 'vmem_link_engine', False):
+        fold += ' vmem-link-engine'
+    if getattr(a, 'vmem_link_engines', 0):
+        fold += f' vmem-link-engines={a.vmem_link_engines}'
     if getattr(a, 'link_hbm_beat_rows', False):
         fold += ' link-hbm-beat-rows'
     if getattr(a, 'link_landing_block', 0):
@@ -2873,6 +2877,12 @@ def build_parser():
                     help="a PP class's packed stores (a row an instance) as a member of a fixed engine "
                          '(foldsim_vmem_engine, ports ve<k>_*): forwarded through its ring or streamed from HBM, '
                          'no storage indexed by the instance (foldsim-fold-static vmem-sir-engine)')
+    ap.add_argument('--vmem-link-engine', action='store_true',
+                    help="a late link's reads (read in the frame they are written) as the member of a fixed engine "
+                         '(foldsim_vmem_engine, ports ve<k>_*): forwarded through its ring or streamed from HBM, '
+                         'no memory an entry a producer instance (foldsim-fold-static vmem-link-engine)')
+    ap.add_argument('--vmem-link-engines', type=int, default=0, metavar='E',
+                    help='with --vmem-link-engine: the link engines, a device constant (0: the pass default, 4)')
     ap.add_argument('--vmem-min-frame', type=int, default=0, metavar='HC',
                     help='with --vmem-fixed: the shortest frame (0: twice the stream lead + 64)')
     ap.add_argument('--link-pending-counts', action='store_true',

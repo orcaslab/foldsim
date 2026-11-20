@@ -13,8 +13,18 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/w -Mdir %t/w/obj %S/Inputs/tb_pages.sv leaf.sv top32.sv %t/w/foldsim_sim.sv > %t/w/build.log 2>&1
 # RUN: %t/w/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=100 +cmax=2000000 | FileCheck %s
 # RUN: %t/w/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=320 +stall=20 +full=20 +bubble=20 +cmax=2000000 | FileCheck %s
+# M1 (11-20 VMEM4): 48 instances (top48), not a multiple of the 32-slot window (hbm-round-trip 150): instance k's slot
+# is k mod 32, its previous occupant the one 32 before, or for the first 32 of a frame the frame before's last of the
+# same slot (the order padded to a multiple of the window, slots 16..31 empty at the wrap). Before, an error ("not a
+# multiple of its window's 32 slots"): a window of any instance count now, exact with long latencies and stalls.
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top48.f --top Top --out %t/w48 --static --state-in-ram Leaf::8 --state-in-ram-pp --state-scratch-bits 0 --hbm-round-trip 150 --vmem-fixed Leaf > %t/w48.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG48 < %t/w48.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/w48 -Mdir %t/w48/obj %S/Inputs/tb_pages.sv leaf.sv top48.sv %t/w48/foldsim_sim.sv > %t/w48/build.log 2>&1
+# RUN: %t/w48/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=100 +cmax=4000000 | FileCheck %s
+# RUN: %t/w48/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=600 +stall=30 +bubble=40 +cmax=4000000 | FileCheck %s
 
 # LOG: state-stream: Leaf: P 8, 32 of 32 instances streamed, a window of 64 slots
+# LOG48: state-stream: Leaf: P 8, 48 of 48 instances streamed, a window of 32 slots
 # IR: pps_slot_inst31
 # IR-NOT: pps_slot_inst32
 # CHECK: {{^}}MATCH 196 cycles

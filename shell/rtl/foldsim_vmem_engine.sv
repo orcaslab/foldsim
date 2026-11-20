@@ -41,7 +41,7 @@
 // Every size is a parameter of the device (D, L, the queues, the address
 // width), none of the simulated design or its instance count: the engine's
 // area is the same for any target and any N. A reset sweeps the slots (D
-// cycles, `ready` low); it is raised only while the engine is idle (no read or
+// cycles, `ready` low); it is raised only while the engine is `idle` (no read or
 // write in flight: the kernel drains before a reset).
 module foldsim_vmem_engine #(
     parameter LANE  = 512,          // beat bits
@@ -87,6 +87,12 @@ module foldsim_vmem_engine #(
     output wire              ready_ahead,
     output reg               land_valid,
     output wire [LANE-1:0]   land_data,
+    // idle: nothing in flight (no write queued or without its B, no read
+    // queued, on AXI or answered but not yet in the ring), registered. A
+    // write's row is in HBM once the engine is idle (forwarded rows live in
+    // the ring alone); the kernel raises `reset` only while idle and with no
+    // step, so a reset drops nothing.
+    output reg               idle,
 
     /* verilator lint_off UNUSEDSIGNAL */
     input  wire [63:0]       base,        // (its bits above the region's)
@@ -308,6 +314,15 @@ module foldsim_vmem_engine #(
         if (rw_en) ring[rw_a] <= rw_d;
     end
     assign m_rready = (ak_n < 3'd3);
+
+    // ---- Idle (M6): every queue empty, every write's B seen, every read's
+    // answer in the ring; registered (a cycle late: the kernel waits on it).
+    always @(posedge clk) begin
+        if (reset) idle <= 1'b0;
+        else idle <= (wq_n == 0) && !aw_v && !w_v && (w_taken == b_seen) && (rq_wp == rq_rp) &&
+                     !m_v && (hn == 0) && !ar_v && (of_wp == of_rp) && (ak_n == 0) && !rw_en &&
+                     !step;
+    end
 
     // ---- Landing. due = q - L and due + 1 are registers (no adder before
     // the flag selects); the ring is read at the next step's due slot.

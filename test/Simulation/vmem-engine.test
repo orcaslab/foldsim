@@ -3,7 +3,8 @@
 # forward lands at step q + fw_gap with no HBM trip; reads wait for the B of every earlier write. Against a
 # step-ordered reference memory (Inputs/tb_vmem_engine.sv: AXI latency to 300, ready stalls, rready back-pressure,
 # random forwards), exact; and not exact with the fence removed, with the landed check removed, or with the landed
-# count off by one (mutations of the RTL).
+# count off by one (mutations of the RTL). Drain (M6): with no more steps, once `idle` is high every write is in the
+# slave's memory (memory equals the reference row by row); a mutant `idle` that leaves out the writes' B fails.
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-WIDTH -Wno-UNUSED -O2 +define+TB_D=256 +define+TB_L=192 +define+TB_RQ=64 +define+TB_OUT=64 --Mdir %t/ok --top-module tb_vmem_engine %S/../../shell/rtl/foldsim_vmem_engine.sv %S/Inputs/tb_vmem_engine.sv > %t/ok.log 2>&1
 # RUN: %t/ok/Vtb_vmem_engine +seed=1 +lmax=50 +prd=50 +pwr=90 | FileCheck %s
@@ -25,6 +26,10 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-WIDTH -Wno-UNUSED -O2 +define+TB_D=1024 +define+TB_L=256 +define+TB_RQ=128 +define+TB_OUT=128 +define+TB_FENCE=128 +define+TB_HOT=16 --Mdir %t/fe --top-module tb_vmem_engine %S/../../shell/rtl/foldsim_vmem_engine.sv %S/Inputs/tb_vmem_engine.sv > %t/fe.log 2>&1
 # RUN: %t/fe/Vtb_vmem_engine +seed=3 +lmax=400 +prd=60 +pwr=90 | FileCheck %s
 # RUN: %t/fe/Vtb_vmem_engine +seed=9 +lmax=20 +stall=0 +prd=100 +pwr=100 +pfw=30 | FileCheck %s
+# RUN: %t/ok/Vtb_vmem_engine +seed=5 +lmax=300 +prd=1 +pwr=100 | FileCheck %s
+# RUN: sed -e 's/(w_taken == b_seen) \&\& //' %S/../../shell/rtl/foldsim_vmem_engine.sv > %t/noidleb.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-WIDTH -Wno-UNUSED -O2 +define+TB_D=256 +define+TB_L=192 +define+TB_RQ=64 +define+TB_OUT=64 --Mdir %t/m5 --top-module tb_vmem_engine %t/noidleb.sv %S/Inputs/tb_vmem_engine.sv > %t/m5.log 2>&1
+# RUN: %t/m5/Vtb_vmem_engine +seed=5 +lmax=300 +prd=1 +pwr=100 | FileCheck %s --check-prefix=MUT
 # RUN: sed -e "s/q - SW'(FENCE) + SW'(FS - 1)/q - SW'(FENCE * 3) + SW'(FS - 1)/" %S/../../shell/rtl/foldsim_vmem_engine.sv > %t/fence3.sv
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-WIDTH -Wno-UNUSED -O2 +define+TB_D=1024 +define+TB_L=256 +define+TB_RQ=128 +define+TB_OUT=128 +define+TB_FENCE=128 +define+TB_HOT=16 --Mdir %t/m4 --top-module tb_vmem_engine %t/fence3.sv %S/Inputs/tb_vmem_engine.sv > %t/m4.log 2>&1
 # RUN: %t/m4/Vtb_vmem_engine +seed=3 +lmax=400 +prd=60 +pwr=90 | FileCheck %s --check-prefix=MUT

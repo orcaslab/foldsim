@@ -20,7 +20,7 @@ module tb_vmem_engine;
     reg [LANE-1:0] fw_data;
     reg [BW-1:0] rd_beat, wr_beat;
     reg [LANE-1:0] wr_data;
-    wire ready, land_valid;
+    wire ready, land_valid, idle;
     wire [LANE-1:0] land_data;
     wire m_awvalid, m_wvalid, m_wlast, m_bready, m_arvalid, m_rready;
     reg m_awready, m_wready, m_bvalid, m_arready, m_rvalid;
@@ -33,7 +33,7 @@ module tb_vmem_engine;
         .clk(clk), .reset(reset), .step(step), .rd_valid(rd_valid), .rd_beat(rd_beat), .wr_valid(wr_valid),
         .wr_beat(wr_beat), .wr_data(wr_data), .wr_strb({(LANE/8){1'b1}}),
         .fw_valid(fw_valid), .fw_gap(fw_gap), .fw_data(fw_data), .ready(ready), .land_valid(land_valid),
-        .land_data(land_data), .base(64'h0),
+        .land_data(land_data), .idle(idle), .base(64'h0),
         .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awaddr(m_awaddr), .m_awlen(m_awlen), .m_wvalid(m_wvalid),
         .m_wready(m_wready), .m_wdata(m_wdata), .m_wstrb(m_wstrb), .m_wlast(m_wlast), .m_bvalid(m_bvalid),
         .m_bready(m_bready), .m_arvalid(m_arvalid), .m_arready(m_arready), .m_araddr(m_araddr), .m_arlen(m_arlen),
@@ -130,6 +130,19 @@ module tb_vmem_engine;
             m_awready = ($urandom % 100) >= stall;
             m_wready  = ($urandom % 100) >= stall;
             m_arready = ($urandom % 100) >= stall;
+        end
+        // Drain (M6): no more steps; once `idle`, every write is in the
+        // slave's memory (it applies a write at its B): memory equals the
+        // step-ordered reference row by row.
+        step = 0; rd_valid = 0; wr_valid = 0; fw_valid = 0;
+        begin
+            automatic int w = 0, bad = 0;
+            @(posedge clk);
+            while (!idle && w < 200000) begin @(posedge clk); w++; end
+            if (!idle) begin errors++; $display("drain: not idle after %0d cycles", w); end
+            for (int r = 0; r < (1 << BW); r++)
+                if (last_wr[r] >= 0 && mem[r] !== ref_m[r]) bad++;
+            if (bad) begin errors += bad; $display("drain: %0d rows differ from the reference when idle", bad); end
         end
         $display("%s errors %0d reads %0d landed %0d writes %0d steps %0d cycles %0d", errors == 0 && landed > 0 ? "PASS" : "FAIL",
                  errors, reads, landed, writes, q, cycles);

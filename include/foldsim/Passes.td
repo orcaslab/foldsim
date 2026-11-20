@@ -1137,6 +1137,22 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "read is within the ring (a frame of at most D = 4096 steps), "
            "else written to HBM and read back L = 1024 steps ahead (a frame "
            "of at least D + 5). No storage indexed by the instance">,
+    Option<"vmemLinkEngine", "vmem-link-engine", "bool", "false",
+           "A late link's reads (one reader input's bits from one producer "
+           "output, read in the frame they are written) as the member of a "
+           "fixed engine (foldsim_vmem_engine, ports ve<k>_* after the "
+           "vmem-sir-engine ones) in place of a memory an entry a producer "
+           "instance: each read lands two positions before its reader's "
+           "pass in a read register; its row, written a host cycle after "
+           "the producer's pass, is forwarded through the engine's ring "
+           "where the read is at most D = 4096 steps on, else written to "
+           "HBM at the pass's rank and read back L = 1024 steps ahead (at "
+           "least D + 13 steps on). A link a read nearer its write, or "
+           "neither fits, stays on chip (reported)">,
+    Option<"vmemLinkEngines", "vmem-link-engines", "unsigned", "4",
+           "With vmem-link-engine: the link engines, a device constant (the "
+           "same for any design and N): each holds the members whose "
+           "landings, reads and writes leave each other's positions free">,
     Option<"vmemMinFrame", "vmem-min-frame", "unsigned", "0",
            "With vmem-fixed: the shortest frame (host cycles; 0: twice the "
            "stream lead plus 64), so that every prefetch leads by a round "
