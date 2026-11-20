@@ -16597,6 +16597,16 @@ void StaticFolder::ppPrefetches(const Class &cls, unsigned w,
     int r = ((k % int(n)) + int(n)) % int(n);
     return cls.slot[kState][order[r]] + f * int(ii);
   };
+  // Instance k's slot is k mod w: its previous occupant is the one w before
+  // it, or for the first w of a frame the frame before's last of the same
+  // slot (where w does not divide n, the order padded to a multiple of w
+  // with slots left empty: a window of any instance count, M1).
+  auto prevOcc = [&](int k) {
+    if (k >= int(w))
+      return k - int(w);
+    int last = k + int(w) * ((int(n) - 1 - k) / int(w));
+    return last - int(n);
+  };
   at.assign(cls.threads(), 0);
   // Each prefetch a fixed lead L before its own instance's state pass, L the
   // least gap to the state pass w before (so after its slot's previous
@@ -16607,7 +16617,7 @@ void StaticFolder::ppPrefetches(const Class &cls, unsigned w,
   // would share a position, at the previous occupant's pass as before.
   int lead = INT_MAX;
   for (unsigned k = 0; k < n; ++k)
-    lead = std::min(lead, stateAt(int(k)) - stateAt(int(k) - int(w)));
+    lead = std::min(lead, stateAt(int(k)) - stateAt(prevOcc(int(k))));
   // (A slot of its own: the previous occupant is the instance itself a
   // frame before, so the prefetch must follow that pass's write: at most a
   // frame less the write's registers.)
@@ -16623,7 +16633,7 @@ void StaticFolder::ppPrefetches(const Class &cls, unsigned w,
       taken[q] = 1;
     }
   for (unsigned k = 0; k < n; ++k)
-    at[order[k]] = clash ? stateAt(int(k) - int(w)) : stateAt(int(k)) - lead;
+    at[order[k]] = clash ? stateAt(prevOcc(int(k))) : stateAt(int(k)) - lead;
 }
 
 LogicalResult StaticFolder::chooseStreamWindows() {
@@ -16706,10 +16716,6 @@ LogicalResult StaticFolder::chooseStreamWindows() {
     if (vmemFixed) {
       unsigned W = unsigned(llvm::PowerOf2Ceil(
           std::max<uint64_t>(1, llvm::divideCeil(uint64_t(streamLead()) + 8, std::max(1u, P)))));
-      if (n > W && n % W)
-        return netlist.emitError("vmem-fixed: ")
-               << cls.name << ": " << n << " streamed instances not a multiple of its window's " << W
-               << " slots";
       ppPrefetches(cls, W, pf);
       bool ok = true;
       for (unsigned i = 0; ok && i < all; ++i) {
