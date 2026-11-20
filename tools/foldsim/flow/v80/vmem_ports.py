@@ -410,6 +410,11 @@ def main():
     if a.masters:
         print(p + m)
         return
+    if not a.floorplan:
+        # Each static port's queue (foldsim --vport-copy-queue: FOLDSIM_VPORT<p>_QUEUE in foldsim_sim.vh), else
+        # the kernel's 32.
+        for v in range(vport_count(a.sim_vh)):
+            print(f'`ifndef FOLDSIM_VPORT{v}_QUEUE\n`define FOLDSIM_VPORT{v}_QUEUE 32\n`endif')
     if n == 0:
         return
     if a.floorplan:
