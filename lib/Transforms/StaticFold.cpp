@@ -1203,6 +1203,9 @@ public:
   /// `vmem-link-engines` of them.
   bool vmemLinkEngine = false;
   unsigned vmemLinkEngines = 4;
+  /// `link-engine-span`: the most landings of a pass a link engine takes
+  /// (0: a reader class's streams all on one engine).
+  unsigned linkEngineSpan = 0;
   bool ppDirtyWriteback = false;
   /// `pp-idle-skip`: classes whose clean bits are kept (Class::idleTracked)
   /// and that may skip (Class::idleSkip), planned by planIdleSkip.
@@ -5037,27 +5040,38 @@ void StaticFolder::layoutLinkEngines(std::vector<LinkStream> &streams) {
   // One engine a reader class (in its SLR group, as the class is), its
   // members the class's streams in their order; a member's landings of a
   // pass after those of the members before it (its laid-out needs at most).
+  // `link-engine-span` S: the class's next engine once a stream would take
+  // its current one past S landings a pass (a stream of more than S its
+  // own engine); the engines land side by side, each its own span.
   linkEngineList.clear();
   std::map<std::pair<unsigned, unsigned>, unsigned> byReader;
-  std::map<unsigned, unsigned> readerSpan;
+  std::map<unsigned, unsigned> readerSub;
+  std::vector<unsigned> engineSpan;
   for (auto [k, st] : llvm::enumerate(streams)) {
     st.linkEngine = -1;
     st.landOff = st.landSpan = 0;
     if (st.excluded || !st.maxNeed)
       continue;
+    unsigned &sub = readerSub[st.rcls];
+    if (linkEngineSpan)
+      if (auto at = byReader.find({st.rcls, sub});
+          at != byReader.end() && engineSpan[at->second] + st.maxNeed > linkEngineSpan)
+        ++sub;
     auto [it, fresh] = byReader.try_emplace(
-        {st.rcls, 0u}, unsigned(linkEngineList.size()));
-    if (fresh)
+        {st.rcls, sub}, unsigned(linkEngineList.size()));
+    if (fresh) {
       linkEngineList.emplace_back().rcls = st.rcls;
+      engineSpan.push_back(0);
+    }
     auto &le = linkEngineList[it->second];
     st.linkEngine = int(it->second);
-    st.landOff = readerSpan[st.rcls];
-    readerSpan[st.rcls] += st.maxNeed;
+    st.landOff = engineSpan[it->second];
+    engineSpan[it->second] += st.maxNeed;
     le.pingPong &= st.twoSets && st.maxNeed == 1;
     le.streams.push_back(unsigned(k));
   }
-  for (auto &le : linkEngineList) {
-    le.span = readerSpan[le.rcls];
+  for (auto [e, le] : llvm::enumerate(linkEngineList)) {
+    le.span = engineSpan[e];
     for (unsigned k : le.streams)
       streams[k].landSpan = le.span;
   }
@@ -35401,6 +35415,7 @@ void FoldStaticPass::runOnOperation() {
   folder.vmemSirEngine = vmemSirEngine;
   folder.vmemLinkEngine = vmemLinkEngine;
   folder.vmemLinkEngines = vmemLinkEngines;
+  folder.linkEngineSpan = linkEngineSpan;
   if (vmemFixed) {
     // The frame at least two stream leads (a prefetch a round trip ahead,
     // after the frame before's write-back): every stream that streams at

@@ -563,6 +563,8 @@ def frame_options(a):
         fold += ' vmem-link-engine'
     if getattr(a, 'vmem_link_engines', 0):
         fold += f' vmem-link-engines={a.vmem_link_engines}'
+    if getattr(a, 'link_engine_span', 0):
+        fold += f' link-engine-span={a.link_engine_span}'
     if getattr(a, 'link_hbm_beat_rows', False):
         fold += ' link-hbm-beat-rows'
     if getattr(a, 'link_landing_block', 0):
@@ -2946,6 +2948,11 @@ def build_parser():
                          'no memory an entry a producer instance (foldsim-fold-static vmem-link-engine)')
     ap.add_argument('--vmem-link-engines', type=int, default=0, metavar='E',
                     help='with --vmem-link-engine: the link engines, a device constant (0: the pass default, 4)')
+    ap.add_argument('--link-engine-span', type=int, default=0, metavar='S',
+                    help='with --link-engines: the most landings a pass one link engine makes (0: no limit): a '
+                         "reader's streams split over engines landing side by side, so a pass holds the reader's "
+                         'link port S + 2 positions, not all its streams\' landings (foldsim-fold-static '
+                         'link-engine-span)')
     ap.add_argument('--vmem-min-frame', type=int, default=0, metavar='HC',
                     help='with --vmem-fixed: the shortest frame (0: twice the stream lead + 64)')
     ap.add_argument('--link-pending-counts', action='store_true',

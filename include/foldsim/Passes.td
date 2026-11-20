@@ -1153,6 +1153,14 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "With vmem-link-engine: the link engines, a device constant (the "
            "same for any design and N): each holds the members whose "
            "landings, reads and writes leave each other's positions free">,
+    Option<"linkEngineSpan", "link-engine-span", "unsigned", "0",
+           "With link-engines: the most landings a pass one link engine "
+           "makes (0: no limit): a reader class's streams, in their order, "
+           "go on as many engines as keep each engine's landings of a pass "
+           "within it, the engines landing side by side, so that a pass "
+           "holds the reader's link port that many positions and two more, "
+           "not the landings of all its streams (a reader of many streams "
+           "and instances otherwise bounds the frame by their product)">,
     Option<"vmemMinFrame", "vmem-min-frame", "unsigned", "0",
            "With vmem-fixed: the shortest frame (host cycles; 0: twice the "
            "stream lead plus 64), so that every prefetch leads by a round "
