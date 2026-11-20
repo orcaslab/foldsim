@@ -21073,11 +21073,12 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     vm.firstOutput = copy.getNumOutputPorts();
     std::string name = ("vm" + Twine(k) + "_").str();
     SmallVector<std::pair<StringAttr, Value>> ports;
-    for (auto [what, value] :
-         llvm::zip(ArrayRef<StringRef>{"rd_valid", "rd_inst", "rd_row", "wr_valid",
-                                       "wr_inst", "wr_row", "wr_data", "wr_mask",
-                                       "pending"},
-                   values))
+    // (A named array: an ArrayRef of a braced list in the range would point
+    // at an array that dies before the loop runs.)
+    static const StringRef kPortNames[] = {"rd_valid", "rd_inst", "rd_row",
+                                           "wr_valid", "wr_inst", "wr_row",
+                                           "wr_data",  "wr_mask", "pending"};
+    for (auto [what, value] : llvm::zip(ArrayRef<StringRef>(kPortNames), values))
       ports.push_back({b.getStringAttr(name + what), value});
     copy.appendOutputs(ports);
   }
