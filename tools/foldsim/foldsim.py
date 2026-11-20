@@ -557,6 +557,8 @@ def frame_options(a):
         fold += ' vmem-fixed'
     if getattr(a, 'vmem_min_frame', 0):
         fold += f' vmem-min-frame={a.vmem_min_frame}'
+    if getattr(a, 'vmem_sir_engine', False):
+        fold += ' vmem-sir-engine'
     if getattr(a, 'link_hbm_beat_rows', False):
         fold += ' link-hbm-beat-rows'
     if getattr(a, 'link_landing_block', 0):
@@ -2867,6 +2869,10 @@ def build_parser():
     ap.add_argument('--vmem-fixed', action='store_true',
                     help='the fixed virtual-memory shell: engines, rings and windows sized by the device and the class '
                          'list, never by N (foldsim-fold-static vmem-fixed); with --page-engines and --link-engines')
+    ap.add_argument('--vmem-sir-engine', action='store_true',
+                    help="a PP class's packed stores (a row an instance) as a member of a fixed engine "
+                         '(foldsim_vmem_engine, ports ve<k>_*): forwarded through its ring or streamed from HBM, '
+                         'no storage indexed by the instance (foldsim-fold-static vmem-sir-engine)')
     ap.add_argument('--vmem-min-frame', type=int, default=0, metavar='HC',
                     help='with --vmem-fixed: the shortest frame (0: twice the stream lead + 64)')
     ap.add_argument('--link-pending-counts', action='store_true',
@@ -4064,6 +4070,11 @@ def main():
     for entry in re.findall(r'"([^"]*)"', vps.group(1)) if vps else []:
         info['vports'].append(dict(zip(('DW', 'MW', 'TW', 'OW', 'LMAX', 'COPY', 'NEED_IN', 'HZ', 'BYTES', 'ZERO', 'FS', 'KS'),
                                        (int(x) for x in entry.split(':')))))
+    # `vmem-sir-engine`: the fixed engines (foldsim_vmem_engine), in the
+    # simulator's ve<k>_ order: D, L, FENCE, BW and the rows (beats) of each.
+    ves = re.search(r'foldsim\.vengines = \[(.*?)\]', sim_text)
+    info['vengines'] = [dict(zip(('D', 'L', 'FENCE', 'BW', 'ROWS'), (int(x) for x in entry.split(':'))))
+                        for entry in (re.findall(r'"([^"]*)"', ves.group(1)) if ves else [])]
     # Each port's region where the kernel binds the ports to its device-memory
     # masters (no direct HBM channels): after the virtual memories' regions in
     # the kernel's vmem space, at FOLDSIM_VPORT<p>_BASE of the ports' part,

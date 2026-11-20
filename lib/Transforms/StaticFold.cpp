@@ -230,6 +230,17 @@ struct Class {
   bool idleTracked = false, idleSkip = false;
   unsigned idleCleanOut = 0;
   Value idleClean;
+  /// `vmem-sir-engine`: its packed stores (PP's stored registers, a row an
+  /// instance) are a member of a fixed engine (foldsim_vmem_engine, the
+  /// simulator's ve<k>_* ports) instead of a memory of a row an instance:
+  /// the row lands at its read pass (the copy's `sir_land` input, the
+  /// engine's landing at the decision) and leaves a host cycle after its
+  /// state pass (`sir_wvalid` / `sir_wdata` / `sir_wmask`: the enabled
+  /// lanes' bits; the simulator merges the row read for the others).
+  /// sirEngineBits: the row's bits (at most a beat); sirEngineOut: the first
+  /// of the three outputs.
+  bool sirEngine = false, sirEngineLogged = false, sirEngineMasked = false;
+  unsigned sirEngineBits = 0, sirEngineOut = 0;
   /// Its packed stores (PP's stored registers, on chip outside the rows):
   /// whether the state pass changed any of their enabled bits (at the pass),
   /// ORed into the evaluation's clean bit.
@@ -475,6 +486,11 @@ static constexpr int kLinkLatency = 2, kForwardedLinkLatency = 1;
 /// A virtual memory's controller reports its free request entries in this
 /// many bits (VMEM_INTERFACE.md, guarantee 2: StaticFolder::virtualRoom).
 static constexpr unsigned kVirtualFreeWidth = 16;
+/// `vmem-sir-engine`: the fixed engine's (foldsim_vmem_engine) parameters:
+/// ring slots 2^kSirEngineSW (D), lead kSirEngineL (L), beat address bits.
+static constexpr unsigned kSirEngineSW = 12, kSirEngineL = 1024, kSirEngineBW = 26;
+/// `vmem-sir-engine`: the writes waiting for a step (a power of two).
+static constexpr unsigned kSirWriteQueue = 8;
 /// `vmem-rings`: the most reads of a ring memory in flight (its table's
 /// entries), whatever the instances.
 static constexpr unsigned kRingReads = 32;
@@ -1181,6 +1197,8 @@ public:
   /// windows sized by the device and the class list, never by the instance
   /// count or the schedule's positions.
   bool vmemFixed = false;
+  /// `vmem-sir-engine`: PP's packed stores on fixed engines (Class::sirEngine).
+  bool vmemSirEngine = false;
   bool ppDirtyWriteback = false;
   /// `pp-idle-skip`: classes whose clean bits are kept (Class::idleTracked)
   /// and that may skip (Class::idleSkip), planned by planIdleSkip.
@@ -1554,6 +1572,26 @@ private:
   /// from its capture registers and constants: the multicycle paths are
   /// exactly the cone's.
   LogicalResult checkMulticycle(Class &cls);
+  /// `vmem-sir-engine`: the next read of a row is G = ii - stages steps after
+  /// its state pass, its write at most `delay` steps after it (the copy's
+  /// four host cycles, the queue's cycle and the writes queued before):
+  /// 1 forwarded (G <= D, the gap at least 4), 2 through HBM (G - delay at
+  /// least D: past the fence), 0 neither.
+  int sirEngineRegime(const Class &cls) const {
+    int G = int(ii) - int(cls.stages), delay = 5 + int(kSirWriteQueue), D = 1 << kSirEngineSW;
+    return G <= D && G - delay >= 4 ? 1 : G >= D + delay ? 2 : 0;
+  }
+  /// `vmem-sir-engine`: a class's engine program. `land` (null on an
+  /// error) is the copy's landing input; `ports` the engine's simulator-side
+  /// outputs in port order (step, rd_valid, rd_beat, wr_valid, wr_beat,
+  /// wr_data, wr_strb, fw_valid, fw_gap, fw_data).
+  struct SirEngineOut {
+    Value land;
+    SmallVector<Value> ports;
+  };
+  SirEngineOut sirEngineProgram(ImplicitLocOpBuilder &b, Class &cls, Value at, Value clk,
+                                Value reset, Value landData, Value frame0, Value frames01,
+                                Value wvalid, Value wdata, Value wmask, StringRef pre);
   LogicalResult buildSim();
 
   ModuleOp top;
@@ -15501,11 +15539,13 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
   };
 
   // The rows' registers become placeholders (their values at their rows).
-  for (auto &write : writes)
-    if (ramRegs.contains(write.reg)) {
-      heldValues.push_back(write.data);
-      heldValues.push_back(write.enable ? write.enable : one);
-    }
+  // (Every write's, not the rows' alone: a stored register's next value or
+  // enable may be a row's register, erased below. 11-20 VMEM3: c1b's
+  // SIGSEGV, a stored register's write built from the erased row register.)
+  for (auto &write : writes) {
+    heldValues.push_back(write.data ? write.data : one);
+    heldValues.push_back(write.enable ? write.enable : one);
+  }
   auto *keeper = UnrealizedConversionCastOp::create(b, TypeRange{}, heldValues)
                      .getOperation();
   for (auto &write : writes) {
@@ -15528,17 +15568,30 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
     write.reg.erase();
     write.reg = {};
   }
-  // (A row's next value may have been another row's register: read back.)
+  // (A write's next value or enable may have been a row's register: read
+  // back.)
   {
     unsigned k = 0;
-    for (auto &write : writes)
-      if (!write.reg) {
-        write.data = keeper->getOperand(k++);
-        write.enable = write.enable ? keeper->getOperand(k) : Value();
-        ++k;
-      }
+    for (auto &write : writes) {
+      write.data = write.data ? keeper->getOperand(k) : Value();
+      write.enable = write.enable ? keeper->getOperand(k + 1) : Value();
+      k += 2;
+    }
   }
   keeper->erase();
+  // Every write's next value and enable (the rows' and the stored
+  // registers'), kept as uses until the writes below: a banked read replaces
+  // its read's data (a next value or an enable may be that data itself) and
+  // erases the read.
+  SmallVector<Value> pending;
+  for (auto &write : writes) {
+    if (write.data)
+      pending.push_back(write.data);
+    if (write.enable)
+      pending.push_back(write.enable);
+  }
+  auto *pendingKeeper =
+      UnrealizedConversionCastOp::create(b, TypeRange{}, pending).getOperation();
 
   // Banked reads: each bank's own address, enable and instance registers.
   struct Bank {
@@ -15726,6 +15779,17 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
       write.erase();
     }
     memory.erase();
+  }
+
+  {
+    unsigned k = 0;
+    for (auto &write : writes) {
+      if (write.data)
+        write.data = pendingKeeper->getOperand(k++);
+      if (write.enable)
+        write.enable = pendingKeeper->getOperand(k++);
+    }
+    pendingKeeper->erase();
   }
 
   // The writes at the state pass: the stores' registers, through captures.
@@ -17274,12 +17338,37 @@ LogicalResult StaticFolder::buildPPStream(
   // Each slot's instance, recorded as its prefetch starts: a response's slot
   // is the one holding its instance (a slot holds one instance at a time),
   // a compare a slot, not a table of the instances.
+  // Each slot starts (power-up and reset) holding its first occupant, the
+  // streamed instance first in state-pass order of those whose slot it is,
+  // so that no two slots ever hold one instance; a slot no instance has
+  // (vmem-fixed's ceiling: a window of more slots than streamed instances)
+  // is never compared. (11-20 VMEM3: such slots held instance 0 from
+  // power-up, and a response of instance 0 ORed their indices into a slot
+  // not its own: its pass waited for ever.)
   SmallVector<Value> slotInst;
+  SmallVector<unsigned> slotIndex;
   if (idxWidth && slotBits) {
+    SmallVector<int> occupant(cls.pageWindow, -1);
+    SmallVector<unsigned> order;
+    for (unsigned i = 0; i < threads; ++i)
+      if (cls.ppStreamed.empty() || cls.ppStreamed[i])
+        order.push_back(i);
+    llvm::stable_sort(order, [&](unsigned x, unsigned y) {
+      return cls.slot[kState][x] < cls.slot[kState][y];
+    });
+    for (unsigned i : order)
+      if (cls.windowSlot[i] < cls.pageWindow && occupant[cls.windowSlot[i]] < 0)
+        occupant[cls.windowSlot[i]] = int(i);
     Value startInst2 = reg(offChip3[1], "pps_start_inst2");
     for (unsigned w = 0; w < cls.pageWindow; ++w) {
+      if (occupant[w] < 0)
+        continue;
       auto next = edges.get(bits(idxWidth));
-      Value held = reg(next, "pps_slot_inst" + Twine(w));
+      Value first = constant(idxWidth, uint64_t(occupant[w]));
+      Value held = keep(seq::FirRegOp::create(b, next, hostClock,
+                                              b.getStringAttr("pps_slot_inst" + Twine(w)), hostReset,
+                                              first, hw::InnerSymAttr{}, /*isAsync=*/false,
+                                              b.getIntegerAttr(bits(idxWidth), occupant[w])));
       Value here = resetReg(comb::AndOp::create(
                           b, offChip3[0],
                           comb::AndOp::create(
@@ -17291,6 +17380,7 @@ LogicalResult StaticFolder::buildPPStream(
                       "pps_slot_set2_" + Twine(w));
       next.setValue(comb::MuxOp::create(b, here, startInst2, held));
       slotInst.push_back(held);
+      slotIndex.push_back(w);
     }
   }
   Value first2 = resetReg(first3, "pps_first2");
@@ -17396,7 +17486,8 @@ LogicalResult StaticFolder::buildPPStream(
       Value acc = constant(slotBits, 0);
       for (unsigned w = 0; w < hit.size(); ++w)
         acc = comb::OrOp::create(
-            b, acc, comb::MuxOp::create(b, hit[w], constant(slotBits, w), constant(slotBits, 0)));
+            b, acc, comb::MuxOp::create(b, hit[w], constant(slotBits, slotIndex[w]),
+                                        constant(slotBits, 0)));
       rspSlot = acc;
     } else {
       rspSlot = ppStreamSlot(cls, b, rspInstance);
@@ -19246,6 +19337,10 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   // With page masks, each enable's register, one per enable.
   DenseMap<std::pair<Value, unsigned>, Value> pagedEnableRegs;
   BackedgeBuilder pageEdges(b, model.getLoc());
+  // `vmem-sir-engine`: the packed stores' landing (the copy's last input,
+  // set once the ports are appended) and the whole row written.
+  std::optional<Backedge> sirLand;
+  Value sirWValid, sirWData, sirWMask;
   // CSF PP: the registers its rows leave out, packed into 72-bit columns of
   // an instance's row each (read at the instance two host cycles ahead,
   // written a host cycle after the state pass, as state in RAM of P = 1),
@@ -19768,8 +19863,34 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     }
     for (unsigned c = 0; c < columns; ++c)
       cols[c].region = &regions[regions.size() - columns + c];
-    for (auto &col : cols) {
+    // `vmem-sir-engine`: a PP class's row (at most a beat) from the engine:
+    // its landing at the read pass's decision, three host cycles before the
+    // row's output register as the memory's read (inst2, a host cycle's
+    // latency, the output register) had it.
+    bool engine = vmemSirEngine && cls.pp && threads > 1 && layoutBits <= 512 &&
+                  sirEngineRegime(cls) != 0;
+    if (vmemSirEngine && cls.pp && threads > 1 && !engine)
+      llvm::errs() << "foldsim-fold-static: vmem-sir-engine: " << cls.name << ": "
+                   << (layoutBits > 512 ? "a row of more than a beat"
+                                        : "a frame neither the ring nor the fence fits")
+                   << ": its packed stores stay on chip\n";
+    Value landRow;
+    if (engine) {
+      cls.sirEngine = true;
+      cls.sirEngineBits = unsigned(layoutBits);
+      sirLand.emplace(pageEdges.get(bits(512)));
+      Value l = Value(*sirLand);
+      for (const char *stage : {"_sir_land2", "_sir_land1", "_sir_land0"})
+        l = seq::FirRegOp::create(b, l, hostClock, b.getStringAttr(cls.name + stage));
+      landRow = l;
+    }
+    for (auto [c, col] : llvm::enumerate(cols)) {
       auto &region = *col.region;
+      if (engine) {
+        col.out = b.createOrFold<comb::ExtractOp>(bits(col.width), landRow,
+                                                  unsigned(c) * colBits);
+        continue;
+      }
       auto memType = seq::FirMemType::get(
           context, entries, col.width,
           masked ? std::optional<size_t>(col.width / grain)
@@ -19810,9 +19931,11 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       values.push_back(
           b.createOrFold<hw::BitcastOp>(Value(reg.value).getType(), value));
     }
+    SmallVector<Value> engineParts, engineMasks;
     for (auto [c, col] : llvm::enumerate(cols)) {
       auto &region = *col.region;
       std::string prefix = region.prefix;
+      Value engineMask;
       if (!region.instStaged)
         region.instStaged = keep(seq::FirRegOp::create(
             b, region.inst, hostClock,
@@ -19836,6 +19959,7 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
                                          b.getStringAttr(prefix + "_sir_wdata"));
       Value enable = seq::FirRegOp::create(b, region.state, hostClock,
                                            b.getStringAttr(prefix + "_sir_wen"));
+      Value wholeEnable = enable;
       Value mask;
       if (masked) {
         // A lane's enable, staged once a column.
@@ -19857,6 +19981,15 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
           high.push_back(kept);
         }
         mask = high.size() == 1 ? high[0] : b.createOrFold<comb::ConcatOp>(high);
+        // `vmem-sir-engine`: the lanes' enables as a bit mask (the simulator
+        // keeps the row read at the read pass for the lanes not enabled).
+        if (engine) {
+          SmallVector<Value> wide;
+          for (unsigned k = lanes; k-- > 0;)
+            wide.push_back(b.createOrFold<comb::ReplicateOp>(
+                bits(grain), b.createOrFold<comb::ExtractOp>(bits(1), mask, k)));
+          engineMask = wide.size() == 1 ? wide[0] : b.createOrFold<comb::ConcatOp>(wide);
+        }
         // A column of one lane: no mask (lowering ignores a mask of one).
         if (lanes == 1) {
           enable = comb::AndOp::create(b, enable, mask);
@@ -19892,8 +20025,31 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
                                  ? Value(comb::OrOp::create(b, cls.idleStoreDirty, changed))
                                  : changed;
       }
+      if (engine) {
+        engineParts.push_back(data);
+        engineMasks.push_back(engineMask ? engineMask
+                                         : hw::ConstantOp::create(
+                                               b, APInt::getAllOnes(col.width)));
+        if (!sirWValid)
+          sirWValid = wholeEnable;
+        continue;
+      }
       seq::FirMemWriteOp::create(b, col.memory, region.instStaged, hostClock,
                                  enable, data, mask);
+    }
+    if (engine) {
+      // (Columns from the row's low bits; zero above the row.)
+      auto beat = [&](ArrayRef<Value> parts) -> Value {
+        SmallVector<Value> hi(parts.rbegin(), parts.rend());
+        Value row = hi.size() == 1 ? hi[0] : b.createOrFold<comb::ConcatOp>(hi);
+        unsigned w = hw::getBitWidth(row.getType());
+        return w < 512 ? b.createOrFold<comb::ConcatOp>(
+                             hw::ConstantOp::create(b, bits(512 - w), 0), row)
+                       : row;
+      };
+      sirWData = beat(engineParts);
+      sirWMask = beat(engineMasks);
+      cls.sirEngineMasked = masked;
     }
     for (auto [reg, value] : llvm::zip(sirRegs, values))
       reg.value.setValue(value);
@@ -21122,11 +21278,12 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     vm.firstOutput = copy.getNumOutputPorts();
     std::string name = ("vm" + Twine(k) + "_").str();
     SmallVector<std::pair<StringAttr, Value>> ports;
-    for (auto [what, value] :
-         llvm::zip(ArrayRef<StringRef>{"rd_valid", "rd_inst", "rd_row", "wr_valid",
-                                       "wr_inst", "wr_row", "wr_data", "wr_mask",
-                                       "pending"},
-                   values))
+    // (A named array: an ArrayRef of a braced list in the range would point
+    // at an array that dies before the loop runs.)
+    static const StringRef kPortNames[] = {"rd_valid", "rd_inst", "rd_row",
+                                           "wr_valid", "wr_inst", "wr_row",
+                                           "wr_data",  "wr_mask", "pending"};
+    for (auto [what, value] : llvm::zip(ArrayRef<StringRef>(kPortNames), values))
       ports.push_back({b.getStringAttr(name + what), value});
     copy.appendOutputs(ports);
   }
@@ -21134,6 +21291,15 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   if (cls.idleTracked && cls.idleClean) {
     cls.idleCleanOut = copy.getNumOutputPorts();
     copy.appendOutputs({{b.getStringAttr("ppclean"), cls.idleClean}});
+  }
+  // `vmem-sir-engine`: the packed stores' write after every other output,
+  // their landing after every other input.
+  if (cls.sirEngine) {
+    cls.sirEngineOut = copy.getNumOutputPorts();
+    copy.appendOutputs({{b.getStringAttr("sir_wvalid"), sirWValid},
+                        {b.getStringAttr("sir_wdata"), sirWData},
+                        {b.getStringAttr("sir_wmask"), sirWMask}});
+    sirLand->setValue(copy.appendInput("sir_land", b.getIntegerType(512)).second);
   }
   cls.copy = copy;
   model.erase();
@@ -21149,6 +21315,207 @@ static bool isPathLogic(Operation *op) {
              hw::ArrayCreateOp, hw::ArrayGetOp, hw::ArraySliceOp,
              hw::ArrayConcatOp, hw::ArrayInjectOp, hw::StructCreateOp,
              hw::StructExtractOp, hw::StructInjectOp, hw::StructExplodeOp>(op);
+}
+
+/// `vmem-sir-engine`: the program of a class's packed-stores engine
+/// (foldsim_vmem_engine, D 4096, L 1024). A step a position the class's
+/// sequencer shows (`at` below ii; a bubble or no frame shows ii), so the
+/// engine's step q is the position's index since the reset. Instance i's row
+/// lands at its read pass r = s - stages (s its state slot): the copy's
+/// landing input then, zero for a pass of frame 0 (nothing written before).
+/// Its write is queued four host cycles after its state pass (the copy's
+/// sir_wvalid) and leaves at a step, the next read G = ii - stages steps
+/// after the state pass, less the steps since (at most `delay`):
+/// - G <= D: forwarded into the ring at that read's step (no HBM traffic);
+/// - G >= D + delay: written to HBM at the row's address and read back L
+///   steps before the next read (its age past FENCE = D - L, the fence);
+/// - between: an error (no ring and no fence fit).
+/// A row's address is its state pass's rank among the class's state slots
+/// by position (a count of state passes since position 0, the same every
+/// frame): no table of instances. The reads issue at the positions L before
+/// the landings, their rank a count from the position L before position 0's.
+StaticFolder::SirEngineOut
+StaticFolder::sirEngineProgram(ImplicitLocOpBuilder &b, Class &cls, Value at, Value clk,
+                               Value reset, Value landData, Value frame0, Value frames01,
+                               Value wvalid, Value wdata, Value wmask, StringRef pre) {
+  SirEngineOut out;
+  constexpr unsigned D = 1u << kSirEngineSW, L = kSirEngineL;
+  unsigned pw = hw::getBitWidth(at.getType());
+  unsigned threads = cls.threads();
+  unsigned ow = std::max(1u, unsigned(llvm::Log2_32_Ceil(threads)));
+  auto constant = [&](unsigned w, uint64_t v) -> Value {
+    return hw::ConstantOp::create(b, b.getIntegerType(w), v);
+  };
+  auto reg = [&](Value next, const Twine &name) -> Value {
+    return seq::FirRegOp::create(b, next, clk, b.getStringAttr(pre + "_" + name));
+  };
+  auto resetReg = [&](Value next, const Twine &name, uint64_t init) -> Value {
+    auto type = next.getType();
+    return seq::FirRegOp::create(b, next, clk, b.getStringAttr(pre + "_" + name), reset,
+                                 hw::ConstantOp::create(b, type, init), hw::InnerSymAttr{},
+                                 /*isAsync=*/false, b.getIntegerAttr(type, init));
+  };
+  auto eq = [&](Value v, uint64_t k) -> Value {
+    return comb::ICmpOp::create(b, comb::ICmpPredicate::eq, v,
+                                constant(hw::getBitWidth(v.getType()), k));
+  };
+  auto mux = [&](Value c, Value t, Value f) -> Value {
+    return comb::MuxOp::create(b, c, t, f);
+  };
+  auto zext = [&](Value v, unsigned w) -> Value {
+    unsigned vw = hw::getBitWidth(v.getType());
+    return vw >= w ? v : b.createOrFold<comb::ConcatOp>(constant(w - vw, 0), v);
+  };
+  if (shortLead || cls.idleSkip) {
+    cls.copy->emitError("vmem-sir-engine: '")
+        << cls.name << "': " << (shortLead ? "a short decision lead" : "pp-idle-skip");
+    return out;
+  }
+  int iiI = int(ii);
+  int G = iiI - int(cls.stages);
+  int regime = sirEngineRegime(cls);
+  bool forward = regime == 1;
+  if (!regime) {
+    cls.copy->emitError("vmem-sir-engine: '") << cls.name << "': no regime";
+    return out;
+  }
+  SmallVector<uint64_t> landRow(ii + 1, 0), landTail(ii + 1, 0), stateRow(ii + 1, 0),
+      issueRow(ii + 1, 0);
+  for (unsigned i = 0; i < threads; ++i) {
+    int s = cls.slot[kState][i], r = s - int(cls.stages);
+    if (r < 0) {
+      cls.copy->emitError("vmem-sir-engine: a read pass before the frame");
+      return out;
+    }
+    landRow[unsigned(r % iiI)] = 1;
+    landTail[unsigned(r % iiI)] = r >= iiI;
+    stateRow[unsigned(s % iiI)] = 1;
+    issueRow[unsigned((((r - int(L)) % iiI) + iiI) % iiI)] = 1;
+  }
+  Value step = comb::ICmpOp::create(b, comb::ICmpPredicate::ne, at, constant(pw, ii));
+  // The engine's step count (its q).
+  auto qEdge = BackedgeBuilder(b, b.getLoc());
+  auto qNext = qEdge.get(b.getIntegerType(kSirEngineSW));
+  Value q = resetReg(qNext, "q", 0);
+  qNext.setValue(comb::AddOp::create(b, q, zext(step, kSirEngineSW)));
+  // The landing: zero at a pass of frame 0.
+  Value landing = table(b, at, landRow, 1);
+  Value tailAt = table(b, at, landTail, 1);
+  Value first = mux(tailAt, frames01, frame0);
+  out.land = mux(comb::AndOp::create(b, landing, first), constant(512, 0), landData);
+  // Masked lanes: the row as landed, kept from its read pass to its write
+  // (a queue in landing order, which the state passes keep; an evaluation
+  // of frame -1, a tail read before any frame finished, has none), the
+  // lanes not enabled from it.
+  if (cls.sirEngineMasked) {
+    // (Its depth: the most read passes from one's to its write, a margin.)
+    SmallVector<int> rs;
+    for (unsigned i = 0; i < threads; ++i)
+      rs.push_back(cls.slot[kState][i] - int(cls.stages));
+    llvm::sort(rs);
+    unsigned most = 1;
+    for (int r : rs) {
+      int hi = r + int(cls.stages) + 8;
+      unsigned n = 0;
+      for (int k = -1; k <= 2; ++k) {
+        auto lo = std::lower_bound(rs.begin(), rs.end(), r - k * iiI);
+        auto up = std::upper_bound(rs.begin(), rs.end(), hi - k * iiI);
+        n += unsigned(std::max<long>(0, up - lo));
+      }
+      most = std::max(most, n);
+    }
+    unsigned depth = unsigned(llvm::PowerOf2Ceil(most + 2)), dw = llvm::Log2_32(depth);
+    auto mem = seq::FirMemOp::create(
+        b, seq::FirMemType::get(b.getContext(), depth, 512, std::optional<size_t>(1)),
+        /*readLatency=*/0, /*writeLatency=*/1, seq::RUW::Undefined, seq::WUW::Undefined,
+        b.getStringAttr(pre + "_held"), hw::InnerSymAttr{}, seq::FirMemInitAttr{},
+        StringAttr{}, Attribute{});
+    auto hEdge = BackedgeBuilder(b, b.getLoc());
+    auto pushEdge = hEdge.get(b.getIntegerType(dw)), popEdge = hEdge.get(b.getIntegerType(dw));
+    Value pushAt = resetReg(pushEdge, "held_push", 0), popAt = resetReg(popEdge, "held_pop", 0);
+    Value push = comb::AndOp::create(
+        b, ValueRange{step, landing,
+                      comb::XorOp::create(b, comb::AndOp::create(b, tailAt, frame0),
+                                          constant(1, 1))},
+        false);
+    seq::FirMemWriteOp::create(b, mem, pushAt, clk, push, out.land, Value{});
+    pushEdge.setValue(comb::AddOp::create(b, pushAt, zext(push, dw)));
+    popEdge.setValue(comb::AddOp::create(b, popAt, zext(wvalid, dw)));
+    Value old = seq::FirMemReadOp::create(b, mem, popAt, clk, constant(1, 1));
+    Value keepOld = comb::XorOp::create(b, wmask, hw::ConstantOp::create(b, APInt::getAllOnes(512)));
+    wdata = comb::OrOp::create(b, comb::AndOp::create(b, wdata, wmask),
+                               comb::AndOp::create(b, old, keepOld));
+  }
+  // The state pass's rank (the row's address) and the next read's step.
+  Value statePos = table(b, at, stateRow, 1);
+  auto cEdge = qEdge.get(b.getIntegerType(ow));
+  Value cnt = resetReg(cEdge, "srank", 0);
+  Value rank = mux(eq(at, 0), constant(ow, 0), cnt);
+  cEdge.setValue(mux(step, comb::AddOp::create(b, rank, zext(statePos, ow)), cnt));
+  Value tq = forward ? Value(comb::AddOp::create(b, q, constant(kSirEngineSW, unsigned(G) % D)))
+                     : zext(rank, std::max(ow, unsigned(kSirEngineSW)));
+  unsigned tw = hw::getBitWidth(tq.getType());
+  // (Four host cycles, as the copy's write.)
+  for (unsigned k = 4; k-- > 0;)
+    tq = reg(tq, "wtarget" + Twine(k));
+  // The writes: queued as they arrive (four host cycles after their state
+  // passes), the head issued at a step. A burst of bubbles holds back the
+  // arrivals of the passes decided before it: at most kSirWriteQueue (the
+  // passes of four positions and their followers), so the delay from a
+  // state pass to its write is at most 5 + kSirWriteQueue steps.
+  unsigned qw = llvm::Log2_32(kSirWriteQueue);
+  auto wq = seq::FirMemOp::create(
+      b, seq::FirMemType::get(b.getContext(), kSirWriteQueue, 512 + tw, std::optional<size_t>(1)),
+      /*readLatency=*/0, /*writeLatency=*/1, seq::RUW::Undefined, seq::WUW::Undefined,
+      b.getStringAttr(pre + "_wq"), hw::InnerSymAttr{}, seq::FirMemInitAttr{}, StringAttr{},
+      Attribute{});
+  auto tailEdge = qEdge.get(b.getIntegerType(qw + 1));
+  auto headEdge = qEdge.get(b.getIntegerType(qw + 1));
+  Value tail = resetReg(tailEdge, "wq_tail", 0), head = resetReg(headEdge, "wq_head", 0);
+  seq::FirMemWriteOp::create(b, wq, b.createOrFold<comb::ExtractOp>(b.getIntegerType(qw), tail, 0),
+                             clk, wvalid, b.createOrFold<comb::ConcatOp>(tq, wdata), Value{});
+  Value any = comb::ICmpOp::create(b, comb::ICmpPredicate::ne, head, tail);
+  Value issue = comb::AndOp::create(b, step, any);
+  tailEdge.setValue(comb::AddOp::create(b, tail, zext(wvalid, qw + 1)));
+  headEdge.setValue(comb::AddOp::create(b, head, zext(issue, qw + 1)));
+  Value entry = seq::FirMemReadOp::create(
+      b, wq, b.createOrFold<comb::ExtractOp>(b.getIntegerType(qw), head, 0), clk, constant(1, 1));
+  Value wd = b.createOrFold<comb::ExtractOp>(b.getIntegerType(512), entry, 0);
+  Value wt = b.createOrFold<comb::ExtractOp>(b.getIntegerType(tw), entry, 512);
+  Value zero1 = constant(1, 0);
+  Value rdValid = zero1, rdBeat = constant(kSirEngineBW, 0);
+  Value wrValid = zero1, wrBeat = constant(kSirEngineBW, 0), wrData = constant(512, 0);
+  Value fwValid = zero1, fwGap = constant(kSirEngineSW, 0), fwData = constant(512, 0);
+  if (forward) {
+    fwValid = issue;
+    fwGap = comb::SubOp::create(b, b.createOrFold<comb::ExtractOp>(
+                                       b.getIntegerType(kSirEngineSW), wt, 0), q);
+    fwData = wd;
+  } else {
+    wrValid = issue;
+    wrBeat = zext(b.createOrFold<comb::ExtractOp>(b.getIntegerType(ow), wt, 0), kSirEngineBW);
+    wrData = wd;
+    // The reads, L before their landings, their rank a count from the
+    // position L before position 0's (a rotation of the state ranks).
+    unsigned p0 = unsigned((((-int(cls.stages) - int(L)) % iiI) + iiI) % iiI);
+    Value issueAt = table(b, at, issueRow, 1);
+    auto iEdge = qEdge.get(b.getIntegerType(ow));
+    Value icnt = resetReg(iEdge, "irank", 0);
+    Value irank = mux(eq(at, p0), constant(ow, 0), icnt);
+    iEdge.setValue(mux(step, comb::AddOp::create(b, irank, zext(issueAt, ow)), icnt));
+    rdValid = comb::AndOp::create(b, step, issueAt);
+    rdBeat = zext(irank, kSirEngineBW);
+  }
+  out.ports = {step,   rdValid, rdBeat, wrValid, wrBeat, wrData, constant(64, ~uint64_t(0)),
+               fwValid, fwGap, fwData};
+  if (!cls.sirEngineLogged) {
+    cls.sirEngineLogged = true;
+    llvm::errs() << "foldsim-fold-static: vmem-sir-engine: " << cls.name << ": " << pre
+                 << ", a row of " << cls.sirEngineBits << " bits, the next read " << G
+                 << " steps on: " << (forward ? "forwarded in the ring" : "through HBM")
+                 << " (D " << D << ", L " << L << ")\n";
+  }
+  return out;
 }
 
 LogicalResult StaticFolder::checkMulticycle(Class &cls) {
@@ -22786,6 +23153,33 @@ LogicalResult StaticFolder::buildSim() {
     addPort(name + "wr_data", dw, false);
     addPort(name + "wr_mask", mw, false);
   }
+  // `vmem-sir-engine`: each engine's simulator side (foldsim_vmem_engine's
+  // step, read, write and forward of the step; its ready for the next step
+  // and its landing), after every other port.
+  struct SirEnginePorts {
+    unsigned cls, readyIn, landIn;
+  };
+  SmallVector<SirEnginePorts> sirEngines;
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    if (!cls.sirEngine)
+      continue;
+    std::string name = ("ve" + Twine(sirEngines.size()) + "_").str();
+    auto ty = [&](unsigned w) { return IntegerType::get(context, w); };
+    SirEnginePorts e{unsigned(c), unsigned(numIn), unsigned(numIn + 1)};
+    addPort(name + "ready_ahead", i1, true);
+    addPort(name + "land_data", ty(512), true);
+    addPort(name + "step", i1, false);
+    addPort(name + "rd_valid", i1, false);
+    addPort(name + "rd_beat", ty(kSirEngineBW), false);
+    addPort(name + "wr_valid", i1, false);
+    addPort(name + "wr_beat", ty(kSirEngineBW), false);
+    addPort(name + "wr_data", ty(512), false);
+    addPort(name + "wr_strb", ty(64), false);
+    addPort(name + "fw_valid", i1, false);
+    addPort(name + "fw_gap", ty(kSirEngineSW), false);
+    addPort(name + "fw_data", ty(512), false);
+    sirEngines.push_back(e);
+  }
   OpBuilder tb(netlist);
   auto sim = hw::HWModuleOp::create(tb, netlist.getLoc(),
                                     StringAttr::get(context, simName),
@@ -22853,7 +23247,7 @@ LogicalResult StaticFolder::buildSim() {
   Value advance = bubbles ? body->getArgument(advancePort) : Value();
   // With virtual memories, a position also waits for its instance's read.
   Backedge virtualReady;
-  if (!simVirtuals.empty()) {
+  if (!simVirtuals.empty() || !sirEngines.empty()) {
     virtualReady = backedges.get(i1);
     advance = advance ? Value(comb::AndOp::create(b, advance, virtualReady))
                       : Value(virtualReady);
@@ -24084,6 +24478,7 @@ LogicalResult StaticFolder::buildSim() {
 
   // The copies, their inputs backedges until the links are built.
   SmallVector<hw::InstanceOp> copies(classes.size());
+  SmallVector<std::optional<Backedge>> sirLandOf(classes.size());
   SmallVector<SmallVector<Backedge>> copyInputs(classes.size());
   for (auto [c, cls] : llvm::enumerate(classes)) {
     SmallVector<Value> operands{hostClock, controls[c].state3};
@@ -24142,6 +24537,11 @@ LogicalResult StaticFolder::buildSim() {
       idleDecision.insert({unsigned(c), decision});
       operands.push_back(decision);
     }
+    // `vmem-sir-engine`: the packed stores' landing, the last input.
+    if (cls.sirEngine) {
+      sirLandOf[c] = backedges.get(b.getIntegerType(512));
+      operands.push_back(*sirLandOf[c]);
+    }
     copies[c] = hw::InstanceOp::create(b, cls.copy,
                                        b.getStringAttr(cls.name + "_copy"),
                                        operands);
@@ -24149,6 +24549,36 @@ LogicalResult StaticFolder::buildSim() {
       tagGroup(copies[c], slrOf[c]);
     if (domainTags())
       tagDomain(copies[c], int(c));
+  }
+
+  // `vmem-sir-engine`: each engine's program (StaticFolder::sirEngineProgram).
+  SmallVector<Value> sirEngineReady, sirEngineOutputs;
+  if (!sirEngines.empty()) {
+    // The frames started (once, twice, three times), as `primed` counts them:
+    // a pass of frame 0 (one of the frame before: a tail) has no row
+    // written before it.
+    auto startedEdge = backedges.get(i1), twiceEdge = backedges.get(i1),
+         thriceEdge = backedges.get(i1);
+    Value once = resetReg(startedEdge, "sir_started", 0);
+    Value twice = resetReg(twiceEdge, "sir_primed", 0);
+    Value thrice = resetReg(thriceEdge, "sir_primed2", 0);
+    startedEdge.setValue(comb::OrOp::create(b, once, starting));
+    twiceEdge.setValue(comb::OrOp::create(b, twice, comb::AndOp::create(b, starting, once)));
+    thriceEdge.setValue(comb::OrOp::create(b, thrice, comb::AndOp::create(b, starting, twice)));
+    for (auto [k, e] : llvm::enumerate(sirEngines)) {
+      auto &cls = classes[e.cls];
+      std::string pre = ("ve" + Twine(k)).str();
+      auto outs = sirEngineProgram(b, cls, controls[e.cls].at3, hostClock, hostReset,
+                                   body->getArgument(e.landIn), notOf(twice),
+                                   notOf(thrice), copies[e.cls].getResult(cls.sirEngineOut),
+                                   copies[e.cls].getResult(cls.sirEngineOut + 1),
+                                   copies[e.cls].getResult(cls.sirEngineOut + 2), pre);
+      if (!outs.land)
+        return failure();
+      sirLandOf[e.cls]->setValue(outs.land);
+      sirEngineReady.push_back(body->getArgument(e.readyIn));
+      sirEngineOutputs.append(outs.ports.begin(), outs.ports.end());
+    }
   }
 
   // pp-idle-skip (planIdleSkip): instance i of a skipping class skips its
@@ -29966,6 +30396,9 @@ LogicalResult StaticFolder::buildSim() {
       llvm::errs() << "), " << partialLeft << " left as they are (not register logic)\n";
       terms.assign(parts.begin(), parts.end());
     }
+    // (`vmem-sir-engine`: each engine's ready for the next step, from its
+    // registers: not part of the partials.)
+    terms.append(sirEngineReady.begin(), sirEngineReady.end());
     virtualReady.setValue(comb::AndOp::create(b, terms, false));
   }
   // (Without virtual memories, or without advance-partials, go alone.)
@@ -30400,7 +30833,14 @@ LogicalResult StaticFolder::buildSim() {
             fence.push_back(comb::MuxOp::create(b, rdValid[m], constant(4, cls), constant(4, 0)));
           if (!least && !rf)
             fresh.push_back(rdValid[m]);
-          if (rf && m < eng.members.size())
+          // (A page column or PP row is read at its fetch and its pass
+          // waits for the landing before the pass's write leaves: no read of
+          // the row is outstanding at its write, so the write needs no pair,
+          // which would hold it behind every read taken before it.)
+          bool pagesMember =
+              m < eng.members.size() &&
+              classes[eng.members[m].first].virtualMemories[eng.members[m].second].pages;
+          if (rf && m < eng.members.size() && !pagesMember)
             pair.push_back(wrValid[m]);
         }
         auto orOr = [&](SmallVector<Value> &xs, unsigned w) -> Value {
@@ -30496,7 +30936,18 @@ LogicalResult StaticFolder::buildSim() {
     for (unsigned j = 0; j < 8; ++j)
       results.push_back(copies[v.cls].getResult(vm.firstOutput + j));
   }
+  results.append(sirEngineOutputs.begin(), sirEngineOutputs.end());
   hw::OutputOp::create(b, results);
+  // `vmem-sir-engine`: each engine's D:L:FENCE:BW:rows (its region: a beat a
+  // row), for the kernel's and the testbenches' binding.
+  if (!sirEngines.empty()) {
+    SmallVector<Attribute> ve;
+    for (auto &e : sirEngines)
+      ve.push_back(b.getStringAttr(Twine(1u << kSirEngineSW) + ":" + Twine(kSirEngineL) + ":" +
+                                   Twine((1u << kSirEngineSW) - kSirEngineL) + ":" +
+                                   Twine(kSirEngineBW) + ":" + Twine(classes[e.cls].threads())));
+    sim->setAttr("foldsim.vengines", b.getArrayAttr(ve));
+  }
 
   SmallVector<Attribute> threads;
   for (auto &cls : classes)
@@ -34274,6 +34725,7 @@ void FoldStaticPass::runOnOperation() {
   folder.ppBeatBits = ppBeatBits;
   folder.minII = minII;
   folder.vmemFixed = vmemFixed;
+  folder.vmemSirEngine = vmemSirEngine;
   if (vmemFixed) {
     // The frame at least two stream leads (a prefetch a round trip ahead,
     // after the frame before's write-back): every stream that streams at

@@ -98,5 +98,30 @@ for p, q in enumerate(info.get('vports', [])):
               'rsp_beat', 'rsp_last', 'rsp_copied', 'rsp_data', 'w_count'):
         ports.append(f'.vp{p}_{x}(vp{p}_{x}),')
     ports.append(f'.vp{p}_rd_free(16\'(vp{p}_rd_room)), .vp{p}_wr_free(16\'(vp{p}_wr_room)),')
+# Fixed engines (fold-static vmem-sir-engine): a foldsim_vmem_engine each on
+# its own vport_axi_model, its region above the static ports'.
+AXI = ('awvalid', 'awready', 'awaddr', 'awlen', 'wvalid', 'wready', 'wdata', 'wstrb', 'wlast', 'bvalid', 'bready',
+       'arvalid', 'arready', 'araddr', 'arlen', 'rvalid', 'rready', 'rdata')
+for k, e in enumerate(info.get('vengines', [])):
+    sw, bw = (e['D'] - 1).bit_length(), e['BW']
+    decl.append(f'wire ve{k}_step, ve{k}_rd_valid, ve{k}_wr_valid, ve{k}_fw_valid, ve{k}_ready_ahead; '
+                f'wire [{bw-1}:0] ve{k}_rd_beat, ve{k}_wr_beat; wire [511:0] ve{k}_wr_data, ve{k}_fw_data, '
+                f've{k}_land_data; wire [63:0] ve{k}_wr_strb; wire [{sw-1}:0] ve{k}_fw_gap;')
+    decl.append(f'wire ve{k}_awvalid, ve{k}_awready, ve{k}_wvalid, ve{k}_wready, ve{k}_wlast, ve{k}_bvalid, '
+                f've{k}_bready, ve{k}_arvalid, ve{k}_arready, ve{k}_rvalid, ve{k}_rready, ve{k}_rlast; wire [63:0] '
+                f've{k}_awaddr, ve{k}_araddr, ve{k}_wstrb; wire [7:0] ve{k}_awlen, ve{k}_arlen; '
+                f'wire [511:0] ve{k}_wdata, ve{k}_rdata;')
+    decl.append(f"foldsim_vmem_engine #(.D({e['D']}), .L({e['L']}), .FENCE({e['FENCE']}), .BW({bw})) vengine{k} "
+                f"(.clk, .reset(rst), "
+                + ', '.join(f'.{x}(ve{k}_{x})' for x in ('step', 'rd_valid', 'rd_beat', 'wr_valid', 'wr_beat',
+                                                         'wr_data', 'wr_strb', 'fw_valid', 'fw_gap', 'fw_data',
+                                                         'ready_ahead', 'land_data'))
+                + f", .ready(), .land_valid(), .base(64'h{(k + 64) << 32:x}), "
+                + ', '.join(f'.m_{x}(ve{k}_{x})' for x in AXI) + ');')
+    decl.append(f'vport_axi_model axive{k} (.clk, .rst, .cyc, .lo, .hi, .stall(full), '
+                + ', '.join(f'.{x}(ve{k}_{x})' for x in AXI + ('rlast',)) + ');')
+    for x in ('step', 'rd_valid', 'rd_beat', 'wr_valid', 'wr_beat', 'wr_data', 'wr_strb', 'fw_valid', 'fw_gap',
+              'fw_data', 'ready_ahead', 'land_data'):
+        ports.append(f'.ve{k}_{x}(ve{k}_{x}),')
 open(os.path.join(out, 'vm_decl.svh'), 'w').write('\n'.join(decl) + '\n')
 open(os.path.join(out, 'vm_ports.svh'), 'w').write('\n'.join(ports) + '\n')
