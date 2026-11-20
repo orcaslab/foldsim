@@ -533,6 +533,8 @@ def frame_options(a):
         fold += ' vmem-slr-groups=' + ','.join(f'{c}:{g}' for c, g in vmem_slr_map(a.vmem_slr_groups))
     if getattr(a, 'port_plan_out', None):
         fold += f' port-plan-out={os.path.abspath(a.port_plan_out)}'
+    if getattr(a, 'vmem_ready_reads', False):
+        fold += ' vmem-ready-reads'
     if getattr(a, 'vmem_members_out', None):
         fold += f' vmem-members-out={os.path.abspath(a.vmem_members_out)}'
     if getattr(a, 'pp_beat_bits', 0):
@@ -2924,6 +2926,9 @@ def build_parser():
     ap.add_argument('--vport-fence-shift', type=int, default=4, metavar='FS',
                     help='with --vport-engines: the ports\' fence sample interval\'s log2 (0: every read waits for '
                          'every earlier write)')
+    ap.add_argument('--vmem-ready-reads', action='store_true',
+                    help='a virtual memory no ready pass reads is waited for by the state pass alone and needs its '
+                         'answer by the next state pass (foldsim-fold-static vmem-ready-reads; exact): a32-X16 11-20')
     ap.add_argument('--vmem-members-out', metavar='JSON',
                     help='report only: every HBM member (class virtual memories, state-row columns, page columns, '
                          'folded stores, link streams) as a member record, the input of a device-constant engine '

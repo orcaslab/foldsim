@@ -472,6 +472,16 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "a member whose writes precede its reads by at least (c + 1) x 2^FS "
            "positions reads in fence class c (at most 15); 0 waits for every "
            "earlier write's B">,
+    Option<"vmemReadyReads", "vmem-ready-reads", "bool", "false",
+           "A virtual memory that no ready pass reads (its read data outside "
+           "the cone of every output written at a ready pass, as the paged "
+           "classes' readyRegisters find it) is waited for by the state pass "
+           "alone, and its answer is needed by the next state pass, not the "
+           "next ready pass: a class whose ready passes run early in the frame "
+           "(late outputs) may keep such a memory in HBM within the round "
+           "trip. A ready pass then reads that memory's stale read buffer, "
+           "which reaches none of its outputs. The same values: no host cycle "
+           "or target cycle moves where a read was answered anyway">,
     Option<"vmemMembersOut", "vmem-members-out", "std::string", "\"\"",
            "Report only: write every HBM member (each class virtual memory: a "
            "target memory, a state-row column, a page column or a folded store; "

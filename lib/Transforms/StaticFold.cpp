@@ -344,6 +344,11 @@ struct Class {
     /// `vport-write-beats`: its writes leave as this many 512-bit beats, a
     /// position apart from `delay` on (0: whole rows).
     unsigned wbeats = 0;
+    /// `vmem-ready-reads`: whether a ready pass reads it (its read data in
+    /// the cone of an output written at a ready pass, readyRegisters). One
+    /// that none reads is waited for by the state pass alone, and its answer
+    /// needs to be in by the next state pass only.
+    bool readyRead = true;
   };
   SmallVector<VirtualMemory> virtualMemories;
   /// `vmem-rings`: the class's ring plan, if any of its memories take one.
@@ -964,6 +969,9 @@ public:
   /// `slr-env-home` (with slr-group-env): an output channel a group
   /// computes gets its elastic buffer in that group.
   bool slrEnvHome = false;
+  /// `vmem-ready-reads`: a virtual memory no ready pass reads is waited for
+  /// by the state pass alone (and needs its answer by the next one).
+  bool vmemReadyReads = false;
   /// `slr-cross-cofactor` k: a register's next value reading at most k
   /// one-bit values of another partition through logic is expanded over them.
   unsigned slrCrossCofactor = 0;
@@ -17848,6 +17856,17 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   };
   bool anyHbmFold =
       folding && llvm::any_of(folding->folds, [](const Fold &f) { return f.hbm; });
+  // `vmem-ready-reads`: the memories a ready pass reads (readyRegisters),
+  // computed once.
+  std::optional<DenseSet<Operation *>> readyReads;
+  auto readyReadSet = [&]() -> const DenseSet<Operation *> & {
+    if (!readyReads) {
+      readyReads.emplace();
+      if (cls.hasReady)
+        readyRegisters(cls, *readyReads);
+    }
+    return *readyReads;
+  };
   // `vmem-auto-bits`: by size too (the memories that cannot be one, kept):
   // the checks below, silently.
   auto autoVirtual = [&](seq::FirMemOp memory, const Class &cls) {
@@ -17862,10 +17881,13 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     if (hbmRoundTrip && cls.threads() > 1 && ii > 0) {
       bool ring = vmemRingLead != 0;
       int need = int(hbmRoundTrip) * (ring ? 2 : 1) + 2 * decisionLead() + 8;
+      // (`vmem-ready-reads`: a memory no ready pass reads is needed by the
+      // next state pass alone.)
+      bool readAtReady = !vmemReadyReads || readyReadSet().contains(memory);
       for (unsigned i = 0; i < cls.threads(); ++i) {
         int issue = cls.slot[kState][i] + (cls.heldReads ? 1 : 0);
         int first = cls.slot[kState][i];
-        for (unsigned l = 0; l < cls.readyLevels; ++l)
+        for (unsigned l = 0; readAtReady && l < cls.readyLevels; ++l)
           first = std::min(first, cls.readySlots(l)[i]);
         if (first + int(ii) - issue < need)
           return false;
@@ -18038,6 +18060,7 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     }
     vm.readFirst = memory.getRuw() != seq::RUW::New;
     vm.fold = hbmFold(memory) != nullptr;
+    vm.readyRead = !vmemReadyReads || vm.fold || readyReadSet().contains(memory);
     vm.lanes.push_back(memory);
     vm.laneOffset.push_back(0);
     if (mergeLanes && !vm.laneBits) {
@@ -18054,6 +18077,7 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
             hbmFold(memory) || hbmFold(other) || !sameRam(memory, other))
           continue;
         vm.lanes.push_back(other);
+        vm.readyRead = vm.readyRead || (vmemReadyReads && readyReadSet().contains(other));
         vm.laneOffset.push_back(bytes * 8);
         bytes += bytesOf(other);
         merged.insert(other);
@@ -18075,6 +18099,9 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     }
     for (auto lane : vm.lanes)
       virtualOf[lane] = cls.virtualMemories.size();
+    if (vmemReadyReads && cls.hasReady && !vm.readyRead)
+      llvm::errs() << "foldsim-fold-static: vmem-ready-reads: " << cls.name << ":" << vm.name
+                   << " read by no ready pass: waited for by the state pass alone\n";
     cls.virtualMemories.push_back(std::move(vm));
   }
   if ((vmemAutoBits || vmemAutoInstanceBits) &&
@@ -29171,6 +29198,7 @@ LogicalResult StaticFolder::buildSim() {
           instRow[at] = i;
         }
       Value use = atNext(useRow, 1);
+      Value stateOnlyUse;
       Value inst = threads > 1 ? atNext(instRow, idxWidth) : Value();
       Value classInst = inst;
       // A page word off chip is waited for by the state pass alone (staged,
@@ -29566,7 +29594,22 @@ LogicalResult StaticFolder::buildSim() {
           terms.push_back(comb::OrOp::create(b, ValueRange{notOf(uv), skip, landed}, false));
           continue;
         }
-        Value used = vm.pages ? stateUse : use;
+        // (`vmem-ready-reads`: a memory no ready pass reads, waited for by
+        // the state pass alone, staged at its evaluation's read position.)
+        if (!vm.pages && !vm.readyRead && !stateOnlyUse) {
+          SmallVector<uint64_t> stateRow(ii + 1, 0);
+          for (unsigned i = 0; i < threads; ++i) {
+            int r = cls.slot[kState][i] - int(cls.stages);
+            stateRow[unsigned(((r % int(ii)) + int(ii)) % int(ii))] = 1;
+          }
+          stateOnlyUse = atNext(stateRow, 1);
+        }
+        // (FOLDSIM_READY_READS_MUTANT=1, a test's mutant: such a memory
+        // waited for by no pass.)
+        static const bool readyReadsMutant = getenv("FOLDSIM_READY_READS_MUTANT");
+        Value used = vm.pages ? stateUse
+                     : !vm.readyRead ? (readyReadsMutant ? constant(1, 0) : stateOnlyUse)
+                                     : use;
         Value pending = copies[c].getResult(vm.firstOutput + 8);
         Value bit = pending;
         Value inst = vm.pages ? pageInst : classInst;
@@ -34158,6 +34201,7 @@ void FoldStaticPass::runOnOperation() {
   folder.vmemEngines = vmemEngines;
   folder.portPlanOut = portPlanOut;
   folder.vmemMembersOut = vmemMembersOut;
+  folder.vmemReadyReads = vmemReadyReads;
   folder.vmemStagger = vmemStagger;
   folder.vportEngines = vportEngines;
   folder.vportFS = vportFenceShift;
