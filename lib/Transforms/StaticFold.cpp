@@ -15405,6 +15405,19 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
       }
   }
   keeper->erase();
+  // Every write's next value and enable (the rows' and the stored
+  // registers'), kept as uses until the writes below: a banked read replaces
+  // its read's data (a next value or an enable may be that data itself) and
+  // erases the read.
+  SmallVector<Value> pending;
+  for (auto &write : writes) {
+    if (write.data)
+      pending.push_back(write.data);
+    if (write.enable)
+      pending.push_back(write.enable);
+  }
+  auto *pendingKeeper =
+      UnrealizedConversionCastOp::create(b, TypeRange{}, pending).getOperation();
 
   // Banked reads: each bank's own address, enable and instance registers.
   struct Bank {
@@ -15592,6 +15605,17 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
       write.erase();
     }
     memory.erase();
+  }
+
+  {
+    unsigned k = 0;
+    for (auto &write : writes) {
+      if (write.data)
+        write.data = pendingKeeper->getOperand(k++);
+      if (write.enable)
+        write.enable = pendingKeeper->getOperand(k++);
+    }
+    pendingKeeper->erase();
   }
 
   // The writes at the state pass: the stores' registers, through captures.

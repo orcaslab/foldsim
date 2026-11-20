@@ -1,0 +1,19 @@
+# REQUIRES: verilator
+# CSF PP, a stored register (one the rows leave out: a hazard) whose enable is a banked read's data itself
+# (Driver/Inputs/pp_bank: a 4,096 x 1 memory read combinationally, banked past the address fanout). The banked
+# read replaces its read's data and erases the read; the stored registers' writes are built after, so they hold
+# their next values and enables as uses across it (11-20: c1b's lms, --copies lms:2 with P 4, crashed in stagePP
+# on the erased read's value). Exact against the target from zero state, two copies at P 4, and one at P 2.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/pp_bank
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/c2 --static --state-in-ram Leaf::4 --state-in-ram-pp --copies Leaf:2 Leaf > %t/c2.log 2>&1
+# RUN: FileCheck %s --check-prefix=BANK < %t/c2.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/c2/obj %S/Inputs/tb_late.sv top.sv %t/c2/foldsim_sim.sv > %t/c2/build.log 2>&1
+# RUN: %t/c2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | FileCheck %s
+# RUN: %t/c2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +stall=30 | FileCheck %s
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/p2 --static --state-in-ram Leaf::2 --state-in-ram-pp Leaf > %t/p2.log 2>&1
+# RUN: FileCheck %s --check-prefix=BANK < %t/p2.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/p2/obj %S/Inputs/tb_late.sv top.sv %t/p2/foldsim_sim.sv > %t/p2/build.log 2>&1
+# RUN: %t/p2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 | FileCheck %s
+
+# BANK: state-in-ram-pp: Leaf{{.*}}: P {{[24]}}, {{.*}} {{[1-9][0-9]*}} hazard registers {{.*}} {{[1-9][0-9]*}} banked reads
+# CHECK: MATCH
