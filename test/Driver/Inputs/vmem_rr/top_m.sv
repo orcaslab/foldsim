@@ -1,4 +1,5 @@
-// (top_m.sv: as top.sv, but q2 reads the RAM: a ready pass reads it.)
+// (top_m.sv: as top.sv, but q2 reads the RAM: the second ready pass reads it;
+// static-vmem-ready-levels.)
 // Two leaves, each with two late outputs that read no memory (q1, q2: the
 // inputs mixed with a register, combinationally) and crossed: each leaf needs
 // the other's late output before its own state pass, so the class has a

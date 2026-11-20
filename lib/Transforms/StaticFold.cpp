@@ -29186,17 +29186,25 @@ LogicalResult StaticFolder::buildSim() {
       unsigned threads = cls.threads();
       unsigned idxWidth = threads > 1 ? llvm::Log2_32_Ceil(threads) : 0;
       SmallVector<uint64_t> useRow(ii + 1, 0), instRow(ii + 1, 0);
-      for (unsigned i = 0; i < threads; ++i)
-        for (auto pass : {kReady, kState}) {
-          if (pass == kReady && !cls.hasReady)
-            continue;
-          // Staged, the read data is used at the evaluation's read position,
-          // the stages before its pass (a ready pass's too).
-          int s = cls.slot[pass][i] - int(cls.stages);
+      // (FOLDSIM_READY_LEVELS_MUTANT=1, a test's mutant: the first ready
+      // level's passes alone, as before the fix.)
+      static const bool levelsMutant = getenv("FOLDSIM_READY_LEVELS_MUTANT");
+      for (unsigned i = 0; i < threads; ++i) {
+        // Every pass that evaluates the instance: its state pass and its
+        // ready pass of every level (a late output of level l reads the
+        // memory at its own pass), each staged at its read position, the
+        // stages before its pass.
+        SmallVector<int> passes{cls.slot[kState][i]};
+        if (cls.hasReady)
+          for (unsigned l = 0; l < (levelsMutant ? 1u : std::max(1u, cls.readyLevels)); ++l)
+            passes.push_back(cls.readySlots(l)[i]);
+        for (int slot : passes) {
+          int s = slot - int(cls.stages);
           unsigned at = unsigned(((s % int(ii)) + int(ii)) % int(ii));
           useRow[at] = 1;
           instRow[at] = i;
         }
+      }
       Value use = atNext(useRow, 1);
       Value stateOnlyUse;
       Value inst = threads > 1 ? atNext(instRow, idxWidth) : Value();
