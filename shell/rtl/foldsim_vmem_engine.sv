@@ -280,6 +280,9 @@ module foldsim_vmem_engine #(
     reg  [2:0]      ak_n;
     reg  [1:0]      ak_wp, ak_rp;
     wire            fw_take = step && fw_valid;
+    reg             rw_en;
+    reg  [SW-1:0]   rw_a;
+    reg  [LANE-1:0] rw_d;
     wire            ak_pop  = (ak_n != 0) && !fw_take;
     reg             r_v;
     always @(posedge clk) begin
@@ -297,8 +300,12 @@ module foldsim_vmem_engine #(
             ak_d[ak_wp] <= m_rdata;
         end
         // (The slot of step q + fw_gap is that of the read issued L steps before it.)
-        if (fw_take)     ring[q + fw_gap - SW'(L)] <= fw_data;
-        else if (ak_pop) ring[ak_s[ak_rp]] <= ak_d[ak_rp];
+        // (One registered write port: address, data and enable in registers,
+        // then a plain write, so the ring maps to URAM.)
+        rw_en <= fw_take || ak_pop;
+        rw_a  <= fw_take ? (q + fw_gap - SW'(L)) : ak_s[ak_rp];
+        rw_d  <= fw_take ? fw_data : ak_d[ak_rp];
+        if (rw_en) ring[rw_a] <= rw_d;
     end
     assign m_rready = (ak_n < 3'd3);
 
