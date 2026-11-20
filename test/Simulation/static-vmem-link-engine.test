@@ -8,7 +8,9 @@
 # Each read lands two positions before its reader's pass, in a read register that holds it through the pass. The
 # row is written a host cycle after the producer's pass: forwarded into the engine's ring at the landing's step where
 # the landing is at most D = 4,096 steps on, else written to HBM at the pass's rank and read back L = 1,024 steps
-# ahead (D + 13 steps on at least); a link with a read nearer its write stays on chip, reported. Driver/Inputs/linkeng
+# ahead (a link engine's fence D - L - 13, the write's most delay: every landing 17 steps or more after its write fits
+# one of the two); a landing of the row and write the one before it landed loads nothing (the register holds it); a
+# link with a read nearer its write stays on chip, reported. Driver/Inputs/linkeng
 # (a small hierarchical target whose ready copies' zout feeds the nodes' zin) against its target from zero state:
 # node::8, every member forwarded; node::128 (a frame of 8,192), members through HBM, forwarded, and both; AXI
 # latency to 900 with stalls, ready stalls, bubbles in bursts. A mutant engine (L one less than the programs')
@@ -40,10 +42,10 @@
 # FW: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve2 row 4 bits 0..15, 30 landings a frame (30 forwarded in the ring, 0 through HBM)
 # IR: ve3_step
 # IR-NOT: node_rc_copy1_zout_to_node_zin
-# HBM: vmem-link-engine: 4 late links in 3 rows on 4 engines (1 1 1 0 members)
+# HBM: vmem-link-engine: 6 late links in 4 rows on 4 engines (2 1 1 0 members)
 # HBM: vmem-link-engine: lvl2_model_rout -> node.rin[0+16]: ve0 row 0 bits 0..15, 2 landings a frame (1 forwarded in the ring, 1 through HBM)
 # HBM: vmem-link-engine: lvl2_model_zout -> node.zin[0+16]: ve0 row 0 bits 16..31, 2 landings a frame (1 forwarded in the ring, 1 through HBM)
-# HBM: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve2 row 2 bits 0..15, 30 landings a frame (0 forwarded in the ring, 30 through HBM)
+# HBM: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: ve2 row 3 bits 0..15, 30 landings a frame (0 forwarded in the ring, 30 through HBM)
 # TWO: vmem-link-engine: node_rc_copy1_zout -> node.zin[0+16]: no engine of 2 has its positions free: stays on chip
 # TWO: vmem-link-engine: {{[0-9]+}} late links in {{[0-9]+}} rows on 2 engines
 # CHECK: MATCH

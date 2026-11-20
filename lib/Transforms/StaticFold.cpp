@@ -21417,6 +21417,10 @@ StaticFolder::sirEngineProgram(ImplicitLocOpBuilder &b, Class &cls, Value at, Va
 /// `vmem-link-engine`: positions a landing comes before its reader's read
 /// pass (the read register loads there and holds through the pass).
 static constexpr int kLinkEngineLand = 2;
+/// `vmem-link-engine`: the most steps a row's write leaves after its pass
+/// (the copy's host cycle and the decision's four, the write queue's); a
+/// link engine's fence is that much younger than D - L.
+static constexpr unsigned kLinkEngineDelay = 5 + kSirWriteQueue;
 
 void StaticFolder::planLinkEngines() {
   linkEngineMembers.clear();
@@ -21432,7 +21436,7 @@ void StaticFolder::planLinkEngines() {
   // (A write leaves at most `delay` steps after its pass: the copy's host
   // cycle and the four of the decision, the write queue's; a forward's gap
   // at its issue at least 4.)
-  const int delay = 5 + int(kSirWriteQueue), minGap = 4 + delay;
+  const int delay = int(kLinkEngineDelay), minGap = 4 + delay;
   const int frame = int(ii);
   auto floorDiv = [&](int x) { return x >= 0 ? x / frame : -((-x + frame - 1) / frame); };
   auto mod = [&](int x) { return unsigned(x - floorDiv(x) * frame); };
@@ -21511,6 +21515,13 @@ void StaticFolder::planLinkEngines() {
     SmallVector<int> fwdGap(pThreads, 0);
     SmallVector<unsigned> at;
     std::string why;
+    // Each read pass's landing: its position, its row, the write it takes.
+    struct Cand {
+      int x, G, z, w;
+      unsigned j;
+      bool fwd;
+    };
+    SmallVector<Cand> cands;
     for (auto [i, j] : llvm::zip(use.readers, use.readerRows)) {
       int p = passOf(unsigned(j));
       for (int s : streamReadPasses(rc, i)) {
@@ -21524,7 +21535,10 @@ void StaticFolder::planLinkEngines() {
         // Frames between the write's and the landing's display: zero while
         // no more than that many have started (no write before the first).
         int z = floorDiv(x) - floorDiv(w);
-        bool fwd = G >= minGap && G <= D, hbm = G >= D + delay;
+        // (A link engine's fence is `delay` steps younger than D - L, so a
+        // read through HBM needs its write D steps before its landing, no
+        // more: every gap of at least minGap fits the ring or the fence.)
+        bool fwd = G >= minGap && G <= D, hbm = G > D;
         static const bool log = getenv("FOLDSIM_LINK_ENGINE_LOG");
         if (log)
           llvm::errs() << "vmem-link-engine: " << what << ": reader " << i << " pass " << s
@@ -21533,40 +21547,55 @@ void StaticFolder::planLinkEngines() {
         if (z < 0 || z > 2) {
           why = ("a read " + Twine(z) + " frames after its write").str();
         } else if (!fwd && !hbm) {
-          why = (G < minGap ? "a landing " + Twine(G) + " steps after its write (fewer than " +
-                                  Twine(minGap) + ")"
-                            : "a read " + Twine(G) + " steps after its write (past the ring, " +
-                                  "short of the fence)")
+          why = ("a landing " + Twine(G) + " steps after its write (fewer than " +
+                 Twine(minGap) + ")")
                     .str();
-        } else if (m.land[mod(x)]) {
-          why = "two landings at a position";
-        } else if (hbm && m.issue[mod(x - L)]) {
-          why = "two reads at a position";
         }
         if (!why.empty()) {
           ok = false;
           break;
         }
-        unsigned xm = mod(x);
-        m.land[xm] = 1;
-        m.zero1[xm] = z >= 1;
-        m.zero2[xm] = z >= 2;
-        at.push_back(xm);
-        ++lands[j];
-        ++m.landings;
-        if (fwd) {
-          ++fwds[j];
-          fwdGap[j] = G;
-          ++m.forwards;
-        } else {
-          unsigned im = mod(x - L);
-          m.issue[im] = 1;
-          m.issueRank[im] = rank[j];
-          ++m.reads;
-        }
+        cands.push_back({x, G, z, w, unsigned(j), fwd});
       }
       if (!ok)
         break;
+    }
+    // In the frame's order: a landing of the row and write the one before
+    // it landed (the same reader's passes, none of another between) loads
+    // nothing: the read register still holds that row.
+    llvm::stable_sort(cands, [&](const Cand &a, const Cand &b) { return mod(a.x) < mod(b.x); });
+    for (auto [k, c] : llvm::enumerate(cands)) {
+      if (!ok)
+        break;
+      at.push_back(mod(c.x));
+      if (k && cands[k - 1].j == c.j && cands[k - 1].w == c.w &&
+          floorDiv(cands[k - 1].x) == floorDiv(c.x))
+        continue;
+      unsigned xm = mod(c.x);
+      if (m.land[xm]) {
+        why = "two landings at a position";
+      } else if (!c.fwd && m.issue[mod(c.x - L)]) {
+        why = "two reads at a position";
+      }
+      if (!why.empty()) {
+        ok = false;
+        break;
+      }
+      m.land[xm] = 1;
+      m.zero1[xm] = c.z >= 1;
+      m.zero2[xm] = c.z >= 2;
+      ++lands[c.j];
+      ++m.landings;
+      if (c.fwd) {
+        ++fwds[c.j];
+        fwdGap[c.j] = c.G;
+        ++m.forwards;
+      } else {
+        unsigned im = mod(c.x - L);
+        m.issue[im] = 1;
+        m.issueRank[im] = rank[c.j];
+        ++m.reads;
+      }
     }
     if (!ok) {
       refuse(why);
@@ -21790,9 +21819,9 @@ StaticFolder::linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, V
   Value wt = b.createOrFold<comb::ExtractOp>(b.getIntegerType(tw), entry, 512);
   Value wk = b.createOrFold<comb::ExtractOp>(b.getIntegerType(1), entry, 512 + tw);
   Value fwValid = comb::AndOp::create(b, issueNow, wk);
-  Value wrValid = comb::AndOp::create(b, issueNow, comb::XorOp::create(b, wk, constant(1, 1)));
   Value fwGap = comb::SubOp::create(
       b, b.createOrFold<comb::ExtractOp>(b.getIntegerType(SW), wt, 0), q);
+  Value wrValid = comb::AndOp::create(b, issueNow, comb::XorOp::create(b, wk, constant(1, 1)));
   Value wrBeat = zext(b.createOrFold<comb::ExtractOp>(b.getIntegerType(aw), wt, 0), kSirEngineBW);
   // The HBM reads, L before their landings, at their rows.
   Value rdValid = comb::AndOp::create(b, step, table(b, at, issue, 1));
@@ -31133,7 +31162,8 @@ LogicalResult StaticFolder::buildSim() {
     SmallVector<Attribute> ve;
     for (auto &e : sirEngines)
       ve.push_back(b.getStringAttr(Twine(1u << kSirEngineSW) + ":" + Twine(kSirEngineL) + ":" +
-                                   Twine((1u << kSirEngineSW) - kSirEngineL) + ":" +
+                                   Twine((1u << kSirEngineSW) - kSirEngineL -
+                                         (e.link >= 0 ? kLinkEngineDelay : 0u)) + ":" +
                                    Twine(kSirEngineBW) + ":" +
                                    Twine(e.link >= 0 ? std::max(1u, vlinkEngines[e.link].rows)
                                                      : classes[e.cls].threads())));
