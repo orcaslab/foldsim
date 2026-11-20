@@ -6446,11 +6446,11 @@ LogicalResult StaticFolder::assignPageEngines() {
         if (perPage.size() == st.writePasses.size() * st.pages)
           sw = 0;
       }
-      // (vmem-fixed with FOLDSIM_VF_PAIRS: an engine's writes from one
-      // producer class, another producer's member on the class's next engine
-      // at every N. Off by default: under hbm-round-trip the next engine's
-      // landings are not exact yet (VMEM doc §5, open issue).)
-      if (vmemFixed && getenv("FOLDSIM_VF_PAIRS")) {
+      // (vmem-fixed: an engine's writes come from one producer class, the
+      // first member's; another producer's member takes the class's next
+      // engine whether or not its writes would fit here at this N, so that
+      // the link engines are the (reader, producer) pairs at every count.)
+      if (vmemFixed) {
         auto [it, fresh] = linkEngineProducer.try_emplace(e, st.pcls);
         if (!fresh && it->second != st.pcls) {
           sw = maxW + 1;

@@ -4,7 +4,10 @@
 # - frames of 192 and 384 host cycles (vmem-min-frame): the same engines, the same rings (the engine list identical),
 #   both exact against the target (answers 1 to 60 host cycles on, stalls, bubbles, `free` low at times);
 # - hbm-round-trip 800: the frame at least twice the stream lead plus 64 (1,696), every landing ring at the lead's
-#   ceiling (1,024 slots, not the 512 of its rate), exact at latencies 1 to 800 and at 700 throughout.
+#   ceiling (1,024 slots, not the 512 of its rate), a link engine a (reader, producer) pair (Reader's two
+#   producers: two engines, at every frame, not by where writes happen to collide), exact at latencies 1 to 800, at
+#   700 throughout, and at 800 with stalls, bubbles and `free` low (a 4th virtual memory: VM3); a ring of 2 slots
+#   (mutation) is not; a run past its host cycles (+cmax) is a TIMEOUT, never a MISMATCH.
 # RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/linkengine
 # RUN: foldsim --srcs top.f --top Top --out %t/f192 --static --nest --modulo --compact-links --csf-mailbox-hbm --bubbles --page-engines 8 --link-engines --vmem-fixed --vmem-min-frame 192 Unit Vnit Reader > %t/f192.log 2>&1
 # RUN: foldsim --srcs top.f --top Top --out %t/f384 --static --nest --modulo --compact-links --csf-mailbox-hbm --bubbles --page-engines 8 --link-engines --vmem-fixed --vmem-min-frame 384 Unit Vnit Reader > %t/f384.log 2>&1
@@ -21,9 +24,14 @@
 # RUN: %t/f384/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +lo=1 +hi=60 | FileCheck %s
 # RUN: foldsim --srcs top.f --top Top --out %t/rt --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --page-engines 4 --hbm-round-trip 800 --link-kinds Unit:Reader:hbm,Vnit:Reader:hbm,Reader:Unit:hbm,Reader:Vnit:hbm --link-engines --vmem-fixed Unit Vnit Reader > %t/rt.log 2>&1
 # RUN: FileCheck %s --check-prefix=RT < %t/rt.log
-# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/rt -DVM1 -DVM2 -DBUBBLES -Mdir %t/rt/obj %S/Inputs/tb_linkhbm.sv top.sv %t/rt/foldsim_sim.sv > %t/rt/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/rt -DVM1 -DVM2 -DVM3 -DBUBBLES -Mdir %t/rt/obj %S/Inputs/tb_linkhbm.sv top.sv %t/rt/foldsim_sim.sv > %t/rt/build.log 2>&1
 # RUN: %t/rt/obj/Vtb +verilator+rand+reset+2 +verilator+seed+9 +lo=1 +hi=800 | FileCheck %s
 # RUN: %t/rt/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +lo=700 +hi=700 | FileCheck %s
+# RUN: %t/rt/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +lo=800 +hi=800 +stall=20 +bubble=20 +full=20 +cmax=4000000 | FileCheck %s
+# RUN: %t/rt/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +lo=800 +hi=800 +full=20 +cmax=20000 | FileCheck %s --check-prefix=TO
+# RUN: env FOLDSIM_LINK_ENGINE_SLOTS=2 foldsim --srcs top.f --top Top --out %t/mut --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --page-engines 4 --hbm-round-trip 800 --link-kinds Unit:Reader:hbm,Vnit:Reader:hbm,Reader:Unit:hbm,Reader:Vnit:hbm --link-engines --vmem-fixed Unit Vnit Reader > %t/mut.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/mut -DVM1 -DVM2 -DVM3 -DBUBBLES -Mdir %t/mut/obj %S/Inputs/tb_linkhbm.sv top.sv %t/mut/foldsim_sim.sv > %t/mut/build.log 2>&1
+# RUN: %t/mut/obj/Vtb +verilator+rand+reset+2 +verilator+seed+9 +lo=1 +hi=800 +cmax=4000000 | FileCheck %s --check-prefix=MUT
 
 # CHECK: {{^}}MATCH 196 cycles
 # CHECK-NOT: PROTOCOL
@@ -32,7 +40,11 @@
 # F384: II = 384
 # F384: link engines: 5 engines (3 reader classes, 2 more for write conflicts), 5 streams on them
 # RT: II = 1696
-# RT: link engines: 3 engines (3 reader classes, 0 more for write conflicts), 4 streams on them
-# RT-DAG: link engine Reader 2 3 815 1024 32
+# RT: link engines: 4 engines (3 reader classes, 1 more for write conflicts), 4 streams on them
+# RT-DAG: link engine Reader 1 3 815 1024 32
+# RT-DAG: link engine Reader 1 3 815 1024 24
 # RT-DAG: link engine Unit 1 1 816 1024 32
 # RT-DAG: link engine Vnit 1 1 816 1024 16
+# TO: {{^}}TIMEOUT
+# TO-NOT: MISMATCH
+# MUT: {{^}}MISMATCH
