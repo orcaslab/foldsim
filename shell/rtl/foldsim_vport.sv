@@ -281,6 +281,10 @@ module foldsim_vport #(
     reg  [FCW-1:0] ring_at;
 
     reg  [63:0]    base_q;
+    // An offset reaches the bits below AL; base_q's bits above, plus one, are
+    // kept beside it, so an address is a short add and a pick (addr_of).
+    localparam AL = OW + 6;
+    reg  [63-AL:0] base_hi1;
     reg            fill_go, clean, z_q;
     // The zero fill: the next burst's beat offset and the beats left.
     reg  [OW-1:0]  fill_at;
@@ -618,6 +622,8 @@ module foldsim_vport #(
     wire           rb_ready = !(oh_cp && ((CB != 0) ? cb_full : take_wr));
     wire           rb_fire  = rb_valid && rb_ready;
     wire           r_last_beat = rb_fire && (r_beat == oh_len);
+    // The reads on AXI (or past the merge stage) not yet answered.
+    wire [OFW:0]   of_out = (OFW+1)'(((MB != 0) ? of_iss : of_tail) - of_head);
     assign cw_en   = rb_fire && oh_cp && !reset;
     assign cw_done = cw_en && (r_beat == oh_len);
     always @(posedge clk) begin
@@ -818,6 +824,7 @@ module foldsim_vport #(
         // Drain (reset / move) done: the new base; then (reset) the fill.
         if (draining && drained && !fill_go) begin
             base_q <= base;
+            base_hi1 <= base[63:AL] + 1'b1;
             if (fill_more) fill_go <= 1'b1;
             else draining <= 1'b0;
         end
@@ -838,8 +845,10 @@ module foldsim_vport #(
             h_valid   <= 1'b0;
             p_valid   <= 1'b0;
             if (MB != 0) of_tail <= of_iss;
-            stale     <= (OFW+1)'(((MB != 0) ? of_iss : of_tail) - of_head) - (OFW+1)'(r_last_beat);
-            r_in      <= r_done + CW'((OFW+1)'(((MB != 0) ? of_iss : of_tail) - of_head));
+            // (Both counts from registers: the last beat, behind the head's
+            // memory read, only picks one, not feeding a subtraction.)
+            stale     <= r_last_beat ? of_out - 1'b1 : of_out;
+            r_in      <= r_done + CW'(of_out);
             epoch     <= epoch + 1'b1;
             draining  <= 1'b1;
             fill_go   <= 1'b0;
@@ -856,11 +865,15 @@ module foldsim_vport #(
     // AXI side (m_clk where ASYNC, else clk)
     // =================================================================
     wire           mclk = (ASYNC != 0) ? m_clk : clk;
+    // (base_q + {off, 6'b0}: the low AL bits added, their carry picking base_q's
+    // upper bits or those plus one, base_hi1.)
     function automatic [63:0] addr_of(input [OW-1:0] off);
+        reg [AL:0] lo;
+        lo = {1'b0, base_q[AL-1:0]} + {1'b0, off, 6'b0};
         if (BASE_ALIGNED != 0)
             addr_of = (base_q & ~((64'd1 << (OW + 6)) - 64'd1)) | 64'({off, 6'b0});
         else
-            addr_of = base_q + 64'({off, 6'b0});
+            addr_of = {lo[AL] ? base_hi1 : base_q[63:AL], lo[AL-1:0]};
     endfunction
 
     // ---- AR
@@ -979,10 +992,20 @@ module foldsim_vport #(
     // head's register as it leaves -- the queue read and the adder in one
     // host cycle would be too deep.)
     reg  [63:0]       g_addr64, f_addr64;
+    reg               f_wrap;
     always @(posedge clk) begin
         if (w_promote && MB != 0) g_addr64 <= addr_of(px_addr);
-        if (draining && drained && !fill_go) f_addr64 <= base;
-        else if (fill_aw) f_addr64 <= f_addr64 + 64'd4096;      // (every burst but the last is 4 KiB)
+        // (Every burst but the last is 4 KiB: the step leaves bits 11:0 and
+        // carries into bit 36 only when bits 35:12 are all ones, which f_wrap
+        // holds from the cycle before.)
+        if (draining && drained && !fill_go) begin
+            f_addr64 <= base;
+            f_wrap   <= &base[35:12];
+        end else if (fill_aw) begin
+            f_addr64[35:12] <= f_addr64[35:12] + 1'b1;
+            f_addr64[63:36] <= f_addr64[63:36] + 28'(f_wrap);
+            f_wrap          <= (f_addr64[35:12] == 24'hFFFFFE);
+        end
     end
     wire [63:0]       aw_addr = (ASYNC != 0 || BASE_ALIGNED != 0) ? addr_of(dd[BLW+2 +: OW])
                               : fill_go ? f_addr64 : (MB != 0) ? g_addr64 : addr_of(g_addr);
@@ -1193,7 +1216,7 @@ module foldsim_vport #(
         rq_head = '0; rq_tail = '0; wq_head = '0; wq_tail = '0;
         w_taken = '0; w_done = '0; w_inflight = '0; r_in = '0; r_done = '0; stale = '0;
         c_in = '0; c_done = '0; epoch = '0; tick = '0; ring_at = '0; draining = 1'b1; fill_go = 1'b0;
-        clean = 1'b0; z_q = 1'b0; base_q = '0; fill_at = '0; fill_left = '0;
+        clean = 1'b0; z_q = 1'b0; base_q = '0; base_hi1 = (64-AL)'(1); fill_at = '0; fill_left = '0;
         r_end = '0; w_end = '0; w_end_ok = 1'b0;
         p_valid = 1'b0; h_valid = 1'b0; p_ok = 1'b0; h_ok = 1'b0; r_room = 1'b0; of_room = 1'b0;
         pw_valid = 1'b0; g_valid = 1'b0; pw_ok = 1'b0; g_ok = 1'b0; w_room = 1'b0;
