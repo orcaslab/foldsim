@@ -1,0 +1,10 @@
+# vmem-link-engine: a link engine's write target (its forward's step q + gap, or its member's HBM row) is
+# registered before its select (VMEM8 11-20): the position's tables, the add and the members' pick each end at a
+# register, the select a host cycle on in the write's chain (the same value as late). Before, Beacon on T7 t7n48 with
+# gather + split found 13 levels lvl1_model_seq -> ve3_wtarget3 (table decode, add, pick, select in one host cycle).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/t7n48
+# RUN: foldsim --srcs top.f --top Top --out %t/r  --static --nest --modulo --zero-latency-links --zero-latency-chains --zero-chain-hops 2 --bubbles --compact-links --share-links --staged-links --link-block-depth 64 --link-ultra-depth 2048 --memory-registers auto --state-in-ram node::8,lvl2_model::32,lvl1_model::8 --state-in-ram-pp --state-in-ram-h 4096 --stage-levels 10 --registered-links lvl2_model --csf-ready-copies node:2 --csf-ready-cones --fold-store-hbm 32768 --fold-store-ram 32768 --state-scratch-bits 250000000 --csf-single-bank --csf-merge-links 512 --csf-mailbox-builder --csf-mailbox-hbm --vmem-auto-bits 65536 --vmem-rings 96 --vmem-group copy --slot-segments 8 --stage-levels-class Top_model:off --state-scratch-fixed --slot-segments 64 --fold-store-stream --link-rings 64 --csf-mailbox-hbm-chains --csf-mailbox-hbm-split --csf-mailbox-hbm-share --vmem-auto-instance-bits 64 --lane-scan --link-hbm-beat-bits 512 --page-engines auto --page-engines-pp --hbm-round-trip 800 --state-scratch-bits 0 --stream-masters 64 --stream-master-bits 512 --stream-move-bits 256 --stream-stripe 4 --link-engines --vport-engines --vmem-on-engines --vmem-fold-on-engines --vmem-fixed --lane-scan-min 2 --vmem-stagger 8 --vport-copy --vport-hz 8 --affine-auto --affine-auto-bits 0 --retime-memory-reads 64 --localize-read-addresses auto --vmem-sir-engine --room-ahead --vmem-link-engine node lvl1 lvl2 > %t/r.log 2>&1
+# RUN: FileCheck %s < %t/r/foldsim_sim.mlir
+# CHECK-DAG: %ve2_wtq = seq.firreg
+# CHECK-DAG: %ve2_wtr = seq.firreg
+# CHECK-DAG: %ve2_wtk = seq.firreg

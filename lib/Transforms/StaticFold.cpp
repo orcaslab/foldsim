@@ -22242,15 +22242,22 @@ StaticFolder::linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, V
   }
   unsigned tw = std::max(aw, SW);
   Value fwdAt = table(b, at, fwd, 1);
-  Value target = nm ? mux(fwdAt, zext(comb::AddOp::create(b, q, table(b, at, gap, SW)), tw),
-                          zext(pick(ranks, midx), tw))
-                    : constant(tw, 0);
   // (SLR groups: each member's data linkEngineCross host cycles later, over
   // its crossing registers (buildSim): the pass's tables as much later.)
   unsigned wlat = 4 + linkEngineCross;
   Value wvalid = chain(table(b, at, write, 1), wlat, "wvalid");
   Value wkind = chain(fwdAt, wlat, "wkind");
-  target = chain(target, wlat, "wtarget");
+  // The write's target: its forward's step (q + the gap) or its member's
+  // HBM row, each registered before the select (the position's tables, the
+  // add and the members' pick end at a register; the select a host cycle
+  // on, in the chain: the same value as late).
+  Value target = constant(tw, 0);
+  if (nm) {
+    Value tq = reg(zext(comb::AddOp::create(b, q, table(b, at, gap, SW)), tw), "wtq");
+    Value tr = reg(zext(pick(ranks, midx), tw), "wtr");
+    target = mux(reg(fwdAt, "wtk"), tq, tr);
+  }
+  target = chain(target, nm ? wlat - 1 : wlat, "wtarget");
   Value wdata = nm ? pick(datas, chain(midx, wlat, "wmember")) : constant(512, 0);
   // A forwarded row read twice: its entry's second target (the farther
   // landing's), issued as a second forward the step after the first.
