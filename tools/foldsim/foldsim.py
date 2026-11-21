@@ -2390,6 +2390,15 @@ def write_vengines_vh(f, engines, align, region):
     f.write(f"`define FOLDSIM_VENGINE_REGION_BYTES 64'h{region:x}\n")
 
 
+def schedule_slr_pairs(sched):
+    """[(class, group)] of the fold's own SLR groups, from its schedule report's `  slr<g> (<n> sites): <classes>`
+    lines (none without --slr-groups)."""
+    out = []
+    for m in re.finditer(r'^\s+slr(\d+) \(\d+ sites\): (.*)$', sched, re.M):
+        out += [(c, int(m.group(1))) for c in m.group(2).split()]
+    return out
+
+
 def page_engine_slr(sched, pairs):
     """{`__pages<k>`: SLR group} of the schedule's page engines under --vmem-slr-groups (`pairs`): the group most of
     its members name (see vmem_slr_of); a static port vp<k> of vport-engines is page engine k."""
@@ -4287,16 +4296,21 @@ def main():
     # The fixed engines' regions and SLR groups (FOLDSIM_VENGINE<k>_SLR: the
     # engine's GROUP under --vmem-slr-groups, the numbering of the memories'
     # and ports' groups and of FOLDSIM_VMEM_SLR_NAMES; else -1).
+    # (Without --vmem-slr-groups, under --slr-groups: the fold's own groups, as the schedule report lists
+    # them, which the fold's page engines already follow -- X64 11-20.)
+    sched_text = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
+    slr_pairs = (vmem_slr_map(a.vmem_slr_groups) if getattr(a, 'vmem_slr_groups', '')
+                 else schedule_slr_pairs(sched_text))
     info['vengine_align'], info['vengine_region_bytes'] = vengine_layout(
-        info['vengines'], bool(getattr(a, 'vmem_slr_groups', '')))
-    if getattr(a, 'vmem_slr_groups', '') and (info.get('vmem') or info.get('vports') or info['vengines']):
+        info['vengines'], bool(slr_pairs))
+    if slr_pairs and (info.get('vmem') or info.get('vports') or info['vengines']):
         # Each controller's SLR group (foldsim_sim.vh FOLDSIM_VMEM_[G]<k>_SLR), the
         # kernel's masters by SLR and its floorplan (flow/v80/vmem_ports.py); a
         # static port's (FOLDSIM_VPORT<p>_SLR) its page engine's.
-        sched = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
-        for c, g in zip(info.get('vmem_groups') or info.get('vmem') or [], vmem_slr_of(info, sched, vmem_slr_map(a.vmem_slr_groups))):
+        sched = sched_text
+        for c, g in zip(info.get('vmem_groups') or info.get('vmem') or [], vmem_slr_of(info, sched, slr_pairs)):
             c['slr_group'] = g
-        engines = page_engine_slr(sched, vmem_slr_map(a.vmem_slr_groups))
+        engines = page_engine_slr(sched, slr_pairs)
         info['vport_slr'] = [engines.get(f'__pages{p_}', -1) for p_ in range(len(info.get('vports') or []))]
         if region:
             info['vmem_slr_names'] = [s_['name'] for s_ in json.load(open(region)).get('slrs', [])]

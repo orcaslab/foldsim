@@ -6343,6 +6343,13 @@ LogicalResult StaticFolder::assignPageEngines() {
   // an engine of its own group (`curGroup` while it is placed), a new engine
   // takes it.
   SmallVector<int> slrGroupOf(classes.size(), -1);
+  // (With SLR groups and no vmem-slr-groups: the fold's own groups, so that
+  // an engine and its static port carry one group's members -- X64 11-20:
+  // the assignment is the fold's, known here after the schedule, without a
+  // second generation pinned to it.)
+  if (vmemSlrGroupSpecs.empty() && !slrOf.empty())
+    for (unsigned c = 0; c < classes.size() && c < slrOf.size(); ++c)
+      slrGroupOf[c] = slrOf[c];
   for (auto &spec : vmemSlrGroupSpecs) {
     auto [name, g] = StringRef(spec).rsplit(':');
     int group = -1;
