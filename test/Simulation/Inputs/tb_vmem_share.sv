@@ -6,7 +6,7 @@
 // checksum (cycle and controller of each AR/AW take), equal for two arbiters that grant alike cycle by cycle.
 `timescale 1ns/1ps
 module tb;
-    parameter N = 21, ID_W = 1, CYCLES = 20000;
+    parameter N = 21, ID_W = 1, CYCLES = 20000, RD0 = 0;
     localparam NID = 1 << ID_W;
     reg clk = 0;
     always #1 clk = ~clk;
@@ -26,7 +26,7 @@ module tb;
     reg               m_awready = 0, m_wready = 0, m_bvalid = 0, m_arready = 0, m_rvalid = 0, m_rlast = 1;
     reg  [ID_W-1:0]   m_bid = 0, m_rid = 0;
     reg  [511:0]      m_rdata = 0;
-    foldsim_vmem_share #(.N(N), .ID_W(ID_W), .RDEPTH(N * 4), .WDEPTH(N * 4)) dut (.clk(clk),
+    foldsim_vmem_share #(.N(N), .ID_W(ID_W), .RDEPTH(N * 4), .RDEPTH0(RD0), .WDEPTH(N * 4)) dut (.clk(clk),
         .s_awvalid(s_awvalid), .s_awready(s_awready), .s_awaddr(s_awaddr), .s_awid(s_awid), .s_awlen(s_awlen),
         .s_wvalid(s_wvalid), .s_wready(s_wready), .s_wdata(s_wdata), .s_wstrb(s_wstrb), .s_wlast(s_wlast),
         .s_bvalid(s_bvalid), .s_bready(s_bready), .s_bid(s_bid), .s_arvalid(s_arvalid), .s_arready(s_arready),

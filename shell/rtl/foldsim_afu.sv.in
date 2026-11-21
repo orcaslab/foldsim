@@ -521,6 +521,15 @@ module foldsim_afu #(
     localparam VMEM_ID_W = C_M_AXI_MEM_ID_WIDTH;
     // A controller's reads of one id in flight, for the sharing's route of R.
     localparam VMEM_ID_READS = (VMEM_ID_W >= 6) ? 1 : VMEM_OUTSTANDING >> VMEM_ID_W;
+    // The static ports on these masters read on id 0 alone, up to their
+    // OUTSTANDING (128) each: id 0's route of R that deep for each of a
+    // master's controllers (a FIFO of its own in the sharing; its controllers
+    // as many at any N under vmem-fixed), not one an id as the controllers'.
+`ifdef FOLDSIM_VPORT_MEM
+    localparam VMEM_ID0_READS = 128;
+`else
+    localparam VMEM_ID0_READS = 0;
+`endif
     wire                 vmc_awvalid [VMEM_N], vmc_awready [VMEM_N];
     wire [63:0]          vmc_awaddr  [VMEM_N];
     wire [VMEM_ID_W-1:0] vmc_awid    [VMEM_N];
@@ -1084,6 +1093,7 @@ module foldsim_afu #(
             .N      (G),
             .ID_W   (VMEM_ID_W),
             .RDEPTH (G * VMEM_ID_READS),
+            .RDEPTH0 ((VMEM_ID0_READS != 0) ? G * (VMEM_ID0_READS + VMEM_ID_READS) : 0),
             .WDEPTH (G * VMEM_WRITES_OUT)
         ) share (
             .clk       (ap_clk),
@@ -1253,6 +1263,7 @@ module foldsim_afu #(
                 .N      (G + 1),
                 .ID_W   (VMEM_ID_W),
                 .RDEPTH (VMEM_PORT_READS + G * VMEM_ID_READS),
+                .RDEPTH0 ((VMEM_ID0_READS != 0) ? VMEM_PORT_READS + G * (VMEM_ID0_READS + VMEM_ID_READS) : 0),
                 .WDEPTH (G * VMEM_WRITES_OUT + VMEM_QUEUE)
             ) share (
                 .clk       (ap_clk),
