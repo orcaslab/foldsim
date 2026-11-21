@@ -1,0 +1,17 @@
+# vmem-link-engine: a forwarded row read at two landings (a reader with two read passes a frame: Top_model's of
+# Driver/Inputs/t7n48 read lvl1_model's q0 outputs at its pass 95 from the frame's write, gap 92, and at its pass 0
+# from the frame before's, gap 1,538) is one write and two forwards: the write queue's entry holds both targets, the
+# nearer forwarded first, the second the step after (the engine holds the next position for it: no other write of
+# the engine there, so the second leaves as a write of that position would and no later write waits longer). Before,
+# every such link stayed on chip ("a forwarded row read twice": 56 here). A row read more than twice, or both
+# forwarded and through HBM, still stays, reported. (t7n48 is a T7 target, whose testbench is exact_vp's, outside
+# this tree: its EXACT runs, T7 at N 16 and 64, latency 56 and 700 with stalls and bubbles, are in the log.)
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/t7n48
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::8 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine node lvl1 lvl2 > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=FOLD < %t/f.log
+# RUN: FileCheck %s --check-prefix=IR < %t/f/foldsim_sim.mlir
+
+# FOLD-NOT: a forwarded row read twice
+# FOLD: vmem-link-engine: lvl1_model_q0_addr -> Top_model.u1_q0_addr[0+24]: ve{{[0-9]+}} row {{[0-9]+}} bits {{[0-9.]+}}, 2 landings a frame (2 forwarded in the ring, 0 through HBM)
+# FOLD-NOT: a forwarded row read twice
+# IR: wq_second
