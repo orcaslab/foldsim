@@ -20057,8 +20057,13 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
              << cls.name << "' needs a state gap of 4, not " << cls.stateGap;
     auto bits = [&](unsigned width) { return b.getIntegerType(width); };
     // (A PP class's packed stores: a row an instance, so block RAM up to
-    // 1,024 instances, else ultra RAM.)
-    StringRef kind = cls.pp ? StringRef(entries <= 1024 ? "block" : "ultra")
+    // 1,024 instances, else ultra RAM; the class's `<model>:sir=<kind>`
+    // storage rule, block or ultra, when it gives one -- X64 11-20: so that a
+    // design over its block RAM moves them to ultra RAM by the storage
+    // option, as the rows.)
+    const StorageRule *sirRule = storageFor(cls, "sir", /*reg=*/false, 0);
+    StringRef kind = cls.pp ? (sirRule ? StringRef(cls.sirStyle)
+                                       : StringRef(entries <= 1024 ? "block" : "ultra"))
                             : StringRef(cls.sirStyle);
     bool masked = llvm::any_of(sirRegs, [](auto &r) { return bool(r.enable); });
     unsigned grain = masked ? (kind == "ultra" ? 8 : 9) : 1;
