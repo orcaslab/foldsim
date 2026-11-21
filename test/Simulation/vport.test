@@ -15,6 +15,9 @@
 # RUN: %t/wide/Vtb +verilator+seed+1 +hi=1 | FileCheck %s
 # RUN: %t/wide/Vtb +verilator+seed+2 +hi=600 +stall=30 +cycles=30000 | FileCheck %s
 # RUN: %t/wide/Vtb +verilator+seed+3 +hi=60 +stall=20 +resets=3 | FileCheck %s
+# Write-first reads (rd_new) of the write's own row and (+wfx) of another row: the latter answer their own row and
+# do not wait for the write's B.
+# RUN: %t/wide/Vtb +verilator+seed+50 +hi=60 +wf=40 +wfx=40 +stall=20 | FileCheck %s
 # The write queue under pressure (W held back, nearly every issue a write): a row's slot is free as the streamer
 # takes it into its row stage, so the queue's next writes must not reach the row still on W.
 # RUN: %t/wide/Vtb +verilator+seed+16 +hi=600 +stall=70 +wr=95 +cycles=30000 | FileCheck %s
@@ -34,6 +37,7 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GDW=1040 -GHZ=3 -GCYCLES=12000 -Mdir %t/hz %S/Inputs/tb_vport.sv %S/../../shell/rtl/foldsim_vport.sv > %t/hz.log 2>&1
 # RUN: %t/hz/Vtb +verilator+seed+8 +hi=600 +stall=20 +resets=2 +cycles=30000 | FileCheck %s
 # RUN: %t/hz/Vtb +verilator+seed+9 +hi=40 | FileCheck %s
+# RUN: %t/hz/Vtb +verilator+seed+52 +hi=600 +wf=40 +wfx=50 +stall=20 +cycles=30000 | FileCheck %s
 #
 # Bursts (MAX_BURST 8) under AXI credit (4 reads / 4 writes in flight, checked
 # never exceeded): 32 instances sweep their rows so that requests follow each
@@ -47,6 +51,15 @@
 # RUN: %t/merge/Vtb +verilator+seed+14 +hi=100 +seq=60 +stall=20 +resets=3 | FileCheck %s
 # Write-first pairs whose read copies (rd_new + rd_copy): the copy slot goes after the write (else a deadlock).
 # RUN: %t/merge/Vtb +verilator+seed+16 +hi=60 +copy=40 +wf=50 +stall=10 | FileCheck %s
+# RUN: %t/merge/Vtb +verilator+seed+54 +hi=60 +copy=40 +wf=40 +wfx=40 +stall=10 | FileCheck %s
+#
+# Copies with a write-number table (HZ 8, rows of 128 bits, as the image ports): an image read (rd_after_copies)
+# waits for the newest copy into a row of its table entry, not for every copy (a table of copy numbers).
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GIW=5 -GDW=128 -GCOPY=1 -GHZ=8 -GMAX_BURST=8 -GCYCLES=12000 -Mdir %t/ctab %S/Inputs/tb_vport.sv %S/../../shell/rtl/foldsim_vport.sv > %t/ctab.log 2>&1
+# RUN: %t/ctab/Vtb +verilator+seed+60 +hi=300 +copy=60 +stall=20 +cycles=20000 | FileCheck %s
+# RUN: %t/ctab/Vtb +verilator+seed+61 +hi=300 +copy=60 +stall=20 +cycles=20000 | FileCheck %s
+# RUN: %t/ctab/Vtb +verilator+seed+55 +hi=200 +copy=40 +wf=40 +wfx=40 +stall=20 +resets=2 | FileCheck %s
+# RUN: %t/ctab/Vtb +verilator+seed+56 +hi=56 +copy=60 +wfx=80 | FileCheck %s
 #
 # The AXI side in its own clock at 256 bits (ASYNC, as on the shell's direct
 # HBM ports), clock ratios 2:1, 1:2, 2511:1777, 1:3 and 3:1, with ring copies
