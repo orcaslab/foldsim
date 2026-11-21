@@ -67,6 +67,13 @@ namespace foldsim {
 
 using namespace mlir;
 using namespace circt;
+
+/// state-in-ram-pp: the most register bits one copy of a pass's enable
+/// drives (X64 11-20: a single copy drove 13,001 register bits, 8,601
+/// clock-enable pins, of one 64-SM class: 5.8 ns of route). A pass's
+/// registers past it take further copies; a register wider than it is cut
+/// into pieces of at most this many bits, each on its own copy.
+static constexpr unsigned kPassEnableBits = 512;
 using foldsim::isChainLink;
 using foldsim::layoutMailbox;
 using foldsim::MailboxLayout;
@@ -1569,7 +1576,7 @@ private:
   /// CSF PP: stages the class's logic by its rows (see the definition).
   LogicalResult stagePP(Class &cls, Block *body, ArrayRef<Operation *> helds,
                         Value hostClock, Value live1, Value rinst,
-                        function_ref<Value(unsigned)> passEnable,
+                        function_ref<Value(unsigned, unsigned)> passEnable,
                         DenseMap<Operation *, Value> &readInst,
                         DenseSet<Operation *> &readyRegs,
                         BackedgeBuilder &placeholders,
@@ -14925,7 +14932,7 @@ LogicalResult StaticFolder::stageLogic(Class &cls, Block *body,
 LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
                                     ArrayRef<Operation *> helds, Value hostClock,
                                     Value live1, Value rinst,
-                                    function_ref<Value(unsigned)> passEnable,
+                                    function_ref<Value(unsigned, unsigned)> passEnable,
                                     DenseMap<Operation *, Value> &readInst,
                                     DenseSet<Operation *> &readyRegs,
                                     BackedgeBuilder &placeholders,
@@ -15584,6 +15591,37 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
     return staged;
   };
   DenseMap<Value, Value> captured;
+  // A register on pass `pass`'s enable: pieces of at most kPassEnableBits
+  // bits, each on its pass enable's copy (passEnable counts the bits it
+  // drives), so that no enable net drives more than about that many
+  // register bits however wide the value. `keepIt`: Vivado's keep on each.
+  auto enabledReg = [&](Value bits, unsigned pass, const Twine &name, bool keepIt) -> Value {
+    unsigned width = unsigned(hw::getBitWidth(bits.getType()));
+    std::string nm = name.str();
+    auto one = [&](Value piece, unsigned w) -> Value {
+      auto regOp = seq::CompRegClockEnabledOp::create(
+          b, piece.getType(), piece, hostClock, passEnable(pass, w), b.getStringAttr(nm), Value(),
+          Value(), Value(), hw::InnerSymAttr{});
+      if (keepIt)
+        sv::addSVAttributes(regOp, {sv::SVAttributeAttr::get(context, "keep", R"("true")",
+                                                              /*emitAsComment=*/false)});
+      return regOp;
+    };
+    Value out;
+    if (width <= kPassEnableBits) {
+      out = one(bits, width);
+    } else {
+      SmallVector<Value> pieces;  // high first
+      for (unsigned lo = 0; lo < width; lo += kPassEnableBits) {
+        unsigned len = std::min(kPassEnableBits, width - lo);
+        pieces.insert(pieces.begin(),
+                      one(b.createOrFold<comb::ExtractOp>(b.getIntegerType(len), bits, lo), len));
+      }
+      out = b.createOrFold<comb::ConcatOp>(pieces);
+    }
+    stageOfValue[out] = -1;
+    return out;
+  };
   std::function<Value(Value, bool)> capture;
   capture = [&](Value value, bool hold) -> Value {
     Value &known0 = captured[value];
@@ -15638,10 +15676,8 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
       if (rowPlaceholders.contains(v))
         rawBits += hw::getBitWidth(bits.getType());
     }
-    Value reg = seq::CompRegClockEnabledOp::create(
-        b, bits.getType(), bits, hostClock, passEnable(unsigned(from)),
-        b.getStringAttr((hold ? "pp_hold" : "pp_cap") + Twine(from)), Value(),
-        Value(), Value(), hw::InnerSymAttr{});
+    Value reg = enabledReg(bits, unsigned(from), (hold ? "pp_hold" : "pp_cap") + Twine(from),
+                           /*keepIt=*/false);
     if (reg.getType() != value.getType())
       reg = b.createOrFold<hw::BitcastOp>(value.getType(), reg);
     stageOfValue[reg] = -1;
@@ -15790,8 +15826,9 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
             return value;
           Value at = late ? pipe(value, k - 1)
                           : from < int(k) - 1 ? capture(value, false) : value;
-          Value result = keepReg(asBits(b, at),
-                                 late ? liveNow() : passEnable(k - 1), name);
+          Value atBits = asBits(b, at);
+          Value result = late ? keepReg(atBits, liveNow(), name)
+                              : enabledReg(atBits, k - 1, name, /*keepIt=*/true);
           if (result.getType() != value.getType()) {
             result = b.createOrFold<hw::BitcastOp>(value.getType(), result);
             stageOfValue[result] = -1;
@@ -17349,7 +17386,10 @@ LogicalResult StaticFolder::buildPPStream(
   // Each pass's write, from the pass's host cycle (the columns' write
   // controls), registered once into the requests.
   Value wvalid0 = ports.valid3, winst0 = ports.inst3, wrow0 = ports.row3;
+  Value wvalid1, str1;  // the last stage's inputs (copies of wvalid0)
   for (unsigned d = 3; d-- > 0;) {
+    if (d == 0)
+      wvalid1 = wvalid0;
     wvalid0 = resetReg(wvalid0, "pps_wvalid" + Twine(d));
     if (winst0)
       winst0 = reg(winst0, "pps_winst" + Twine(d));
@@ -17360,10 +17400,27 @@ LogicalResult StaticFolder::buildPPStream(
     wrow0 = b.createOrFold<comb::ConcatOp>(constant(rowBits - have, 0), wrow0);
   if (ports.streamed3) {
     Value str0 = ports.streamed3;
-    for (unsigned d = 3; d-- > 0;)
+    for (unsigned d = 3; d-- > 0;) {
+      if (d == 0)
+        str1 = str0;
       str0 = reg(str0, "pps_wstr" + Twine(d));
+    }
     wvalid0 = comb::AndOp::create(b, wvalid0, str0);
   }
+  // A copy of wvalid0 in lockstep (its last stage's registers again, kept
+  // apart), for the write registers' resets: one copy a kPassEnableBits bits
+  // of them (X64 11-20: one net reset 2,408 pins of a 64-SM class's write
+  // registers, 4.2 ns of route).
+  unsigned wvalidCopies = 0, idleUses = 0;
+  Value idleNet;
+  auto wvalidCopy = [&]() -> Value {
+    unsigned k = wvalidCopies++;
+    Value v = keep(cast<seq::FirRegOp>(
+        resetReg(wvalid1, "pps_wvalid0_c" + Twine(k)).getDefiningOp()));
+    if (str1)
+      v = comb::AndOp::create(b, v, reg(str1, "pps_wstr0_c" + Twine(k)));
+    return v;
+  };
   Value wvalidQ = resetReg(wvalid0, "pps_wr_valid");
   Value winstQ = reg(instOf(winst0, wrow0), "pps_wr_inst");
   // The prefetch reads, three ahead: only within a prefetch that started
@@ -17608,11 +17665,19 @@ LogicalResult StaticFolder::buildPPStream(
         idxWidth ? b.createOrFold<comb::ExtractOp>(bits(idxWidth), rspAt, rowBits + beatBits)
                  : Value();
     Value rspSlot;
+    // (Each slot's own compare, where the slots hold their instances: the
+    // one-hot the slot's rows-in count and pending bit use directly, not the
+    // encoded slot decoded again by every slot -- X64 11-20: that encode /
+    // decode and a window-wide OR of the slots' done bits were 12-16 levels
+    // on 512-1,024 pending bits at 64 SMs.)
+    SmallVector<Value> hitOf(cls.pageWindow);
     if (!slotInst.empty()) {
       // The slot holding the response's instance (one-hot over the slots).
       SmallVector<Value> hit;
       for (auto held : slotInst)
         hit.push_back(comb::ICmpOp::create(b, comb::ICmpPredicate::eq, held, rspInstance));
+      for (unsigned k = 0; k < hit.size(); ++k)
+        hitOf[slotIndex[k]] = hit[k];
       Value acc = constant(slotBits, 0);
       for (unsigned w = 0; w < hit.size(); ++w)
         acc = comb::OrOp::create(
@@ -17647,7 +17712,10 @@ LogicalResult StaticFolder::buildPPStream(
                                     constant(slotBits, w));
       };
       Value mineStart = comb::AndOp::create(b, first2, isSlot(startSlot));
-      Value mineIn = comb::AndOp::create(b, valid, isSlot(rspSlot));
+      Value mineIn = comb::AndOp::create(
+          b, valid,
+          slotInst.empty() ? isSlot(rspSlot)
+                           : (hitOf[w] ? hitOf[w] : constant(1, 0)));
       auto countNext = edges.get(bits(cw));
       Value count = resetReg(countNext, prefix + "_rows_in_" + Twine(w));
       doneOf.push_back(comb::AndOp::create(
@@ -17660,17 +17728,26 @@ LogicalResult StaticFolder::buildPPStream(
                               comb::AddOp::create(b, count, constant(cw, 1)),
                               count)));
     }
-    Value done = doneOf.size() == 1 ? doneOf[0] : comb::OrOp::create(b, doneOf, false);
     auto pendingNext = edges.get(bits(slotsPow));
     Value pending = resetReg(pendingNext, prefix + "_pending");
-    Value doneBit = slotBit(rspSlot);
+    // The slots whose last row came in: each slot's own done bit (the
+    // response is one slot's), a bit a slot, not a window-wide OR selecting
+    // the decoded response slot. (FOLDSIM_PP_PENDING_MUTANT, a test's mutant:
+    // a slot's done bit is cleared one slot over.)
+    static const bool pendingMutant = getenv("FOLDSIM_PP_PENDING_MUTANT");
+    Value cleared;
+    {
+      SmallVector<Value> bitsLo;
+      for (unsigned w = 0; w < slotsPow; ++w) {
+        unsigned from = pendingMutant ? (w + 1) % cls.pageWindow : w;
+        bitsLo.push_back(w < cls.pageWindow && from < doneOf.size() ? doneOf[from] : constant(1, 0));
+      }
+      cleared = bitsLo.size() == 1 ? bitsLo[0]
+                                   : b.createOrFold<comb::ConcatOp>(
+                                         SmallVector<Value>(bitsLo.rbegin(), bitsLo.rend()));
+    }
     Value pendingSet = comb::OrOp::create(
-        b,
-        comb::AndOp::create(
-            b, pending,
-            comb::XorOp::create(
-                b, comb::MuxOp::create(b, done, doneBit, constant(slotsPow, 0)),
-                all)),
+        b, comb::AndOp::create(b, pending, comb::XorOp::create(b, cleared, all)),
         comb::MuxOp::create(b, first2, startBit, constant(slotsPow, 0)));
     pendingNext.setValue(killMask ? comb::AndOp::create(b, pendingSet, killMask) : pendingSet);
     // (The pending port is the window's slots', as wide as the window: not
@@ -17693,14 +17770,33 @@ LogicalResult StaticFolder::buildPPStream(
     // input, a flop's synchronous reset, so that a page engine merges its
     // members' writes with an OR, without a select a member. A mask of
     // whole rows is the write valid itself.)
-    Value idle = comb::OrOp::create(
-        b, hostReset, comb::XorOp::create(b, wvalid0, constant(1, 1)));
+    // (The reset: the write valid's, then a copy of it each kPassEnableBits
+    // register bits over the class's virtual memories; a register wider than
+    // that in pieces.)
     auto zeroReg = [&](Value v, const Twine &name) -> Value {
-      auto type = v.getType();
-      return keep(seq::FirRegOp::create(
-          b, v, hostClock, b.getStringAttr(name), idle,
-          hw::ConstantOp::create(b, type, 0), hw::InnerSymAttr{},
-          /*isAsync=*/false));
+      std::string nm = name.str();
+      unsigned width = unsigned(hw::getBitWidth(v.getType()));
+      auto piece = [&](Value x, unsigned len) -> Value {
+        if (!idleNet || idleUses + len > kPassEnableBits) {
+          Value valid = idleNet ? wvalidCopy() : wvalid0;
+          idleNet = comb::OrOp::create(b, hostReset, comb::XorOp::create(b, valid, constant(1, 1)));
+          idleUses = 0;
+        }
+        idleUses += len;
+        return keep(seq::FirRegOp::create(
+            b, x, hostClock, b.getStringAttr(nm), idleNet,
+            hw::ConstantOp::create(b, x.getType(), 0), hw::InnerSymAttr{},
+            /*isAsync=*/false));
+      };
+      if (width <= kPassEnableBits)
+        return piece(v, width);
+      SmallVector<Value> pieces;  // high first
+      for (unsigned lo = 0; lo < width; lo += kPassEnableBits) {
+        unsigned len = std::min(kPassEnableBits, width - lo);
+        pieces.insert(pieces.begin(),
+                      piece(b.createOrFold<comb::ExtractOp>(b.getIntegerType(len), v, lo), len));
+      }
+      return b.createOrFold<comb::ConcatOp>(pieces);
     };
     bool wholeRows = llvm::all_of(masks, [](Value m) {
       auto c = m.getDefiningOp<hw::ConstantOp>();
@@ -18679,25 +18775,32 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     if (cls.pp) {
       // Each pass's enable now (stage j of a state evaluation), from the
       // passes three host cycles ahead: compared a host cycle ahead and
-      // registered, a copy per 512 registers it enables.
+      // registered, a copy per kPassEnableBits register bits it enables
+      // (bits, not registers: X64 11-20, a copy a 512 registers drove 8,601
+      // clock-enable pins of one 64-SM class's wide stage registers, 5.8 ns of
+      // route). A register wider than the budget takes a copy of its own.
       Value valid1 = chain(ppValid3, 2, "pp_valid");
       Value row1 = chain(ppRow3, 2, "pp_row");
-      SmallVector<std::pair<Value, unsigned>> enables(cls.pp, {Value(), 512});
+      SmallVector<std::pair<Value, unsigned>> enables(cls.pp, {Value(), 0});
       unsigned made = 0;
-      auto passEnable = [&](unsigned j) -> Value {
+      static const bool enableMutant = getenv("FOLDSIM_PP_ENABLE_MUTANT");
+      auto passEnable = [&](unsigned j, unsigned width) -> Value {
         auto &[en, uses] = enables[j];
-        if (uses == 512) {
+        if (!en || (uses && uses + width > kPassEnableBits)) {
+          // (FOLDSIM_PP_ENABLE_MUTANT, a test's mutant: a pass's second and
+          // later copies enable the next pass's rows.)
+          unsigned row = enableMutant && en ? (j + 1) % cls.pp : j;
           Value is = comb::AndOp::create(
               b, valid1,
               comb::ICmpOp::create(b, comb::ICmpPredicate::eq, row1,
-                                   hw::ConstantOp::create(b, row1.getType(), j)));
+                                   hw::ConstantOp::create(b, row1.getType(), row)));
           en = seq::CompRegClockEnabledOp::create(
               b, i1, is, hostClock, one(),
               b.getStringAttr("pp_pass" + Twine(j) + "_en" + Twine(made++)),
               Value(), Value(), Value(), hw::InnerSymAttr{});
           uses = 0;
         }
-        ++uses;
+        uses += width;
         return en;
       };
       ppRinst0 = rinst;

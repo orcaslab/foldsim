@@ -1,0 +1,29 @@
+# REQUIRES: verilator
+# state-in-ram-pp's pass enables (X64 11-20): each copy of a pass's enable drives at most 512 register bits, and a
+# captured value wider than that is cut into pieces on copies of their own (one 64-SM class's pass-0 enable drove
+# 13,001 register bits, 8,601 clock-enable pins, 5.8 ns of route). Driver/Inputs/ppwide: a 1,024-bit input captured
+# at pass 0 for the later passes, on two copies of pass 0's enable. Exact; the mutant (FOLDSIM_PP_ENABLE_MUTANT: a
+# pass's second and later copies enable the next pass's rows) is not.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/ppwide
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/p4 --static --state-in-ram Leaf::4 --state-in-ram-pp Leaf > %t/p4.log 2>&1
+# RUN: FileCheck %s --check-prefix=IR < %t/p4/foldsim_sim.mlir
+# IR-DAG: seq.compreg.ce {{.*}}%pp_pass0_en0 : i512
+# IR-DAG: seq.compreg.ce {{.*}}%pp_pass0_en1 : i512
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/p4/obj %S/Inputs/tb_late.sv top.sv %t/p4/foldsim_sim.sv > %t/p4/build.log 2>&1
+# RUN: %t/p4/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | FileCheck %s
+# RUN: %t/p4/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +stall=30 | FileCheck %s
+# RUN: env FOLDSIM_PP_ENABLE_MUTANT=1 FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/m --static --state-in-ram Leaf::4 --state-in-ram-pp Leaf > %t/m.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/m/obj %S/Inputs/tb_late.sv top.sv %t/m/foldsim_sim.sv > %t/m/build.log 2>&1
+# RUN: %t/m/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | FileCheck %s --check-prefix=MUT
+# CHECK: {{^}}MATCH 196 cycles
+# MUT: MISMATCH
+# Streamed from HBM (top_s: a 1,024-bit register's rows, P 4), the write registers' resets: the write valid, then a
+# copy of it (pps_wvalid0_c<k>, its last stage's register again) each 512 register bits; a register wider than that
+# in pieces (one 64-SM class reset 2,408 pins from one net). Exact, with long latencies and stalls.
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top_s.f --top Top --out %t/s --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 Leaf > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=WV < %t/s/foldsim_sim.mlir
+# WV: %pps_wvalid0_c0 = seq.firreg %pps_wvalid1
+# WV: pps0_wr_data{{.*}}reset sync
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/s -Mdir %t/s/obj %S/Inputs/tb_pages.sv top_s.sv %t/s/foldsim_sim.sv > %t/s/build.log 2>&1
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | FileCheck %s
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
