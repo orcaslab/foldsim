@@ -30025,6 +30025,34 @@ LogicalResult StaticFolder::buildSim() {
       // The partials of a decision AND's terms (`prefix`: vpart the
       // advance's, gpart the go's): each term with a lead goes to its source
       // group's partial, the others are kept as they are.
+      // (A term whose logic selects by a register's value -- a shift by a
+      // variable amount, an array read at a variable index: a pointer
+      // into pending bits, a position into a table's slices -- is left as it
+      // is: its next-value logic would put that register's next-value logic
+      // (an adder, the decision's select) before the whole selection tree,
+      // in the partial's one host cycle.)
+      auto selectsByRegister = [&](Value root) {
+        DenseSet<Operation *> seen;
+        SmallVector<Value> work{root};
+        while (!work.empty() && seen.size() < 4096) {
+          Value v = work.pop_back_val();
+          Operation *def = v.getDefiningOp();
+          if (!def || isa<seq::FirRegOp, hw::ConstantOp>(def) || !seen.insert(def).second)
+            continue;
+          Value amount;
+          if (isa<comb::ShrUOp, comb::ShlOp, comb::ShrSOp>(def))
+            amount = def->getOperand(1);
+          else if (auto get = dyn_cast<hw::ArrayGetOp>(def))
+            amount = get.getIndex();
+          if (amount && !amount.getDefiningOp<hw::ConstantOp>() &&
+              hw::getBitWidth(amount.getType()) > 2)
+            return true;
+          for (Value o : def->getOperands())
+            work.push_back(o);
+        }
+        return false;
+      };
+      unsigned selectLeft = 0;
       auto partialize = [&](ArrayRef<Value> ts, StringRef prefix, bool byRegs,
                             unsigned &nTerms, unsigned &nLeft, unsigned &nRegs,
                             std::map<int, unsigned> &bySource) -> SmallVector<Value> {
@@ -30037,6 +30065,12 @@ LogicalResult StaticFolder::buildSim() {
         if (!l || !rv) {
           kept.push_back(t);
           ++nLeft;
+          continue;
+        }
+        if (selectsByRegister(t)) {
+          kept.push_back(t);
+          ++nLeft;
+          ++selectLeft;
           continue;
         }
         int g = byRegs ? sourceByRegs(l) : sourceOf(l);
@@ -31238,7 +31272,21 @@ LogicalResult StaticFolder::buildSim() {
       // Without lookahead tables: the count, or that sum, read at `next`.
       Value count;
       Value landsNext = atNext(popValidOf, 1);
+      // (`lookahead-tables`: slot d is one of them where d < the count: that
+      // bit, a table of the position, through its own lookahead register --
+      // not the count summed from the window's landing bits and compared,
+      // whose logic over the registers' next values (advance-partials)
+      // chained the decision's step into an adder and a compare.)
+      SmallVector<Value> within;
       if (lookaheadTables) {
+        for (unsigned d = 0; d < window; ++d) {
+          SmallVector<uint64_t> row(ii + 1, 0);
+          for (unsigned q = 0; q <= ii; ++q)
+            row[q] = q < ii && inflight[q] > d;
+          within.push_back(atNext(row, 1));
+        }
+      }
+      if (lookaheadTables && within.empty()) {
         // The landing table at `next` - d is the one at `next` d steps of
         // `next` before (`next` steps by one, wrapping from ii - 1 to 0, and
         // holds through the gap between frames): one lookahead table, d - 1
@@ -31266,10 +31314,10 @@ LogicalResult StaticFolder::buildSim() {
                                  : bit);
         }
         count = parts.size() == 1 ? parts[0] : Value(comb::AddOp::create(b, parts, false));
-      } else {
+      } else if (within.empty()) {
         count = tryDecodeTable(b, next, inflight, cw);
       }
-      if (!count) {
+      if (!count && within.empty()) {
         SmallVector<Value> parts;
         for (unsigned d = 0; d < window && d < ii; ++d) {
           SmallVector<uint64_t> landed(ii + 1, 0);
@@ -31287,7 +31335,7 @@ LogicalResult StaticFolder::buildSim() {
                 : parts.size() == 1 ? parts[0]
                                     : Value(comb::AddOp::create(b, parts, false));
       }
-      if (!count)
+      if (!count && within.empty())
         count = table(b, next, inflight, cw);
       SmallVector<Value> clear;
       for (unsigned d = 0; d < window; ++d) {
@@ -31299,8 +31347,10 @@ LogicalResult StaticFolder::buildSim() {
                 b.createOrFold<comb::ConcatOp>(constant(slots - ib, 0), at)),
             0);
         // (Slot d is one of them where d < the count.)
-        Value beyond = comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
-                                            constant(cw, d), count);
+        Value beyond = !within.empty()
+                           ? notOf(within[d])
+                           : Value(comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
+                                                        constant(cw, d), count));
         clear.push_back(comb::OrOp::create(b, notOf(bit), beyond));
       }
       terms.push_back(comb::OrOp::create(
@@ -31333,7 +31383,10 @@ LogicalResult StaticFolder::buildSim() {
                      << " " << n;
         first = false;
       }
-      llvm::errs() << "), " << partialLeft << " left as they are (not register logic)\n";
+      llvm::errs() << "), " << partialLeft << " left as they are (not register logic";
+      if (selectLeft)
+        llvm::errs() << "; " << selectLeft << " of them select by a register";
+      llvm::errs() << ")\n";
       terms.assign(parts.begin(), parts.end());
     }
     // (`vmem-sir-engine`: each engine's ready for the next step, from its

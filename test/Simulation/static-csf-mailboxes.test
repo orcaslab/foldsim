@@ -60,6 +60,7 @@
 # through a lookahead register loaded a host cycle before, like the virtual
 # memories' tables: not decoded from the position in the advance's cone.
 # RUN: FileCheck %s --check-prefix=HBMAHEAD < %t/h40/foldsim_sim.mlir
+# RUN: FileCheck %s --check-prefix=HBMNOLA < %t/h40/foldsim_sim.mlir
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/h40 -DVM1 -DBUBBLES -Mdir %t/h40/obj %S/Inputs/tb_mailbox_hbm.sv top.sv %t/h40/foldsim_sim.sv > %t/h40/build.log 2>&1
 # RUN: %t/h40/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
 # RUN: %t/h40/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 +lo=1 +hi=20 +full=20 +bubble=20 | FileCheck %s
@@ -114,12 +115,13 @@
 # H24: link streams: 2 streams, 11 links, 76 bits
 # H24: link stream Sink Src 3 1 32 8 4 8 6 1
 # H24: link stream Src Sink 8 0 32 32 1 8 2 1
-# The landings-in-flight count is read through lookahead registers (one-bit
-# landing tables summed, as the PP landing windows do), not decoded at `next`.
+# Whether slot d of the landings in flight is one of them is read through lookahead registers (a
+# one-bit table of the position for each d, as the PP landing windows do), not decoded at `next`,
+# and not as a count summed from shifted landing bits and compared (VMEM8 11-21: under
+# advance-partials that count composed the decision's step with an adder and a compare: no
+# landed_ahead shift registers now).
+# HBMNOLA-NOT: landed_ahead
 # HBMAHEAD: %vready_ahead{{[0-9]+}} = seq.firreg {{%[^ ]+}} clock %hostClock reset sync %hostReset, {{%[^ ]+}} preset {{[0-9]+}} : i1
-# A stream's landing table at `next` - d (d < the window): one lookahead table,
-# the others its registers shifted as `next` steps (no table each).
-# HBMAHEAD: %landed_ahead{{[0-9]+}} = seq.firreg {{%[^ ]+}} clock %hostClock reset sync %hostReset, {{%[^ ]+}} preset {{[0-9]+}} : i1
 # HBMVH: FOLDSIM_VMEM_0_DW 8
 # HBMVH-NEXT: FOLDSIM_VMEM_0_MW 1
 # HBMVH: FOLDSIM_VMEM_1_DW 32
