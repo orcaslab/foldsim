@@ -2373,7 +2373,8 @@ def TableRoms : Pass<"foldsim-table-roms", "::circt::hw::HWModuleOp"> {
     LUT select per table and replica. Exact by construction. Applies to
     modules whose name starts with `prefix` (the simulator level and its SLR
     group modules), tables of at least `min-depth` entries, ROMs of at least
-    `min-bits` bits.
+    `min-bits` bits; a merge past `max-bits` (Vivado's 1,000,000-bit
+    variable limit) is several ROMs of whole tables, each at most that size.
   }];
   let options = [
     Option<"prefix", "prefix", "std::string", "\"foldsim_sim\"",
@@ -2382,6 +2383,10 @@ def TableRoms : Pass<"foldsim-table-roms", "::circt::hw::HWModuleOp"> {
            "The fewest entries a table merged into a ROM has">,
     Option<"minBits", "min-bits", "uint64_t", "18432",
            "The fewest bits a ROM holds (a RAMB18)">,
+    Option<"maxBits", "max-bits", "uint64_t", "1000000",
+           "The most bits one ROM declaration holds (Vivado's variable limit, "
+           "Synth 8-4556): a larger merge is cut into ROMs of whole tables, each "
+           "read at the same index and registered">,
     Option<"selects", "selects", "bool", "true",
            "Also reads at a select of the index register and a constant "
            "index (a position held at its idle value in a bubble): the ROM "

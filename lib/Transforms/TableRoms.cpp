@@ -21,6 +21,10 @@
 // rom_style "block": a block RAM ROM with its output register, no LUTs. Exact
 // by construction; one host cycle of nothing moves.
 //
+// A merge past max-bits (Vivado elaborates no variable over 1,000,000 bits,
+// Synth 8-4556) is several ROMs of whole tables, each at most that size, all
+// read at the same index and registered alike.
+//
 //===----------------------------------------------------------------------===//
 
 #include "foldsim/Passes.h"
@@ -107,41 +111,34 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
     uint64_t bits = 0;
     for (auto &[key, g] : groups) {
       uint64_t depth = std::get<4>(key);
-      // The distinct tables, each at its offset.
-      llvm::MapVector<Operation *, unsigned> offset;
+      // The distinct tables, each in its ROM at its offset: whole tables side
+      // by side, a new ROM where the next would take one past max-bits (a
+      // variable Vivado elaborates is at most 1,000,000 bits, Synth 8-4556).
+      struct Rom {
+        SmallVector<Operation *> tables;
+        unsigned width = 0;
+        seq::FirRegOp reg;
+      };
+      SmallVector<Rom> roms(1);
+      llvm::MapVector<Operation *, std::pair<unsigned, unsigned>> place;  // table -> (rom, offset)
       unsigned width = 0;
       for (auto &rd : g.reads) {
         auto *table = rd.get.getInput().getDefiningOp();
-        if (offset.count(table))
+        if (place.count(table))
           continue;
-        offset[table] = width;
-        width += hw::getBitWidth(rd.get.getType());
+        unsigned w = hw::getBitWidth(rd.get.getType());
+        if (roms.back().width && depth * (roms.back().width + w) > maxBits)
+          roms.emplace_back();
+        place[table] = {unsigned(roms.size() - 1), roms.back().width};
+        roms.back().tables.push_back(table);
+        roms.back().width += w;
+        width += w;
       }
       if (depth * width < minBits || width == 0)
         continue;
-      // The wide table: field j of each table at its offset (fields are listed
-      // from the highest index down, the same for every table of a depth).
-      SmallVector<APInt> rows(depth, APInt(width, 0));
-      for (auto [table, off] : offset) {
-        auto fields = cast<hw::AggregateConstantOp>(table).getFields();
-        for (uint64_t j = 0; j < depth; ++j) {
-          auto v = cast<IntegerAttr>(fields[j]).getValue();
-          rows[j].insertBits(v, off);
-        }
-      }
       OpBuilder b(g.reads.front().get);
       b.setInsertionPointAfter(g.index);
       Location loc = g.index.getLoc();
-      auto elem = b.getIntegerType(width);
-      SmallVector<Attribute> attrs;
-      for (auto &r : rows)
-        attrs.push_back(b.getIntegerAttr(elem, r));
-      auto arrayType = hw::ArrayType::get(elem, depth);
-      Value rom = hw::AggregateConstantOp::create(b, loc, arrayType, b.getArrayAttr(attrs));
-      std::string name = (g.index.getName() + "_rom").str();
-      auto wire = hw::WireOp::create(b, loc, rom, b.getStringAttr(name));
-      sv::addSVAttributes(wire, {sv::SVAttributeAttr::get(b.getContext(), "rom_style",
-                                                          R"("block")", false)});
       // (The index's operands now, not the key's: an earlier group's reads
       // replaced may have been an index's next value.)
       Value at = g.index.getNext();
@@ -151,20 +148,45 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
       static const bool late = getenv("FOLDSIM_TABLE_ROMS_LATE");
       if (late)
         at = g.index;
-      Value read = hw::ArrayGetOp::create(b, loc, wire, at);
-      IntegerAttr preset;
-      if (auto p = g.index.getPresetAttr()) {
-        uint64_t i = p.getValue().getZExtValue();
-        if (i < depth)
-          preset = b.getIntegerAttr(elem, rows[depth - 1 - i]);
+      std::string base = (g.index.getName() + "_rom").str();
+      for (auto [r, rom] : llvm::enumerate(roms)) {
+        // The wide table: field j of each table at its offset (fields are
+        // listed from the highest index down, the same for every table of a
+        // depth).
+        SmallVector<APInt> rows(depth, APInt(rom.width, 0));
+        for (auto *table : rom.tables) {
+          unsigned off = place.lookup(table).second;
+          auto fields = cast<hw::AggregateConstantOp>(table).getFields();
+          for (uint64_t j = 0; j < depth; ++j)
+            rows[j].insertBits(cast<IntegerAttr>(fields[j]).getValue(), off);
+        }
+        auto elem = b.getIntegerType(rom.width);
+        SmallVector<Attribute> attrs;
+        for (auto &row : rows)
+          attrs.push_back(b.getIntegerAttr(elem, row));
+        auto arrayType = hw::ArrayType::get(elem, depth);
+        Value value = hw::AggregateConstantOp::create(b, loc, arrayType, b.getArrayAttr(attrs));
+        std::string name = roms.size() == 1 ? base : base + std::to_string(r);
+        auto wire = hw::WireOp::create(b, loc, value, b.getStringAttr(name));
+        sv::addSVAttributes(wire, {sv::SVAttributeAttr::get(b.getContext(), "rom_style",
+                                                            R"("block")", false)});
+        Value read = hw::ArrayGetOp::create(b, loc, wire, at);
+        IntegerAttr preset;
+        if (auto p = g.index.getPresetAttr()) {
+          uint64_t i = p.getValue().getZExtValue();
+          if (i < depth)
+            preset = b.getIntegerAttr(elem, rows[depth - 1 - i]);
+        }
+        rom.reg = seq::FirRegOp::create(b, loc, read, g.index.getClk(),
+                                        b.getStringAttr(name + "_q"), hw::InnerSymAttr{}, preset);
+        bits += depth * rom.width;
+        ++built;
       }
-      auto reg = seq::FirRegOp::create(b, loc, read, g.index.getClk(),
-                                       b.getStringAttr(name + "_q"), hw::InnerSymAttr{}, preset);
       for (auto &rd : g.reads) {
         auto get = rd.get;
         OpBuilder rb(get);
-        unsigned off = offset.lookup(get.getInput().getDefiningOp());
-        Value slice = comb::ExtractOp::create(rb, get.getLoc(), get.getType(), reg, off);
+        auto [r, off] = place.lookup(get.getInput().getDefiningOp());
+        Value slice = comb::ExtractOp::create(rb, get.getLoc(), get.getType(), roms[r].reg, off);
         if (rd.cond) {
           // (The constant index's entry, from the table itself: fields from
           // the highest index down. FOLDSIM_TABLE_ROMS_SELECT_MUTANT, a test's
@@ -181,8 +203,6 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
         dead.push_back(get);
         ++merged;
       }
-      ++built;
-      bits += depth * width;
     }
     for (auto *op : dead)
       op->erase();

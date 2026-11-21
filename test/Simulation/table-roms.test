@@ -33,3 +33,18 @@
 # RUN: firtool --format=mlir %t/smut2.mlir -o %t/smut.sv
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/sobj %S/Inputs/tb_table_roms.sv %t/in.sv %t/smut.sv > %t/sbuild.log 2>&1
 # RUN: %t/sobj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=MUT
+# max-bits (Vivado's 1,000,000-bit variable limit, Synth 8-4556; S64 11-21: a 64-SM sequencer merge of 8,192 x 372 bits
+# failed the tool-limit gate): at max-bits=4096 idx's merge (t1 8 bits + t2 5 bits, 512 entries = 6,656 bits) is two
+# ROMs of whole tables (512 x 8, 512 x 5), each read at the index's next value and registered; the same bits in all,
+# no ROM past 4,096 bits, and the same outputs in every cycle.
+# RUN: foldsim-opt %t/in.mlir --pass-pipeline='builtin.module(hw.module(foldsim-table-roms{min-depth=512 min-bits=2048 max-bits=4096}))' -o %t/split.mlir 2> %t/slog.txt
+# RUN: FileCheck %s --check-prefix=SLOG < %t/slog.txt
+# SLOG: foldsim-table-roms: foldsim_sim: 6 table reads -> 3 block ROMs (9728 bits)
+# RUN: FileCheck %s --check-prefix=SIR < %t/split.mlir
+# SIR-DAG: %idx_rom0_q = seq.firreg {{.*}} : i8
+# SIR-DAG: %idx_rom1_q = seq.firreg {{.*}} : i5
+# SIR-NOT: !hw.array<512xi13>
+# RUN: sed -e 's/@foldsim_sim(/@foldsim_sim_roms(/' %t/split.mlir > %t/split2.mlir
+# RUN: firtool --format=mlir %t/split2.mlir -o %t/split.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/xobj %S/Inputs/tb_table_roms.sv %t/in.sv %t/split.sv > %t/xbuild.log 2>&1
+# RUN: %t/xobj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
