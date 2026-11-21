@@ -52,11 +52,13 @@
 # CFG-NOT: {{m_axi_mem_4|hbm}}
 # TOP: {{^}}localparam [63:0] VMEM_VP_BYTES = 64'h40000000;
 # TOP-NEXT: {{^}}localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + VMEM_VP_BYTES;
+# TOP: {{^}}localparam VPORT_MEM_OUTSTANDING = 256;
 # TOP: {{^}}localparam VMEM_MEMS = 2;
 # TOP-NEXT: {{^}}localparam VMEM_VPS = 4;
 # TOP-NEXT: {{^}}localparam VMEM_VES = 0;
 # TOP-NEXT: {{^}}localparam VMEM_CTRLS = VMEM_MEMS + VMEM_VPS + VMEM_VES;
-# TOP: {{^}}localparam VP_ASYNC = 0, VP_ALIGNED = 0, VP_BURST = 1, VP_RD_OUT = 0, VP_WR_OUT = 0, VP_WRITES = VMEM_WRITES_OUT;
+# TOP: {{^}}localparam VP_ASYNC = 0, VP_ALIGNED = 0, VP_BURST = 1, VP_RD_OUT = 0, VP_WR_OUT = 0, VP_WRITES = VPORT_MEM_OUTSTANDING,
+# TOP-NEXT: {{^}}VP_OUT = VPORT_MEM_OUTSTANDING;
 # TOP: {{^}}vp0_base <= vmem_base + VMEM_MEM_BYTES + 64'h0;
 # TOP-NEXT: {{^}}assign vmc_awid[VMEM_MEMS + 0] = '0;
 # TOP-NEXT: {{^}}assign vmc_arid[VMEM_MEMS + 0] = '0;

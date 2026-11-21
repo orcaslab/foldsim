@@ -401,6 +401,12 @@ module foldsim_afu #(
 `endif
     // Writes per controller on AXI waiting for their B (out of its buffer).
     localparam VMEM_WRITES_OUT  = 128;
+    // A static port's reads and writes in flight on a device-memory master
+    // (FOLDSIM_VPORT_MEM): with the fence classes a port's reads wait only
+    // for their own rows' writes, so at the V80's loaded latency (250-480
+    // cycles) it is bound by Little's law on these (T7 n64: 128 -> 256 cuts
+    // H 41 % at 480). The share routes id 0 that deep for each of its ports.
+    localparam VPORT_MEM_OUTSTANDING = 256;
     // Reads answered from a controller's write buffer, or never
     // (FOLDSIM_VMEM_FORWARD 0, foldsim --vmem-forward 0: the simulator's
     // static order puts each read long after its row's write; the buffer
@@ -522,11 +528,11 @@ module foldsim_afu #(
     // A controller's reads of one id in flight, for the sharing's route of R.
     localparam VMEM_ID_READS = (VMEM_ID_W >= 6) ? 1 : VMEM_OUTSTANDING >> VMEM_ID_W;
     // The static ports on these masters read on id 0 alone, up to their
-    // OUTSTANDING (128) each: id 0's route of R that deep for each of a
+    // OUTSTANDING (VPORT_MEM_OUTSTANDING) each: id 0's route of R that deep for each of a
     // master's controllers (a FIFO of its own in the sharing; its controllers
     // as many at any N under vmem-fixed), not one an id as the controllers'.
 `ifdef FOLDSIM_VPORT_MEM
-    localparam VMEM_ID0_READS = 128;
+    localparam VMEM_ID0_READS = VPORT_MEM_OUTSTANDING;
 `else
     localparam VMEM_ID0_READS = 0;
 `endif
@@ -1348,13 +1354,14 @@ module foldsim_afu #(
     localparam VPORTS = `FOLDSIM_VPORTS;
     wire [VPORTS-1:0] vp_busy;
 `ifdef FOLDSIM_VPORT_DIRECT
-    localparam VP_ASYNC = 1, VP_ALIGNED = 1, VP_BURST = 8, VP_RD_OUT = 16, VP_WR_OUT = 16, VP_WRITES = 64;
+    localparam VP_ASYNC = 1, VP_ALIGNED = 1, VP_BURST = 8, VP_RD_OUT = 16, VP_WR_OUT = 16, VP_WRITES = 64, VP_OUT = 128;
 `define FOLDSIM_VP_AXI(p, s) m_axi_hbm_``p``_``s
 `define FOLDSIM_VP_BASE(p) `FOLDSIM_VPORT``p``_ADDR
 `define FOLDSIM_VP_MCLK hbm_clk
 `define FOLDSIM_VP_MEM(p)
 `else
-    localparam VP_ASYNC = 0, VP_ALIGNED = 0, VP_BURST = 1, VP_RD_OUT = 0, VP_WR_OUT = 0, VP_WRITES = VMEM_WRITES_OUT;
+    localparam VP_ASYNC = 0, VP_ALIGNED = 0, VP_BURST = 1, VP_RD_OUT = 0, VP_WR_OUT = 0, VP_WRITES = VPORT_MEM_OUTSTANDING,
+               VP_OUT = VPORT_MEM_OUTSTANDING;
 `define FOLDSIM_VP_AXI(p, s) vmc_``s[VMEM_MEMS + p]
 `define FOLDSIM_VP_BASE(p) vp``p``_base
 `define FOLDSIM_VP_MCLK ap_clk
@@ -1395,7 +1402,7 @@ module foldsim_afu #(
             .OW           (`FOLDSIM_VPORT``p``_OW), \
             .LMAX         (`FOLDSIM_VPORT``p``_LMAX), \
             .QUEUE        (`FOLDSIM_VPORT``p``_QUEUE), \
-            .OUTSTANDING  (128), \
+            .OUTSTANDING  (VP_OUT), \
             .WRITES_OUT   (VP_WRITES), \
             .AXI_RD_OUT   (VP_RD_OUT), \
             .AXI_WR_OUT   (VP_WR_OUT), \
