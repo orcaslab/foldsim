@@ -1484,7 +1484,12 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "two entries more (that host cycle's decision's read and write): "
            "the kernel's `free` stays off the decision's path. Exact (a "
            "position may only wait longer); host cycles move only while a "
-           "controller is within two entries of full, and once after reset">,
+           "controller is within two entries of full, and once after reset. "
+           "Likewise each virtual-memory ring's room terms (reads in flight, "
+           "its prefetch queue, its answers out): the compare registered from "
+           "the count a host cycle early with one entry more, so neither the "
+           "decision's AND nor an advance partial composes a count's "
+           "next-value logic with its compare">,
     Option<"roomRegions", "room-regions", "bool", "false",
            "With room-ahead: each controller's `free` crosses into the SLR "
            "regions as an environment input does under slr-group-env: a "

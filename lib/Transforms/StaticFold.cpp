@@ -30305,6 +30305,28 @@ LogicalResult StaticFolder::buildSim() {
     };
     std::deque<RingGroup> ringGroups;
     std::map<std::pair<unsigned, unsigned>, std::pair<RingGroup *, unsigned>> ringGroupOf;
+    // A ring's room term: its count (`qb` + 1 bits, a register that grows by
+    // at most one a host cycle) and `need` more entries within `cap`. With
+    // `room-ahead` the compare is registered from the count a host cycle
+    // early, with one more entry of margin (exact: a position only waits a
+    // host cycle more at the ring's last free entry), so the decision's AND
+    // -- and an advance partial, which would compose the count's next-value
+    // logic with the compare -- reads a register.
+    auto ringRoom = [&](Value count, unsigned qb, uint64_t cap, const Twine &name,
+                        unsigned need) -> Value {
+      unsigned cw = qb + 2;
+      Value c = b.createOrFold<comb::ConcatOp>(constant(1, 0), count);
+      // (count + need < cap as count < cap - need: a compare with a
+      // constant, no adder.)
+      auto below = [&](uint64_t n) -> Value {
+        if (cap <= n)
+          return constant(1, 0);
+        return comb::ICmpOp::create(b, comb::ICmpPredicate::ult, c, constant(cw, cap - n));
+      };
+      if (!roomAhead)
+        return below(need);
+      return resetReg(below(need + 1), name, 0);
+    };
     auto ringFlight = [&](const foldsim::RingPlan &plan) -> unsigned {
       // (vmem-ring-flight: the table's and the answer queue's entries F,
       // fixed, or by the ring's read rate: the decisions in flight plus
@@ -30443,10 +30465,20 @@ LogicalResult StaticFolder::buildSim() {
         Value sum = constant(cw, 0);
         for (Value v : valid)
           sum = comb::AddOp::create(b, sum, b.createOrFold<comb::ConcatOp>(constant(cw - 1, 0), v));
-        Value used = resetReg(sum, fp + "_used", 0);
-        terms.push_back(comb::ICmpOp::create(
-            b, comb::ICmpPredicate::ult,
-            comb::AddOp::create(b, used, constant(cw, decisionLead() + 2)), constant(cw, F)));
+        // (`room-ahead`: the compare before the register, the same value:
+        // the decision's AND reads a register.)
+        if (roomAhead) {
+          terms.push_back(resetReg(
+              comb::ICmpOp::create(b, comb::ICmpPredicate::ult,
+                                   comb::AddOp::create(b, sum, constant(cw, decisionLead() + 2)),
+                                   constant(cw, F)),
+              fp + "_room_ahead", 0));
+        } else {
+          Value used = resetReg(sum, fp + "_used", 0);
+          terms.push_back(comb::ICmpOp::create(
+              b, comb::ICmpPredicate::ult,
+              comb::AddOp::create(b, used, constant(cw, decisionLead() + 2)), constant(cw, F)));
+        }
         // The prefetch queue ({instance, entry}, kRingQueue entries), its
         // head leaving once every ring has read its row.
         unsigned qb = llvm::Log2_32_Ceil(kRingQueue);
@@ -30492,11 +30524,7 @@ LogicalResult StaticFolder::buildSim() {
         tailNext.setValue(step(tail, rb0.pref0));
         countNext.setValue(comb::SubOp::create(
             b, step(count, rb0.pref0), b.createOrFold<comb::ConcatOp>(constant(qb, 0), pop)));
-        terms.push_back(comb::ICmpOp::create(
-            b, comb::ICmpPredicate::ult,
-            comb::AddOp::create(b, b.createOrFold<comb::ConcatOp>(constant(1, 0), count),
-                                constant(qb + 2, decisionLead() + 2)),
-            constant(qb + 2, kRingQueue)));
+        terms.push_back(ringRoom(count, qb, kRingQueue, fp + "_qroom_ahead", decisionLead() + 2));
       }
     };
     for (auto [c, cls] : llvm::enumerate(classes)) {
@@ -30642,10 +30670,8 @@ LogicalResult StaticFolder::buildSim() {
                 b,
                 comb::AddOp::create(b, rb.out, b.createOrFold<comb::ConcatOp>(constant(w - 1, 0), issued)),
                 b.createOrFold<comb::ConcatOp>(constant(w - 1, 0), wiss)));
-            terms.push_back(comb::ICmpOp::create(
-                b, comb::ICmpPredicate::ult,
-                comb::AddOp::create(b, rb.out, constant(w, decisionLead() + 1)),
-                constant(w, flight)));
+            terms.push_back(ringRoom(rb.out, w - 1, flight, vm.name + "_ring_room_ahead",
+                                     decisionLead() + 1));
           }
           auto bitAt = [&](Value bits, unsigned n, Value index, unsigned w) -> Value {
             if (!w)
@@ -30894,11 +30920,7 @@ LogicalResult StaticFolder::buildSim() {
                 b, step(count, rb.pref0),
                 b.createOrFold<comb::ConcatOp>(constant(qb, 0), rb.issValid)));
             rb.queued = count;
-            terms.push_back(comb::ICmpOp::create(
-                b, comb::ICmpPredicate::ult,
-                comb::AddOp::create(b, b.createOrFold<comb::ConcatOp>(constant(1, 0), count),
-                                    constant(qb + 2, decisionLead() + 2)),
-                constant(qb + 2, kRingQueue)));
+            terms.push_back(ringRoom(count, qb, kRingQueue, fp + "_qroom_ahead", decisionLead() + 2));
             }
           }
           Value uv = atNext(plan.useValid, 1);
