@@ -30351,17 +30351,30 @@ LogicalResult StaticFolder::buildSim() {
           virtualRoom(v.engine ? std::max<unsigned>(pageEngines[v.k].delayed ? 1 : 0,
                                                     pageEngines[v.k].delay)
                       : !v.stream && classes[v.cls].virtualMemories[v.k].delayed);
-      // (`vport-engines`: the port's read and write room, each. With
-      // `room-ahead`, registered as a controller's: the free counts a host
-      // cycle old have lost at most that host cycle's requests since (a read,
-      // and a write plus a copy read's write slot), so each asks for two
-      // more; the compare then stays off the decision's AND.)
+      // (`vport-engines`: the port's read and write room, each counted on
+      // its own (rd_free, wr_free). A host cycle puts at most one read and
+      // one write on a port -- its position's (the placement gives a port's
+      // position one read and one write; staggered requests and image
+      // prefetches leave at the positions they were placed at) -- and a
+      // copy read's write slot beside the write on a port with an image; a
+      // port with a member whose requests leave a host cycle after its pass
+      // (`delayed`) may take that one's and the next position's together:
+      // twice. So a direction asks for k per decision in flight (virtualRoom
+      // counts two: a read and a write of one shared free), k = 1, 2 with an
+      // image's copies (writes), twice that with a delayed member. With
+      // `room-ahead`, registered as a controller's: the compare sees free
+      // counts two host cycles old (the port's registered count, then the
+      // compare's register), so each asks for 2k more -- k alone overflowed
+      // a PP-row port (T7 n64, foldsim_vport's no-room check); the compare
+      // then stays off the decision's AND.)
       if (v.vport) {
+        auto &eng = pageEngines[v.k];
         for (unsigned j : {6u, 7u}) {
-          unsigned need = j == 7 && !pageEngines[v.k].images.empty() ? 2 * room : room;
+          unsigned k = (j == 7 && !eng.images.empty() ? 2 : 1) * (eng.delayed ? 2 : 1);
+          unsigned need = k * (room / 2) + (roomAhead ? 2 * k : 0);
           Value cmp = comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
                                            body->getArgument(v.firstInput + j),
-                                           constant(16, roomAhead ? need + 2 : need));
+                                           constant(16, need));
           terms.push_back(roomAhead ? resetReg(cmp, "vproom_ahead" + Twine(&v - simVirtuals.data()) +
                                                         (j == 6 ? "_r" : "_w"),
                                                0)
