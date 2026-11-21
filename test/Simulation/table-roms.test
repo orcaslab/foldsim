@@ -9,7 +9,7 @@
 # RUN: python3 %S/Inputs/table_roms_gen.py > %t/in.mlir
 # RUN: foldsim-opt %t/in.mlir --pass-pipeline='builtin.module(hw.module(foldsim-table-roms{min-depth=512 min-bits=2048}))' -o %t/out.mlir 2> %t/log.txt
 # RUN: FileCheck %s --check-prefix=LOG < %t/log.txt
-# LOG: foldsim-table-roms: foldsim_sim: 4 table reads -> 2 block ROMs (9728 bits)
+# LOG: foldsim-table-roms: foldsim_sim: 6 table reads -> 2 block ROMs (9728 bits)
 # RUN: FileCheck %s --check-prefix=IR < %t/out.mlir
 # IR-DAG: hw.wire {{.*}} {sv.attributes = [#sv.attribute<"rom_style" = "\22block\22">]} : !hw.array<512xi13>
 # IR-DAG: %idx_rom_q = seq.firreg {{.*}} preset
@@ -26,3 +26,10 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/mobj %S/Inputs/tb_table_roms.sv %t/in.sv %t/mut.sv > %t/mbuild.log 2>&1
 # RUN: %t/mobj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=MUT
 # MUT: MISMATCH
+# Selects (X64 11-20): t1 and t2 read at mux(bub, 511, idx) and mux(bub, idx_rep1, 7) join idx's ROM, the constant's
+# entry selected after it (the same outputs above); the mutant taking the entry next to the constant's differs.
+# RUN: env FOLDSIM_TABLE_ROMS_SELECT_MUTANT=1 foldsim-opt %t/in.mlir --pass-pipeline='builtin.module(hw.module(foldsim-table-roms{min-depth=512 min-bits=2048}))' -o %t/smut.mlir 2> /dev/null
+# RUN: sed -e 's/@foldsim_sim(/@foldsim_sim_roms(/' %t/smut.mlir > %t/smut2.mlir
+# RUN: firtool --format=mlir %t/smut2.mlir -o %t/smut.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/sobj %S/Inputs/tb_table_roms.sv %t/in.sv %t/smut.sv > %t/sbuild.log 2>&1
+# RUN: %t/sobj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=MUT

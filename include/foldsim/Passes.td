@@ -2377,6 +2377,11 @@ def TableRoms : Pass<"foldsim-table-roms", "::circt::hw::HWModuleOp"> {
            "The fewest entries a table merged into a ROM has">,
     Option<"minBits", "min-bits", "uint64_t", "18432",
            "The fewest bits a ROM holds (a RAMB18)">,
+    Option<"selects", "selects", "bool", "true",
+           "Also reads at a select of the index register and a constant "
+           "index (a position held at its idle value in a bubble): the ROM "
+           "read at the register's next value, the constant's entry selected "
+           "after it">,
     Option<"verbose", "verbose", "bool", "true",
            "Report each module's ROMs on stderr">,
   ];

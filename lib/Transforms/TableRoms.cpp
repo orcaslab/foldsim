@@ -52,8 +52,18 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
       return;
     // The index register's (next, reset, reset value, clock) and the depth.
     using Key = std::tuple<Value, Value, Value, Value, uint64_t>;
+    // A read at the register itself, or at a select of the register and a
+    // constant index (a position held at its idle value in a bubble: the
+    // slot sequencer's rank and position tables): R(t) = M[X(t)] as before,
+    // the read c(t) ? M[k] : R(t) (or the other way round).
+    struct Read {
+      hw::ArrayGetOp get;
+      Value cond;
+      bool constOnTrue = false;
+      uint64_t k = 0;
+    };
     struct Group {
-      SmallVector<hw::ArrayGetOp> reads;
+      SmallVector<Read> reads;
       seq::FirRegOp index;
     };
     llvm::MapVector<Key, Group> groups;
@@ -64,16 +74,35 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
         return;
       if (!get.getInput().getDefiningOp<hw::AggregateConstantOp>())
         return;
+      Read read{get, Value(), false, 0};
       auto reg = get.getIndex().getDefiningOp<seq::FirRegOp>();
+      if (!reg && selects) {
+        if (auto mux = get.getIndex().getDefiningOp<comb::MuxOp>()) {
+          auto kt = mux.getTrueValue().getDefiningOp<hw::ConstantOp>();
+          auto kf = mux.getFalseValue().getDefiningOp<hw::ConstantOp>();
+          auto rt = mux.getTrueValue().getDefiningOp<seq::FirRegOp>();
+          auto rf = mux.getFalseValue().getDefiningOp<seq::FirRegOp>();
+          if (kt && rf) {
+            reg = rf;
+            read = {get, mux.getCond(), true, kt.getValue().getZExtValue()};
+          } else if (kf && rt) {
+            reg = rt;
+            read = {get, mux.getCond(), false, kf.getValue().getZExtValue()};
+          }
+          if (read.cond && read.k >= type.getNumElements())
+            reg = {};
+        }
+      }
       if (!reg || reg.getIsAsync() || reg->getBlock() != get->getBlock())
         return;
       Key key{reg.getNext(), reg.getReset(), reg.getResetValue(), reg.getClk(),
               type.getNumElements()};
       auto &g = groups[key];
-      g.reads.push_back(get);
+      g.reads.push_back(read);
       if (!g.index)
         g.index = reg;
     });
+    SmallVector<Operation *> dead;  // the old reads, erased once every group is built
     unsigned built = 0, merged = 0;
     uint64_t bits = 0;
     for (auto &[key, g] : groups) {
@@ -81,12 +110,12 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
       // The distinct tables, each at its offset.
       llvm::MapVector<Operation *, unsigned> offset;
       unsigned width = 0;
-      for (auto get : g.reads) {
-        auto *table = get.getInput().getDefiningOp();
+      for (auto &rd : g.reads) {
+        auto *table = rd.get.getInput().getDefiningOp();
         if (offset.count(table))
           continue;
         offset[table] = width;
-        width += hw::getBitWidth(get.getType());
+        width += hw::getBitWidth(rd.get.getType());
       }
       if (depth * width < minBits || width == 0)
         continue;
@@ -100,7 +129,7 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
           rows[j].insertBits(v, off);
         }
       }
-      OpBuilder b(g.reads.front());
+      OpBuilder b(g.reads.front().get);
       b.setInsertionPointAfter(g.index);
       Location loc = g.index.getLoc();
       auto elem = b.getIntegerType(width);
@@ -113,9 +142,11 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
       auto wire = hw::WireOp::create(b, loc, rom, b.getStringAttr(name));
       sv::addSVAttributes(wire, {sv::SVAttributeAttr::get(b.getContext(), "rom_style",
                                                           R"("block")", false)});
-      Value at = std::get<0>(key);
-      if (Value reset = std::get<1>(key))
-        at = comb::MuxOp::create(b, loc, reset, std::get<2>(key), at);
+      // (The index's operands now, not the key's: an earlier group's reads
+      // replaced may have been an index's next value.)
+      Value at = g.index.getNext();
+      if (Value reset = g.index.getReset())
+        at = comb::MuxOp::create(b, loc, reset, g.index.getResetValue(), at);
       // (A test hook: the mutant reads at the index itself, a host cycle late.)
       static const bool late = getenv("FOLDSIM_TABLE_ROMS_LATE");
       if (late)
@@ -127,19 +158,34 @@ struct TableRomsPass : public foldsim::impl::TableRomsBase<TableRomsPass> {
         if (i < depth)
           preset = b.getIntegerAttr(elem, rows[depth - 1 - i]);
       }
-      auto reg = seq::FirRegOp::create(b, loc, read, std::get<3>(key),
+      auto reg = seq::FirRegOp::create(b, loc, read, g.index.getClk(),
                                        b.getStringAttr(name + "_q"), hw::InnerSymAttr{}, preset);
-      for (auto get : g.reads) {
+      for (auto &rd : g.reads) {
+        auto get = rd.get;
         OpBuilder rb(get);
         unsigned off = offset.lookup(get.getInput().getDefiningOp());
         Value slice = comb::ExtractOp::create(rb, get.getLoc(), get.getType(), reg, off);
+        if (rd.cond) {
+          // (The constant index's entry, from the table itself: fields from
+          // the highest index down. FOLDSIM_TABLE_ROMS_SELECT_MUTANT, a test's
+          // mutant: the entry next to it.)
+          static const bool selMutant = getenv("FOLDSIM_TABLE_ROMS_SELECT_MUTANT");
+          uint64_t k = selMutant ? (rd.k + 1) % depth : rd.k;
+          auto fields = cast<hw::AggregateConstantOp>(get.getInput().getDefiningOp()).getFields();
+          auto entry = cast<IntegerAttr>(fields[depth - 1 - k]).getValue();
+          Value kv = hw::ConstantOp::create(rb, get.getLoc(), entry);
+          slice = rd.constOnTrue ? comb::MuxOp::create(rb, get.getLoc(), rd.cond, kv, slice)
+                                 : comb::MuxOp::create(rb, get.getLoc(), rd.cond, slice, kv);
+        }
         get.replaceAllUsesWith(slice);
-        get.erase();
+        dead.push_back(get);
         ++merged;
       }
       ++built;
       bits += depth * width;
     }
+    for (auto *op : dead)
+      op->erase();
     if (built && verbose)
       llvm::errs() << "foldsim-table-roms: " << mod.getModuleName() << ": " << merged
                    << " table reads -> " << built << " block ROMs (" << bits << " bits)\n";
