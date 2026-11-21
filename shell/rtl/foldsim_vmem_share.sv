@@ -128,7 +128,10 @@ module foldsim_vmem_share #(
     endfunction
 
     // ---- Where R bursts go: per id, the controllers whose ARs went out ----
-    reg [SW-1:0]  rf_mem  [NID][RDEPTH];
+    // Each id's FIFO is a memory of its own (g_rf below: written at its tail,
+    // read at its head, one write and one asynchronous read port: distributed
+    // RAM); the response's id picks among their heads.
+    wire [SW-1:0] rf_out  [NID];
     reg [RPW-1:0] rf_head [NID];
     reg [RPW-1:0] rf_tail [NID];
     reg [RCW-1:0] rf_cnt  [NID];
@@ -138,7 +141,7 @@ module foldsim_vmem_share #(
     reg [R0C-1:0] r0_cnt;
 
     // ---- Where B's go, per id; and W's sources, in AW's order ----
-    reg [SW-1:0]  bf_mem  [NID][WDEPTH];
+    wire [SW-1:0] bf_out  [NID];
     reg [WPW-1:0] bf_head [NID];
     reg [WPW-1:0] bf_tail [NID];
     reg [WCW-1:0] bf_cnt  [NID];
@@ -333,18 +336,14 @@ module foldsim_vmem_share #(
     wire b_in  = m_bvalid & m_bready;
     always @(posedge clk) begin
         for (integer i = 0; i < NID; ++i) begin
-            if (ar_take && ar_id_g == ID_W'(i)) begin
-                rf_mem[i][rf_tail[i]] <= ar_g;
+            if (ar_take && ar_id_g == ID_W'(i))
                 rf_tail[i] <= (32'(rf_tail[i]) == RDEPTH - 1) ? '0 : rf_tail[i] + 1'b1;
-            end
             if (r_pop && m_rid == ID_W'(i))
                 rf_head[i] <= (32'(rf_head[i]) == RDEPTH - 1) ? '0 : rf_head[i] + 1'b1;
             rf_cnt[i] <= rf_cnt[i] + RCW'(ar_take && ar_id_g == ID_W'(i))
                                    - RCW'(r_pop && m_rid == ID_W'(i));
-            if (aw_take && aw_id_g == ID_W'(i)) begin
-                bf_mem[i][bf_tail[i]] <= aw_g;
+            if (aw_take && aw_id_g == ID_W'(i))
                 bf_tail[i] <= (32'(bf_tail[i]) == WDEPTH - 1) ? '0 : bf_tail[i] + 1'b1;
-            end
             if (b_in && m_bid == ID_W'(i))
                 bf_head[i] <= (32'(bf_head[i]) == WDEPTH - 1) ? '0 : bf_head[i] + 1'b1;
             bf_cnt[i] <= bf_cnt[i] + WCW'(aw_take && aw_id_g == ID_W'(i))
@@ -361,8 +360,22 @@ module foldsim_vmem_share #(
         end
     end
 
+    // The route FIFOs' storage, a memory an id.
+    for (genvar i = 0; i < NID; ++i) begin : g_rf
+        reg [SW-1:0] rmem [RDEPTH];
+        reg [SW-1:0] bmem [WDEPTH];
+        always @(posedge clk) begin
+            if (ar_take && ar_id_g == ID_W'(i))
+                rmem[rf_tail[i]] <= ar_g;
+            if (aw_take && aw_id_g == ID_W'(i))
+                bmem[bf_tail[i]] <= aw_g;
+        end
+        assign rf_out[i] = rmem[rf_head[i]];
+        assign bf_out[i] = bmem[bf_head[i]];
+    end
+
     // ---- R: into the buffer with its controller, out to that controller ----
-    wire [SW-1:0] r_dst  = (D0 != 0 && m_rid == '0) ? r0_mem[r0_head] : rf_mem[m_rid][rf_head[m_rid]];
+    wire [SW-1:0] r_dst  = (D0 != 0 && m_rid == '0) ? r0_mem[r0_head] : rf_out[m_rid];
     wire [SW-1:0] rq_to  = rq_dst[rq_h];
     wire          rq_any = (rq_cnt != 0);
     wire          r_out  = rq_any & s_rready[rq_to];
@@ -387,7 +400,7 @@ module foldsim_vmem_share #(
     end
 
     // ---- B: likewise ----
-    wire [SW-1:0] b_dst  = bf_mem[m_bid][bf_head[m_bid]];
+    wire [SW-1:0] b_dst  = bf_out[m_bid];
     wire [SW-1:0] bq_to  = bq_dst[bq_h];
     wire          bq_any = (bq_cnt != 0);
     wire          b_out  = bq_any & s_bready[bq_to];
