@@ -2989,6 +2989,10 @@ def build_parser():
     ap.add_argument('--vport-copy', action='store_true',
                     help='with --vport-engines and --vmem-rings: ring answers copied into their images by the port '
                          '(foldsim-fold-static vport-copy)')
+    ap.add_argument('--vport-copy-queue', type=int, default=32, metavar='Q',
+                    help='the queue of a static port that copies images (--vport-copy): Q entries (a power of two, '
+                         '32 or more; default 32, the other ports\' and the compiler\'s rooms). Its image writes hold '
+                         'a queue entry a round trip: a deeper queue streams them faster (FOLDSIM_VPORT<p>_QUEUE)')
     ap.add_argument('--vmem-fold-on-engines', action='store_true',
                     help='with --vmem-on-engines and --fold-store-stream: streamed folded stores on page engines '
                          '(their issues\' positions) instead of controllers of their own (foldsim-fold-static '
@@ -3716,6 +3720,8 @@ def build_parser():
 def main():
     ap = build_parser()
     a = foldsim_manifest.parse_args(ap)
+    if a.vport_copy_queue < 32 or a.vport_copy_queue & (a.vport_copy_queue - 1):
+        ap.error(f'--vport-copy-queue {a.vport_copy_queue}: a power of two, 32 or more')
     if a.degree_estimator != 'foldsim_cost.py':
         sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
         import foldsim_degree
@@ -4150,6 +4156,10 @@ def main():
     for entry in re.findall(r'"([^"]*)"', vps.group(1)) if vps else []:
         info['vports'].append(dict(zip(('DW', 'MW', 'TW', 'OW', 'LMAX', 'COPY', 'NEED_IN', 'HZ', 'BYTES', 'ZERO', 'FS', 'KS'),
                                        (int(x) for x in entry.split(':')))))
+        # (--vport-copy-queue: a port with images (COPY) gets a queue of that many entries, a device constant;
+        # the others the kernel's 32. The compiler's rooms assume 32: a deeper queue only adds room.)
+        q_ = info['vports'][-1]
+        q_['QUEUE'] = getattr(a, 'vport_copy_queue', 32) if q_.get('COPY') else 32
     # `vmem-sir-engine` / `vmem-link-engine`: the fixed engines (foldsim_vmem_engine), in
     # the simulator's ve<k>_ order: D, L, FENCE, BW, the rows (beats) and the SLR group
     # of each; their regions after the ports' (vengine_layout, below).

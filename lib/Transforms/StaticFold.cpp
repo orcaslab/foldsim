@@ -1630,6 +1630,12 @@ private:
     SmallVector<Part> parts;
     SmallVector<uint64_t> land, zero1, zero2, issue, issueRank;
     SmallVector<uint64_t> pass, write, fwd, gap;
+    /// A forwarded row read at two landings (one write, two forwards): at its
+    /// pass `dup` and the second's gap `gap2` (the first, `gap`, the nearer);
+    /// `write2` the position held for the second forward's issue (the queue
+    /// issues it the step after the first: no other write of the engine
+    /// there).
+    SmallVector<uint64_t> dup, gap2, write2;
     /// The read register (built with the program, buildSim).
     Value value;
   };
@@ -21758,6 +21764,14 @@ static constexpr int kLinkEngineLand = 2;
 /// (the copy's host cycle and the decision's four, the write queue's); a
 /// link engine's fence is that much younger than D - L.
 static constexpr unsigned kLinkEngineDelay = 5 + kSirWriteQueue;
+/// The farthest a forwarded row's second forward's held issue position may be
+/// from its pass (`vmem-link-engine`): the next position. (The write queue
+/// issues the second forward the step after the first: as a write held at the
+/// next position, but queued earlier, which delays no later write of the
+/// engine (the queue drains at least as fast) and leaves the second within
+/// `delay` steps of that position. A farther position would hold back the
+/// writes of the positions between.)
+static constexpr unsigned kLinkEngineDupReach = 1;
 
 void StaticFolder::planLinkEngines() {
   linkEngineMembers.clear();
@@ -21834,7 +21848,7 @@ void StaticFolder::planLinkEngines() {
     m.rows = pThreads;
     m.what = what;
     for (auto *v : {&m.land, &m.zero1, &m.zero2, &m.issue, &m.issueRank, &m.pass, &m.write,
-                    &m.fwd, &m.gap})
+                    &m.fwd, &m.gap, &m.dup, &m.gap2, &m.write2})
       v->assign(ii + 1, 0);
     auto passOf = [&](unsigned j) {
       return producer.atReady ? pc.readySlots(producer.readyLevel)[j] : pc.slot[kState][j];
@@ -21862,7 +21876,7 @@ void StaticFolder::planLinkEngines() {
       continue;
     }
     SmallVector<unsigned> lands(pThreads, 0), fwds(pThreads, 0);
-    SmallVector<int> fwdGap(pThreads, 0);
+    SmallVector<SmallVector<int, 2>> fwdGaps(pThreads);
     SmallVector<unsigned> at;
     std::string why;
     // Each read pass's landing: its position, its row, the write it takes.
@@ -21938,7 +21952,7 @@ void StaticFolder::planLinkEngines() {
       ++m.landings;
       if (c.fwd) {
         ++fwds[c.j];
-        fwdGap[c.j] = c.G;
+        fwdGaps[c.j].push_back(c.G);
         ++m.forwards;
       } else {
         unsigned im = mod(c.x - L);
@@ -21951,10 +21965,16 @@ void StaticFolder::planLinkEngines() {
       refuse(why);
       continue;
     }
+    // A forwarded row lands at most twice, every landing forwarded: one
+    // write, a forward for each (the second issued the step after the
+    // first, at a position the engine holds for it).
     for (unsigned j = 0; j < pThreads && ok; ++j)
-      if (fwds[j] && lands[j] > 1) {
+      if (fwds[j] && lands[j] > 2) {
         ok = false;
-        why = "a forwarded row read twice";
+        why = "a forwarded row read more than twice";
+      } else if (fwds[j] && fwds[j] != lands[j]) {
+        ok = false;
+        why = "a row both forwarded and read through HBM";
       }
     // The read register loads at a landing and holds through its pass: the
     // next landing at that pass or after.
@@ -21976,7 +21996,36 @@ void StaticFolder::planLinkEngines() {
       unsigned pm = mod(passOf(j));
       m.write[pm] = 1;
       m.fwd[pm] = fwds[j] > 0;
-      m.gap[pm] = fwds[j] ? uint64_t(fwdGap[j]) : 0;
+      llvm::sort(fwdGaps[j]);
+      m.gap[pm] = fwds[j] ? uint64_t(fwdGaps[j][0]) : 0;
+      if (fwds[j] == 2) {
+        m.dup[pm] = 1;
+        m.gap2[pm] = uint64_t(fwdGaps[j][1]);
+      }
+    }
+    // The second forwards' issue positions: the first after its pass that
+    // no pass of the member writes or holds, within kLinkEngineDupReach (its
+    // gap less that many still at least the forward's least; the engine's
+    // other members leave it free too, below).
+    for (unsigned pm = 0; pm < ii && ok; ++pm) {
+      if (!m.dup[pm])
+        continue;
+      unsigned d = 1;
+      for (; d <= kLinkEngineDupReach; ++d) {
+        unsigned y = (pm + d) % ii;
+        if (!m.write[y] && !m.write2[y])
+          break;
+      }
+      if (d > kLinkEngineDupReach || int(m.gap2[pm]) - int(d) < minGap) {
+        ok = false;
+        why = "no position for a second forward";
+        break;
+      }
+      m.write2[(pm + d) % ii] = 1;
+    }
+    if (!ok) {
+      refuse(why);
+      continue;
     }
     // A member of the same producer class and pass whose landings, reads
     // and writes are this one's, with room in its row: a part of its row
@@ -21989,7 +22038,8 @@ void StaticFolder::planLinkEngines() {
           vlinkEngines[o.engine].group != groupOf(use.reader) ||
           o.land != m.land || o.zero1 != m.zero1 || o.zero2 != m.zero2 ||
           o.issue != m.issue || o.issueRank != m.issueRank || o.write != m.write ||
-          o.fwd != m.fwd || o.gap != m.gap)
+          o.fwd != m.fwd || o.gap != m.gap || o.dup != m.dup || o.gap2 != m.gap2 ||
+          o.write2 != m.write2)
         continue;
       o.parts.push_back({m.producer, m.low, m.width, o.width, what});
       linkEngineOf[{use.reader, use.port, use.at, use.producer, use.low}] = {unsigned(mi),
@@ -22011,7 +22061,7 @@ void StaticFolder::planLinkEngines() {
       bool fits = true;
       for (unsigned x = 0; x < ii && fits; ++x)
         fits = !(m.land[x] && e.landUsed[x]) && !(m.issue[x] && e.issueUsed[x]) &&
-               !(m.write[x] && e.writeUsed[x]);
+               !((m.write[x] || m.write2[x]) && e.writeUsed[x]);
       if (fits) {
         engine = int(k);
         break;
@@ -22027,7 +22077,7 @@ void StaticFolder::planLinkEngines() {
     for (unsigned x = 0; x < ii; ++x) {
       e.landUsed[x] |= m.land[x];
       e.issueUsed[x] |= m.issue[x];
-      e.writeUsed[x] |= m.write[x];
+      e.writeUsed[x] |= m.write[x] | m.write2[x];
     }
     m.engine = unsigned(engine);
     m.base = e.rows;
@@ -22092,7 +22142,9 @@ StaticFolder::linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, V
   };
   // The engine's tables: its members' merged (their positions are apart).
   SmallVector<uint64_t> zero1(ii + 1, 0), zero2(ii + 1, 0), issue(ii + 1, 0), issueRow(ii + 1, 0),
-      write(ii + 1, 0), fwd(ii + 1, 0), gap(ii + 1, 0), member(ii + 1, 0);
+      write(ii + 1, 0), fwd(ii + 1, 0), gap(ii + 1, 0), member(ii + 1, 0), dup(ii + 1, 0),
+      gap2(ii + 1, 0);
+  bool anyDup = false;
   for (auto [k, mi] : llvm::enumerate(eng.members)) {
     auto &m = linkEngineMembers[mi];
     for (unsigned x = 0; x < ii; ++x) {
@@ -22106,6 +22158,9 @@ StaticFolder::linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, V
         write[x] = 1;
         fwd[x] = m.fwd[x];
         gap[x] = m.gap[x];
+        dup[x] = m.dup[x];
+        gap2[x] = m.gap2[x];
+        anyDup |= m.dup[x] != 0;
         member[x] = k;
       }
     }
@@ -22158,7 +22213,14 @@ StaticFolder::linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, V
   Value wkind = chain(fwdAt, wlat, "wkind");
   target = chain(target, wlat, "wtarget");
   Value wdata = nm ? pick(datas, chain(midx, wlat, "wmember")) : constant(512, 0);
-  unsigned qw = llvm::Log2_32(kSirWriteQueue), ew = 1 + tw + 512;
+  // A forwarded row read twice: its entry's second target (the farther
+  // landing's), issued as a second forward the step after the first.
+  Value wdup, target2;
+  if (anyDup) {
+    wdup = chain(table(b, at, dup, 1), wlat, "wdup");
+    target2 = chain(zext(comb::AddOp::create(b, q, table(b, at, gap2, SW)), tw), wlat, "wtarget2");
+  }
+  unsigned qw = llvm::Log2_32(kSirWriteQueue), ew = 1 + tw + 512 + (anyDup ? 1 + tw : 0);
   auto wq = seq::FirMemOp::create(
       b, seq::FirMemType::get(b.getContext(), kSirWriteQueue, ew, std::optional<size_t>(1)),
       /*readLatency=*/0, /*writeLatency=*/1, seq::RUW::Undefined, seq::WUW::Undefined,
@@ -22168,17 +22230,33 @@ StaticFolder::linkEngineProgram(ImplicitLocOpBuilder &b, unsigned e, Value at, V
   auto headEdge = qEdge.get(b.getIntegerType(qw + 1));
   Value tail = resetReg(tailEdge, "wq_tail", 0), head = resetReg(headEdge, "wq_head", 0);
   seq::FirMemWriteOp::create(b, wq, b.createOrFold<comb::ExtractOp>(b.getIntegerType(qw), tail, 0),
-                             clk, wvalid, b.createOrFold<comb::ConcatOp>(ValueRange{wkind, target, wdata}),
+                             clk, wvalid,
+                             anyDup ? b.createOrFold<comb::ConcatOp>(
+                                          ValueRange{wdup, target2, wkind, target, wdata})
+                                    : b.createOrFold<comb::ConcatOp>(ValueRange{wkind, target, wdata}),
                              Value{});
   Value any = comb::ICmpOp::create(b, comb::ICmpPredicate::ne, head, tail);
   Value issueNow = comb::AndOp::create(b, step, any);
-  tailEdge.setValue(comb::AddOp::create(b, tail, zext(wvalid, qw + 1)));
-  headEdge.setValue(comb::AddOp::create(b, head, zext(issueNow, qw + 1)));
   Value entry = seq::FirMemReadOp::create(
       b, wq, b.createOrFold<comb::ExtractOp>(b.getIntegerType(qw), head, 0), clk, constant(1, 1));
   Value wd = b.createOrFold<comb::ExtractOp>(b.getIntegerType(512), entry, 0);
   Value wt = b.createOrFold<comb::ExtractOp>(b.getIntegerType(tw), entry, 512);
   Value wk = b.createOrFold<comb::ExtractOp>(b.getIntegerType(1), entry, 512 + tw);
+  // (A dup entry: its first issue forwards to `target`, sets `second`, and
+  // keeps the head; the next issue forwards the same row to `target2`.)
+  Value pop = issueNow;
+  if (anyDup) {
+    Value ed = b.createOrFold<comb::ExtractOp>(b.getIntegerType(1), entry, 512 + tw + 1 + tw);
+    Value et2 = b.createOrFold<comb::ExtractOp>(b.getIntegerType(tw), entry, 512 + tw + 1);
+    auto secEdge = qEdge.get(b.getIntegerType(1));
+    Value second = resetReg(secEdge, "wq_second", 0);
+    Value hold = comb::AndOp::create(b, ed, comb::XorOp::create(b, second, constant(1, 1)));
+    secEdge.setValue(mux(issueNow, hold, second));
+    pop = comb::AndOp::create(b, issueNow, comb::XorOp::create(b, hold, constant(1, 1)));
+    wt = mux(second, et2, wt);
+  }
+  tailEdge.setValue(comb::AddOp::create(b, tail, zext(wvalid, qw + 1)));
+  headEdge.setValue(comb::AddOp::create(b, head, zext(pop, qw + 1)));
   Value fwValid = comb::AndOp::create(b, issueNow, wk);
   Value fwGap = comb::SubOp::create(
       b, b.createOrFold<comb::ExtractOp>(b.getIntegerType(SW), wt, 0), q);

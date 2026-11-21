@@ -21,6 +21,17 @@
 # RUN: %t/c/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
 # RUN: %t/c/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=600 +stall=30 | FileCheck %s
 # RUN: %t/c/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=600 +bubble=90 +stall=20 | FileCheck %s
+# --vport-copy-queue 128: the ports with images on queues of 128 (FOLDSIM_VPORT<p>_QUEUE, the json's QUEUE: the
+# testbench's free counts 8 bits wide; the others' 32). A deeper queue only adds room: exact as before.
+# RUN: foldsim --srcs top.f --top Top --out %t/q --static --modulo --bubbles --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 16 --page-engines 16 --vmem-on-engines --vport-engines --vport-hz 8 --vport-copy --vport-copy-queue 128 Leaf > %t/q.log 2>&1
+# RUN: grep -E 'FOLDSIM_VPORT[0-9]+_(COPY|QUEUE)' %t/q/foldsim_sim.vh | FileCheck %s --check-prefix=QVH
+# RUN: python3 %S/Inputs/vmem_bind.py %t/q/foldsim_sim.json %t/q
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DBUBBLES -DVMEM_DEPTH=16 -DVMEM_ROWS=1024 -I%t/q -Mdir %t/q/obj %S/Inputs/tb_vmem_multi.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vport.sv top.sv %t/q/foldsim_sim.sv > %t/q/build.log 2>&1
+# RUN: %t/q/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=600 +stall=30 | FileCheck %s
+# RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --vport-copy-queue 48 Leaf 2>&1 | FileCheck %s --check-prefix=QBAD
+# QVH: `define FOLDSIM_VPORT0_COPY 1
+# QVH: `define FOLDSIM_VPORT0_QUEUE 128
+# QBAD: --vport-copy-queue 48: a power of two, 32 or more
 # RUN: foldsim --srcs top.f --top Top --out %t/g --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 16 --vmem-ring-class-control --page-engines 16 --vmem-on-engines --vmem-stagger 7 --vport-engines --vport-fence-shift 2 --vport-copy Leaf > %t/g.log 2>&1
 # RUN: FileCheck %s --check-prefix=VH < %t/g/foldsim_sim.vh
 # RUN: python3 %S/Inputs/vmem_bind.py %t/g/foldsim_sim.json %t/g

@@ -265,9 +265,9 @@ def netlist_resources(sim, copies, region, synthesis=None):
         for r in ('lut', 'lutram', 'bram'):
             tgt[r] = tgt.get(r, 0.0) + x[r] * (pl.get(r, 1.0) if r != 'bram' else 1.0)
     placed = {r: 0.0 for r in RESOURCES}
-    for r in ('lut', 'lutram', 'ff', 'bram'):
-        placed[r] = kr[r] * (pl.get(r, 1.0) if r in ('lut', 'lutram', 'ff') else 1.0)
-        rest[r] += placed[r]
+    for r in ('lut', 'lutram', 'ff', 'bram', 'uram'):
+        placed[r] = kr.get(r, 0.0) * (pl.get(r, 1.0) if r in ('lut', 'lutram', 'ff') else 1.0)
+        rest[r] = rest.get(r, 0.0) + placed[r]
     KERNEL['last'] = kr
     KERNEL['placed'] = placed
     out['__top__'] = rest
@@ -291,6 +291,8 @@ def ctl_scaled(path, k):
     if j.get('s28'):
         # (S28's units are priced as measured placed (foldsim_degree.S28_*): no synthesized scale.)
         return [dict(c) for c in built]
+    # (Fixed engines, after the static ports: their own measured synthesized cost, no scale.)
+    out += [dict(c) for c in built[len(sizes):] if c['kind'] == 'vengine']
     for c, n in zip(built, sizes):
         key = c['kind'] if c['kind'] in ('engine', 'vport') else ('vmem_group' if n > 1 else 'vmem')
         if key == 'vport' and isinstance(sc, dict) and 'vport' not in sc:
@@ -342,9 +344,14 @@ def kernel_resources(gdir, region):
     cl = sum(c['logic'] for c in ctl)
     cr = sum(c['lutram'] for c in ctl)
     cb = sum(c['bram'] for c in ctl)
-    return dict(lut=k['base_lut'] + mem + cl + cr, lutram=cr, ff=k.get('ff', 0.0), bram=cb + fold_bram, s28=s28,
+    # The fixed engines' own flops and URAM (measured; the other controllers' flops are in the fit's flat `ff`).
+    cf = sum(c.get('ff', 0.0) for c in ctl if c['kind'] == 'vengine')
+    cu = sum(c.get('uram', 0.0) for c in ctl if c['kind'] == 'vengine')
+    return dict(lut=k['base_lut'] + mem + cl + cr, lutram=cr, ff=k.get('ff', 0.0) + cf, bram=cb + fold_bram, uram=cu,
+                s28=s28,
                 parts=dict({'base': k['base_lut'], mem_what: mem, f'{len(ctl)} controllers': cl + cr,
                             'controller RAMB36': cb}, **({'endpoint RAMB36': fold_bram} if fold_bram else {}),
+                           **({'engine URAM': cu} if cu else {}),
                            **({f'S28 group {g} (with {x["root"]})': x['lut'] for g, x in s28.items()})))
 
 
@@ -693,11 +700,23 @@ def vmem_controllers(gdir, stext=''):
     # read_built number them), its bits 2 DW + OW (flow/v80/vmem_ports.py port_bits).
     ports = [dict(name=f'P{p}', cls=f'__pages{p}', members=members(f'__pages{p}'), port_bits=2 * v['DW'] + v['OW'])
              for p, v in enumerate(j.get('vports') or [])]
+    # Fixed engines (vengines, after the static ports): engine k is wired to its SLR group's module (GROUP: the
+    # fold's group g, foldsim_sim_slr<g>, whose classes the schedule's `slr groups:` section lists; -1 or no such
+    # section: the simulator level's spread). Its port bits: write data, strobes, forward data and the landing
+    # (3 x 512 + 64), the read and write beats (2 x BW), the forward gap and the step / valid / ready flags.
+    gcls = {}
+    sec = stext[stext.index('  slr groups:'):] if stext and '  slr groups:' in stext else ''
+    for g, cl in re.findall(r'^    slr(\d+) \(\d+ sites\):(.*)$', sec, re.M):
+        gcls[int(g)] = {c: 1.0 for c in cl.split()}
+    engines_ = [dict(name=f'E{k}', cls=f'__vengine{k}', members=gcls.get(e.get('GROUP', -1)) or {f'__vengine{k}': 1.0},
+                     port_bits=3 * 512 + 64 + 2 * e.get('BW', 26) + (e.get('D', 4096) - 1).bit_length() + 8)
+                for k, e in enumerate(j.get('vengines') or [])]
     if j.get('vmem_groups'):
         return [dict(name=f'G{g}', cls=x['class'], members=members(x['class']),
-                     port_bits=sum(bits(vm[k]) for k in x['members'])) for g, x in enumerate(j['vmem_groups'])] + ports
+                     port_bits=sum(bits(vm[k]) for k in x['members'])) for g, x in enumerate(j['vmem_groups'])] + \
+            ports + engines_
     return [dict(name=str(k), cls=v['class'], members=members(v['class']), port_bits=bits(v))
-            for k, v in enumerate(vm)] + ports
+            for k, v in enumerate(vm)] + ports + engines_
 
 
 S28_UNIT = re.compile(r'\)\s+(s28_(?:ad_vm(\d+)_\w+|lsw_\w+|csw_r(\d+)_(\d+)))\s*\(')
@@ -811,7 +830,7 @@ def floorplan_vmem(path):
     ctrls, masters = {}, []
     for pat, where in re.findall(r'-regexp \{([^}]*)\}\]\s*\n[^\n]*USER_SLR_ASSIGNMENT (\S+) \$c', text[at:]):
         for rx, name in ((r'\.\*/g_vg(\d+)\[\./\]', 'G{}'), (r'\.\*/\(vmem\|vport\)_(\d+)\$', '{}'),
-                         (r'\.\*/vport(\d+)\$', 'P{}')):
+                         (r'\.\*/vport(\d+)\$', 'P{}'), (r'\.\*/vengine(\d+)\$', 'E{}')):
             mm = re.match(rx, pat)
             if mm:
                 ctrls[name.format(mm.group(1))] = where

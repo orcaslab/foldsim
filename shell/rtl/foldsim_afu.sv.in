@@ -1373,7 +1373,7 @@ module foldsim_afu #(
     wire [`FOLDSIM_VPORT``p``_MW-1:0]    vp``p``_wr_mask; \
     wire                                 vp``p``_rsp_valid, vp``p``_rsp_last, vp``p``_rsp_copied; \
     wire [511:0]                         vp``p``_rsp_data; \
-    wire [5:0]                           vp``p``_rd_room, vp``p``_wr_room; \
+    wire [$clog2(`FOLDSIM_VPORT``p``_QUEUE+1)-1:0] vp``p``_rd_room, vp``p``_wr_room; \
     wire [2:0]                           vp``p``_stat; \
     assign vp``p``_rd_free = vmem_on ? 16'(vp``p``_rd_room) : 16'd0; \
     assign vp``p``_wr_free = vmem_on ? 16'(vp``p``_wr_room) : 16'd0; \
@@ -1383,7 +1383,7 @@ module foldsim_afu #(
             .TW           (`FOLDSIM_VPORT``p``_TW), \
             .OW           (`FOLDSIM_VPORT``p``_OW), \
             .LMAX         (`FOLDSIM_VPORT``p``_LMAX), \
-            .QUEUE        (32), \
+            .QUEUE        (`FOLDSIM_VPORT``p``_QUEUE), \
             .OUTSTANDING  (128), \
             .WRITES_OUT   (VP_WRITES), \
             .AXI_RD_OUT   (VP_RD_OUT), \

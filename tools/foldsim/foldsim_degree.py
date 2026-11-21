@@ -649,6 +649,11 @@ def copy_cap_pools(units, caps, base, copy_logic=None, region_luts=0.0):
 
 VPORT_DROPIN_SCALE = 192.9 / 269.8
 
+# A fixed engine (shell/rtl/foldsim_vmem_engine.sv, D 4,096, L 1,024, 512-bit lane), measured: Vivado OOC synthesis,
+# xcv80 -2MHP at 3.333 ns (WNS +2.239), a32-VMEM4 ooc/v5/eng.util: 808 LUT as logic, 684 LUTRAM, 1,040 FF, 11 block
+# RAM tiles (10 RAMB36 + 2 RAMB18), 8 URAM. The same for every engine and every N (its program is in the simulator).
+VENGINE_COST = dict(logic=808.0, lutram=684.0, ff=1040.0, bram=11.0, uram=8.0)
+
 
 # S28 units (--vmem-controller s28), measured: Vivado 2025.2 OOC, placed, RTL fsd-S28 8c0d7761d (a32-S28B
 # ooc/unit_costs.txt, 11-16). The region controller: NM 1 5,577 LUT (4,606 logic / 943 LUTRAM), NM 4 10,028 (7,574 /
@@ -755,6 +760,17 @@ def read_built(path):
         out['counts']['vport'] = out['counts'].get('vport', 0) + 1
         for key in ('logic', 'lutram', 'bram'):
             out[key] += x[key]
+    # Fixed engines (--vmem-sir-engine / --vmem-link-engine: foldsim_sim.json `vengines`, after the static ports in
+    # the kernel's order): each a foldsim_vmem_engine of the same size whatever its program (D, L and the ring fixed),
+    # at its measured synthesized cost (VENGINE_COST; kind 'vengine', no scale: its own measurement).
+    for e in j.get('vengines') or []:
+        x = dict(VENGINE_COST)
+        out['controllers'].append(dict(kind='vengine', dw=512, cache_rows=0, engine_group=e.get('GROUP', -1), **x))
+        out['counts']['vengine'] = out['counts'].get('vengine', 0) + 1
+        for key in ('logic', 'lutram', 'bram'):
+            out[key] += x[key]
+        out['uram'] = out.get('uram', 0.0) + x['uram']
+        out['ff'] = out.get('ff', 0.0) + x['ff']
     storage.CTL_FORWARD = save
     return out
 
