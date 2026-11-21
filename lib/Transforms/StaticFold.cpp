@@ -12882,6 +12882,29 @@ LogicalResult StaticFolder::schedule() {
     // (A class already affine whose tables still do not decode is not
     // marked again: another round would not change it.)
     llvm::erase_if(undecoded, [&](unsigned c) { return affineOf(c); });
+    // A class whose affine placement would bound the frame past this II
+    // (its evaluations at one stride, the largest of its pass, link and
+    // serial spacings: an affine group's slots) stays as scheduled, its
+    // tables kept (as ROMs with table-roms): decoded tables only where they
+    // cost no II. (X64 11-20: on the 64-SM fold, affine-auto marked l2sw_1,
+    // 2,304 instances, and raised the bound from 4,608 to 9,216.)
+    // FOLDSIM_AFFINE_GUARD_OFF: the round as before.
+    unsigned preII = ii;
+    static const bool guardOff = getenv("FOLDSIM_AFFINE_GUARD_OFF");
+    if (!guardOff)
+      llvm::erase_if(undecoded, [&](unsigned c) {
+        auto &cls = classes[c];
+        uint64_t evals = 1 + (cls.hasReady ? std::max(1u, cls.readyLevels) : 0u);
+        unsigned stride = std::max({1u, passSpacing(c), linkSpacing(c),
+                                    c < serialK.size() ? serialK[c] : 1u});
+        uint64_t est = uint64_t(cls.threads()) * evals * stride;
+        if (est <= ii)
+          return false;
+        llvm::errs() << "foldsim-fold-static: affine-auto: " << cls.name << " kept (affine: "
+                     << cls.threads() << " instances x " << evals << " evaluations x stride "
+                     << stride << " = " << est << " > II " << ii << "); its tables stored\n";
+        return true;
+      });
     if (!undecoded.empty()) {
       affineClass.resize(classes.size(), false);
       std::string names;
@@ -12898,8 +12921,12 @@ LogicalResult StaticFolder::schedule() {
       ++affineTrial;
       bool placed = succeeded(schedule());
       --affineTrial;
-      if (placed)
+      // (And a frame the affine classes lengthen keeps them as they were.)
+      if (placed && (guardOff || ii <= preII))
         return success();
+      if (placed)
+        llvm::errs() << "foldsim-fold-static: affine-auto: " << names << " affine: II " << ii
+                     << " past " << preII << "\n";
       for (unsigned c : undecoded)
         affineClass[c] = false;
       affineAutoRounds = ~0u >> 1;
