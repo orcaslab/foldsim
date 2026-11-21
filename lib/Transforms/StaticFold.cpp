@@ -1707,6 +1707,8 @@ private:
   ArrayRef<std::string> slrCapacitySpecs;
   SmallVector<uint64_t> slrCaps;
   ArrayRef<std::string> slrAssignSpecs;
+  /// affine-auto: the groups of the frame before an undone round, pinned.
+  std::vector<std::string> keptSlrAssign;
   /// SLLs (super long lines between adjacent SLRs): with `sll-estimate`, the
   /// fewest link bits any assignment of the classes to the region's SLRs
   /// (slr-capacities, in order: adjacent SLRs adjacent) must carry over its
@@ -12901,7 +12903,9 @@ LogicalResult StaticFolder::schedule() {
     if (!guardOff)
       llvm::erase_if(undecoded, [&](unsigned c) {
         auto &cls = classes[c];
-        uint64_t evals = 1 + (cls.hasReady ? std::max(1u, cls.readyLevels) : 0u);
+        // (A PP class's state evaluation is its P passes, each a node.)
+        uint64_t evals = std::max(1u, unsigned(cls.pp)) +
+                         (cls.hasReady ? std::max(1u, cls.readyLevels) : 0u);
         unsigned stride = std::max({1u, passSpacing(c), linkSpacing(c),
                                     c < serialK.size() ? serialK[c] : 1u});
         uint64_t est = uint64_t(cls.threads()) * evals * stride;
@@ -12925,6 +12929,11 @@ LogicalResult StaticFolder::schedule() {
                    << "), scheduled again\n";
       // A frame the affine classes cannot be placed in keeps them as they
       // were: they are unmarked and the frame scheduled as before.
+      // (The SLR groups this frame has, to keep if the round is undone: a
+      // search from scratch need not find them again within its node budget
+      // -- X64 11-21: x2c8 found them, the round was undone, and the search
+      // again found none.)
+      SmallVector<int> savedSlr(slrOf.begin(), slrOf.end());
       ++affineTrial;
       bool placed = succeeded(schedule());
       --affineTrial;
@@ -12939,6 +12948,13 @@ LogicalResult StaticFolder::schedule() {
       affineAutoRounds = ~0u >> 1;
       llvm::errs() << "foldsim-fold-static: affine-auto: no frame places "
                    << names << " affine; scheduled as before\n";
+      if (!savedSlr.empty()) {
+        keptSlrAssign.clear();
+        for (auto [c, cls] : llvm::enumerate(classes))
+          if (c < savedSlr.size() && savedSlr[c] >= 0)
+            keptSlrAssign.push_back(cls.name + ":" + std::to_string(savedSlr[c]));
+        slrAssignSpecs = keptSlrAssign;
+      }
       return schedule();
     }
   }
