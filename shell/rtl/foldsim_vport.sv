@@ -32,7 +32,9 @@
 //    its B (class 0: every write taken before it; with rd_new, its own
 //    cycle's write too). Or (HZ > 0) a table of write numbers by a hash of
 //    the row: the read waits for the B of the newest write of its entry
-//    (rd_new: its own cycle's write, when that write is of its beats).
+//    (rd_new: its own cycle's write, when that write is of its beats) --
+//    or, with a class above 0, when that write is inside the class's
+//    window, for every write taken before the window (as class mode).
 //  - write after read (a read-first pair, wr_pair): the write leaves once
 //    every read taken up to its cycle has its last beat back.
 // A late answer is a bubble in the simulator, never a wrong row.
@@ -216,6 +218,10 @@ module foldsim_vport #(
     // table, above it the newest copy taken as the read was: see in_cn.)
     localparam CT    = (COPY != 0 && HZ > 0 && NEED_IN == 0) ? 1 : 0;
     localparam CNW   = (CT != 0) ? 2 * CCW : CCW;
+    // (CF: with the table, a read's fence class beside it: a second write
+    // number with the read, the older wait of the two -- see in_need_w.)
+    localparam CF    = (HZ > 0 && NEED_IN == 0) ? 1 : 0;
+    localparam NDW   = (CF != 0) ? 2 * CW : CW;
     localparam RDB   = (AXI_RD_OUT != 0) ? AXI_RD_OUT : OUTSTANDING;
     localparam WRB   = (AXI_WR_OUT != 0) ? AXI_WR_OUT : WRITES_OUT;
     localparam MB    = (MAX_BURST > 1) ? 1 : 0;
@@ -290,8 +296,8 @@ module foldsim_vport #(
     // (The fields of a request as below, RQF bits; the queue keeps only the
     // fields its features use: copies' with COPY, the contiguity bit with
     // MAX_BURST > 1.)
-    localparam RQF = OW + LRW + TW + CW + 3 + CNW;
-    localparam RQW = OW + LRW + TW + CW + ((COPY != 0) ? 2 + CNW : 0) + ((MAX_BURST > 1) ? 1 : 0);
+    localparam RQF = OW + LRW + TW + NDW + 3 + CNW;
+    localparam RQW = OW + LRW + TW + NDW + ((COPY != 0) ? 2 + CNW : 0) + ((MAX_BURST > 1) ? 1 : 0);
     reg  [RQW-1:0] rq_mem [QUEUE];
     reg  [QW:0]    rq_head, rq_tail;
     // ---- write queue: meta {addr, len, pair, epoch, reads taken by it};
@@ -351,6 +357,13 @@ module foldsim_vport #(
         assign in_tab = '0;
     end
     wire [CW-1:0]  in_need_b = (NEED_IN != 0) ? rd_need : in_same ? w_taken + 1'b1 : in_tab;
+    // (CF: a fence class above 0 beside the table. The read depends on no
+    // write taken within its class's window, so it may leave once either
+    // its entry's newest write (another row of the hash, if inside the
+    // window) or every write before the window (the row's own among them)
+    // has its B: B's come in order, so the older of the two is enough. The
+    // second number rides with the read; the either-or is the issue's.)
+    wire [CW-1:0]  in_need_w = in_same ? w_taken + 1'b1 : (rd_fence != 0) ? in_c : in_tab;
     // rd_after_copies: the copy it waits for (its number; c_in: the newest
     // of all). With the table (CT): the newest copy into a row of its entry,
     // and above it c_in as the read is taken -- the read waits for that copy
@@ -372,15 +385,20 @@ module foldsim_vport #(
         assign in_cn = c_in;
     end
     assign w_count = 16'(w_taken);
-    wire [CW-1:0]  in_need   = (TAB != 0) ? in_need_b : in_need_c;
+    wire [NDW-1:0] in_need   = (CF != 0) ? NDW'({in_need_w, in_need_b})
+                             : NDW'((TAB != 0) ? in_need_b : in_need_c);
     // (A difference's sign bit, not a compare after it.) Table numbers: the
     // write is in flight while its number is in (w_done, w_done + w_inflight].
-    function automatic fence_ok(input [CW-1:0] need);
+    function automatic fence_ok(input [NDW-1:0] need);
         /* verilator lint_off UNUSEDSIGNAL */
         reg [CW-1:0] dw;
         /* verilator lint_on UNUSEDSIGNAL */
-        dw = w_done - need;
-        fence_ok = (TAB != 0) ? ((need - w_done - 1'b1) >= w_inflight) : !dw[CW-1];
+        dw = w_done - need[CW-1:0];
+        if (CF != 0)
+            fence_ok = (CW'(need[CW-1:0] - w_done - 1'b1) >= w_inflight)
+                    || (CW'(need[NDW-1 -: CW] - w_done - 1'b1) >= w_inflight);
+        else
+            fence_ok = (TAB != 0) ? ((need[CW-1:0] - w_done - 1'b1) >= w_inflight) : !dw[CW-1];
     endfunction
     function automatic after_ok(input af, input [CNW-1:0] cn);
         /* verilator lint_off UNUSEDSIGNAL */
@@ -517,7 +535,7 @@ module foldsim_vport #(
     wire [OW-1:0]  rh_addr = rh[RQF-1 -: OW];
     wire [LRW-1:0] rh_len  = rh[RQF-OW-1 -: LRW];
     wire [TW-1:0]  rh_tag  = rh[RQF-OW-LRW-1 -: TW];
-    wire [CW-1:0]  rh_need = rh[CNW+3 +: CW];
+    wire [NDW-1:0] rh_need = rh[CNW+3 +: NDW];
     wire           rh_cp   = rh[CNW+2];
     wire           rh_af   = rh[CNW+1];
     wire [CNW-1:0] rh_cn   = rh[CNW:1];
@@ -526,13 +544,13 @@ module foldsim_vport #(
     reg  [OW-1:0]  p_addr;
     reg  [LRW-1:0] p_len;
     reg  [TW-1:0]  p_tag;
-    reg  [CW-1:0]  p_need;
+    reg  [NDW-1:0] p_need;
     reg  [CNW-1:0] p_cn;
     reg            h_valid, h_ok, h_af, h_cp;
     reg  [TW-1:0]  h_tag;
     reg  [OW-1:0]  h_addr;
     reg  [BLW-1:0] h_blen;
-    reg  [CW-1:0]  h_need;
+    reg  [NDW-1:0] h_need;
     reg  [CNW-1:0] h_cn;
     reg            r_room, of_room;
     wire           ar_rdy;

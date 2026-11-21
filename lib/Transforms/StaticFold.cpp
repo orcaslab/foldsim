@@ -2248,6 +2248,13 @@ private:
     /// Its write rows' bits: its members' widest whole-row write
     /// (`vport-write-beats`: a member written beat by beat counts a beat).
     unsigned writeWidth = 0;
+    /// `vport-engines`: a member's least positions from a write of a row to
+    /// the next read of the same row (by member index; PP rows: a row is
+    /// read at its prefetch, a frame after its write less the lead), where
+    /// the placement knows it. Its fence class then follows that distance,
+    /// not the least from any write of the member to any read (a PP chunk's
+    /// rows are read and written a position apart, so that one is 1).
+    DenseMap<unsigned, unsigned> rowGap;
     /// Report only: each member's (name, row bits, positions read, written)
     /// as it was placed (members take positions no other member holds).
     SmallVector<std::tuple<std::string, unsigned, uint64_t, uint64_t>> traffic;
@@ -2329,6 +2336,18 @@ private:
   /// Its write rows' bits (whole bytes; the AXI side pads to beats).
   static unsigned vportDW(const PageEngine &eng) {
     return std::max(8u, (eng.writeWidth + 7) / 8 * 8);
+  }
+  /// `vport-engines`: a port's fence sample interval's log2: vport-fence-
+  /// shift, widened until its 16 classes reach its members' row gaps (a
+  /// coarser sample only rounds the other members' classes down).
+  unsigned portFS(const PageEngine &eng) const {
+    unsigned fs = vportFS;
+    if (!fs)
+      return 0;
+    for (auto &mg : eng.rowGap)
+      while (mg.second >= 2 && ((mg.second - 2) >> fs) > 16 && fs < 16)
+        ++fs;
+    return fs;
   }
   static unsigned vportStride(const PageEngine &eng) {
     return unsigned(llvm::PowerOf2Ceil(vportBeats(eng)));
@@ -6490,6 +6509,17 @@ LogicalResult StaticFolder::assignPageEngines() {
         for (unsigned j = 0; j < cls.pp; ++j)
           wr.push_back(wrap(cls.slot[kState][i] - int(cls.stages) + int(j) + 1));
       }
+      // (A row's gap: from its write (row j at slot - stages + j + 1) to
+      // its next prefetch read; a read at its write's own position reads
+      // first: a frame.)
+      unsigned gap = ii;
+      for (unsigned q = 0; q < ii; ++q)
+        if (readRow[q]) {
+          unsigned i = unsigned(instRow[q]), j = unsigned(rowRow[q]);
+          unsigned w = wrap(cls.slot[kState][i] - int(cls.stages) + int(j) + 1);
+          unsigned d = (q + ii - w) % ii;
+          gap = std::min(gap, d ? d : ii);
+        }
       for (auto [k, vm] : llvm::enumerate(cls.virtualMemories)) {
         if (!vm.pages || !StringRef(vm.name).starts_with("pps"))
           continue;
@@ -6527,6 +6557,7 @@ LogicalResult StaticFolder::assignPageEngines() {
         for (unsigned q : wr)
           eng.writes[q] = 1;
         eng.members.push_back({unsigned(c), unsigned(k)});
+        eng.rowGap[unsigned(eng.members.size() - 1)] = gap;
         eng.placed(), eng.traffic.push_back({cls.name + ":" + vm.name, vm.dataWidth, eng.taken(false) - r0, eng.taken(true) - w0});
         eng.dataWidth = std::max(eng.dataWidth, vm.dataWidth);
         eng.writeWidth = std::max(eng.writeWidth, vm.dataWidth);
@@ -7016,6 +7047,11 @@ LogicalResult StaticFolder::assignPageEngines() {
             taken |= m == std::make_pair(unsigned(c), unsigned(k));
         if (taken)
           continue;
+        // (Its rows are its instances' own ({member, instance, row}) and an
+        // instance requests once a frame, at its pass (plus a delay the
+        // same for its read and write): a row's next read is a frame after
+        // its write (rowGap: ii; written beat by beat, its last beat wb - 1
+        // positions on). The same cycle's write: rd_new, not the class.)
         SmallVector<unsigned> at;
         int last = 0;
         // (`vmem-fold-on-engines`: a streamed folded store's requests at
@@ -7162,6 +7198,7 @@ LogicalResult StaticFolder::assignPageEngines() {
           eng.delay = std::max(eng.delay, d + wb - 1);
           ++staggered;
           eng.members.push_back({unsigned(c), unsigned(k)});
+          eng.rowGap[unsigned(eng.members.size() - 1)] = ii - wb;
           eng.placed(), eng.traffic.push_back({cls.name + ":" + vm.name, vm.dataWidth,
                                                eng.taken(false) - r0, eng.taken(true) - w0});
           eng.dataWidth = std::max(eng.dataWidth, vm.dataWidth);
@@ -7318,6 +7355,7 @@ LogicalResult StaticFolder::assignPageEngines() {
         eng.delay = std::max(eng.delay, d);
         staggered += d > 0;
         eng.members.push_back({unsigned(c), unsigned(k)});
+        eng.rowGap[unsigned(eng.members.size() - 1)] = ii;
         eng.placed(), eng.traffic.push_back({cls.name + ":" + vm.name, vm.dataWidth, eng.taken(false) - r0,
                                eng.taken(true) - w0});
         eng.dataWidth = std::max(eng.dataWidth, vm.dataWidth);
@@ -31832,10 +31870,15 @@ LogicalResult StaticFolder::buildSim() {
         for (unsigned m = 0; m < membersAndStreams; ++m) {
           bool rf = readFirstOf(m);
           unsigned least = eng.leastWriteToRead(m, ii, rf);
-          unsigned cls = 0;
-          if (vportFS && least >= 2) {
-            unsigned d = least - 2;
-            cls = std::min<unsigned>(15, d >> vportFS);
+          // (A member whose same-row gap the placement knows: its class from
+          // that gap; rd_new below still from any write at its own position.)
+          unsigned gap = least;
+          if (auto it = eng.rowGap.find(m); it != eng.rowGap.end())
+            gap = std::max(gap, it->second);
+          unsigned fs = portFS(eng), cls = 0;
+          if (fs && gap >= 2) {
+            unsigned d = gap - 2;
+            cls = std::min<unsigned>(15, d >> fs);
             cls = cls ? cls - 1 : 0;
           }
           if (cls)
@@ -31987,7 +32030,7 @@ LogicalResult StaticFolder::buildSim() {
             Twine(vportDW(eng)) + ":" + Twine(vportDW(eng) / 8) + ":" + Twine(eng.tagBits() + 1) + ":" +
             Twine(ow) + ":" + Twine(beats) + ":" + Twine(eng.images.empty() ? 0 : 1) + ":0:" +
             Twine(vportHz) + ":" +
-            Twine(uint64_t(64) << ow) + ":1:" + Twine(vportFS ? vportFS : 8) + ":" +
+            Twine(uint64_t(64) << ow) + ":1:" + Twine(portFS(eng) ? portFS(eng) : 8) + ":" +
             Twine(llvm::Log2_32(vportStride(eng)))));
         continue;
       }
