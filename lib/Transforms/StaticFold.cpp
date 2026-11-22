@@ -28286,15 +28286,18 @@ LogicalResult StaticFolder::buildSim() {
           if (key.first < 0)
             continue;
           auto &producer = producers[key.first];
-          if (producer.cls < 0 || classes[producer.cls].threads() <= 1)
+          if (producer.cls < 0)
             continue;
           any = true;
           for (unsigned slot = 0; slot < ii; ++slot) {
             if (!writesAt(producer, slot))
               continue;
+            // (A producer of one instance, a parent's register: every
+            // reader instance's entry at its write.)
+            bool single = classes[producer.cls].threads() <= 1;
             unsigned winst = frameAt[producer.cls][slot].inst;
             for (unsigned i = 0; i < threads; ++i)
-              if (sourceOf[i] == key && producerInst[i] == winst && readSlot[i] >= 0)
+              if (sourceOf[i] == key && (single || producerInst[i] == winst) && readSlot[i] >= 0)
                 writes.push_back({slot, unsigned((readSlot[i] - int(slot) - 2 + 2 * int(ii)) % int(ii))});
           }
         }
