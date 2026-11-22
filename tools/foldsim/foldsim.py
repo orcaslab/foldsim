@@ -626,6 +626,8 @@ def frame_options(a):
         fold += ' slr-link-rams'
     if getattr(a, 'slr_group_vmem', False):
         fold += ' slr-group-vmem'
+    if getattr(a, 'link_reader_ram_report', False):
+        fold += ' link-reader-ram-report'
     if getattr(a, 'slr_groups', False) and (getattr(a, 'vmem_engines', '') in ('local', 'auto')
                                             or (getattr(a, 'vmem_group', None) or '').startswith('slr')):
         # (The flow pins each virtual memory's controller in its memory's group: its ports' nets are the group's.)
@@ -3392,6 +3394,9 @@ def build_parser():
     ap.add_argument('--slr-group-reset', action='store_true',
                     help='with --slr-groups: the simulator\'s reset registered in each group and in the level '
                          '(foldsim-fold-static slr-group-reset); one host cycle more after reset, no value moves')
+    ap.add_argument('--link-reader-ram-report', action='store_true',
+                    help='report the links as reader-indexed RAMs would take them (foldsim-fold-static '
+                         'link-reader-ram-report): write collisions and writes late for their reads')
     ap.add_argument('--link-kinds', default='', metavar='P:R:KIND,...',
                     help='with --static: the RAM (distributed, block or ultra) of the links from model P '
                          'to model R that --link-block-depth\'s rules let block or ultra RAM hold, '

@@ -653,6 +653,13 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "(its read buffer, the answers' landing and their control) built in "
            "its class's SLR group, as slr-link-rams for links; the memory's "
            "ports cross to that group">,
+    Option<"linkReaderRamReport", "link-reader-ram-report", "bool", "false",
+           "Report the links as reader-indexed RAMs would take them (an entry "
+           "per reader instance, written at each producer's write slot): the "
+           "pieces, those with two writes or more in one host cycle, and those "
+           "whose writes, taken one a host cycle in slot order, would land "
+           "after their reads (the II would grow, or the RAM be banked). "
+           "Report only">,
     Option<"slrVmemPortsLocal", "slr-vmem-ports-local", "bool", "false",
            "With slr-groups: the virtual memories' kernel controllers sit in "
            "their memories' SLR groups (foldsim --vmem-engines local, "

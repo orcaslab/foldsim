@@ -963,6 +963,7 @@ public:
   /// answers' landing and their control) built in its class's SLR group.
   bool slrGroupVmem = false;
   bool slrVmemPortsLocal = false;
+  bool linkReaderRamReport = false;
   /// `slr-group-ports`: the fold-ports machinery in its producers' group.
   bool slrGroupPorts = false;
   /// `slr-hop-registers`: a link between groups k > 1 apart (groups in die
@@ -26909,6 +26910,14 @@ LogicalResult StaticFolder::buildSim() {
            partialStreamReads = 0, partialMaskedReads = 0, ringReads = 0,
            ringHeld = 0, sharedReads = 0, linkEngineReads = 0;
   uint64_t singleBits = 0, ringBits = 0, ringFullBits = 0;
+  // link-reader-ram-report: the link pieces as reader-indexed RAMs would take
+  // them (an entry per reader instance, written at each producer's write):
+  // the pieces, their bits, those with two writes or more in a host cycle,
+  // the most writes in one, and those whose writes, taken one a host cycle in
+  // order, would land after their reads (the II would have to grow or the
+  // RAM be banked).
+  uint64_t rrPieces = 0, rrBits = 0, rrCollide = 0, rrCollideBits = 0, rrLate = 0,
+           rrLateBits = 0, rrPeak = 0, rrDelay = 0, rrSelectBits = 0;
   // The class readers of each producer: a producer's bits read by several
   // are written to their links from one register of them.
   SmallVector<unsigned> classReaders(producers.size(), 0);
@@ -28261,6 +28270,74 @@ LogicalResult StaticFolder::buildSim() {
         sources.try_emplace(key, sources.size());
         sourceOf[i] = key;
       }
+      if (linkReaderRamReport && !frame && threads > 1) {
+        // A write lands a host cycle after its slot and is read at the
+        // reader's read slot: its slack, cyclic (the next frame's read).
+        SmallVector<int> readSlot(threads, -1);
+        for (unsigned pos = 0; pos < ii; ++pos) {
+          auto &read = readFrameAt[c][pos];
+          if (read.runs() && read.inst < threads && readSlot[read.inst] < 0)
+            readSlot[read.inst] = int(pos);
+        }
+        // The writes, slot by slot: (slot, slack).
+        SmallVector<std::pair<unsigned, unsigned>> writes;
+        bool any = false;
+        for (auto &[key, index] : sources) {
+          if (key.first < 0)
+            continue;
+          auto &producer = producers[key.first];
+          if (producer.cls < 0 || classes[producer.cls].threads() <= 1)
+            continue;
+          any = true;
+          for (unsigned slot = 0; slot < ii; ++slot) {
+            if (!writesAt(producer, slot))
+              continue;
+            unsigned winst = frameAt[producer.cls][slot].inst;
+            for (unsigned i = 0; i < threads; ++i)
+              if (sourceOf[i] == key && producerInst[i] == winst && readSlot[i] >= 0)
+                writes.push_back({slot, unsigned((readSlot[i] - int(slot) - 2 + 2 * int(ii)) % int(ii))});
+          }
+        }
+        if (any && !writes.empty()) {
+          llvm::sort(writes);
+          ++rrPieces;
+          rrBits += width;
+          if (sources.size() > 1)
+            rrSelectBits += width;
+          // The most in one host cycle, and a queue of one write a host
+          // cycle in slot order (twice round the frame: the backlog carried).
+          uint64_t peak = 0, delayMax = 0;
+          bool late = false;
+          for (size_t j = 0; j < writes.size();) {
+            size_t k = j;
+            while (k < writes.size() && writes[k].first == writes[j].first)
+              ++k;
+            peak = std::max<uint64_t>(peak, k - j);
+            j = k;
+          }
+          uint64_t nextFree = 0;
+          for (unsigned round = 0; round < 2; ++round)
+            for (auto [slot, slack] : writes) {
+              uint64_t t = uint64_t(round) * ii + slot;
+              uint64_t done = std::max(nextFree, t);
+              nextFree = done + 1;
+              if (round == 1) {
+                delayMax = std::max(delayMax, done - t);
+                late |= done - t > slack;
+              }
+            }
+          rrPeak = std::max(rrPeak, peak);
+          rrDelay = std::max(rrDelay, delayMax);
+          if (peak > 1) {
+            ++rrCollide;
+            rrCollideBits += width;
+          }
+          if (late) {
+            ++rrLate;
+            rrLateBits += width;
+          }
+        }
+      }
       // Wired around the read register: the frame's input, or one constant.
       if (sources.size() == 1) {
         auto key = sources.begin()->first;
@@ -29479,6 +29556,13 @@ LogicalResult StaticFolder::buildSim() {
        << " (forwarded " << forwardedLate << ")";
     if (compactLinks)
       os << "; compact " << compactReads;
+    if (linkReaderRamReport)
+      os << "; as reader-indexed RAMs: " << rrPieces << " pieces (" << rrBits
+         << " bits, " << rrSelectBits << " of several sources), " << rrCollide
+         << " with writes colliding (" << rrCollideBits << " bits, at most " << rrPeak
+         << " a host cycle), " << rrLate << " with a write late for its read at one "
+         << "write a host cycle (" << rrLateBits << " bits; the longest wait " << rrDelay
+         << " host cycles)";
     if (csfSingleBank)
       os << "; csf single-bank " << singleReads << " (" << singleBits
          << " bits in one bank), two banks " << doubleReads;
@@ -35925,6 +36009,7 @@ void FoldStaticPass::runOnOperation() {
   folder.slrLinkRams = slrLinkRams;
   folder.slrGroupVmem = slrGroupVmem;
   folder.slrVmemPortsLocal = slrVmemPortsLocal;
+  folder.linkReaderRamReport = linkReaderRamReport;
   folder.slrGroupPorts = slrGroupPorts;
   folder.slrSllExport = slrSllExport;
   folder.slrSllMeasured.assign(slrSllMeasured.begin(), slrSllMeasured.end());
