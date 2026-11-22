@@ -2568,7 +2568,22 @@ def vmem_groups(vmems, choice, weights=None, kz_bits=0):
     return groups
 
 
-def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None):
+def vmem_entries(vmems, sched):
+    """Each virtual memory's entries a frame to its controller, from the schedule report: a class's memory its class's
+    instances (a state pass a frame each, its read and write one entry); a tagged one (a vmem-rings image) twice its
+    class's (the answers' writes and the prefetches); a page engine (`__pages<k>`) the larger of its reads and writes a
+    frame (`page engine traffic`: a read and a write of a host cycle are one entry)."""
+    inst = {m.group(1): int(m.group(2)) for m in re.finditer(r'^  (\S+) x(\d+)\b', sched, re.M)}
+    traffic = {f'__pages{m.group(1)}': max(int(m.group(2)), int(m.group(3)))
+               for m in re.finditer(r'page engine traffic (\d+): reads (\d+) writes (\d+)', sched)}
+    out = []
+    for v in vmems:
+        n = inst.get(v['class'], v.get('instances', 1))
+        out.append(traffic[v['class']] if v['class'] in traffic else (2 * n if v.get('tag_width') else n))
+    return out
+
+
+def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None, entries=None):
     """--vmem-group slr: the kernel's controllers, one per SLR group and read-during-write order
     (foldsim_vmem_pool: a request queue and per-member row descriptors in front of one controller), its members the
     virtual memories of every class in that group (`slrs`: each memory's group, -1 where none), whatever their
@@ -2577,14 +2592,15 @@ def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None):
     pool_base_m | (i << row_width_m) | r: a block of 2^(instance bits - tag bits + row bits) rows, the blocks placed
     largest first (so aligned); the controller's rows are the widest member's bytes. A pool of one memory is that
     memory's own controller. `per` (slr:K): at most K pools per SLR group and order, the memories given out largest
-    load first to the least loaded (LPT; a memory's load its instances times its weight, `weights` by port or memory
-    name, else 1): a pool issues one entry a host cycle, so K pools take K times its members' traffic. Regions 4 KiB
+    load first to the least loaded (LPT; a memory's load its entries a frame, `entries` (vmem_entries), else its
+    instances, times its weight, `weights` by port or memory name, else 1): a pool issues one entry a host cycle, so K pools take K times its members' traffic. Regions 4 KiB
     aligned; each memory's `base` is its block's offset in the vmem space. Updates `vmems` in place."""
     keys = {}
     for k, v in enumerate(vmems):
         keys.setdefault((slrs[k], v['read_first']), []).append(k)
     weights = weights or {}
-    load = lambda k: vmems[k]['instances'] * float(weights.get(vmems[k]['port'], weights.get(vmems[k]['memory'], 1.0)))
+    load = lambda k: (entries[k] if entries else vmems[k]['instances']) * float(
+        weights.get(vmems[k]['port'], weights.get(vmems[k]['memory'], 1.0)))
     parts = {}
     for key, ks in keys.items():
         bins = [[0.0, []] for _ in range(min(per, len(ks)))]
@@ -4373,7 +4389,8 @@ def main():
                        else schedule_slr_pairs(sched_p))
             info['vmem_groups'] = vmem_pools(info['vmem'], vmem_slr_of({'vmem': info['vmem']}, sched_p, pairs_p),
                                              a.vmem_known_zero_bits,
-                                             int(a.vmem_group.split(':')[1]) if ':' in a.vmem_group else 1, weights)
+                                             int(a.vmem_group.split(':')[1]) if ':' in a.vmem_group else 1, weights,
+                                             vmem_entries(info['vmem'], sched_p))
             print('foldsim: --vmem-group slr: ' + ', '.join(
                 f'g{i} {g["size"]} memories' + (f' of {len(g["classes"])} classes' if g.get('pool') else '')
                 for i, g in enumerate(info['vmem_groups'])), file=sys.stderr)
