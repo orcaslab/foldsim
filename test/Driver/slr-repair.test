@@ -1,0 +1,22 @@
+# slr-groups' search keeps an assignment within every cap even where its branch and bound stops short (its node limit,
+# slr-search-nodes): a greedy assignment, each class (largest first) to the group it leaves least full, repaired by
+# moving or swapping classes while the groups' and boundaries' overflow drops, is kept when it fits them all
+# (slr-repair, on by default); the branch and bound then looks for better ones. (S64 11-22: m64v10 and m64rr stopped
+# at 20,000,000 nodes with every group within a few sites of its caps.) Three 300-site leaves on groups of 600 and
+# 700 sites: with a node limit of 1 the search alone finds nothing; with the repair it fits; without a limit the
+# search's own best stays the choice.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/three
+# RUN: foldsim --srcs top.f --top Top --out %t/m --static --copies Leaf:3 Leaf > %t/m.log 2>&1
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=600/0/0/1000,700/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 slr-search-nodes=1 slr-repair=false})' -o %t/a.mlir 2>&1 | FileCheck %s --check-prefix=LIMIT
+# LIMIT: error: slr-groups: no assignment {{.*}}; the search stopped at 1 nodes
+# RUN: foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=600/0/0/1000,700/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 slr-search-nodes=1 report=%t/b.txt})' -o %t/b.mlir 2> %t/b.err
+# RUN: FileCheck %s --check-prefix=REP-LOG < %t/b.err
+# RUN: FileCheck %s --check-prefix=REP < %t/b.txt
+# REP-LOG: slr-groups: the repaired greedy assignment fits
+# REP: slr groups: 2 of at most 600,700 sites
+# REP-NEXT: slr0 (300 sites):
+# REP-NEXT: slr1 (600 sites):
+# RUN: foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=600/0/0/1000,700/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 report=%t/c.txt})' -o %t/c.mlir 2> %t/c.err
+# RUN: FileCheck %s --check-prefix=FULL < %t/c.txt
+# FULL: slr0 (600 sites): Leaf Leaf_copy1
+# FULL-NEXT: slr1 (300 sites): Top_model Leaf_copy2

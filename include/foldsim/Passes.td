@@ -660,6 +660,16 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "whose writes, taken one a host cycle in slot order, would land "
            "after their reads (the II would grow, or the RAM be banked). "
            "Report only">,
+    Option<"slrSearchNodes", "slr-search-nodes", "uint64_t", "20000000",
+           "With slr-groups: the branch and bound's node limit">,
+    Option<"slrRepair", "slr-repair", "bool", "true",
+           "With slr-groups: before the branch and bound, a greedy assignment "
+           "(each class, largest first, to the group it leaves least full) "
+           "repaired by moving one class or swapping two between groups while "
+           "that lowers the overflow of the groups' caps and the boundaries' "
+           "budgets; kept if it fits them all (the search then looks for "
+           "better ones). Without it, groups full to within a few sites can "
+           "outlast the search's node limit">,
     Option<"slrVmemPortsLocal", "slr-vmem-ports-local", "bool", "false",
            "With slr-groups: the virtual memories' kernel controllers sit in "
            "their memories' SLR groups (foldsim --vmem-engines local, "

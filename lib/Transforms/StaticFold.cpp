@@ -963,6 +963,8 @@ public:
   /// answers' landing and their control) built in its class's SLR group.
   bool slrGroupVmem = false;
   bool slrVmemPortsLocal = false;
+  uint64_t slrSearchNodes = 20'000'000;
+  bool slrRepair = true;
   bool linkReaderRamReport = false;
   /// `slr-group-ports`: the fold-ports machinery in its producers' group.
   bool slrGroupPorts = false;
@@ -11090,12 +11092,189 @@ LogicalResult StaticFolder::chooseGroups() {
     return std::make_pair(std::max<uint64_t>(bound, ungrouped), cut);
   };
   SmallVector<uint64_t> keptBound;
+  // The demand of the classes not yet placed (suffix sums in `order`): a
+  // partial assignment whose groups' room left falls short of it, in any
+  // resource, has no completion.
+  SmallVector<uint64_t> restSites(n + 1, 0);
+  SmallVector<SmallVector<uint64_t>> restMore(n + 1, SmallVector<uint64_t>(moreKinds, 0));
+  for (unsigned k = n; k-- > 0;) {
+    restSites[k] = restSites[k + 1] + slrSites[order[k]];
+    for (size_t r = 0; r < moreKinds; ++r)
+      restMore[k][r] = restMore[k + 1][r] + moreOf(order[k], r);
+  }
+  bool capped = llvm::all_of(slrCaps, [](uint64_t cap) { return cap != 0; });
+  uint64_t prunedRoom = 0;
+  auto roomShort = [&](unsigned k) {
+    if (!capped)
+      return false;
+    uint64_t room = 0;
+    for (unsigned g = 0; g < slrGroups; ++g)
+      room += slrCaps[g] > used[g] ? slrCaps[g] - used[g] : 0;
+    if (restSites[k] > room)
+      return true;
+    for (size_t r = 0; r < moreKinds; ++r) {
+      uint64_t roomR = 0;
+      for (unsigned g = 0; g < slrGroups; ++g)
+        roomR += slrCapsMore[g][r] > usedMore[g][r] ? slrCapsMore[g][r] - usedMore[g][r] : 0;
+      if (restMore[k][r] > roomR)
+        return true;
+    }
+    return false;
+  };
+  // A whole assignment's bits over each boundary, rank (bound, cut), and
+  // overflow: each group's resources past their caps and each boundary's
+  // bits past the budget, as fractions of them (0: it fits).
+  auto boundaryOf = [&](ArrayRef<int> at, SmallVectorImpl<uint64_t> &over) {
+    over.assign(nb, 0);
+    if (ordered)
+      for (auto &agg : aggs)
+        aggCost(agg, at, over);
+  };
+  auto wiresOf = [&](unsigned x, unsigned y) {
+    return serialWires(x, bits[x][y]) + serialWires(y, bits[y][x]);
+  };
+  auto rankOf = [&](ArrayRef<int> at) {
+    uint64_t cut = 0, bnd = 0;
+    for (unsigned x = 0; x < n; ++x) {
+      if (slrAdjacent && slrLevelGroup >= 0 && at[x] != slrLevelGroup)
+        cut += envBits[x];
+      for (unsigned y = x + 1; y < n; ++y)
+        if (at[x] != at[y]) {
+          cut += wiresOf(x, y);
+          if (bits[x][y])
+            bnd = std::max(bnd, serialBound(x));
+          if (bits[y][x])
+            bnd = std::max(bnd, serialBound(y));
+        }
+    }
+    return std::make_pair(bnd, cut);
+  };
+  auto overflowOf = [&](ArrayRef<int> at) -> double {
+    SmallVector<uint64_t> u(slrGroups, 0);
+    SmallVector<SmallVector<uint64_t>> um(slrGroups, SmallVector<uint64_t>(moreKinds, 0));
+    for (unsigned c = 0; c < n; ++c) {
+      u[at[c]] += slrSites[c];
+      for (size_t r = 0; r < moreKinds; ++r)
+        um[at[c]][r] += moreOf(c, r);
+    }
+    double o = 0;
+    auto add = [&](uint64_t used, uint64_t cap) {
+      if (cap && used > cap)
+        o += double(used - cap) / double(cap);
+    };
+    for (unsigned g = 0; g < slrGroups; ++g) {
+      add(u[g], slrCaps[g]);
+      for (size_t r = 0; r < moreKinds; ++r)
+        add(um[g][r], slrCapsMore[g][r]);
+    }
+    if (budgeted) {
+      SmallVector<uint64_t> over;
+      boundaryOf(at, over);
+      for (auto x : over)
+        add(x, sllBudget);
+    }
+    if (slrAdjacent && !slrCapacitySpecs.empty())
+      for (unsigned x = 0; x < n; ++x) {
+        if (slrLevelGroup >= 0 && envBits[x] && std::abs(at[x] - slrLevelGroup) > 1)
+          o += 1;
+        for (unsigned y = x + 1; y < n; ++y)
+          if (std::abs(at[x] - at[y]) > 1 && (bits[x][y] || bits[y][x]))
+            o += 1;
+      }
+    return o;
+  };
+  // A greedy assignment (each class, largest first, to the group it leaves
+  // least full), then repaired by moving one class or swapping two between
+  // groups while that lowers the overflow: an assignment within every cap
+  // and budget is kept (the branch and bound below then looks for better
+  // ones). The search's node limit and its order otherwise miss assignments
+  // whose groups are full to within a few sites.
+  bool repairTried = false;
+  std::string repairLeft;
+  if (slrRepair) {
+    repairTried = true;
+    SmallVector<int> at(n, -1);
+    SmallVector<uint64_t> u(slrGroups, 0);
+    SmallVector<SmallVector<uint64_t>> um(slrGroups, SmallVector<uint64_t>(moreKinds, 0));
+    for (unsigned c : order) {
+      int best = -1;
+      double bestFill = 0;
+      for (unsigned g = 0; g < slrGroups; ++g) {
+        if (pinned[c] >= 0 && int(g) != pinned[c])
+          continue;
+        double fill = slrCaps[g] ? double(u[g] + slrSites[c]) / double(slrCaps[g]) : 0;
+        for (size_t r = 0; r < moreKinds; ++r)
+          if (slrCapsMore[g][r])
+            fill = std::max(fill, double(um[g][r] + moreOf(c, r)) / double(slrCapsMore[g][r]));
+        if (best < 0 || fill < bestFill) {
+          best = int(g);
+          bestFill = fill;
+        }
+      }
+      at[c] = best;
+      u[best] += slrSites[c];
+      for (size_t r = 0; r < moreKinds; ++r)
+        um[best][r] += moreOf(c, r);
+    }
+    double o = overflowOf(at);
+    for (unsigned round = 0; round < 64 && o > 0; ++round) {
+      bool improved = false;
+      for (unsigned x = 0; x < n && o > 0; ++x) {
+        if (pinned[x] >= 0)
+          continue;
+        for (unsigned g = 0; g < slrGroups && o > 0; ++g) {
+          if (int(g) == at[x])
+            continue;
+          int was = at[x];
+          at[x] = int(g);
+          double m = overflowOf(at);
+          if (m < o) {
+            o = m;
+            improved = true;
+          } else {
+            at[x] = was;
+          }
+        }
+        for (unsigned y = x + 1; y < n && o > 0; ++y) {
+          if (pinned[y] >= 0 || at[x] == at[y])
+            continue;
+          std::swap(at[x], at[y]);
+          double m = overflowOf(at);
+          if (m < o) {
+            o = m;
+            improved = true;
+          } else {
+            std::swap(at[x], at[y]);
+          }
+        }
+      }
+      if (!improved)
+        break;
+    }
+    if (o == 0) {
+      auto [bnd, cut] = rankOf(at);
+      kept.push_back({cut, at});
+      keptBound.push_back(bnd);
+      llvm::errs() << "foldsim-fold-static: slr-groups: the repaired greedy assignment fits ("
+                   << cut << " link wires between groups)\n";
+    } else {
+      repairLeft = llvm::formatv("{0:f4}", o).str() + " (sum of overflow fractions)";
+    }
+  }
+  // (Where the classes need more than the groups hold in all, no assignment
+  // fits whatever the order: the search runs unpruned by room, for its
+  // least-overflow message.)
+  bool roomPrune = !roomShort(0);
   std::function<void(unsigned, unsigned, uint64_t, uint64_t)> visit =
       [&](unsigned k, unsigned opened, uint64_t cut, uint64_t bound) {
-        if (++visited > 20'000'000 ||
+        if (++visited > slrSearchNodes ||
             (kept.size() >= kKept &&
              rank(bound, cut) >= rank(keptBound.back(), kept.back().first)))
           return;
+        if (k < n && roomPrune && roomShort(k)) {
+          ++prunedRoom;
+          return;
+        }
         if (k == n) {
           if (getenv("FOLDSIM_SLL_ITEMS")) {
             llvm::errs() << "foldsim-fold-static: slr-groups leaf:";
@@ -11257,7 +11436,8 @@ LogicalResult StaticFolder::chooseGroups() {
            << (slrAdjacent ? ", " + std::to_string(prunedFar) +
                                  " with a link more than one SLR apart (slr-adjacent)"
                            : std::string())
-           << (visited > 20'000'000 ? "; the search stopped at 20,000,000 nodes" : "")
+           << (visited > slrSearchNodes ? "; the search stopped at " + std::to_string(slrSearchNodes) + " nodes" : "")
+           << (repairTried ? "; the repair of the greedy assignment left " + repairLeft : std::string())
            << [&] {
                 // The least overflow of each group's resources a placement
                 // met (sites, then slr-resources' kinds).
@@ -36012,6 +36192,8 @@ void FoldStaticPass::runOnOperation() {
   folder.slrLinkRams = slrLinkRams;
   folder.slrGroupVmem = slrGroupVmem;
   folder.slrVmemPortsLocal = slrVmemPortsLocal;
+  folder.slrSearchNodes = slrSearchNodes;
+  folder.slrRepair = slrRepair;
   folder.linkReaderRamReport = linkReaderRamReport;
   folder.slrGroupPorts = slrGroupPorts;
   folder.slrSllExport = slrSllExport;
