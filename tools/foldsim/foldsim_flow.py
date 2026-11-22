@@ -288,7 +288,7 @@ def afu(a, m):
 
 
 KERNEL_FILES = ['foldsim_token.sv', 'foldsim_mem_bmap.sv', 'foldsim_mem_bank.sv', 'foldsim_mem.sv',
-                'foldsim_vmem.sv', 'foldsim_vmem_share.sv', 'foldsim_vmem_group.sv']
+                'foldsim_vmem.sv', 'foldsim_vmem_share.sv', 'foldsim_vmem_group.sv', 'foldsim_vmem_pool.sv']
 
 
 def kernel_srcs(a):

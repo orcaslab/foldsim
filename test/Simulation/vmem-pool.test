@@ -1,0 +1,27 @@
+# REQUIRES: verilator
+# The pooled virtual-memory controller (shell/rtl/foldsim_vmem_pool.sv, foldsim --vmem-group slr) alone, against
+# Inputs/tb_vmem_pool.sv: three members of different instance, row, data and mask widths behind one controller -- one
+# with a tag of its own above its instance (a vmem-rings image), one reading an instance and writing another in a host
+# cycle (an off-chip page column) -- on tb_vmem_ctl.sv's AXI memory (a write applied at its B, a read taking the rows
+# at AR): every answer at its member and instance, checked against a reference RAM per member. Rows of three beats and
+# whole-row enables; of a beat with byte enables; write-first with forwarding; foldsim_vport_ctl in the controller's
+# place. HBM latency 1 to 600 host cycles, channels stalled at random.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -Mdir %t/wide %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/wide.log 2>&1
+# RUN: %t/wide/Vtb +verilator+seed+1 +hi=1 | FileCheck %s
+# RUN: %t/wide/Vtb +verilator+seed+2 +hi=600 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GDW=512 -GMW=64 -Mdir %t/bytes %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/bytes.log 2>&1
+# RUN: %t/bytes/Vtb +verilator+seed+3 +hi=60 +stall=20 | FileCheck %s
+# RUN: %t/bytes/Vtb +verilator+seed+4 +hi=600 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GRDW_READ_FIRST=0 -GFORWARD=1 -Mdir %t/wf %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/wf.log 2>&1
+# RUN: %t/wf/Vtb +verilator+seed+5 +hi=200 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -Mdir %t/vp %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vp.log 2>&1
+# RUN: %t/vp/Vtb +verilator+seed+6 +hi=1 | FileCheck %s
+# RUN: %t/vp/Vtb +verilator+seed+7 +hi=600 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GDW=512 -GMW=64 -GRDW_READ_FIRST=0 -Mdir %t/vpb %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vpb.log 2>&1
+# RUN: %t/vpb/Vtb +verilator+seed+8 +hi=300 +stall=20 | FileCheck %s
+# Lint: the pool and the controllers it takes, clean but the controllers' own warnings.
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_vmem_pool -GN=3 %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/lint.log 2>&1
+# RUN: not grep -E '^%%(Warning|Error)[^:]*: [^ ]*foldsim_vmem_pool.sv' %t/lint.log
+# CHECK-NOT: FAIL
+# CHECK: PASS

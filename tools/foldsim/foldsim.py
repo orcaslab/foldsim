@@ -2512,7 +2512,8 @@ def vmem_slr_of(info, sched, pairs):
     of = dict(pairs)
     engines = page_engine_slr(sched, pairs)
     ctrls = info.get('vmem_groups') or info.get('vmem') or []
-    return [engines.get(c['class'], of.get(c['class'], -1)) for c in ctrls]
+    # (A pool, --vmem-group slr: the group it was made for.)
+    return [c['slr_group'] if c.get('pool') else engines.get(c['class'], of.get(c['class'], -1)) for c in ctrls]
 
 
 def vmem_groups(vmems, choice, weights=None, kz_bits=0):
@@ -2562,6 +2563,57 @@ def vmem_groups(vmems, choice, weights=None, kz_bits=0):
         for j, k in enumerate(ks):
             vmems[k].update(group=len(groups), group_member=j,
                             base=offset + vmems[k]['group_row'] * first['instances'] * first['row_bytes'])
+        groups.append(g)
+        offset += -(-g['bytes'] // 4096) * 4096
+    return groups
+
+
+def vmem_pools(vmems, slrs, kz_bits=0):
+    """--vmem-group slr: the kernel's controllers, one per SLR group and read-during-write order
+    (foldsim_vmem_pool: a request queue and per-member row descriptors in front of one controller), its members the
+    virtual memories of every class in that group (`slrs`: each memory's group, -1 where none), whatever their
+    instances, rows, data and mask widths, tags (a vmem-rings image's) and pages (an off-chip page column, whose read
+    and write of a host cycle are two instances'). Member m's row r of instance i is the controller's row
+    pool_base_m | (i << row_width_m) | r: a block of 2^(instance bits - tag bits + row bits) rows, the blocks placed
+    largest first (so aligned); the controller's rows are the widest member's bytes. A pool of one memory is that
+    memory's own controller. Regions 4 KiB aligned; each memory's `base` is its block's offset in the vmem space.
+    Updates `vmems` in place."""
+    keys = {}
+    for k, v in enumerate(vmems):
+        keys.setdefault((slrs[k], v['read_first']), []).append(k)
+    groups, offset = [], 0
+    for (slr, rf), ks in sorted(keys.items(), key=lambda kv: kv[1][0]):
+        if len(ks) == 1:
+            v = vmems[ks[0]]
+            dw = -(-v['data_width'] // 8) * 8
+            g = {'members': ks, 'size': 1, 'class': v['class'], 'inst_width': v['inst_width'],
+                 'instances': v['instances'], 'rows': 1 << v['row_width'], 'row_width': v['row_width'],
+                 'data_width': dw, 'mask_width': dw // 8 if v['mask_width'] > 1 else 1, 'read_first': rf,
+                 'row_bytes': v['row_bytes'], 'base': offset,
+                 'bytes': (1 << v['row_width']) * v['instances'] * v['row_bytes'],
+                 'known_zero': v['known_zero'], 'kz_shift': v['kz_shift']}
+            if v.get('tag_width'):
+                g['tag_width'] = v['tag_width']
+            v.update(group=len(groups), group_member=0, group_row=0, base=offset)
+        else:
+            block = {k: vmems[k]['inst_width'] - vmems[k].get('tag_width', 0) + vmems[k]['row_width'] for k in ks}
+            pbase, at = {}, 0
+            for k in sorted(ks, key=lambda k: (-block[k], k)):
+                pbase[k] = at
+                at += 1 << block[k]
+            rows = at
+            dw = -(-max(vmems[k]['data_width'] for k in ks) // 8) * 8
+            rb = max(vmems[k]['row_bytes'] for k in ks)
+            g = {'members': ks, 'size': len(ks), 'class': 'pool', 'pool': True, 'slr_group': slr,
+                 'classes': sorted({vmems[k]['class'] for k in ks}),
+                 'inst_width': max(vmems[k]['inst_width'] for k in ks), 'instances': 1, 'rows': rows,
+                 'row_width': max(1, (rows - 1).bit_length()), 'data_width': dw,
+                 'mask_width': dw // 8 if any(vmems[k]['mask_width'] > 1 for k in ks) else 1, 'read_first': rf,
+                 'row_bytes': rb, 'base': offset, 'bytes': rows * rb}
+            g['known_zero'], g['kz_shift'] = vmem_known_zero(rows, kz_bits)
+            for j, k in enumerate(ks):
+                vmems[k].update(group=len(groups), group_member=j, group_row=0, pool_base=pbase[k],
+                                base=offset + pbase[k] * rb)
         groups.append(g)
         offset += -(-g['bytes'] // 4096) * 4096
     return groups
@@ -2902,11 +2954,14 @@ def build_parser():
                          "amount's low ceil(log2 width) bits and an OR of the rest (out of range), so a pass "
                          'split carries those bits, not the whole amount (foldsim-narrow-shift-amounts; exact; '
                          '0: none)')
-    ap.add_argument('--vmem-group', metavar='copy|N|auto[:M]',
+    ap.add_argument('--vmem-group', metavar='copy|slr|N|auto[:M]',
                     help="with --virtual-memories: one kernel controller (foldsim_vmem_group) for a "
                          "class copy's virtual memories of the same row size and read-during-write "
                          "order (copy), or for at most N of them, or (auto) M controllers in all "
                          "(default 32) spread by expected accesses (--vmem-weights, else instances); "
+                         "or (slr, with --slr-groups) one controller per SLR group and read-during-write "
+                         "order for the memories of every class in it (foldsim_vmem_pool: a request queue "
+                         "and per-member row descriptors, any instances, rows, widths, tags and pages); "
                          "each memory keeps its own region within the controller's, and the "
                          "simulator's ports are unchanged. Absent: a controller per memory")
     ap.add_argument('--vmem-weights', metavar='JSON',
@@ -4040,9 +4095,13 @@ def main():
     if a.vmem_group is not None:
         if not a.virtual_memories and a.state != 'auto' and not getattr(a, 'vmem_auto_bits', 0) and not getattr(a, 'vmem_auto_instance_bits', 0):
             sys.exit('--vmem-group needs --virtual-memories (or --state auto, --vmem-auto-bits)')
-        if not (a.vmem_group == 'copy' or (a.vmem_group.isdigit() and int(a.vmem_group) >= 1)
+        if not (a.vmem_group in ('copy', 'slr') or (a.vmem_group.isdigit() and int(a.vmem_group) >= 1)
                 or re.fullmatch(r'auto(:[1-9][0-9]*)?', a.vmem_group)):
-            sys.exit('--vmem-group: copy, the memories per controller (at least 1), or auto[:M]')
+            sys.exit('--vmem-group: copy, slr, the memories per controller (at least 1), or auto[:M]')
+        if a.vmem_group == 'slr' and not a.slr_groups:
+            sys.exit('--vmem-group slr needs --slr-groups')
+        if a.vmem_group == 'slr' and a.vmem_cache_rows not in (None, '0'):
+            sys.exit('--vmem-group slr: no host cache (--vmem-cache-rows)')
     if a.vmem_weights and not (a.vmem_group or '').startswith('auto'):
         sys.exit('--vmem-weights needs --vmem-group auto')
     m = a.vmem_row_bytes_min
@@ -4292,7 +4351,19 @@ def main():
             f'{r["bytes"]} bytes' for r in info['s28']['regions']), file=sys.stderr)
     if a.vmem_group is not None and info['vmem']:
         weights = json.load(open(a.vmem_weights)) if a.vmem_weights else None
-        info['vmem_groups'] = vmem_groups(info['vmem'], a.vmem_group, weights, a.vmem_known_zero_bits)
+        if a.vmem_group == 'slr':
+            # Each memory's SLR group, as the controllers' (vmem_slr_of): the fold's own groups, or
+            # --vmem-slr-groups'.
+            sched_p = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
+            pairs_p = (vmem_slr_map(a.vmem_slr_groups) if getattr(a, 'vmem_slr_groups', '')
+                       else schedule_slr_pairs(sched_p))
+            info['vmem_groups'] = vmem_pools(info['vmem'], vmem_slr_of({'vmem': info['vmem']}, sched_p, pairs_p),
+                                             a.vmem_known_zero_bits)
+            print('foldsim: --vmem-group slr: ' + ', '.join(
+                f'g{i} {g["size"]} memories' + (f' of {len(g["classes"])} classes' if g.get('pool') else '')
+                for i, g in enumerate(info['vmem_groups'])), file=sys.stderr)
+        else:
+            info['vmem_groups'] = vmem_groups(info['vmem'], a.vmem_group, weights, a.vmem_known_zero_bits)
         info['vmem_bytes'] = sum(-(-g['bytes'] // 4096) * 4096 for g in info['vmem_groups'])
         if a.vmem_cache_rows is not None:
             pseudo = [{'instances': g['instances'] * g['rows'], 'row_width': 0, 'class': g['class'],
@@ -4431,6 +4502,9 @@ def main():
             tags = any(v.get('tag_width') for v in info['vmem'])
             if tags:
                 f.write('`define FOLDSIM_VMEM_TAGS\n')
+            pools = any(g.get('pool') for g in info.get('vmem_groups') or [])
+            if pools:
+                f.write('`define FOLDSIM_VMEM_POOLS\n')
             for k, v in enumerate(info['vmem']):
                 for key, d in (('IW', 'inst_width'), ('AW', 'row_width'), ('DW', 'data_width'),
                                ('MW', 'mask_width'), ('INSTANCES', 'instances')):
@@ -4448,6 +4522,10 @@ def main():
                 if 'group' in v:
                     f.write(f'`define FOLDSIM_VMEM_{k}_GROUP {v["group"]}\n')
                     f.write(f'`define FOLDSIM_VMEM_{k}_GROW {v["group_row"]}\n')
+                if pools:
+                    # (--vmem-group slr: the member's block in its pool's rows and its own tag bits.)
+                    f.write(f'`define FOLDSIM_VMEM_{k}_PBASE {v.get("pool_base", 0)}\n')
+                    f.write(f'`define FOLDSIM_VMEM_{k}_PTW {v.get("tag_width", 0)}\n')
             if 'vmem_groups' in info:
                 f.write(f'`define FOLDSIM_VMEM_GROUPS {len(info["vmem_groups"])}\n')
                 for g, v in enumerate(info['vmem_groups']):
@@ -4456,6 +4534,8 @@ def main():
                                    ('INSTANCES', 'instances')):
                         f.write(f'`define FOLDSIM_VMEM_G{g}_{key} {v[d]}\n')
                     f.write(f'`define FOLDSIM_VMEM_G{g}_RDWRF {int(v["read_first"])}\n')
+                    if pools:
+                        f.write(f'`define FOLDSIM_VMEM_G{g}_POOL {int(bool(v.get("pool")))}\n')
                     if tags:
                         f.write(f'`define FOLDSIM_VMEM_G{g}_TAGW {v.get("tag_width", 0)}\n')
                     f.write(f'`define FOLDSIM_VMEM_G{g}_BASE 64\'h{v["base"]:x}\n')

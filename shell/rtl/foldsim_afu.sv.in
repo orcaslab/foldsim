@@ -58,7 +58,10 @@
 // shares the memory ports' master k mod FOLDSIM_MEM_MASTERS with its endpoint. With
 // FOLDSIM_VMEM_GROUPS (foldsim --vmem-group), the controllers are groups: group
 // g's members (FOLDSIM_VMEM_G<g>_REPEAT) share one foldsim_vmem_group (one
-// foldsim_vmem alone), and FOLDSIM_VMEM_REPEAT lists the groups. A simulator
+// foldsim_vmem alone), and FOLDSIM_VMEM_REPEAT lists the groups; a group with
+// FOLDSIM_VMEM_G<g>_POOL 1 (foldsim --vmem-group slr: the memories of every class
+// of an SLR group) is a foldsim_vmem_pool, each member's block at
+// FOLDSIM_VMEM_<k>_PBASE and its own tag bits FOLDSIM_VMEM_<k>_PTW. A simulator
 // with static ports bound straight to HBM channels (FOLDSIM_VPORT_DIRECT, from
 // foldsim_kernel.vh: [platform] hbm_direct) has a foldsim_vport for each, its
 // AXI side 256 bits wide in hbm_clk (the static region clock) on its own
@@ -750,21 +753,32 @@ module foldsim_afu #(
     // (the group takes each member's own bits), its answers and room back.
 `define FOLDSIM_VMEM_MEMBER(g, i, k) \
     assign vg``g``_rd_valid[i] = vm``k``_rd_valid; \
-    assign vg``g``_rd_inst[i]  = vm``k``_rd_inst; \
+    assign vg``g``_rd_inst[i]  = `FOLDSIM_VMEM_G``g``_IW'(vm``k``_rd_inst); \
     assign vg``g``_rd_row[i]   = `FOLDSIM_VMEM_G``g``_AW'(vm``k``_rd_row); \
     assign vg``g``_wr_valid[i] = vm``k``_wr_valid; \
-    assign vg``g``_wr_inst[i]  = vm``k``_wr_inst; \
+    assign vg``g``_wr_inst[i]  = `FOLDSIM_VMEM_G``g``_IW'(vm``k``_wr_inst); \
     assign vg``g``_wr_row[i]   = `FOLDSIM_VMEM_G``g``_AW'(vm``k``_wr_row); \
     assign vg``g``_wr_data[i]  = `FOLDSIM_VMEM_G``g``_DW'(vm``k``_wr_data); \
     assign vg``g``_wr_mask[i]  = `FOLDSIM_VMEM_G``g``_MW'(vm``k``_wr_mask); \
     assign vm``k``_rsp_valid   = vg``g``_rsp_valid[i]; \
-    assign vm``k``_rsp_inst    = vg``g``_rsp_inst; \
+    assign vm``k``_rsp_inst    = vg``g``_rsp_inst[`FOLDSIM_VMEM_``k``_IW-1:0]; \
     assign vm``k``_rsp_data    = vg``g``_rsp_data[`FOLDSIM_VMEM_``k``_DW-1:0]; \
     assign vm``k``_free        = vmem_on ? vg``g``_free[i] : 16'd0
 `define FOLDSIM_VMEM_MAW(g, i, k)  `FOLDSIM_VMEM_``k``_AW
 `define FOLDSIM_VMEM_MDW(g, i, k)  `FOLDSIM_VMEM_``k``_DW
 `define FOLDSIM_VMEM_MMW(g, i, k)  `FOLDSIM_VMEM_``k``_MW
 `define FOLDSIM_VMEM_MROW(g, i, k) `FOLDSIM_VMEM_``k``_GROW
+`ifdef FOLDSIM_VMEM_POOLS
+`define FOLDSIM_VMEM_MIW(g, i, k)   `FOLDSIM_VMEM_``k``_IW
+`define FOLDSIM_VMEM_MTW(g, i, k)   `FOLDSIM_VMEM_``k``_PTW
+`define FOLDSIM_VMEM_MBASE(g, i, k) `FOLDSIM_VMEM_``k``_PBASE
+`define FOLDSIM_VMEM_POOL(g)        (`FOLDSIM_VMEM_G``g``_POOL)
+`else
+`define FOLDSIM_VMEM_MIW(g, i, k)   1
+`define FOLDSIM_VMEM_MTW(g, i, k)   0
+`define FOLDSIM_VMEM_MBASE(g, i, k) 0
+`define FOLDSIM_VMEM_POOL(g)        0
+`endif
     // Group g on master p: its members' FIFOs and one controller, or the
     // controller alone for one member. Its region's base is registered.
 `define FOLDSIM_VMEM(p, g) \
@@ -775,6 +789,9 @@ module foldsim_afu #(
     localparam int VG``g``_MDW [VG``g``_N]  = '{`FOLDSIM_VMEM_G``g``_REPEAT(FOLDSIM_VMEM_MDW, FOLDSIM_COMMA)}; \
     localparam int VG``g``_MMW [VG``g``_N]  = '{`FOLDSIM_VMEM_G``g``_REPEAT(FOLDSIM_VMEM_MMW, FOLDSIM_COMMA)}; \
     localparam int VG``g``_MROW [VG``g``_N] = '{`FOLDSIM_VMEM_G``g``_REPEAT(FOLDSIM_VMEM_MROW, FOLDSIM_COMMA)}; \
+    localparam int VG``g``_MIW [VG``g``_N]  = '{`FOLDSIM_VMEM_G``g``_REPEAT(FOLDSIM_VMEM_MIW, FOLDSIM_COMMA)}; \
+    localparam int VG``g``_MTW [VG``g``_N]  = '{`FOLDSIM_VMEM_G``g``_REPEAT(FOLDSIM_VMEM_MTW, FOLDSIM_COMMA)}; \
+    localparam longint VG``g``_MBASE [VG``g``_N] = '{`FOLDSIM_VMEM_G``g``_REPEAT(FOLDSIM_VMEM_MBASE, FOLDSIM_COMMA)}; \
     wire                                  vg``g``_rd_valid [VG``g``_N], vg``g``_wr_valid [VG``g``_N]; \
     wire [`FOLDSIM_VMEM_G``g``_IW-1:0]    vg``g``_rd_inst  [VG``g``_N], vg``g``_wr_inst [VG``g``_N]; \
     wire [VG``g``_AW-1:0]                 vg``g``_rd_row   [VG``g``_N], vg``g``_wr_row [VG``g``_N]; \
@@ -873,6 +890,57 @@ module foldsim_afu #(
             .tel       (vmem_tel[g]) \
         ); \
         end \
+    end else if (`FOLDSIM_VMEM_POOL(g) != 0) begin : g_vg``g \
+        wire [$clog2(2 * VMEM_GROUP_FIFO + 1)-1:0] room [VG``g``_N]; \
+        for (genvar i = 0; i < VG``g``_N; ++i) begin : g_room \
+            assign vg``g``_free[i] = 16'(room[i]); \
+        end \
+        foldsim_vmem_pool #( \
+            .N              (VG``g``_N), \
+            .PIW            (`FOLDSIM_VMEM_G``g``_IW), \
+            .AW             (VG``g``_AW), \
+            .DW             (`FOLDSIM_VMEM_G``g``_DW), \
+            .MW             (`FOLDSIM_VMEM_G``g``_MW), \
+            .MIW            (VG``g``_MIW), \
+            .MTW            (VG``g``_MTW), \
+            .MAW            (VG``g``_MAW), \
+            .MDW            (VG``g``_MDW), \
+            .MMW            (VG``g``_MMW), \
+            .MBASE          (VG``g``_MBASE), \
+            .RDW_READ_FIRST (`FOLDSIM_VMEM_G``g``_RDWRF), \
+            .QUEUE          (VMEM_QUEUE), \
+            .AXI_ID_W       (C_M_AXI_MEM_ID_WIDTH), \
+            .OUTSTANDING    (VMEM_OUTSTANDING), \
+            .WRITES_OUT     (VMEM_WRITES_OUT), \
+            .FORWARD        (VMEM_FORWARD), \
+            .KNOWN_ZERO     (VMEM_KNOWN_ZERO & `FOLDSIM_VMEM_KZ(g)), \
+            .KZ_SHIFT       (`FOLDSIM_VMEM_KZS(g)), \
+            .ROW_BYTES      (`FOLDSIM_VMEM_RB(g)), \
+            .FIFO           (VMEM_GROUP_FIFO), \
+            .VPORT          (VMEM_VPORT), \
+            .BYTES          (`FOLDSIM_VMEM_GBYTES(g)) \
+        ) group ( \
+            .clk       (ap_clk), \
+            .reset     (reset), \
+            .rd_valid  (vg``g``_rd_valid), \
+            .rd_inst   (vg``g``_rd_inst), \
+            .rd_row    (vg``g``_rd_row), \
+            .wr_valid  (vg``g``_wr_valid), \
+            .wr_inst   (vg``g``_wr_inst), \
+            .wr_row    (vg``g``_wr_row), \
+            .wr_data   (vg``g``_wr_data), \
+            .wr_mask   (vg``g``_wr_mask), \
+            .rsp_valid (vg``g``_rsp_valid), \
+            .rsp_inst  (vg``g``_rsp_inst), \
+            .rsp_data  (vg``g``_rsp_data), \
+            .free      (room), \
+            .base      (vg``g``_base), \
+            .zero      (vmem_zero), \
+            .move      (vmem_move), \
+            .moving    (vmem_moving[g]), \
+            `FOLDSIM_VMEM_AXI_PORTS(p, g), \
+            .tel       (vmem_tel[g]) \
+        ); \
     end else begin : g_vg``g \
         if (`FOLDSIM_VMEM_TW(g) != 0) begin : g_tagged \
             $error("foldsim_afu: a group of memories with tagged requests"); \

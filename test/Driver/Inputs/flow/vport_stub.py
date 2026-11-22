@@ -6,7 +6,8 @@ endpoint's channels by its own names, profile_finish) and, per static port p, th
 observable (no behaviour). Ports differ: port 0 copies (COPY), port 1 has 1024-bit rows of two beats, port 2 takes its
 write numbers from its sender (NEED_IN), port 3 keeps a write-number table (HZ 4); the rest 512-bit rows. With M, also
 M virtual memories (vm<k>_*, FOLDSIM_VMEM_*: 512-bit rows, 16 of them, 2 instances; memory 1 read-first), whose
-regions come first in the kernel's vmem space. BYTES: each port's region (default 2^28).
+regions come first in the kernel's vmem space; --pool: those memories one foldsim_vmem_pool (FOLDSIM_VMEM_POOLS). BYTES: each
+port's region (default 2^28).
 Fixed engines: --engines <D:L:FENCE:BW:ROWS[:GROUP],...> --foldsim <foldsim driver> adds the simulator's ve<k>_* ports
 (foldsim_vmem_engine's other side) and the FOLDSIM_VENGINE* lines foldsim.py writes of those foldsim.vengines entries
 (its own vengines_of / vengine_layout / write_vengines_vh), --slr-groups as under foldsim --vmem-slr-groups."""
@@ -22,6 +23,9 @@ for f in ('--engines', '--foldsim'):
 grouped = '--slr-groups' in args
 if grouped:
     args.remove('--slr-groups')
+pooled = '--pool' in args
+if pooled:
+    args.remove('--pool')
 n, out = int(args[0]), args[1]
 nvm = int(args[2]) if len(args) > 2 else 0
 port_bytes = int(args[3]) if len(args) > 3 else 1 << 28
@@ -87,13 +91,25 @@ vbase = 0
 for k in range(nvm):
     size = 16 * 2 * 64
     vh += [f'`define FOLDSIM_VMEM_{k}_{key} {v}' for key, v in (('IW', 1), ('AW', 4), ('DW', 512), ('MW', 64), ('INSTANCES', 2))]
-    vh += [f'`define FOLDSIM_VMEM_{k}_RDWRF {int(k == 1)}', f"`define FOLDSIM_VMEM_{k}_BASE 64'h{vbase:x}",
+    vh += [f'`define FOLDSIM_VMEM_{k}_RDWRF {int(k == 1 and not pooled)}', f"`define FOLDSIM_VMEM_{k}_BASE 64'h{vbase:x}",
            f'`define FOLDSIM_VMEM_{k}_ROW_BYTES 64', f'`define FOLDSIM_VMEM_{k}_KNOWN_ZERO 1', f'`define FOLDSIM_VMEM_{k}_KZ_SHIFT 0']
     vbase += -(-size // 4096) * 4096
     ports += [('out', f'vm{k}_rd_valid', 1), ('out', f'vm{k}_rd_inst', 1), ('out', f'vm{k}_rd_row', 4),
               ('out', f'vm{k}_wr_valid', 1), ('out', f'vm{k}_wr_inst', 1), ('out', f'vm{k}_wr_row', 4),
               ('out', f'vm{k}_wr_data', 512), ('out', f'vm{k}_wr_mask', 64), ('in', f'vm{k}_rsp_valid', 1),
               ('in', f'vm{k}_rsp_inst', 1), ('in', f'vm{k}_rsp_data', 512), ('in', f'vm{k}_free', 16)]
+    if pooled:
+        # --pool: the memories one foldsim_vmem_pool (foldsim --vmem-group slr), a block of 2^(1 + 4) rows each.
+        vh += [f'`define FOLDSIM_VMEM_{k}_GROUP 0', f'`define FOLDSIM_VMEM_{k}_GROW 0', f'`define FOLDSIM_VMEM_{k}_PBASE {32 * k}',
+               f'`define FOLDSIM_VMEM_{k}_PTW 0']
+if nvm and pooled:
+    rows = 32 * nvm
+    vh += ['`define FOLDSIM_VMEM_POOLS', '`define FOLDSIM_VMEM_GROUPS 1', f'`define FOLDSIM_VMEM_G0_N {nvm}', '`define FOLDSIM_VMEM_G0_IW 1',
+           f'`define FOLDSIM_VMEM_G0_AW {clog2(rows)}', '`define FOLDSIM_VMEM_G0_DW 512', '`define FOLDSIM_VMEM_G0_MW 64',
+           '`define FOLDSIM_VMEM_G0_INSTANCES 1', '`define FOLDSIM_VMEM_G0_RDWRF 0', '`define FOLDSIM_VMEM_G0_POOL 1',
+           "`define FOLDSIM_VMEM_G0_BASE 64'h0", '`define FOLDSIM_VMEM_G0_ROW_BYTES 64', '`define FOLDSIM_VMEM_G0_KNOWN_ZERO 1',
+           '`define FOLDSIM_VMEM_G0_KZ_SHIFT 0']
+    vbase = -(-rows * 64 // 4096) * 4096
 if nvm:
     vh += [f'`define FOLDSIM_VMEM_COUNT {nvm}', '`define FOLDSIM_VMEM_FORWARD 0', f"`define FOLDSIM_VMEM_BYTES 64'h{vbase:x}"]
 # Fixed engines: foldsim.py's own parse, layout and header lines of the simulator's foldsim.vengines.
