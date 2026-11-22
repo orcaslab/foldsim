@@ -673,8 +673,11 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "RAM (sites[/<resource>...]), taken from that group's capacity "
            "before an assignment is chosen">,
     Option<"slrVmemCharge", "slr-vmem-charge", "std::string", "\"\"",
-           "With slr-groups: what each virtual memory's controller takes in "
-           "its class's group (sites[/<resource>...])">,
+           "With slr-groups: what each virtual memory takes in its class's "
+           "group (its ring or read buffer and request glue with "
+           "slr-group-vmem; sites[/<resource>...]), per memory the fold will "
+           "make virtual (virtual-memories, vmem-auto-bits), counted before "
+           "the virtual memories are built">,
     Option<"slrLevelGroup", "slr-level-group", "int", "-1",
            "With slr-groups: the group the simulator level and the "
            "environment sit with (the driver's --slr-level): the SLL model's "

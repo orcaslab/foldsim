@@ -2568,6 +2568,10 @@ private:
   /// (a read issued at the state pass is pending before the position whose
   /// read register loads it is decided: 5 host cycles, 4 with a short lead).
   int minStateGap(const Class &cls) const;
+  /// The memories of `cls` buildCopy makes virtual memories (virtual-memories'
+  /// names, vmem-auto-bits' sizes), before they are built; with `first`, 1 at
+  /// the first.
+  unsigned virtualMemoryCandidates(const Class &cls, bool first = false) const;
   /// Whether class `c`'s state passes use its page port.
   bool paged(unsigned c) const { return classes[c].page > 0; }
   // Host cycles from a late netlist output's slot to the next frame's first.
@@ -10560,7 +10564,10 @@ LogicalResult StaticFolder::chargeSlrGroups() {
     return failure();
   uint64_t vmems = 0;
   for (auto [c, cls] : llvm::enumerate(classes)) {
-    uint64_t v = cls.virtualMemories.size();
+    // (The virtual memories are built after the groups: those buildCopy will
+    // make, by the same rule.)
+    uint64_t v = cls.virtualMemories.empty() ? virtualMemoryCandidates(cls)
+                                             : cls.virtualMemories.size();
     vmems += v;
     if (!v || vmemCharge.empty())
       continue;
@@ -10582,7 +10589,7 @@ LogicalResult StaticFolder::chargeSlrGroups() {
        << llvm::format("%.1f", uramAll / 10.0) << " URAM288; resident state " << stateB
        << " RAMB36, " << stateU << " URAM288;";
   if (!vmemCharge.empty())
-    ls << " " << vmems << " virtual memories' controllers;";
+    ls << " " << vmems << " virtual memories;";
   if (!slrLevelReserve.empty()) {
     if (slrLevelGroup < 0 || unsigned(slrLevelGroup) >= slrGroups)
       return netlist.emitError("slr-level-reserve needs slr-level-group");
@@ -11966,40 +11973,48 @@ int StaticFolder::minStateGap(const Class &cls) const {
   if (cls.deferSpan)
     gap = std::max(gap, int(cls.deferSpan) + 4 +
                             (cls.page ? 2 * int(cls.page) + int(cls.pageLead()) : 0));
-  if (!virtualMemoryPattern.empty() || vmemAutoBits || vmemAutoInstanceBits) {
-    llvm::Regex pattern(virtualMemoryPattern);
-    StringRef model = cls.splitFrom >= 0 ? StringRef(classes[cls.splitFrom].name)
-                                         : StringRef(cls.name);
-    // `vmem-auto-bits`: a registered read of that image at least; `vmem-rings`:
-    // a decision lead + 3 more, from the read's issue to its prefetch's
-    // queueing and from that to the first use's decision (VmemRings.h).
-    auto bySize = [&](seq::FirMemOp memory) {
-      auto type = memory.getType();
-      return memory.getReadLatency() == 1 &&
-             vmemBySize(type.getDepth(), type.getWidth(), cls.threads());
-    };
-    auto *folding = cls.folding.get();
-    // As buildCopy finds its virtual memories: by name or <class model>:<name>.
-    // A held-read class's requests leave a host cycle after the state pass:
-    // a host cycle more.
-    for (auto memory :
-         const_cast<hw::HWModuleOp &>(cls.model).getBodyBlock()->getOps<seq::FirMemOp>()) {
-      StringRef name = memory.getName().value_or("");
-      if (!(folding && folding->physical.contains(memory)) &&
-          ((!virtualMemoryPattern.empty() &&
-            (pattern.match(name) || pattern.match((model + ":" + name).str()))) ||
-           bySize(memory))) {
-        gap = std::max(gap, decisionLead() + (cls.heldReads ? 2 : 1) +
-                                ((vmemRingLead || (foldRingLead && hasStreamedFold(cls))) &&
-                                         cls.threads() > 1
-                                     ? decisionLead() + 3
-                                     : 0));
-        break;
-      }
-    }
-  }
+  // `vmem-auto-bits`: a registered read of that image at least; `vmem-rings`:
+  // a decision lead + 3 more, from the read's issue to its prefetch's
+  // queueing and from that to the first use's decision (VmemRings.h).
+  // A held-read class's requests leave a host cycle after the state pass:
+  // a host cycle more.
+  if (virtualMemoryCandidates(cls, /*first=*/true))
+    gap = std::max(gap, decisionLead() + (cls.heldReads ? 2 : 1) +
+                            ((vmemRingLead || (foldRingLead && hasStreamedFold(cls))) &&
+                                     cls.threads() > 1
+                                 ? decisionLead() + 3
+                                 : 0));
   cls.minGap = gap;
   return gap;
+}
+
+unsigned StaticFolder::virtualMemoryCandidates(const Class &cls, bool first) const {
+  if (virtualMemoryPattern.empty() && !vmemAutoBits && !vmemAutoInstanceBits)
+    return 0;
+  llvm::Regex pattern(virtualMemoryPattern);
+  StringRef model = cls.splitFrom >= 0 ? StringRef(classes[cls.splitFrom].name)
+                                       : StringRef(cls.name);
+  auto bySize = [&](seq::FirMemOp memory) {
+    auto type = memory.getType();
+    return memory.getReadLatency() == 1 &&
+           vmemBySize(type.getDepth(), type.getWidth(), cls.threads());
+  };
+  auto *folding = cls.folding.get();
+  unsigned n = 0;
+  // As buildCopy finds its virtual memories: by name or <class model>:<name>.
+  for (auto memory :
+       const_cast<hw::HWModuleOp &>(cls.model).getBodyBlock()->getOps<seq::FirMemOp>()) {
+    StringRef name = memory.getName().value_or("");
+    if (!(folding && folding->physical.contains(memory)) &&
+        ((!virtualMemoryPattern.empty() &&
+          (pattern.match(name) || pattern.match((model + ":" + name).str()))) ||
+         bySize(memory))) {
+      ++n;
+      if (first)
+        break;
+    }
+  }
+  return n;
 }
 
 /// `pp-idle-skip`: which classes keep clean bits and which may skip. Instance

@@ -33,3 +33,18 @@
 # One LUT a group: no assignment; the message names each group's least overflow.
 # RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=1000/0/0/1,1000/0/0/1 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 slr-charge-links})' -o %t/none.mlir 2>&1 | FileCheck %s --check-prefix=NONE
 # NONE: error: slr-groups: no assignment of the classes to 2 groups of at most 1000,1000 sites {{.*}}; least overflow: group 0 lutram +1, group 1 lutram +1
+# slr-vmem-charge charges each virtual memory the fold will make (the virtual
+# memories are built after the groups are chosen: counted by the same rule,
+# virtual-memories' names here), its class's group: Inputs/vmem_multi's two
+# leaves, 8 virtual memories each at 50 sites, 700 sites a leaf: one a group.
+# (S64 11-21: m64v7/m64v8 charged "0 virtual memories' controllers", the count
+# taken from the memories not yet built.)
+# RUN: cd %S/Inputs/vmem_multi && foldsim --srcs top.f --top Top --out %t/v --static --copies Leaf:2 Leaf > %t/v.log 2>&1
+# RUN: foldsim-opt %t/v/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:2 drop-dead-inputs=true virtual-memories=Leaf:.* slr-groups=2 slr-capacities=1000/0/0/1000,1000/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300 slr-level-group=0 slr-vmem-charge=50/0/0/0 report=%t/vm.txt})' -o %t/vm.mlir 2> %t/vm.err
+# RUN: FileCheck %s --check-prefix=VM-LOG < %t/vm.err
+# RUN: FileCheck %s --check-prefix=VM < %t/vm.txt
+# RUN: grep -o 'out vm[0-9]*_rd_valid' %t/vm.mlir | sort -u | wc -l | FileCheck %s --check-prefix=VM-BUILT
+# VM-LOG: slr-groups: charged beside the copies: 16 virtual memories; Leaf +400 sites, Leaf_copy1 +400 sites
+# VM: slr0 (700 sites): Leaf
+# VM-NEXT: slr1 (700 sites): Top_model Leaf_copy1
+# VM-BUILT: 16
