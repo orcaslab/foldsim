@@ -648,6 +648,11 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "(g16i1p1e: the 1,334 bits between SLR0 and SLR2 were 9-18 % of the "
            "wirelength over SLR1's congested windows); the assignment search "
            "prunes it">,
+    Option<"slrGroupVmem", "slr-group-vmem", "bool", "false",
+           "With slr-groups and virtual memories: each virtual memory's ring "
+           "(its read buffer, the answers' landing and their control) built in "
+           "its class's SLR group, as slr-link-rams for links; the memory's "
+           "ports cross to that group">,
     Option<"slrChargeLinks", "slr-charge-links", "bool", "false",
            "With slr-groups: each class also carries into its group the "
            "on-chip storage of the links it reads (built in the reader's "

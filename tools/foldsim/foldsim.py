@@ -624,6 +624,8 @@ def frame_options(a):
         fold += f' slr-kept={a.slr_kept}'
     if getattr(a, 'slr_link_rams', False):
         fold += ' slr-link-rams'
+    if getattr(a, 'slr_group_vmem', False):
+        fold += ' slr-group-vmem'
     if getattr(a, 'slr_group_ports', False):
         fold += ' slr-group-ports'
     if getattr(a, 'slr_env_home', False):
@@ -3223,6 +3225,10 @@ def build_parser():
                          '--slr-group-ports) gets its elastic buffer in that group (foldsim-fold-static slr-env-home; '
                          'the same netlist): a32-X16 11-19, v16kjGsPA\'s request record reached the level\'s buffer '
                          'through 9 LUT levels across SLR1|SLR2')
+    ap.add_argument('--slr-group-vmem', action='store_true',
+                    help='with --slr-groups and virtual memories: each virtual memory\'s ring (its read buffer, the '
+                         'answers\' landing and their control) built in its class\'s SLR group, as --slr-link-rams '
+                         'for links (foldsim-fold-static slr-group-vmem); its ports cross to that group')
     ap.add_argument('--slr-link-rams', action='store_true',
                     help='with --slr-groups: links may be block or ultra RAM too, in their reader\'s group '
                          '(foldsim-fold-static slr-link-rams); else every link of a grouped fold is distributed '

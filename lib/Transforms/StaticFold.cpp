@@ -959,6 +959,9 @@ public:
   SmallVector<std::array<double, 3>> linkKindGroupCap, linkKindGroupBase;
   /// `slr-link-rams`: with SLR groups, links may be block or ultra RAM too.
   bool slrLinkRams = false;
+  /// `slr-group-vmem`: each virtual memory's ring (its read buffer, the
+  /// answers' landing and their control) built in its class's SLR group.
+  bool slrGroupVmem = false;
   /// `slr-group-ports`: the fold-ports machinery in its producers' group.
   bool slrGroupPorts = false;
   /// `slr-hop-registers`: a link between groups k > 1 apart (groups in die
@@ -24262,6 +24265,9 @@ LogicalResult StaticFolder::buildSim() {
   auto controlGroup = [&](unsigned c) -> int {
     return slrGroupControl && c < slrOf.size() ? slrOf[c] : -1;
   };
+  auto vmemGroup = [&](unsigned c) -> int {
+    return slrGroupVmem && c < slrOf.size() ? slrOf[c] : -1;
+  };
   auto lastOp = [&]() -> Operation * {
     return body->empty() ? nullptr : &body->back();
   };
@@ -25381,6 +25387,11 @@ LogicalResult StaticFolder::buildSim() {
             b.createOrFold<comb::ExtractOp>(b.getIntegerType(vm.dataWidth), vin(v, 2), 0)};
   };
   auto buildRing = [&](unsigned c, unsigned k) -> Value {
+    // (`slr-group-vmem`: what this builds -- the ring's memory, its landing of
+    // the answers and their control -- in the class's group, the virtual
+    // memory's ports crossing to it.)
+    Operation *ringMark = lastOp();
+    llvm::scope_exit tagRing([&] { tagSince(ringMark, vmemGroup(c), int(c)); });
     auto &cls = classes[c];
     auto &vm = cls.virtualMemories[k];
     auto &plan = *cls.ring;
@@ -30625,6 +30636,9 @@ LogicalResult StaticFolder::buildSim() {
                                 llvm::PowerOf2Ceil(decisionLead() + 3));
     };
     auto buildRingGroups = [&](unsigned c) {
+      // (`slr-group-vmem`: the class's ring groups in its group.)
+      Operation *groupsMark = lastOp();
+      llvm::scope_exit tagGroups([&] { tagSince(groupsMark, vmemGroup(c), int(c)); });
       auto &cls = classes[c];
       auto &plan = *cls.ring;
       unsigned threads = cls.threads();
@@ -30806,6 +30820,11 @@ LogicalResult StaticFolder::buildSim() {
       }
     };
     for (auto [c, cls] : llvm::enumerate(classes)) {
+      // (`slr-group-vmem`: everything this iteration builds for the class's
+      // virtual memories -- their uses, prefetches, flights and rooms -- in
+      // the class's group.)
+      Operation *vmMark = lastOp();
+      llvm::scope_exit tagVm([&] { tagSince(vmMark, vmemGroup(c), int(c)); });
       if (cls.virtualMemories.empty())
         continue;
       unsigned threads = cls.threads();
@@ -35826,6 +35845,7 @@ void FoldStaticPass::runOnOperation() {
   folder.readBufferBits = readBufferBits;
   folder.linkKindCost = linkKindCost;
   folder.slrLinkRams = slrLinkRams;
+  folder.slrGroupVmem = slrGroupVmem;
   folder.slrGroupPorts = slrGroupPorts;
   folder.slrSllExport = slrSllExport;
   folder.slrSllMeasured.assign(slrSllMeasured.begin(), slrSllMeasured.end());

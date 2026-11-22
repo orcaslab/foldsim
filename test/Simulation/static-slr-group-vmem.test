@@ -1,0 +1,31 @@
+# REQUIRES: verilator
+# --slr-group-vmem: each virtual memory's ring (its read buffer, the answers'
+# landing, the reads in flight, the prefetch queue and their control) is built
+# in its class's SLR group, as --slr-link-rams builds a reader's links there;
+# the virtual memory's ports cross to that group. Driver/Inputs/vmem_multi's
+# leaf (eight rings, one class control, 4-entry rings, bubbles), the leaf in
+# group 1 and the level in group 0: without the option the rings are the
+# level's, with it they are group 1's, the top keeping only the image ports'
+# arbitration. Against the controllers' model (tb_vmem_multi.sv): fast, slow,
+# stalled, full and 600-host-cycle answers, with bubbles.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/lvl --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=LVL < %t/lvl/foldsim_sim.mlir
+# RUN: foldsim --srcs top.f --top Top --out %t/grp --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=GRP < %t/grp/foldsim_sim.mlir
+# RUN: python3 %S/Inputs/vmem_bind.py %t/grp/foldsim_sim.json %t/grp
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/grp --top-module tb -DBUBBLES -Mdir %t/grp/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/grp/foldsim_sim.sv > %t/grp/build.log 2>&1
+# RUN: %t/grp/obj/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=1 | FileCheck %s
+# RUN: %t/grp/obj/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %t/grp/obj/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=40 +hi=600 +full=50 +bubble=60 | FileCheck %s
+# Without the option the rings' memories are the level's (the top module, after the groups):
+# LVL: hw.module private @foldsim_sim_slr1(
+# LVL-NOT: _ring{{[a-z_0-9]*}} = seq.firmem
+# LVL: hw.module @foldsim_sim(
+# LVL: _ring{{[a-z_0-9]*}} = seq.firmem
+# With it they are the leaf's group's, and the top builds none:
+# GRP: hw.module private @foldsim_sim_slr1(
+# GRP: _ring_flight_queue = seq.firmem
+# GRP: hw.module @foldsim_sim(
+# GRP-NOT: _ring{{[a-z_0-9]*}} = seq.firmem
+# CHECK: {{^}}MATCH
