@@ -626,6 +626,10 @@ def frame_options(a):
         fold += ' slr-link-rams'
     if getattr(a, 'slr_group_vmem', False):
         fold += ' slr-group-vmem'
+    if getattr(a, 'slr_groups', False) and (getattr(a, 'vmem_engines', '') in ('local', 'auto')
+                                            or (getattr(a, 'vmem_group', None) or '').startswith('slr')):
+        # (The flow pins each virtual memory's controller in its memory's group: its ports' nets are the group's.)
+        fold += ' slr-vmem-ports-local'
     if getattr(a, 'slr_group_ports', False):
         fold += ' slr-group-ports'
     if getattr(a, 'slr_env_home', False):

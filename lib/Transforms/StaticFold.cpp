@@ -962,6 +962,7 @@ public:
   /// `slr-group-vmem`: each virtual memory's ring (its read buffer, the
   /// answers' landing and their control) built in its class's SLR group.
   bool slrGroupVmem = false;
+  bool slrVmemPortsLocal = false;
   /// `slr-group-ports`: the fold-ports machinery in its producers' group.
   bool slrGroupPorts = false;
   /// `slr-hop-registers`: a link between groups k > 1 apart (groups in die
@@ -2569,6 +2570,16 @@ private:
   /// (a read issued at the state pass is pending before the position whose
   /// read register loads it is decided: 5 host cycles, 4 with a short lead).
   int minStateGap(const Class &cls) const;
+  /// slr-vmem-ports-local: a simulator port of a virtual memory (vm<k>_*),
+  /// whose kernel controller the flow pins in the memory's SLR group.
+  bool isLocalVmPort(StringRef name) const {
+    if (!slrVmemPortsLocal || !name.consume_front("vm"))
+      return false;
+    size_t digits = 0;
+    while (digits < name.size() && llvm::isDigit(name[digits]))
+      ++digits;
+    return digits > 0 && name.drop_front(digits).starts_with("_");
+  }
   /// The memories of `cls` buildCopy makes virtual memories (virtual-memories'
   /// names, vmem-auto-bits' sizes), before they are built; with `first`, 1 at
   /// the first.
@@ -34782,7 +34793,10 @@ void StaticFolder::sllItems(bool kept) {
     if (auto *list = object->getArray("nets"))
       for (auto &v : *list) {
         auto *net = v.getAsObject();
-        if (!net || sllModelCovers(net->getString("name").value_or("")))
+        // (slr-vmem-ports-local: a virtual memory's port is its group's, an
+        // earlier build's export taken without the option included.)
+        if (!net || sllModelCovers(net->getString("name").value_or("")) ||
+            isLocalVmPort(net->getString("name").value_or("")))
           continue;
         SllItem item{level, {}, uint64_t(net->getInteger("w").value_or(0)), false, 5};
         if (auto *names = net->getArray("classes"))
@@ -34882,6 +34896,10 @@ void StaticFolder::reportBuiltSlls() {
   DenseMap<Value, uint64_t> widthOf;
   uint64_t passBits = 0;
   auto isClock = [](Type t) { return isa<seq::ClockType>(t); };
+  // slr-vmem-ports-local: a virtual memory's port (vm<k>_*) of the simulator
+  // goes to its kernel controller, which the flow pins in the memory's SLR
+  // group: the group's net, not the level's.
+  auto localVmPort = [&](StringRef name) { return isLocalVmPort(name); };
   SmallVector<std::pair<hw::InstanceOp, int>> groupInsts;
   for (auto inst : body->getOps<hw::InstanceOp>()) {
     StringRef name = inst.getInstanceName();
@@ -34974,7 +34992,9 @@ void StaticFolder::reportBuiltSlls() {
         passBits += widthOf[operand];
       else
         touched[operand].insert(g);
-      if (isa<BlockArgument>(operand) || !isGroup.contains(operand.getDefiningOp()))
+      if ((isa<BlockArgument>(operand) && !localVmPort(simModule.getInputName(
+                                               cast<BlockArgument>(operand).getArgNumber()))) ||
+          (!isa<BlockArgument>(operand) && !isGroup.contains(operand.getDefiningOp())))
         atLevel[operand] = true;
     }
     for (auto result : inst.getResults()) {
@@ -34986,9 +35006,15 @@ void StaticFolder::reportBuiltSlls() {
       Value inner = term->getOperand(cast<OpResult>(result).getResultNumber());
       if (!isa<BlockArgument>(inner))
         touched[result].insert(g);
-      for (auto *user : result.getUsers())
-        if (!isGroup.contains(user))
-          atLevel[result] = true;
+      for (auto &use : result.getUses()) {
+        auto *user = use.getOwner();
+        if (isGroup.contains(user))
+          continue;
+        if (isa<hw::OutputOp>(user) && user->getParentOp() == simModule.getOperation() &&
+            localVmPort(simModule.getOutputName(use.getOperandNumber())))
+          continue;
+        atLevel[result] = true;
+      }
     }
   }
   unsigned n = slrGroups;
@@ -35898,6 +35924,7 @@ void FoldStaticPass::runOnOperation() {
   folder.linkKindCost = linkKindCost;
   folder.slrLinkRams = slrLinkRams;
   folder.slrGroupVmem = slrGroupVmem;
+  folder.slrVmemPortsLocal = slrVmemPortsLocal;
   folder.slrGroupPorts = slrGroupPorts;
   folder.slrSllExport = slrSllExport;
   folder.slrSllMeasured.assign(slrSllMeasured.begin(), slrSllMeasured.end());

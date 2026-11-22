@@ -1,0 +1,24 @@
+# slr-vmem-ports-local: where the flow pins each virtual memory's kernel controller in its memory's SLR group
+# (foldsim --vmem-engines local, --vmem-group slr), a vm<k>_ port's net runs from that group to its controller there,
+# not to the level: the built boundaries (and slr-sll-export, which the fit check and slr-sll-measured read) leave it
+# out. (S64 11-22: m64v9's SLR2-SLR1 boundary built 38,678 bits, 20,640 of them vm-port nets to controllers pinned in
+# their memories' SLR.) Inputs/vmem_multi's two leaves in group 0, the level with group 1: their eight memories' ports
+# cross 0-1 as built with a controller per copy left to the placer, and only the links do under --vmem-group slr.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/copy --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group copy --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:0,Top_model:1 --slr-level 1 Leaf > %t/copy.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/slr --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group slr --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:0,Top_model:1 --slr-level 1 Leaf > %t/slr.log 2>&1
+# RUN: FileCheck %s --check-prefix=COPY < %t/copy.log
+# RUN: FileCheck %s --check-prefix=SLR < %t/slr.log
+# COPY-NOT: {{ slr-vmem-ports-local[ }]}}
+# COPY: slr boundaries built (group port bits, each net once over its span): 0-1 529 (model 33)
+# SLR: {{ slr-vmem-ports-local[ }]}}
+# SLR: slr boundaries built (group port bits, each net once over its span): 0-1 41 (model 33)
+# RUN: python3 -c "import json; print('vm nets', sum(1 for n in json.load(open('%t/slr/foldsim_sll_ports.json'))['nets'] if n['name'].startswith('vm')))" | FileCheck %s --check-prefix=EXP
+# EXP: vm nets 0
+# An earlier build's export with the vm-port nets (the copy build's) as slr-sll-measured: those nets are left out too,
+# the model below the copy build's 529 (its export's 196 bits of vm-port nets left out).
+# RUN: foldsim --srcs top.f --top Top --out %t/meas --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group slr --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:0,Top_model:1 --slr-level 1 --slr-sll-measured %t/copy/foldsim_sll_ports.json Leaf > %t/meas.log 2>&1
+# RUN: FileCheck %s --check-prefix=MEAS < %t/meas.log
+# MEAS: slr boundaries built (group port bits, each net once over its span): 0-1 41 (model {{[0-9]+}})
+# RUN: python3 -c "import re; m = int(re.search(r'0-1 41 \(model (\d+)\)', open('%t/meas.log').read()).group(1)); print('model below the vm ports', m < 529)" | FileCheck %s --check-prefix=MODEL
+# MODEL: model below the vm ports True

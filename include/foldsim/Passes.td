@@ -653,6 +653,12 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "(its read buffer, the answers' landing and their control) built in "
            "its class's SLR group, as slr-link-rams for links; the memory's "
            "ports cross to that group">,
+    Option<"slrVmemPortsLocal", "slr-vmem-ports-local", "bool", "false",
+           "With slr-groups: the virtual memories' kernel controllers sit in "
+           "their memories' SLR groups (foldsim --vmem-engines local, "
+           "--vmem-group slr: the flow pins them there), so a vm<k>_ port's net "
+           "is its group's, not the level's (the built boundaries, "
+           "slr-sll-export)">,
     Option<"slrChargeLinks", "slr-charge-links", "bool", "false",
            "With slr-groups: each class also carries into its group the "
            "on-chip storage of the links it reads (built in the reader's "
