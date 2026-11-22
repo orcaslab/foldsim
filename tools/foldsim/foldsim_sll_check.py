@@ -187,6 +187,13 @@ def netlist_resources(sim, copies, region, synthesis=None):
             acc['io_bits'] = mods[f'{c}_static'].ins + mods[f'{c}_static'].outs
         own[c] = acc
     rest = new_acc()
+    # An SLR group module's own logic, memories and registers (foldsim_sim_slr<g>: its links' selects, sequencers,
+    # crossing registers, rings; the floorplan pins it with its group, foldsim_slr<g>): that group's, not the level's.
+    glue = {}
+
+    def rest_of(lv):
+        g = re.fullmatch(r'foldsim_sim_slr(\d+)', lv)
+        return glue.setdefault(int(g.group(1)), new_acc()) if g else rest
     # The simulator's level: @foldsim_sim and the SLR group modules under it.
     level = [m for m in ['foldsim_sim'] + [ch for ch, _ in mods['foldsim_sim'].insts
                                             if ch in mods and ch not in statics]] if 'foldsim_sim' in mods else []
@@ -211,19 +218,20 @@ def netlist_resources(sim, copies, region, synthesis=None):
         if os.environ.get('FOLDSIM_COST_LEVEL_ARRAY_READS', '1') != '0' else {}
     for lv in level:
         m = mods[lv]
-        rest['lut'] += float(os.environ.get('FOLDSIM_COST_LEVEL_SCALE', foldsim_cost.LEVEL_LOGIC_SYNTH)) * \
+        here = rest_of(lv)
+        here['lut'] += float(os.environ.get('FOLDSIM_COST_LEVEL_SCALE', foldsim_cost.LEVEL_LOGIC_SYNTH)) * \
             sum(v for k, v in m.lut.items() if k != 'array_get') + reads.get(lv, (0.0, {}))[0]
         # (foldsim-table-roms' block ROMs: their RAMB36.)
-        rest['bram'] += reads.get(lv, (0.0, {}))[1].get('rom_bram', 0.0)
+        here['bram'] += reads.get(lv, (0.0, {}))[1].get('rom_bram', 0.0)
         for rec in m.mems:
             o = owner(rec[0])
-            add_memory(link[o] if o else rest, rec)
+            add_memory(link[o] if o else here, rec)
         for child, _ in m.insts:
             if child not in statics and child not in level and child in mods:
-                subtree(mods, child, statics, rest)
-    for _, reg, w in level_registers(sim, set(level)):
+                subtree(mods, child, statics, here)
+    for lv, reg, w in level_registers(sim, set(level)):
         o = owner(reg)
-        (link[o] if o else rest)['ff'] += w
+        (link[o] if o else rest_of(lv))['ff'] += w
     ls, fs = region.get('netlist_lut_scale', 1.0), region.get('netlist_ff_scale', 1.0)
     lr = region.get('netlist_lutram_scale', ls)
     pl = region.get('placed_per_synthesized', {})
@@ -255,6 +263,8 @@ def netlist_resources(sim, copies, region, synthesis=None):
         out[c]['io_bits'] = own[c].get('io_bits', 0)
         out[c]['port_bits'] = own[c].get('port_bits', 0) + link[c].get('port_bits', 0)
     scale(rest, part='level')
+    for x in glue.values():
+        scale(x, part='level')
     # The kernel beside the simulator (its memory endpoints, virtual memory
     # controllers, host interface): not in the netlist, placed with it.
     kr = kernel_resources(os.path.dirname(os.path.abspath(sim)), region)
@@ -271,10 +281,14 @@ def netlist_resources(sim, copies, region, synthesis=None):
     KERNEL['last'] = kr
     KERNEL['placed'] = placed
     out['__top__'] = rest
+    GLUE.clear()
+    GLUE.update(glue)
     return out
 
 
 KERNEL = {}
+# The last netlist_resources' SLR group modules' own parts, {group: resources} (placed with their groups).
+GLUE = {}
 
 
 def ctl_scaled(path, k):
@@ -1200,10 +1214,11 @@ def main():
     ii, classes, _ = foldsim_degree.parse_schedule(stext)
     info = foldsim_degree.parse_classes(stext)
 
-    top_share = None
+    top_share, glue = None, {}
     if mode == 'netlist':
         res = netlist_resources(sim, list(classes), region, a.synthesis)
         top_share = res.pop('__top__')
+        glue = dict(GLUE)
     else:
         cal = json.load(open(os.path.join(HERE, 'foldsim_v80.json')))
         entries = a.register_state_entries
@@ -1220,7 +1235,21 @@ def main():
     # The simulator level's own logic and unowned memories spread over the region (each SLR keeps its share free);
     # the placer fills an SLR up to its `fill` of each resource (the region's placement model).
     level_slr = floorplan_level(fpath)
+    # Each SLR group module's own part (glue) in the SLR the floorplan pins its group to (foldsim_slr<g>); a group
+    # the floorplan pins to no named SLR, or without the floorplan's groups, the level's, as before.
+    glue_at = {g: names.index(w) for g, _, w in (fpg or []) if w in names}
+    glue_slr = [new_acc() for _ in full]
+    for g, x in glue.items():
+        if g in glue_at:
+            for r in RESOURCES:
+                glue_slr[glue_at[g]][r] += x.get(r, 0.0)
+        elif top_share is not None:
+            for r in RESOURCES:
+                top_share[r] += x.get(r, 0.0)
     top_spread = spread(top_share, full, level_slr, KERNEL.get('placed') if mode == 'netlist' else None)
+    top_spread = [{r: t[r] + gl[r] for r in RESOURCES} for t, gl in zip(top_spread, glue_slr)]
+    # (The level's whole, for the region's sums: the level, the kernel and the groups' own parts.)
+    level_all = {r: (top_share or {}).get(r, 0.0) + sum(gl[r] for gl in glue_slr) for r in RESOURCES}
     fill_of = {r: fills.get(r, region.get('margin', 1.0) if r in LOGIC else 1.0) for r in RESOURCES}
     room0 = [{r: fill_of[r] * c[r] - t[r] for r in RESOURCES} for c, t in zip(full, top_spread)]
     # Copies split over SLRs (foldsim-slr-split): each part placed in its SLR (the floorplan's), not assigned; the
@@ -1248,6 +1277,10 @@ def main():
     if top_share:
         lines.append(('  simulator level (in ' + level_slr + ', the kernel spread): ' if level_slr else
                       '  simulator level (spread): ') + ', '.join(f'{r} {fmt(r, top_share[r])}' for r in RESOURCES))
+    for g, i in sorted(glue_at.items()):
+        if g in glue:
+            lines.append(f'  SLR group slr{g}\'s own part (foldsim_sim_slr{g}: link selects, sequencers, crossing registers, '
+                         f'rings; in {names[i]} with its group): ' + ', '.join(f'{r} {fmt(r, glue[g][r])}' for r in RESOURCES))
     # 1. Each copy whole within an SLR: any of them, or the one named.
     if a.copy_cap == 'none':
         allowed = [dict(c, **{r: math.inf for r in RESOURCES}) for c in caps]
@@ -1426,7 +1459,7 @@ def main():
     # The other copies within the SLRs' balanced share (the placer balances the SLRs' fill: each SLR at most the
     # region's fill of the whole design plus model['balance_slack']), the cut copies filling the room left.
     tot_full = {r: sum(c[r] for c in full) for r in RESOURCES}
-    u = {r: (sum(x[r] for x in res.values()) + (top_share or {}).get(r, 0.0)) / tot_full[r] if tot_full[r] else 0.0
+    u = {r: (sum(x[r] for x in res.values()) + level_all[r]) / tot_full[r] if tot_full[r] else 0.0
          for r in RESOURCES}
     balanced = [{r: min(room0[g][r], (u[r] + model.get('balance_slack', 0.05)) * full[g][r] - top_spread[g][r])
                  for r in RESOURCES} for g in range(len(full))]
@@ -1452,7 +1485,7 @@ def main():
     # Memories go apart (a copy's primitives where there is room): within the region's, at the fill.
     mem_over = [r for r in ('uram', 'bram') if sum(x[r] for x in res.values()) > sum(x[r] for x in room_whole) + 1e-9]
     # The whole design against the region at the placer's fill (the placed builds: 66-74 % of its LUTs).
-    region_fill = {r: (sum(x[r] for x in res.values()) + (top_share or {}).get(r, 0.0)) / sum(c[r] for c in full)
+    region_fill = {r: (sum(x[r] for x in res.values()) + level_all[r]) / sum(c[r] for c in full)
                    for r in LOGIC if sum(c[r] for c in full)}
     # The placer fills an SLR's room to `fill` with whole copies, the region as a whole to `region_fill` (placed
     # builds 66-74 % of its LUTs; r16c failed partitioning at 84 %).
@@ -1572,7 +1605,7 @@ def main():
                             f'if {{[llength $c] == 1}} {{ set_property USER_SLR_ASSIGNMENT {names[h]} $c'
                             + (f'; fs_slr_pblock $c {names[h]}' if k is not None else '') + ' }\n')
     if a.json:
-        json.dump(dict(name=name, ii=ii, mode=mode, copies=res, top=top_share, top_kernel=KERNEL.get('placed'), level_slr=level_slr, wires=[[x, y, w] for (x, y), w in
+        json.dump(dict(name=name, ii=ii, mode=mode, copies=res, top=top_share, glue={str(g): x for g, x in glue.items()}, top_kernel=KERNEL.get('placed'), level_slr=level_slr, wires=[[x, y, w] for (x, y), w in
                                                                                      wires.items()],
                        assignment=groups, cuts=cuts, shares=shares,
                        slls=slls, over=[c for c, _, _ in over], caps=caps, margin=region.get('margin', 1.0)),
