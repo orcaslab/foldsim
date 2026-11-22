@@ -41,3 +41,11 @@
 # EXP: 6 controllers, 2 master shares; NOT as given: --vmem-engines placer
 # EXP-NOT: masters per SLR
 # EXP: virtual memories (--vmem-engines placer): 6 controllers, SLR2 6
+# A generation that pinned its controllers with their copies (--vmem-engines local: the floorplan's section and
+# foldsim_sim.json's vmem_engines): checked without --vmem-engines, the check takes the controllers as the generation
+# built them, not the placer default (S64 11-21: the fit gate priced a 64-SM generation's 37 local controllers all in
+# SLR2).
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --virtual-memories 'Leaf:.*' --vmem-group copy --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:1 --vmem-engines local Leaf 2> %t/l.log
+# RUN: python3 %foldsim_tools/foldsim_sll_check.py %t/l --log %t/l.log --foldsim-opt foldsim-opt --out %t/cl | FileCheck %s --check-prefix=LOCAL
+# LOCAL: l: virtual-memory controllers as the generation built them (foldsim_sim.json): --vmem-engines local
+# LOCAL: virtual memories (--vmem-engines local): 6 controllers, SLR1 3, SLR2 3

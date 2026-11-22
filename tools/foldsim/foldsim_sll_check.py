@@ -1183,8 +1183,20 @@ def main():
     # --floorplan, as an image appends it): slr mode by default, those pins as given (y64c2, 11-12: the fit gate placed
     # every static port in SLR2 by the placer default, 29,540 SLLs, where the image pins them in their groups: 16,004).
     vpins = floorplan_vmem(fpath)
+    # Else the controllers' placement the generation built (foldsim --vmem-engines local / auto: each controller
+    # pinned with its class copy in the floorplan, the mode in foldsim_sim.json): judged as built, never a default
+    # (S64 11-21: the fit gate priced m64v3's 37 controllers by the placer default, all in SLR2, where the
+    # generation pins each with its copies).
+    built_mode = None
+    try:
+        built_mode = (json.load(open(os.path.join(gdir, 'foldsim_sim.json'))).get('vmem_engines') or {}).get('mode')
+    except (OSError, ValueError):
+        pass
     if a.vmem_engines is None:
-        a.vmem_engines = 'slr' if vpins is not None else 'placer'
+        a.vmem_engines = 'slr' if vpins is not None else (built_mode if built_mode in VMEM_ENGINES else 'placer')
+        if vpins is None and built_mode in VMEM_ENGINES:
+            print(f'{name}: virtual-memory controllers as the generation built them (foldsim_sim.json): '
+                  f'--vmem-engines {built_mode}')
     ii, classes, _ = foldsim_degree.parse_schedule(stext)
     info = foldsim_degree.parse_classes(stext)
 
