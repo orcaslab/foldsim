@@ -1497,7 +1497,7 @@ def slr_options(a, foldsim_opt, models, fold, out):
         # group holds besides its copies charged by fold-static (slr-charge-links: the links its classes read and
         # their resident state RAMs; the level's reserve off the level's group; each virtual memory's controller).
         charge = getattr(a, 'slr_charge_links', False) or getattr(a, 'slr_level_reserve', '') \
-            or getattr(a, 'slr_vmem_charge', '')
+            or getattr(a, 'slr_vmem_charge', '') or getattr(a, 'slr_glue_measured', '')
         if charge and not (a.slr_sites and rams):
             rj2 = a.slr_region if a.slr_region != 'v80' else os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), 'foldsim_v80_slr.json')
@@ -1551,6 +1551,9 @@ def slr_options(a, foldsim_opt, models, fold, out):
                 opts += f' slr-level-reserve={vec(a.slr_level_reserve)}'
             if getattr(a, 'slr_vmem_charge', ''):
                 opts += f' slr-vmem-charge={vec(a.slr_vmem_charge)}'
+            if getattr(a, 'slr_glue_measured', ''):
+                opts += f' slr-glue-measured={os.path.abspath(a.slr_glue_measured)}' + (
+                    '' if getattr(a, 'slr_charge_links', False) else f' slr-sites-per-lut={round(1000 * spl_)}')
         else:
             opts = (f' slr-groups={len(caps)} slr-capacities={",".join(str(c) for _, c in caps)} slr-sites='
                     + ','.join(f'{c}:{s}' for c, s in sites.items()))
@@ -3671,8 +3674,14 @@ def build_parser():
                     help="with --slr-groups, --slr-region and --slr-level: the level's own logic and RAM (beyond the "
                          "links and controllers charged to the classes), taken from its group's SLR first")
     ap.add_argument('--slr-vmem-charge', default='', metavar='lut:N,lutram:N,bram:N,uram:N',
-                    help='with --slr-groups and --slr-region: what each virtual memory\'s controller takes in its '
-                         'class\'s group (with --vmem-engines local)')
+                    help='with --slr-groups and --slr-region: what each virtual memory takes in its class\'s group '
+                         '(its ring or read buffer and request glue with --slr-group-vmem), per memory the fold makes '
+                         'virtual')
+    ap.add_argument('--slr-glue-measured', default='', metavar='JSON',
+                    help='with --slr-groups and --slr-region: an earlier build\'s SLR group modules\' own logic per '
+                         'class (foldsim_slr_glue.py <gen> --region R -o JSON: link selects, serializers, sequencers, '
+                         'crossing registers, rings), each class charged its own in its group (fold-static '
+                         'slr-glue-measured)')
     ap.add_argument('--slr-ram-fill', type=float, default=0, metavar='FRAC',
                     help="with --slr-groups and an sll.json as --slr-sites: the fraction of each SLR's URAM288 and "
                          "RAMB36 a group may fill (default the region's margin)")

@@ -1,0 +1,41 @@
+# slr-groups charges each class its share of its SLR group module's own logic (the links' selects and serializers,
+# sequencers, crossing registers, rings), as an earlier build measured it: foldsim_slr_glue.py attributes each group
+# module's logic to the classes whose sinks its cones reach, the module's total as the fit count prices it (the SLL
+# check's "own part"); fold-static slr-glue-measured charges each class named its own (LUT sites). (S64 11-21: the
+# chooser charged none of m64v7's 251k LUTs of group glue; SLR1 135 % in the check.)
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/three
+# A build to measure: three leaves, the first apart, the link between the groups serialized (its serializer is glue).
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --copies Leaf:3 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:1 --slr-serialize 4 Leaf 2> %t/g.log
+# RUN: python3 %foldsim_tools/foldsim_slr_glue.py %t/g -o %t/glue.json | FileCheck %s --check-prefix=TOOL
+# TOOL: group 0: lut {{[1-9][0-9.,]*}} (unattributed 0), lutram 0
+# TOOL-NEXT: group 1: lut {{[1-9][0-9.,]*}} (unattributed 0), lutram 0
+# Every group's logic goes to its classes, and each group's total is the check's "own part" of that group.
+# RUN: python3 -c "import json; j = json.load(open('%t/glue.json')); s = sum(c['lut'] for c in j['classes'].values()); g = sum(x['lut'] for x in j['groups'].values()); print('classes', sorted(j['classes']), 'sum ok', abs(s - g) < 0.5)" | FileCheck %s --check-prefix=SUM
+# SUM: classes ['Leaf', 'Leaf_copy1', 'Leaf_copy2', 'Top_model'] sum ok True
+# RUN: sed -e 's/USER_SLR_ASSIGNMENT fs_slr0/USER_SLR_ASSIGNMENT SLR1/' -e 's/USER_SLR_ASSIGNMENT fs_slr1/USER_SLR_ASSIGNMENT SLR0/' %t/g/foldsim_floorplan.tcl > %t/named.tcl
+# RUN: python3 %foldsim_tools/foldsim_sll_check.py %t/g --log %t/g.log --slr-region %S/Inputs/slr-copy-cap/region-split.json --foldsim-opt foldsim-opt --copy-cap none --floorplan %t/named.tcl --out %t/c > /dev/null
+# RUN: python3 -c "import json, re; j = json.load(open('%t/glue.json')); t = open('%t/c/sll.txt').read(); own = [int(x) for x in re.findall(r\"own part [^:]*: [^)]*\): lut (\d+)\", t)]; print('own parts', own == [round(j['groups'][g]['lut']) for g in sorted(j['groups'])])" | FileCheck %s --check-prefix=OWN
+# OWN: own parts True
+# The charge: the copies (900 sites) fit the first group alone; with 150 LUTs of glue each for two of them (218 sites
+# at 1.455 sites a LUT) they do not, and split. A class the file names but the design lacks is charged nothing.
+# RUN: foldsim --srcs top.f --top Top --out %t/m --static --copies Leaf:3 Leaf > %t/m.log 2>&1
+# RUN: echo '{"classes": {"Leaf": {"lut": 150, "lutram": 0}, "Leaf_copy1": {"lut": 150}, "Unknown": {"lut": 999}}}' > %t/hand.json
+# RUN: foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=1000/0/0/1000,700/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 report=%t/none.txt})' -o %t/none.mlir 2> %t/none.err
+# RUN: FileCheck %s --check-prefix=NONE < %t/none.txt
+# NONE: slr0 (900 sites): Leaf Top_model Leaf_copy1 Leaf_copy2
+# RUN: foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=1000/0/0/1000,700/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 slr-glue-measured=%t/hand.json report=%t/glue.txt})' -o %t/glue.mlir 2> %t/glue.err
+# RUN: FileCheck %s --check-prefix=CHG < %t/glue.err
+# RUN: FileCheck %s --check-prefix=GRP < %t/glue.txt
+# CHG: slr-groups: charged beside the copies: the groups' own logic of 2 classes (300 LUTs, 0 LUTs of distributed RAM, slr-glue-measured); Leaf +218 sites, Leaf_copy1 +218 sites
+# GRP: slr groups: 2 of at most 1000,700 sites
+# GRP-NEXT: slr0 (818 sites): Top_model Leaf_copy1 Leaf_copy2
+# GRP-NEXT: slr1 (518 sites): Leaf
+# A file that is not an export: an error.
+# RUN: echo '{}' > %t/bad.json
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=1000/0/0/1000,700/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 slr-glue-measured=%t/bad.json})' -o %t/bad.mlir 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: error: slr-glue-measured: {{.*}}bad.json has no "classes" object
+# The driver passes it (with the region's sites a LUT).
+# RUN: foldsim --srcs top.f --top Top --out %t/d --static --copies Leaf:3 --slr-groups --slr-region v80 --slr-glue-measured %t/hand.json Leaf > %t/d.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRV < %t/d.log
+# DRV: slr-glue-measured={{.*}}hand.json slr-sites-per-lut=1455
+# DRV: the groups' own logic of 2 classes (300 LUTs

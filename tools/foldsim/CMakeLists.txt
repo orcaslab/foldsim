@@ -74,6 +74,8 @@ configure_file(foldsim_scratch_built.py ${CMAKE_BINARY_DIR}/bin/foldsim_scratch_
 install(PROGRAMS foldsim_scratch_built.py DESTINATION bin)
 configure_file(foldsim_link_kinds.py ${CMAKE_BINARY_DIR}/bin/foldsim_link_kinds.py COPYONLY)
 install(PROGRAMS foldsim_link_kinds.py DESTINATION bin)
+configure_file(foldsim_slr_glue.py ${CMAKE_BINARY_DIR}/bin/foldsim_slr_glue.py COPYONLY)
+install(PROGRAMS foldsim_slr_glue.py DESTINATION bin)
 configure_file(foldsim_pp_columns.py ${CMAKE_BINARY_DIR}/bin/foldsim_pp_columns.py COPYONLY)
 install(PROGRAMS foldsim_pp_columns.py DESTINATION bin)
 configure_file(foldsim_fit_bound.py ${CMAKE_BINARY_DIR}/bin/foldsim_fit_bound.py COPYONLY)

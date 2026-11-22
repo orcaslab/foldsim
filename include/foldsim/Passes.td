@@ -672,6 +672,13 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "With slr-groups and slr-level-group: the level's own logic and "
            "RAM (sites[/<resource>...]), taken from that group's capacity "
            "before an assignment is chosen">,
+    Option<"slrGlueMeasured", "slr-glue-measured", "std::string", "\"\"",
+           "With slr-groups: a JSON file of an earlier build's SLR group "
+           "modules' own logic per class (foldsim_slr_glue.py: link selects, "
+           "serializers, sequencers, crossing registers, rings; placed LUTs "
+           "and LUTRAM), each class charged its own in its group (LUT sites, "
+           "and distributed RAM with slr-resources' lutram); a class it does "
+           "not name is charged nothing">,
     Option<"slrVmemCharge", "slr-vmem-charge", "std::string", "\"\"",
            "With slr-groups: what each virtual memory takes in its class's "
            "group (its ring or read buffer and request glue with "

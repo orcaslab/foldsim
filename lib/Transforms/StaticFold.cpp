@@ -1049,6 +1049,7 @@ public:
   /// `slr-vmem-charge`: what each virtual memory's controller takes in its
   /// class's group (sites[/<resource>...]).
   std::string slrVmemCharge;
+  std::string slrGlueMeasured;
   /// physical-domains: the domain report (schedule report and stderr).
   std::string domainReport;
   struct LinkCandidate {
@@ -10491,7 +10492,8 @@ LogicalResult StaticFolder::parseSlrSpecs(unsigned groups) {
 /// controllers (slr-vmem-charge each); the level's own logic and RAM
 /// (slr-level-reserve) come off its group's capacity (slr-level-group).
 LogicalResult StaticFolder::chargeSlrGroups() {
-  if (!slrChargeLinks && slrLevelReserve.empty() && slrVmemCharge.empty())
+  if (!slrChargeLinks && slrLevelReserve.empty() && slrVmemCharge.empty() &&
+      slrGlueMeasured.empty())
     return success();
   unsigned n = classes.size();
   size_t more = slrCapsMore.empty() ? 0 : slrCapsMore[0].size();
@@ -10575,6 +10577,37 @@ LogicalResult StaticFolder::chargeSlrGroups() {
     for (size_t r = 0; r < more; ++r)
       extra[c][r] += v * vmemCharge[r + 1];
   }
+  // slr-glue-measured: each class's share of its group module's own logic,
+  // as an earlier build measured it (foldsim_slr_glue.py), placed LUTs.
+  double glueLut = 0, glueRam = 0;
+  unsigned glueClasses = 0;
+  if (!slrGlueMeasured.empty()) {
+    auto buffer = llvm::MemoryBuffer::getFile(slrGlueMeasured);
+    if (!buffer)
+      return netlist.emitError("slr-glue-measured: cannot read ") << slrGlueMeasured;
+    auto json = llvm::json::parse((*buffer)->getBuffer());
+    auto *object = json ? json->getAsObject() : nullptr;
+    auto *byClass = object ? object->getObject("classes") : nullptr;
+    if (!byClass) {
+      if (!json)
+        llvm::consumeError(json.takeError());
+      return netlist.emitError("slr-glue-measured: ")
+             << slrGlueMeasured << " has no \"classes\" object";
+    }
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      auto *x = byClass->getObject(cls.name);
+      if (!x)
+        continue;
+      double lut = x->getNumber("lut").value_or(0.0);
+      double ram = x->getNumber("lutram").value_or(0.0);
+      linkSites[c] += uint64_t(lut * spl + 0.5);
+      if (lutram >= 0)
+        extra[c][lutram] += uint64_t(ram + 0.5);
+      glueLut += lut;
+      glueRam += ram;
+      ++glueClasses;
+    }
+  }
   for (unsigned c = 0; c < n; ++c) {
     slrSites[c] += linkSites[c];
     for (size_t r = 0; r < more; ++r)
@@ -10590,6 +10623,10 @@ LogicalResult StaticFolder::chargeSlrGroups() {
        << " RAMB36, " << stateU << " URAM288;";
   if (!vmemCharge.empty())
     ls << " " << vmems << " virtual memories;";
+  if (!slrGlueMeasured.empty())
+    ls << " the groups' own logic of " << glueClasses << " classes ("
+       << llvm::format("%.0f", glueLut) << " LUTs, "
+       << llvm::format("%.0f", glueRam) << " LUTs of distributed RAM, slr-glue-measured);";
   if (!slrLevelReserve.empty()) {
     if (slrLevelGroup < 0 || unsigned(slrLevelGroup) >= slrGroups)
       return netlist.emitError("slr-level-reserve needs slr-level-group");
@@ -35900,6 +35937,7 @@ void FoldStaticPass::runOnOperation() {
   folder.slrSitesPerLut = slrSitesPerLut;
   folder.slrLevelReserve = slrLevelReserve;
   folder.slrVmemCharge = slrVmemCharge;
+  folder.slrGlueMeasured = slrGlueMeasured;
   folder.slrKept = std::max(1u, unsigned(slrKept));
   for (auto [spec, out, name] :
        {std::tuple{std::string(linkKindGroups), &folder.linkKindGroupCap, "link-kind-groups"},
