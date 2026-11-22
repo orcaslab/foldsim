@@ -46,3 +46,11 @@
 # Without SLR groups: an error.
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group slr --copies Leaf:2 Leaf 2>&1 | FileCheck %s --check-prefix=BAD
 # BAD: --vmem-group slr needs --slr-groups
+# slr:K: at most K pools per group and order, the memories given out largest load first (instances x weight) to the
+# least loaded: slr:2 splits the 8 memories of group 0 into two pools of 4 (each pool one entry a host cycle).
+# RUN: foldsim --srcs top.f --top Top --out %t/k2 --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group slr:2 --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:0,Top_model:1 Leaf 2> %t/k2.log > /dev/null
+# RUN: FileCheck %s --check-prefix=K2 < %t/k2.log
+# K2: foldsim: --vmem-group slr: g0 4 memories of 2 classes, g1 4 memories of 2 classes
+# RUN: python3 %S/Inputs/vmem_bind.py %t/k2/foldsim_sim.json %t/k2
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -I%t/k2 --top-module tb -Mdir %t/k2/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/k2/foldsim_sim.sv > %t/k2/build.log 2>&1
+# RUN: %t/k2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=5 +hi=60 +full=30 | FileCheck %s
