@@ -1,0 +1,35 @@
+# slr-groups judges a group's SLR with everything placed in it, not the class
+# copies alone: slr-level-reserve takes the level's own logic and RAM from its
+# group's capacity first, slr-charge-links makes each class carry the on-chip
+# storage of the links it reads (built in its group) and its resident state RAMs
+# in the slr-resources kinds, and a search that finds no assignment names the
+# least overflow of each group's resources.
+# Inputs/three: a chain of three leaves (copies of Leaf), 300 sites each.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/three
+# RUN: foldsim --srcs top.f --top Top --out %t/m --static --copies Leaf:3 Leaf > %t/m.log 2>&1
+# The copies (900 sites) fit either SLR alone: one group, no link crosses.
+# RUN: foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=1000/0/0/1000,700/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 report=%t/one.txt})' -o %t/one.mlir 2> %t/one.err
+# RUN: FileCheck %s --check-prefix=ONE < %t/one.txt
+# ONE: slr groups: 2 of at most 1000,700 sites
+# ONE-NEXT: slr0 (900 sites): Leaf Top_model Leaf_copy1 Leaf_copy2
+# With the level's reserve (400 sites) the level's group keeps 600: copies and
+# level fit neither SLR, so the copies split.
+# RUN: foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=1000/0/0/1000,700/0/0/1000 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 slr-level-reserve=400 report=%t/res.txt})' -o %t/res.mlir 2> %t/res.err
+# RUN: FileCheck %s --check-prefix=RES < %t/res.txt
+# RUN: FileCheck %s --check-prefix=RES-LOG < %t/res.err
+# RES-LOG: slr-groups: charged beside the copies: the level's reserve off group 0 (400);
+# RES: slr groups: 2 of at most 600,700 sites
+# RES-NEXT: slr0 (600 sites): Leaf Leaf_copy1
+# RES-NEXT: slr1 (300 sites): Top_model Leaf_copy2
+# Each reader carries its links' storage (8-bit links of the leaves' entries,
+# distributed RAM: a LUT each, a LUT site too); two LUTs of distributed RAM a
+# group split the three readers.
+# RUN: foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=1000/0/0/2,1000/0/0/2 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 slr-charge-links report=%t/lnk.txt})' -o %t/lnk.mlir 2> %t/lnk.err
+# RUN: FileCheck %s --check-prefix=LNK-LOG < %t/lnk.err
+# RUN: FileCheck %s --check-prefix=LNK < %t/lnk.txt
+# LNK-LOG: charged beside the copies: links 3 LUTs of distributed RAM, 0.0 RAMB36, 0.0 URAM288; resident state 0 RAMB36, 0 URAM288; {{.*}}Leaf_copy1 +1 sites lutram +1
+# LNK: slr0 (902 sites): Leaf Leaf_copy1 Leaf_copy2
+# LNK-NEXT: slr1 (1 sites): Top_model
+# One LUT a group: no assignment; the message names each group's least overflow.
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim copies=Leaf:3 drop-dead-inputs=true slr-groups=2 slr-capacities=1000/0/0/1,1000/0/0/1 slr-resources=uram10,bram10,lutram slr-sites=Leaf:300,Leaf_copy1:300,Leaf_copy2:300 slr-level-group=0 slr-charge-links})' -o %t/none.mlir 2>&1 | FileCheck %s --check-prefix=NONE
+# NONE: error: slr-groups: no assignment of the classes to 2 groups of at most 1000,1000 sites {{.*}}; least overflow: group 0 lutram +1, group 1 lutram +1

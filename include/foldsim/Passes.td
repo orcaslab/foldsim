@@ -648,6 +648,28 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "(g16i1p1e: the 1,334 bits between SLR0 and SLR2 were 9-18 % of the "
            "wirelength over SLR1's congested windows); the assignment search "
            "prunes it">,
+    Option<"slrChargeLinks", "slr-charge-links", "bool", "false",
+           "With slr-groups: each class also carries into its group the "
+           "on-chip storage of the links it reads (built in the reader's "
+           "group: width x producer entries, in the RAM link-ultra-depth / "
+           "link-block-depth give its depth, else distributed RAM in LUTs, "
+           "also LUT sites) and its resident state RAMs (state-in-ram), in "
+           "the slr-resources kinds, so a group is judged with all of it">,
+    Option<"slrResources", "slr-resources", "std::string", "\"uram10,bram10\"",
+           "With slr-groups: the kinds of the further resources of "
+           "slr-capacities and slr-sites, in order: uram10 / bram10 (tenths "
+           "of a URAM288 / RAMB36), lutram (LUTs of distributed RAM); others "
+           "are carried but not charged">,
+    Option<"slrSitesPerLut", "slr-sites-per-lut", "unsigned", "1455",
+           "With slr-charge-links: LUT sites a LUT, in thousandths (the "
+           "region's sites_per_lut)">,
+    Option<"slrLevelReserve", "slr-level-reserve", "std::string", "\"\"",
+           "With slr-groups and slr-level-group: the level's own logic and "
+           "RAM (sites[/<resource>...]), taken from that group's capacity "
+           "before an assignment is chosen">,
+    Option<"slrVmemCharge", "slr-vmem-charge", "std::string", "\"\"",
+           "With slr-groups: what each virtual memory's controller takes in "
+           "its class's group (sites[/<resource>...])">,
     Option<"slrLevelGroup", "slr-level-group", "int", "-1",
            "With slr-groups: the group the simulator level and the "
            "environment sit with (the driver's --slr-level): the SLL model's "

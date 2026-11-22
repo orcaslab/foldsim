@@ -1030,6 +1030,22 @@ public:
   bool slrAdjacent = false;
   /// `slr-level-group`: the group the simulator level sits with (-1 unknown).
   int slrLevelGroup = -1;
+  /// `slr-charge-links`: each class carries into its group, beside its copy's
+  /// sites, the on-chip storage of the links it reads (a reader's links are
+  /// built in its group) and its resident state RAMs.
+  bool slrChargeLinks = false;
+  /// `slr-resources`: the kinds of the further resources of slr-capacities and
+  /// slr-sites, in order (uram10, bram10: tenths of a URAM288 / RAMB36;
+  /// lutram: LUTs of distributed RAM; others carried but not charged).
+  std::string slrResources = "uram10,bram10";
+  /// `slr-sites-per-lut`: LUT sites a LUT, in thousandths (the region's).
+  unsigned slrSitesPerLut = 1455;
+  /// `slr-level-reserve`: what the level keeps of its group's SLR
+  /// (sites[/<resource>...]), taken from that group's capacity first.
+  std::string slrLevelReserve;
+  /// `slr-vmem-charge`: what each virtual memory's controller takes in its
+  /// class's group (sites[/<resource>...]).
+  std::string slrVmemCharge;
   /// physical-domains: the domain report (schedule report and stderr).
   std::string domainReport;
   struct LinkCandidate {
@@ -1375,6 +1391,7 @@ private:
   /// Assigns the classes to SLR groups (`slrOf`): within the capacity, the
   /// shortest frame, then the fewest link bits between groups.
   LogicalResult chooseGroups();
+  LogicalResult chargeSlrGroups();
   LogicalResult parseSlrSpecs(unsigned groups);
   LogicalResult estimateSlls();
   /// Bits each class's outputs send to each other class's inputs: per
@@ -10456,6 +10473,144 @@ LogicalResult StaticFolder::parseSlrSpecs(unsigned groups) {
   return success();
 }
 
+/// `slr-charge-links`, `slr-level-reserve`, `slr-vmem-charge`: what each group
+/// holds besides its class copies, charged before an assignment is chosen, so
+/// that a group's SLR is judged with all of it in every resource. Each class
+/// carries into its group the storage of the links it reads (the build puts a
+/// reader's links in its group: width x producer entries, in the RAM the link
+/// rules give its depth -- ultra RAM from link-ultra-depth, block RAM from
+/// link-block-depth, else distributed RAM in LUTs, which are LUT sites too),
+/// its resident state RAMs (state-in-ram), and its virtual memories'
+/// controllers (slr-vmem-charge each); the level's own logic and RAM
+/// (slr-level-reserve) come off its group's capacity (slr-level-group).
+LogicalResult StaticFolder::chargeSlrGroups() {
+  if (!slrChargeLinks && slrLevelReserve.empty() && slrVmemCharge.empty())
+    return success();
+  unsigned n = classes.size();
+  size_t more = slrCapsMore.empty() ? 0 : slrCapsMore[0].size();
+  SmallVector<StringRef> kinds;
+  StringRef(slrResources).split(kinds, ',', -1, false);
+  auto kindAt = [&](StringRef name) -> int {
+    for (auto [i, k] : llvm::enumerate(kinds))
+      if (k == name && i < more)
+        return int(i);
+    return -1;
+  };
+  int uram = kindAt("uram10"), bram = kindAt("bram10"), lutram = kindAt("lutram");
+  double spl = slrSitesPerLut / 1000.0;
+  // A sites[/<resource>...] vector, as slr-capacities give them.
+  auto parseVec = [&](StringRef spec, StringRef what,
+                      SmallVectorImpl<uint64_t> &v) -> LogicalResult {
+    SmallVector<StringRef> parts;
+    spec.split(parts, '/');
+    v.assign(1 + more, 0);
+    for (auto [k, part] : llvm::enumerate(parts)) {
+      if (k > more || part.getAsInteger(10, v[k]))
+        return netlist.emitError(what) << ": '" << spec
+                                       << "' is not sites[/<resource>...] of at most "
+                                       << more << " further resources";
+    }
+    return success();
+  };
+  SmallVector<uint64_t> linkSites(n, 0);
+  SmallVector<SmallVector<uint64_t>> extra(n, SmallVector<uint64_t>(more, 0));
+  uint64_t lutramAll = 0, uramAll = 0, bramAll = 0, stateU = 0, stateB = 0;
+  if (slrChargeLinks) {
+    SmallVector<SmallVector<uint64_t>> bits;
+    SmallVector<SmallVector<unsigned>> links;
+    linkBits(bits, links);
+    for (unsigned from = 0; from < n; ++from)
+      for (unsigned c = 0; c < n; ++c) {
+        uint64_t w = bits[from][c];
+        if (!w)
+          continue;
+        uint64_t d = std::max(1u, classes[from].threads());
+        if (linkUltraDepth && d >= linkUltraDepth && uram >= 0) {
+          uint64_t u = 10 * llvm::divideCeil(w, 72) * llvm::divideCeil(d, 4096);
+          extra[c][uram] += u;
+          uramAll += u;
+        } else if (linkBlockDepth && d >= linkBlockDepth && bram >= 0) {
+          uint64_t b = 10 * llvm::divideCeil(w, 72) * llvm::divideCeil(d, 512);
+          extra[c][bram] += b;
+          bramAll += b;
+        } else {
+          // Distributed RAM: 64 bits a LUT (a 64-deep LUT RAM a bit).
+          uint64_t l = llvm::divideCeil(w * d, 64);
+          if (lutram >= 0)
+            extra[c][lutram] += l;
+          linkSites[c] += uint64_t(l * spl + 0.5);
+          lutramAll += l;
+        }
+      }
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      if (uram >= 0)
+        extra[c][uram] += 10 * cls.sirUrams;
+      if (bram >= 0)
+        extra[c][bram] += 10 * cls.sirBrams;
+      stateU += cls.sirUrams;
+      stateB += cls.sirBrams;
+    }
+  }
+  SmallVector<uint64_t> vmemCharge;
+  if (!slrVmemCharge.empty() &&
+      failed(parseVec(slrVmemCharge, "slr-vmem-charge", vmemCharge)))
+    return failure();
+  uint64_t vmems = 0;
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    uint64_t v = cls.virtualMemories.size();
+    vmems += v;
+    if (!v || vmemCharge.empty())
+      continue;
+    linkSites[c] += v * vmemCharge[0];
+    for (size_t r = 0; r < more; ++r)
+      extra[c][r] += v * vmemCharge[r + 1];
+  }
+  for (unsigned c = 0; c < n; ++c) {
+    slrSites[c] += linkSites[c];
+    for (size_t r = 0; r < more; ++r)
+      slrMore[c][r] += extra[c][r];
+  }
+  std::string line;
+  llvm::raw_string_ostream ls(line);
+  ls << "foldsim-fold-static: slr-groups: charged beside the copies:";
+  if (slrChargeLinks)
+    ls << " links " << lutramAll << " LUTs of distributed RAM, "
+       << llvm::format("%.1f", bramAll / 10.0) << " RAMB36, "
+       << llvm::format("%.1f", uramAll / 10.0) << " URAM288; resident state " << stateB
+       << " RAMB36, " << stateU << " URAM288;";
+  if (!vmemCharge.empty())
+    ls << " " << vmems << " virtual memories' controllers;";
+  if (!slrLevelReserve.empty()) {
+    if (slrLevelGroup < 0 || unsigned(slrLevelGroup) >= slrGroups)
+      return netlist.emitError("slr-level-reserve needs slr-level-group");
+    SmallVector<uint64_t> reserve;
+    if (failed(parseVec(slrLevelReserve, "slr-level-reserve", reserve)))
+      return failure();
+    unsigned g = slrLevelGroup;
+    auto take = [](uint64_t cap, uint64_t r) { return cap > r ? cap - r : 0; };
+    slrCaps[g] = take(slrCaps[g], reserve[0]);
+    for (size_t r = 0; r < more; ++r)
+      slrCapsMore[g][r] = take(slrCapsMore[g][r], reserve[r + 1]);
+    ls << " the level's reserve off group " << g << " (" << slrLevelReserve << ");";
+  }
+  // The heaviest classes as charged.
+  SmallVector<unsigned> order;
+  for (unsigned c = 0; c < n; ++c)
+    if (linkSites[c] || llvm::any_of(extra[c], [](uint64_t x) { return x; }))
+      order.push_back(c);
+  llvm::stable_sort(order, [&](unsigned x, unsigned y) { return linkSites[x] > linkSites[y]; });
+  for (auto [i, c] : llvm::enumerate(order)) {
+    if (i == 6)
+      break;
+    ls << (i ? ", " : " ") << classes[c].name << " +" << linkSites[c] << " sites";
+    for (size_t r = 0; r < more; ++r)
+      if (extra[c][r])
+        ls << " " << (r < kinds.size() ? kinds[r] : StringRef("r")) << " +" << extra[c][r];
+  }
+  llvm::errs() << ls.str() << "\n";
+  return success();
+}
+
 /// The SLLs the design needs at the least: over the assignments of the
 /// classes (each copy whole) to the region's SLRs in order, within each SLR's
 /// capacity, the smallest worst boundary of link bits (a link between SLRs i
@@ -10685,7 +10840,7 @@ LogicalResult StaticFolder::chooseGroups() {
         return c;
     return -1;
   };
-  if (failed(parseSlrSpecs(slrGroups)))
+  if (failed(parseSlrSpecs(slrGroups)) || failed(chargeSlrGroups()))
     return failure();
   SmallVector<int> pinned(n, -1);
   for (auto &spec : slrAssignSpecs) {
@@ -10867,6 +11022,8 @@ LogicalResult StaticFolder::chooseGroups() {
   uint64_t prunedCapacity = 0, prunedBudget = 0, prunedFar = 0;
   uint64_t leastOver = std::numeric_limits<uint64_t>::max();
   unsigned leastOverAt = 0;
+  SmallVector<SmallVector<uint64_t>> leastCap(
+      slrGroups, SmallVector<uint64_t>(moreKinds + 1, std::numeric_limits<uint64_t>::max()));
   // Ranked by (the frame's bound from serialized crossings, at least the
   // ungrouped frame; then the bits between groups), both only growing as
   // classes are placed.
@@ -10907,6 +11064,15 @@ LogicalResult StaticFolder::chooseGroups() {
           if ((slrCaps[g] && used[g] + slrSites[c] > slrCaps[g]) ||
               pastMore(c, g)) {
             ++prunedCapacity;
+            // The least overflow seen of each group's resources (the
+            // message when no assignment fits).
+            auto note = [&](size_t r, uint64_t u, uint64_t add, uint64_t cap) {
+              if (cap && u + add > cap)
+                leastCap[g][r] = std::min(leastCap[g][r], u + add - cap);
+            };
+            note(0, used[g], slrSites[c], slrCaps[g]);
+            for (size_t r = 0; r < moreKinds; ++r)
+              note(r + 1, usedMore[g][r], moreOf(c, r), slrCapsMore[g][r]);
             continue;
           }
           // What placing c at g adds over each boundary (sllItems; with
@@ -11032,7 +11198,24 @@ LogicalResult StaticFolder::chooseGroups() {
            << (slrAdjacent ? ", " + std::to_string(prunedFar) +
                                  " with a link more than one SLR apart (slr-adjacent)"
                            : std::string())
-           << (visited > 20'000'000 ? "; the search stopped at 20,000,000 nodes" : "");
+           << (visited > 20'000'000 ? "; the search stopped at 20,000,000 nodes" : "")
+           << [&] {
+                // The least overflow of each group's resources a placement
+                // met (sites, then slr-resources' kinds).
+                SmallVector<StringRef> kinds;
+                StringRef(slrResources).split(kinds, ',', -1, false);
+                std::string s;
+                for (unsigned g = 0; g < slrGroups; ++g)
+                  for (size_t r = 0; r <= moreKinds; ++r)
+                    if (leastCap[g][r] != std::numeric_limits<uint64_t>::max())
+                      s += (s.empty() ? "; least overflow: group " : ", group ") +
+                           std::to_string(g) + " " +
+                           (r == 0 ? std::string("sites")
+                                   : r - 1 < kinds.size() ? kinds[r - 1].str()
+                                                          : "resource " + std::to_string(r)) +
+                           " +" + std::to_string(leastCap[g][r]);
+                return s;
+              }();
   }
 
   // Of those, the shortest frame, then the fewest bits between groups: each
@@ -35677,6 +35860,11 @@ void FoldStaticPass::runOnOperation() {
   }
   folder.slrAdjacent = slrAdjacent;
   folder.slrLevelGroup = slrLevelGroup;
+  folder.slrChargeLinks = slrChargeLinks;
+  folder.slrResources = slrResources;
+  folder.slrSitesPerLut = slrSitesPerLut;
+  folder.slrLevelReserve = slrLevelReserve;
+  folder.slrVmemCharge = slrVmemCharge;
   folder.slrKept = std::max(1u, unsigned(slrKept));
   for (auto [spec, out, name] :
        {std::tuple{std::string(linkKindGroups), &folder.linkKindGroupCap, "link-kind-groups"},

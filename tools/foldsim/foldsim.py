@@ -1432,7 +1432,8 @@ def slr_options(a, foldsim_opt, models, fold, out):
             level_rams = (round(10 * max(0.0, top.get('uram', 0) - kernel.get('uram', 0))),
                           round(10 * max(0.0, top.get('bram', 0) - kernel.get('bram', 0))))
             measured = measured['copies']
-            rams = {c: (round(10 * m.get('uram', 0)), round(10 * m.get('bram', 0))) for c, m in measured.items()}
+            rams = {c: (round(10 * m.get('uram', 0)), round(10 * m.get('bram', 0)), round(m.get('lutram', 0)))
+                    for c, m in measured.items()}
             # (--vmem-controller s28: the site file's kernel holds its recipe's own virtual-memory controllers; the
             # kernel here is that recipe's rest (host control, memory endpoints: foldsim_sll_check.kernel_resources on
             # the site file's netlist) and the region controllers, one an SLR in that SLR (s28_regions below).)
@@ -1489,30 +1490,65 @@ def slr_options(a, foldsim_opt, models, fold, out):
                   + ', '.join(f'{caps[g][0]} {lut_:.0f} LUTs / {b:.1f} RAMB36' for g, (lut_, b) in enumerate(s28r)),
                   file=sys.stderr)
         caps_more = None
+        # --slr-charge-links / --slr-level-reserve / --slr-vmem-charge: every group judged in every resource (LUT sites,
+        # URAM288 and RAMB36 in tenths, LUTs of distributed RAM), its SLR's at the region's margins, with what the
+        # group holds besides its copies charged by fold-static (slr-charge-links: the links its classes read and
+        # their resident state RAMs; the level's reserve off the level's group; each virtual memory's controller).
+        charge = getattr(a, 'slr_charge_links', False) or getattr(a, 'slr_level_reserve', '') \
+            or getattr(a, 'slr_vmem_charge', '')
+        if charge and not (a.slr_sites and rams):
+            rj2 = a.slr_region if a.slr_region != 'v80' else os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'foldsim_v80_slr.json')
+            r2 = json.load(open(rj2))
+            rf = a.slr_ram_fill or r2['margin']
+            caps_more = [[round(10 * rf * slr['uram']), round(10 * rf * slr['ramb36']),
+                          round(slr.get('margin', r2['margin']) * slr['lutram_luts'])] for slr in r2['slrs']]
+            rams = {}
         if a.slr_sites and rams:
             rj2 = a.slr_region if a.slr_region != 'v80' else rj
             r2 = json.load(open(rj2))
             rf = a.slr_ram_fill or r2['margin']
             caps_more = [[round(10 * rf * slr['uram']), round(10 * rf * slr['ramb36'])]
+                         + ([round(slr.get('margin', r2['margin']) * slr['lutram_luts'])] if charge else [])
                          for slr in r2['slrs']]
             if level is not None:
-                caps_more[level] = [max(0, x - y) for x, y in zip(caps_more[level], level_rams)]
+                caps_more[level] = [max(0, x - y) for x, y in zip(caps_more[level], level_rams + (0,))]
             if kernel:
                 for g, slr in enumerate(r2['slrs'][:len(caps_more)]):
-                    for j, (key, tkey) in enumerate((('uram', 'uram'), ('bram', 'ramb36'))):
+                    for j, (key, tkey) in enumerate((('uram', 'uram'), ('bram', 'ramb36'), ('lutram', 'lutram_luts'))
+                                                    [:len(caps_more[g])]):
                         tot = sum(x[tkey] for x in r2['slrs']) or 1
-                        caps_more[g][j] = max(0, caps_more[g][j] - round(10 * kernel.get(key, 0) * slr[tkey] / tot))
+                        caps_more[g][j] = max(0, caps_more[g][j] - round((1 if j == 2 else 10) * kernel.get(key, 0)
+                                                                         * slr[tkey] / tot))
             for g, (_, b) in enumerate(s28r[:len(caps_more)]):
                 caps_more[g][1] = max(0, caps_more[g][1] - round(10 * b))
-            print('foldsim: SLR groups\' URAM288 / RAMB36 (tenths) at most '
-                  + ', '.join(f'{n} {u}/{b}' for (n, _), (u, b) in zip(caps, caps_more)), file=sys.stderr)
+        if caps_more:
+            print('foldsim: SLR groups\' URAM288 / RAMB36 (tenths) ' + ('/ LUTs of distributed RAM ' if charge else '')
+                  + 'at most ' + ', '.join(f'{n} ' + '/'.join(str(x) for x in m) for (n, _), m in zip(caps, caps_more)),
+                  file=sys.stderr)
         print(f'foldsim: {len(caps)} SLR groups of at most '
               + ', '.join(f'{n} {c}' for n, c in caps) + ' LUT sites; copies: '
               + ', '.join(f'{c} {s}' for c, s in sites.items()), file=sys.stderr)
         if caps_more:
+            kinds = len(caps_more[0])
             opts = (f' slr-groups={len(caps)} slr-capacities='
-                    + ','.join(f'{c}/{u}/{b}' for (_, c), (u, b) in zip(caps, caps_more)) + ' slr-sites='
-                    + ','.join(f'{c}:{s}/{rams.get(c, (0, 0))[0]}/{rams.get(c, (0, 0))[1]}' for c, s in sites.items()))
+                    + ','.join(f'{c}/' + '/'.join(str(x) for x in m) for (_, c), m in zip(caps, caps_more)) + ' slr-sites='
+                    + ','.join(f'{c}:{s}/' + '/'.join(str(x) for x in rams.get(c, (0, 0, 0))[:kinds])
+                               for c, s in sites.items())
+                    + (' slr-resources=uram10,bram10,lutram' if kinds == 3 else ''))
+            spl_ = json.load(open(a.slr_region if a.slr_region not in ('', 'v80') else os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'foldsim_v80_slr.json')))['sites_per_lut']
+            def vec(spec):
+                # lut:N,lutram:N,bram:N,uram:N (LUTs, RAMB36, URAM288) -> sites/uram10/bram10/lutram
+                d = dict(kv.split(':') for kv in spec.split(',') if kv)
+                f = lambda k: float(d.get(k, 0))
+                return f'{round(f("lut") * spl_)}/{round(10 * f("uram"))}/{round(10 * f("bram"))}/{round(f("lutram"))}'
+            if getattr(a, 'slr_charge_links', False):
+                opts += f' slr-charge-links slr-sites-per-lut={round(1000 * spl_)}'
+            if getattr(a, 'slr_level_reserve', ''):
+                opts += f' slr-level-reserve={vec(a.slr_level_reserve)}'
+            if getattr(a, 'slr_vmem_charge', ''):
+                opts += f' slr-vmem-charge={vec(a.slr_vmem_charge)}'
         else:
             opts = (f' slr-groups={len(caps)} slr-capacities={",".join(str(c) for _, c in caps)} slr-sites='
                     + ','.join(f'{c}:{s}' for c, s in sites.items()))
@@ -3620,6 +3656,17 @@ def build_parser():
     ap.add_argument('--slr-fill', type=float, default=0, metavar='FRAC',
                     help="with --slr-groups and --slr-region: the fraction of each SLR's LUTs a group may fill "
                          "(default the region's margin), e.g. a fit rule's per-SLR LUT limit")
+    ap.add_argument('--slr-charge-links', action='store_true',
+                    help='with --slr-groups and --slr-region: each SLR group judged in every resource (LUT sites, '
+                         'URAM288, RAMB36, distributed RAM) with what it holds besides its class copies: the on-chip '
+                         'storage of the links its classes read and their resident state RAMs (fold-static '
+                         'slr-charge-links), --slr-level-reserve and --slr-vmem-charge')
+    ap.add_argument('--slr-level-reserve', default='', metavar='lut:N,lutram:N,bram:N,uram:N',
+                    help="with --slr-groups, --slr-region and --slr-level: the level's own logic and RAM (beyond the "
+                         "links and controllers charged to the classes), taken from its group's SLR first")
+    ap.add_argument('--slr-vmem-charge', default='', metavar='lut:N,lutram:N,bram:N,uram:N',
+                    help='with --slr-groups and --slr-region: what each virtual memory\'s controller takes in its '
+                         'class\'s group (with --vmem-engines local)')
     ap.add_argument('--slr-ram-fill', type=float, default=0, metavar='FRAC',
                     help="with --slr-groups and an sll.json as --slr-sites: the fraction of each SLR's URAM288 and "
                          "RAMB36 a group may fill (default the region's margin)")
