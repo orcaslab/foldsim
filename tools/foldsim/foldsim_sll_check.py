@@ -280,6 +280,9 @@ def netlist_resources(sim, copies, region, synthesis=None):
         rest[r] = rest.get(r, 0.0) + placed[r]
     KERNEL['last'] = kr
     KERNEL['placed'] = placed
+    ep = kr.get('endpoint')
+    KERNEL['endpoint'] = dict({r: 0.0 for r in RESOURCES}, lut=ep['lut'] * pl.get('lut', 1.0), bram=ep['bram']) \
+        if ep else None
     out['__top__'] = rest
     GLUE.clear()
     GLUE.update(glue)
@@ -362,7 +365,7 @@ def kernel_resources(gdir, region):
     cf = sum(c.get('ff', 0.0) for c in ctl if c['kind'] == 'vengine')
     cu = sum(c.get('uram', 0.0) for c in ctl if c['kind'] == 'vengine')
     return dict(lut=k['base_lut'] + mem + cl + cr, lutram=cr, ff=k.get('ff', 0.0) + cf, bram=cb + fold_bram, uram=cu,
-                s28=s28,
+                s28=s28, endpoint=dict(lut=mem, bram=fold_bram) if j.get('port_bundles') else None,
                 parts=dict({'base': k['base_lut'], mem_what: mem, f'{len(ctl)} controllers': cl + cr,
                             'controller RAMB36': cb}, **({'endpoint RAMB36': fold_bram} if fold_bram else {}),
                            **({'engine URAM': cu} if cu else {}),
@@ -472,6 +475,41 @@ def spread(top, full, level_slr=None, kernel=None):
     lev = {r: max(0.0, (top or {}).get(r, 0.0) - k.get(r, 0.0)) for r in RESOURCES}
     return [{r: k.get(r, 0.0) * c[r] / tot[r] + (lev[r] if c['name'] == level_slr else 0.0) if tot[r] else 0.0
              for r in RESOURCES} for c in full]
+
+
+def spread_pinned(top, full, level_slr=None, kernel=None, pin_slr=None, pin=None):
+    """spread(), with `pin` (a part of the kernel, e.g. the folded memory endpoint, in `top` and `kernel`) whole in
+    SLR `pin_slr` instead of spread."""
+    if not pin or pin_slr is None or top is None:
+        return spread(top, full, level_slr, kernel)
+    top = {r: top.get(r, 0.0) - pin.get(r, 0.0) for r in RESOURCES}
+    kernel = {r: (kernel or {}).get(r, 0.0) - pin.get(r, 0.0) for r in RESOURCES}
+    out = spread(top, full, level_slr, kernel)
+    i = [c['name'] for c in full].index(pin_slr)
+    out[i] = {r: v + pin.get(r, 0.0) for r, v in out[i].items()}
+    return out
+
+
+def endpoint_slr(gdir, names):
+    """The SLR the generation pins its folded memory endpoint to (foldsim --mem-endpoint-slr: FOLDSIM_MEM_ENDPOINT_SLR
+    in foldsim_sim.vh; the flow pins the kernel's mem_fold_ep, its PC demux and their masters there), or None."""
+    try:
+        m = re.search(r'^`define FOLDSIM_MEM_ENDPOINT_SLR "?(\d+)"?', open(os.path.join(gdir, 'foldsim_sim.vh')).read(), re.M)
+    except OSError:
+        return None
+    return f'SLR{m.group(1)}' if m and f'SLR{m.group(1)}' in names else None
+
+
+def endpoint_bits(gdir):
+    """The folded memory port bundle's wires between the simulator and its endpoint (FOLDSIM_PORTS_REQ_W +
+    FOLDSIM_PORTS_RSP_W), and the class that drives them (the top's model), or (0, None)."""
+    try:
+        vh = open(os.path.join(gdir, 'foldsim_sim.vh')).read()
+        top = json.load(open(os.path.join(gdir, 'foldsim_sim.json'))).get('top')
+    except (OSError, ValueError):
+        return 0, None
+    w = [int(x) for x in re.findall(r'^`define FOLDSIM_PORTS_(?:REQ|RSP)_W (\d+)', vh, re.M)]
+    return sum(w), (f'{top}_model' if top else None)
 
 
 def floorplan_level(path):
@@ -1246,7 +1284,13 @@ def main():
         elif top_share is not None:
             for r in RESOURCES:
                 top_share[r] += x.get(r, 0.0)
-    top_spread = spread(top_share, full, level_slr, KERNEL.get('placed') if mode == 'netlist' else None)
+    # The folded memory endpoint the generation pins to an SLR (--mem-endpoint-slr: the flow pins mem_fold_ep, its PC
+    # demux and their masters there) is that SLR's whole, not spread with the rest of the kernel (S64 11-23: v16e was
+    # judged with its 101,780-LUT endpoint spread by capacity where the image pins it in SLR0).
+    ep_slr = endpoint_slr(gdir, names) if mode == 'netlist' else None
+    ep_res = KERNEL.get('endpoint') if ep_slr else None
+    top_spread = spread_pinned(top_share, full, level_slr, KERNEL.get('placed') if mode == 'netlist' else None,
+                               ep_slr if top_share is not None else None, ep_res)
     top_spread = [{r: t[r] + gl[r] for r in RESOURCES} for t, gl in zip(top_spread, glue_slr)]
     # (The level's whole, for the region's sums: the level, the kernel and the groups' own parts.)
     level_all = {r: (top_share or {}).get(r, 0.0) + sum(gl[r] for gl in glue_slr) for r in RESOURCES}
@@ -1578,6 +1622,20 @@ def main():
                                 for b, (lk, ct, sm) in enumerate(slls)]
                         lines.append('    (links: the group ports as built, fold-static\'s count; the virtual '
                                      'memories\' ports in it)')
+                if ep_res:
+                    # The pinned endpoint's port bundle: its wires from the class that drives them (the top's model,
+                    # where the assignment puts it) to the endpoint's SLR, a port wire's SLLs at each boundary between.
+                    ebits, owner = endpoint_bits(gdir)
+                    kp = (region.get('noc') or {}).get('sll_per_port_bit', (region.get('noc') or {}).get('sll_per_bit', 1.0))
+                    tl = sum(t['lut'] for t in top_spread) or 1.0
+                    dist = shares[owner]['lut'] if owner in shares else [t['lut'] / tl for t in top_spread]
+                    e = names.index(ep_slr)
+                    ecross = [ebits * kp * sum(d for i, d in enumerate(dist) if (i <= b) != (e <= b)) for b in range(len(slls))]
+                    slls = [(lk, ct, sm + ecross[b]) for b, (lk, ct, sm) in enumerate(slls)]
+                    lines.append(f'  folded memory endpoint pinned in {ep_slr} (FOLDSIM_MEM_ENDPOINT_SLR): '
+                                 f'{fmt("lut", ep_res["lut"])} LUT, {ep_res["bram"]:,.1f} RAMB36 there; its port bundle '
+                                 f'{ebits:,} wires from {owner or "the level"}: '
+                                 + ', '.join(f'{names[b]}-{names[b + 1]} {x:,.0f} SLLs' for b, x in enumerate(ecross)))
                 for b, (lk, ct, sm) in enumerate(slls):
                     lines.append(f'    boundary {names[b]}-{names[b + 1]}: {lk + ct + sm:,.0f} SLLs projected '
                                  f'(links {lk:,.0f}, cut copies {ct:,.0f}{" and split crossings" if splits else ""}, '
