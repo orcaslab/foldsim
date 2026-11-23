@@ -31917,10 +31917,15 @@ LogicalResult StaticFolder::buildSim() {
             terms.push_back(ringRoom(count, qb, kRingQueue, fp + "_qroom_ahead", decisionLead() + 2));
             }
           }
-          Value uv = atNext(plan.useValid, 1);
-          Value entry = atNext(plan.useEntry, eb);
           Value seen = comb::OrOp::create(b, rb.seen, lastAt());
-          Value skip = comb::AndOp::create(b, atNext(plan.useCross, 1), notOf(seen));
+          // A term's control: the use (valid, entry) and the skip, from
+          // lookahead registers.
+          auto control = [&]() -> std::array<Value, 3> {
+            Value uv = atNext(plan.useValid, 1);
+            Value entry = atNext(plan.useEntry, eb);
+            Value skip = comb::AndOp::create(b, atNext(plan.useCross, 1), notOf(seen));
+            return {notOf(uv), entry, skip};
+          };
           // (Class control: one term a group, its rings' landed bits ANDed
           // first, at its first ring.)
           Value landedBits = rb.landed;
@@ -31935,18 +31940,31 @@ LogicalResult StaticFolder::buildSim() {
           }
           // (`ring-landed-split`: a term a ring, each its own landed bit at
           // the entry -- the AND's bit is the bits' AND -- so that a term's
-          // lead is one ring's landing, not the group's AND of them.)
+          // lead is one ring's landing, not the group's AND of them.
+          // The control's lookahead registers are built once per SLR group
+          // of the rings' classes (`slr-group-vmem`), each term with its
+          // ring's, in its ring's group: no register fans out across SLRs.)
           if (ringLandedSplit && grp) {
-            for (auto &[key, gi] : ringGroupOf)
-              if (gi.first == grp)
-                terms.push_back(comb::OrOp::create(
-                    b, ValueRange{notOf(uv), skip,
-                                  bitAt(ringBuilt.at(key).landed, plan.entries, entry, eb)},
-                    false));
+            std::map<int, std::array<Value, 3>> ctlOf;
+            for (auto &[key, gi] : ringGroupOf) {
+              if (gi.first != grp)
+                continue;
+              int g = vmemGroup(key.first);
+              Operation *mark = lastOp();
+              auto it = ctlOf.find(g);
+              if (it == ctlOf.end())
+                it = ctlOf.emplace(g, control()).first;
+              auto [nuv, entry, skip] = it->second;
+              terms.push_back(comb::OrOp::create(
+                  b, ValueRange{nuv, skip, bitAt(ringBuilt.at(key).landed, plan.entries, entry, eb)},
+                  false));
+              tagSince(mark, g, int(key.first));
+            }
             continue;
           }
+          auto [nuv, entry, skip] = control();
           Value landed = bitAt(landedBits, plan.entries, entry, eb);
-          terms.push_back(comb::OrOp::create(b, ValueRange{notOf(uv), skip, landed}, false));
+          terms.push_back(comb::OrOp::create(b, ValueRange{nuv, skip, landed}, false));
           continue;
         }
         // (`vmem-ready-reads`: a memory no ready pass reads, waited for by

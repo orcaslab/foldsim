@@ -12,8 +12,8 @@
 # RUN: foldsim --srcs top.f --top Top --out %t/st --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs Leaf > %t/st.log 2>&1
 # RUN: grep -c "vready_ahead[0-9]* = seq.firreg" %t/base/foldsim_sim.mlir | FileCheck %s --check-prefix=BASE
 # RUN: grep -c "vready_ahead[0-9]* = seq.firreg" %t/st/foldsim_sim.mlir | FileCheck %s --check-prefix=ST
-# BASE: {{^}}26
-# ST: {{^}}52
+# BASE: {{^}}5
+# ST: {{^}}10
 # RUN: python3 %S/Inputs/vmem_bind.py %t/base/foldsim_sim.json %t/base
 # RUN: python3 %S/Inputs/vmem_bind.py %t/st/foldsim_sim.json %t/st
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/base --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/base/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/base/foldsim_sim.sv > %t/base/build.log 2>&1
