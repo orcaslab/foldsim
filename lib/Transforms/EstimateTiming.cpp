@@ -20,6 +20,7 @@
 #include "foldsim/Passes.h"
 #include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/HW/HWOps.h"
+#include "circt/Dialect/SV/SVAttributes.h"
 #include "circt/Dialect/Seq/SeqOps.h"
 #include "circt/Dialect/Synth/SynthOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -38,6 +39,7 @@
 #include <map>
 
 namespace foldsim {
+#define GEN_PASS_DEF_BLOCKROMS
 #define GEN_PASS_DEF_BOUNDARYARRIVALS
 #define GEN_PASS_DEF_ESTIMATETIMING
 #define GEN_PASS_DEF_FOLDZEROWIDTH
@@ -1726,6 +1728,45 @@ void Timing::writeReport(raw_ostream &os, unsigned topPaths,
 }
 
 namespace {
+struct BlockRomsPass : public foldsim::impl::BlockRomsBase<BlockRomsPass> {
+  void runOnOperation() override {
+    SmallVector<hw::ArrayGetOp> gets;
+    getOperation().walk([&](hw::ArrayGetOp get) { gets.push_back(get); });
+    for (auto get : gets) {
+      auto wire = get.getInput().getDefiningOp<hw::WireOp>();
+      if (!wire)
+        continue;
+      bool block = false;
+      if (auto attrs = sv::getSVAttributes(wire))
+        for (auto a : attrs.getAsRange<sv::SVAttributeAttr>())
+          if (a.getName() == "rom_style" && a.getExpression() && a.getExpression().getValue().contains("block"))
+            block = true;
+      if (!block || !get.getResult().hasOneUse())
+        continue;
+      auto reg = dyn_cast<seq::FirRegOp>(*get.getResult().getUsers().begin());
+      if (!reg || reg.getNext() != get.getResult())
+        continue;
+      auto arr = hw::type_cast<hw::ArrayType>(get.getInput().getType());
+      auto elem = dyn_cast<IntegerType>(arr.getElementType());
+      if (!elem || arr.getNumElements() < 2)
+        continue;
+      OpBuilder b(reg);
+      auto type = seq::FirMemType::get(b.getContext(), arr.getNumElements(), elem.getWidth(), std::nullopt);
+      auto mem = seq::FirMemOp::create(b, reg.getLoc(), type, 1, 1, seq::RUW::Undefined, seq::WUW::Undefined,
+                                       b.getStringAttr(wire.getNameAttr() ? wire.getNameAttr().getValue() : StringRef("rom")),
+                                       hw::InnerSymAttr{},
+                                       // (Its contents from a file: a read-only memory without an initial
+                                       // value would canonicalize to a constant and drop its address.)
+                                       seq::FirMemInitAttr::get(b.getContext(), b.getStringAttr("rom.mem"), false, false),
+                                       StringAttr{}, Attribute{});
+      auto read = seq::FirMemReadOp::create(b, reg.getLoc(), mem, get.getIndex(), reg.getClk(), Value());
+      reg.getResult().replaceAllUsesWith(read.getResult());
+      reg.erase();
+      get.erase();
+    }
+  }
+};
+
 struct FoldZeroWidthPass
     : public foldsim::impl::FoldZeroWidthBase<FoldZeroWidthPass> {
   void runOnOperation() override {

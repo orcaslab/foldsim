@@ -2530,6 +2530,21 @@ def ReplicateControls
                            "circt::sv::SVDialect"];
 }
 
+def BlockRoms : Pass<"foldsim-block-roms", "::circt::hw::HWModuleOp"> {
+  let summary = "Price a block ROM's registered read as the block RAM synthesis makes it";
+  let description = [{
+    A constant array behind a wire with rom_style "block" (foldsim-table-roms'
+    ROMs, or any design's), read at an index into a register and nowhere else,
+    becomes a read port of latency 1 of a memory of the array's shape, the
+    register's value: Vivado maps it to block RAM with its output register,
+    so the index is an end point (the RAM's address register) and the read
+    starts a new path, not the LUT select tree hw-aggregate-to-comb would
+    make of the array. For depth and area estimates only (the memory has no
+    contents).
+  }];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect"];
+}
+
 def FoldZeroWidth : Pass<"foldsim-fold-zero-width", "::circt::hw::HWModuleOp"> {
   let summary = "Replace zero-width combinational values with constants";
   let description = [{

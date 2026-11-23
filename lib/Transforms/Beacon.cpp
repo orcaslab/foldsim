@@ -75,7 +75,7 @@ std::string foldsim::beaconMapPipeline(const BeaconTarget &target, bool area,
   if (!area)
     pipeline += "hw.module(hw-bypass-inner-symbols,canonicalize,cse,"
                 "comb-balance-mux,";
-  pipeline += "foldsim-lower-equality,foldsim-lower-constant-division,"
+  pipeline += "foldsim-block-roms,foldsim-lower-equality,foldsim-lower-constant-division,"
               "hw-aggregate-to-comb,cse,foldsim-fold-zero-width,"
               "convert-comb-to-synth{additional-legal-ops=comb.add,comb.sub,"
               "comb.icmp,comb.mul,comb.divu,comb.divs,comb.modu,comb.mods},"
