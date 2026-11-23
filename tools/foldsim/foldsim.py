@@ -428,6 +428,12 @@ def frame_options(a):
         fold += ' room-ahead'
         if getattr(a, 'room_regions', False):
             fold += ' room-regions'
+        if getattr(a, 'room_ahead_and', False):
+            if getattr(a, 'room_regions', False):
+                sys.exit('foldsim: --room-ahead-and is not with --room-regions')
+            fold += ' room-ahead-and'
+    elif getattr(a, 'room_ahead_and', False):
+        sys.exit('foldsim: --room-ahead-and needs --room-ahead (fold-static room-ahead-and)')
     elif getattr(a, 'room_regions', False):
         sys.exit('foldsim: --room-regions needs --room-ahead (fold-static room-regions)')
     if getattr(a, 'virtual_memories', None):
@@ -2910,6 +2916,10 @@ def build_parser():
                     help='with --static and virtual memories: each controller\'s room term of the frame decision '
                          'registered (free a host cycle before, two entries more); exact, may add host cycles '
                          'near a full controller (fold-static room-ahead)')
+    ap.add_argument('--room-ahead-and', action='store_true',
+                    help='with --room-ahead: the controllers\' room compares ANDed and registered once (vroom_and), '
+                         'not a register each: the same values, the decision one register past them '
+                         '(fold-static room-ahead-and)')
     ap.add_argument('--room-regions', action='store_true',
                     help='with --room-ahead: each controller\'s free count through two register stages, as an '
                          'environment input under --slr-group-env (the first in the level, kept whole; the second '

@@ -1,0 +1,36 @@
+# REQUIRES: verilator
+# --room-ahead-and: the controllers' room compares (each `free` at least its
+# room and two entries more, as --room-ahead) ANDed first and registered once
+# (`vroom_and`), not a register each: a register of the AND of the compares is
+# the AND of their registers (all reset to 0), so the decision is the same in
+# every host cycle -- the same MATCH in the same host cycles as --room-ahead, in
+# every latency and full-controller mix -- and reads one register past the
+# compares and their AND (the decision's path from a controller's `free`).
+# Two copies of Leaf: two controllers, two room terms.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem
+# RUN: foldsim --srcs top.f --top Top --out %t/base --static --virtual-memories ram --room-ahead --copies Leaf:2 Leaf > /dev/null 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/and --static --virtual-memories ram --room-ahead --room-ahead-and --copies Leaf:2 Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=BASE < %t/base/foldsim_sim.mlir
+# BASE: %vroom_ahead0 = seq.firreg
+# BASE: %vroom_ahead1 = seq.firreg
+# RUN: FileCheck %s --check-prefix=IR < %t/and/foldsim_sim.mlir
+# IR-NOT: vroom_ahead
+# IR: %vroom_and = seq.firreg {{%[^ ]+}} clock %hostClock reset sync %hostReset, %false
+# IR-NOT: vroom_ahead
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/base/obj %S/Inputs/tb_vmem.sv top.sv %t/base/foldsim_sim.sv > %t/base/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/and/obj %S/Inputs/tb_vmem.sv top.sv %t/and/foldsim_sim.sv > %t/and/build.log 2>&1
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | grep MATCH > %t/base/r0.txt
+# RUN: %t/and/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | grep MATCH > %t/and/r0.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +stall=20 | grep MATCH > %t/base/r1.txt
+# RUN: %t/and/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +stall=20 | grep MATCH > %t/and/r1.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/base/r2.txt
+# RUN: %t/and/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/and/r2.txt
+# RUN: FileCheck %s < %t/and/r0.txt
+# RUN: FileCheck %s < %t/and/r2.txt
+# RUN: diff %t/base/r0.txt %t/and/r0.txt
+# RUN: diff %t/base/r1.txt %t/and/r1.txt
+# RUN: diff %t/base/r2.txt %t/and/r2.txt
+# CHECK: {{^}}MATCH {{[0-9]+}} cycles in {{[0-9]+}} host cycles
+# Without room-ahead: refused.
+# RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories ram --room-ahead-and Leaf 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: --room-ahead-and needs --room-ahead

@@ -1550,6 +1550,13 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "the count a host cycle early with one entry more, so neither the "
            "decision's AND nor an advance partial composes a count's "
            "next-value logic with its compare">,
+    Option<"roomAheadAnd", "room-ahead-and", "bool", "false",
+           "With room-ahead: the controllers' room terms (each `free` at "
+           "least its room and two entries more) ANDed first and registered "
+           "once (`vroom_and`), instead of a register each: the same value in "
+           "every host cycle (a register of the AND of the compares is the "
+           "AND of their registers, all reset to 0), so the decision reads "
+           "one register past the compares and their AND">,
     Option<"roomRegions", "room-regions", "bool", "false",
            "With room-ahead: each controller's `free` crosses into the SLR "
            "regions as an environment input does under slr-group-env: a "

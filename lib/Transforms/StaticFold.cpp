@@ -1179,6 +1179,9 @@ public:
   unsigned partialTerms = 0, partialLeft = 0, partialRegs = 0, partialReplicas = 0;
   /// `room-ahead`: the controllers' room terms registered (two entries more).
   bool roomAhead = false;
+  /// `room-ahead-and` (with room-ahead): the controllers' room compares
+  /// ANDed, then one register (`vroom_and`) in place of one each.
+  bool roomAheadAnd = false;
   /// `room-regions` (with room-ahead): the controllers' `free` registered as
   /// it enters, the compare after it (four entries more).
   bool roomRegions = false;
@@ -31769,6 +31772,8 @@ LogicalResult StaticFolder::buildSim() {
           b, b.createOrFold<comb::ConcatOp>(constant(1, 0), wAny),
           b.createOrFold<comb::ConcatOp>(constant(1, 0), rAny)));
     }
+    // `room-ahead-and`: the room compares, ANDed and registered once below.
+    SmallVector<Value> roomAnd;
     for (auto &v : simVirtuals) {
       // `vmem-rings`: an image's requests (its queued prefetches and its
       // answers' writes) leave only within its room, not at decisions.
@@ -31803,9 +31808,18 @@ LogicalResult StaticFolder::buildSim() {
         for (unsigned j : {6u, 7u}) {
           unsigned k = (j == 7 && !eng.images.empty() ? 2 : 1) * (eng.delayed ? 2 : 1);
           unsigned need = k * (room / 2) + (roomAhead ? 2 * k : 0);
+          // (A port's queue is 32 entries or more, foldsim --vport-copy-queue:
+          // a need past 32 would never be met.)
+          if (need > 32)
+            return netlist.emitError("virtual memory port room ") << need
+                   << " is past the 32 entries a port's queue shows idle";
           Value cmp = comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
                                            body->getArgument(v.firstInput + j),
                                            constant(16, need));
+          if (roomAheadAnd) {
+            roomAnd.push_back(cmp);
+            continue;
+          }
           terms.push_back(roomAhead ? resetReg(cmp, "vproom_ahead" + Twine(&v - simVirtuals.data()) +
                                                         (j == 6 ? "_r" : "_w"),
                                                0)
@@ -31843,7 +31857,18 @@ LogicalResult StaticFolder::buildSim() {
             comb::ICmpOp::create(b, comb::ICmpPredicate::uge, q2,
                                  constant(kVirtualFreeWidth, room + 6)),
             "vroom_ahead" + Twine(i), 0));
-      } else if (roomAhead)
+      } else if (roomAhead && room + 2 > kStaggerRoom) {
+        // (A room past what an idle controller shows would never come: the
+        // kernel's group and pool FIFOs are 16 entries, `free` 2 x 15 = 30
+        // idle (foldsim_vmem_group / foldsim_vmem_pool), a lone controller's
+        // its 32-entry queue.)
+        return netlist.emitError("room-ahead: a controller's room ")
+               << room << " + 2 is past the " << kStaggerRoom
+               << " entries an idle group or pool member shows";
+      } else if (roomAheadAnd)
+        roomAnd.push_back(comb::ICmpOp::create(b, comb::ICmpPredicate::uge, free,
+                                               constant(kVirtualFreeWidth, room + 2)));
+      else if (roomAhead)
         terms.push_back(resetReg(
             comb::ICmpOp::create(b, comb::ICmpPredicate::uge, free,
                                  constant(kVirtualFreeWidth, room + 2)),
@@ -31852,6 +31877,10 @@ LogicalResult StaticFolder::buildSim() {
         terms.push_back(comb::ICmpOp::create(b, comb::ICmpPredicate::uge, free,
                                              constant(kVirtualFreeWidth, room)));
     }
+    if (!roomAnd.empty())
+      terms.push_back(resetReg(roomAnd.size() == 1 ? roomAnd.front()
+                                                   : Value(comb::AndOp::create(b, roomAnd, false)),
+                               "vroom_and", 0));
     // An HBM link stream's landing at the position: the next slots to land
     // (as many as the landings decided and not yet run) answered. Those are
     // the landings of the decisionLead() + 3 positions up to it (a table of
@@ -36401,6 +36430,11 @@ void FoldStaticPass::runOnOperation() {
   }
   folder.advancePartialsAtReader = advancePartialsAt == "reader";
   folder.roomAhead = roomAhead;
+  folder.roomAheadAnd = roomAheadAnd;
+  if (roomAheadAnd && (!roomAhead || roomRegions)) {
+    getOperation().emitError("fold-static: room-ahead-and needs room-ahead, and not room-regions");
+    return signalPassFailure();
+  }
   folder.roomRegions = roomRegions;
   folder.vmemS28 = vmemS28;
   if (roomRegions && !roomAhead) {
