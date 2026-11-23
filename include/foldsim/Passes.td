@@ -888,6 +888,14 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "chosen; the first whose frame is the modulo search's lower bound "
            "is chosen at once (none can beat it). Each is a whole schedule: at "
            "32 SMs tens of seconds">,
+    Option<"slrCrossSelectNoDeeper", "slr-cross-select-no-deeper", "bool", "false",
+           "With slr-cross-select: a select is registered a host cycle ahead "
+           "only where its lead (its logic over its registers' next values) "
+           "is no deeper than the select itself (logic levels estimated: an "
+           "adder or order compare two, a table read by its index bits, "
+           "wiring none); else it stays as it is (a sequencer's next value "
+           "puts the position's increment before the select's decoder: "
+           "12-14 levels on a 16-SM fold where the select has 10-11)">,
     Option<"slrSerialReceive", "slr-serial-receive", "bool", "false",
            "With slr-serialize: the reader's side of a serialized link "
            "takes each chunk into a register in the reader's group before "

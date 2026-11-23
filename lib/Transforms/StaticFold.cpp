@@ -972,6 +972,7 @@ public:
   /// order) is registered once per SLR boundary.
   bool slrHopRegisters = false;
   bool slrSerialReceive = false;
+  bool slrCrossSelectNoDeeper = false;
   /// `slr-kept`: the SLR group assignments chooseGroups schedules.
   unsigned slrKept = 8;
   /// `slr-group-control`: each class's controls built in its class's group.
@@ -34341,6 +34342,49 @@ LogicalResult StaticFolder::extractGroups() {
                        hw::StructExtractOp, hw::ArrayCreateOp, hw::ArrayConcatOp,
                        comb::ReplicateOp, hw::WireOp>(op);
     };
+    // `slr-cross-select-no-deeper`: a value's logic levels back to registers,
+    // ports, instances and constants (an estimate: wiring 0, an adder or an
+    // order compare 2, a table read 1 per two index bits past 6, other logic
+    // 1), iteratively, cached.
+    unsigned deeper = 0;
+    DenseMap<Value, unsigned> levelCache;
+    auto levelsOf = [&](Value root) -> unsigned {
+      SmallVector<std::pair<Value, bool>> work{{root, false}};
+      while (!work.empty()) {
+        auto [v, expanded] = work.pop_back_val();
+        if (levelCache.count(v))
+          continue;
+        Operation *def = v.getDefiningOp();
+        if (!def || !isLogic(def)) {
+          levelCache[v] = 0;
+          continue;
+        }
+        if (!expanded) {
+          work.push_back({v, true});
+          for (Value o : def->getOperands())
+            if (!levelCache.count(o))
+              work.push_back({o, false});
+          continue;
+        }
+        unsigned in = 0;
+        for (Value o : def->getOperands())
+          in = std::max(in, levelCache.lookup(o));
+        unsigned cost = 1;
+        if (isWiring(def) || isa<hw::ConstantOp, hw::AggregateConstantOp>(def))
+          cost = 0;
+        else if (isa<comb::AddOp, comb::SubOp>(def))
+          cost = 2;
+        else if (auto cmp = dyn_cast<comb::ICmpOp>(def))
+          cost = (cmp.getPredicate() == comb::ICmpPredicate::eq ||
+                  cmp.getPredicate() == comb::ICmpPredicate::ne) ? 1 : 2;
+        else if (auto get = dyn_cast<hw::ArrayGetOp>(def)) {
+          unsigned bits = hw::getBitWidth(get.getIndex().getType());
+          cost = 1 + (bits > 6 ? (bits - 5) / 2 : 0);
+        }
+        levelCache[v] = in + cost;
+      }
+      return levelCache.lookup(root);
+    };
     // Whether `v` carries bits another partition than `p` drives, through
     // wiring alone.
     auto crosses = [&](Value v, int p) {
@@ -34464,6 +34508,14 @@ LogicalResult StaticFolder::extractGroups() {
         ++refused;
         continue;
       }
+      // `slr-cross-select-no-deeper`: the lead reads its registers' next
+      // values, so its logic is theirs and the select's in one host cycle
+      // (a sequencer's next: the position's increment before the select's
+      // decoder); retimed only where that is no deeper than the select.
+      if (slrCrossSelectNoDeeper && levelsOf(l) > levelsOf(sel)) {
+        ++deeper;
+        continue;
+      }
       // (FOLDSIM_SELECT_MUTANT=1, a test's mutant: the select a host cycle
       // late.)
       static const bool mutant = getenv("FOLDSIM_SELECT_MUTANT");
@@ -34479,7 +34531,10 @@ LogicalResult StaticFolder::extractGroups() {
     llvm::errs() << "foldsim-fold-static: slr-cross-select: " << built
                  << " selects of crossing data registered a host cycle ahead (" << shared
                  << " more registers share one), " << refused
-                 << " left as they are (a register with a reset or preset, or other logic, in the select)\n";
+                 << " left as they are (a register with a reset or preset, or other logic, in the select)";
+    if (slrCrossSelectNoDeeper)
+      llvm::errs() << ", " << deeper << " left where the lead is deeper than the select";
+    llvm::errs() << "\n";
   }
   // `slr-cross-cofactor` k: a register's next value (and clock enable) that
   // reads, through its partition's logic, at most k one-bit values another
@@ -36357,6 +36412,7 @@ void FoldStaticPass::runOnOperation() {
   folder.slrSllMeasured.assign(slrSllMeasured.begin(), slrSllMeasured.end());
   folder.slrHopRegisters = slrHopRegisters;
   folder.slrSerialReceive = slrSerialReceive;
+  folder.slrCrossSelectNoDeeper = slrCrossSelectNoDeeper;
   folder.slrGroupControl = slrGroupControl;
   folder.slrGroupReset = slrGroupReset;
   folder.slrGroupLocal = slrGroupLocal;

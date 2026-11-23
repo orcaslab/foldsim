@@ -650,6 +650,8 @@ def frame_options(a):
         fold += ' ports-room-ahead'
     if getattr(a, 'slr_cross_select', False):
         fold += ' slr-cross-select'
+    if getattr(a, 'slr_cross_select_no_deeper', False):
+        fold += ' slr-cross-select-no-deeper'
     if getattr(a, 'slr_cross_cofactor', None):
         fold += f' slr-cross-cofactor={a.slr_cross_cofactor}'
     if getattr(a, 'slr_cross_cofactor_outputs', False):
@@ -3309,6 +3311,9 @@ def build_parser():
                     help='with --slr-groups: the assignments (fewest link bits between groups) scheduled to choose '
                          'the shortest frame, stopping at one at the modulo lower bound (foldsim-fold-static '
                          'slr-kept; default 8)')
+    ap.add_argument('--slr-cross-select-no-deeper', action='store_true',
+                    help='with --slr-cross-select: a select registered a host cycle ahead only where its lead is no '
+                         'deeper than the select (foldsim-fold-static slr-cross-select-no-deeper)')
     ap.add_argument('--slr-serial-receive', action='store_true',
                     help='with --slr-serialize: each chunk of a serialized link taken into a register in the reader\'s '
                          'group first, so the crossing route ends at one load; the link one host cycle longer '
