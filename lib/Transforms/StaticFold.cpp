@@ -21318,15 +21318,35 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       // writes it three after; its next pass (the next frame's) is at least
       // II host cycles on, so a write one later lands before that read when
       // II >= 4: checked by the pass.)
+      // (The rows' words registered before the column's pick, which then
+      // selects by its select a host cycle later: the pass's next-state
+      // logic ends at the registers.)
       if (ppWriteReg) {
         auto wreg = [&](Value v, const Twine &what) {
           return keepReg(v, "pp_col" + Twine(c) + "_w" + what);
         };
-        enable = wreg(enable, "en");
-        data = wreg(data, "data");
+        bool laneMask = masked && lanes == 1;
+        SmallVector<Value> rwords, rmasks;
+        // (Only the rows the pick reads: the others' words stay as they are,
+        // unread.)
+        auto read = [&](unsigned j) {
+          return words.size() == 1 || usedRows.empty() || usedRows.size() == rowsPow ||
+                 llvm::is_contained(usedRows, j);
+        };
+        for (auto [j, w] : llvm::enumerate(words))
+          rwords.push_back(read(j) ? wreg(w, "data" + Twine(j)) : w);
+        if (masked)
+          for (auto [j, m] : llvm::enumerate(masks))
+            rmasks.push_back(read(j) ? wreg(m, "mask" + Twine(j)) : m);
+        sel = wreg(sel, "sel");
+        data = pick(rwords);
+        mask = masked ? pick(rmasks) : Value();
+        enable = wreg(g.wValid, "en");
+        if (laneMask) {
+          enable = comb::AndOp::create(b, enable, mask);
+          mask = Value();
+        }
         wAddr = wreg(wAddr, "addr");
-        if (mask)
-          mask = wreg(mask, "mask");
       }
       seq::FirMemWriteOp::create(b, col.memory, wAddr, hostClock, enable, data,
                                  mask);

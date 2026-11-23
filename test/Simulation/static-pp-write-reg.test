@@ -1,6 +1,7 @@
 # REQUIRES: verilator
-# --pp-write-reg: a PP class's on-chip column writes (data, lane enables, enable,
-# address) registered a host cycle, off the state pass's next-state logic. A
+# --pp-write-reg: a PP class's on-chip column writes (its rows' words and lane
+# enables before the column's pick, the pick's select, enable, address)
+# registered a host cycle, off the state pass's next-state logic. A
 # row is passed once a frame, so its next read is at least II host cycles after
 # its write: the write lands first when II >= 4. The same MATCH in the same host
 # cycles as without it (Driver/Inputs/pp_bank, tb_late): two copies, bubbles
@@ -49,5 +50,5 @@
 # RUN: diff %t/b3/r3.txt %t/b3w/r3.txt
 # RUN: FileCheck %s < %t/b3w/r3.txt
 # RUN: FileCheck %s --check-prefix=IR < %t/b2w/foldsim_sim.mlir
-# IR: %pp_col0_wdata = seq.firreg
+# IR: %pp_col0_wsel = seq.firreg
 # CHECK: {{^}}MATCH 196 cycles in
