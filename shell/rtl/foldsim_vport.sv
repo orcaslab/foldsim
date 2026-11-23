@@ -70,7 +70,8 @@
 // in 4 KiB bursts so that every row reads zero -- except while the region is
 // clean (`zero` rose since the last write taken: the host cleared it); free
 // returns once memory has answered every transaction. A region move (`move`)
-// only drains; the new base takes effect once nothing is in flight.
+// only drains; the new base takes effect once nothing is in flight, and the
+// port follows `base` from then on (a high word written after the move).
 //
 // Clocks (ASYNC): the AXI side runs in m_clk at 256 bits (the shell's direct
 // HBM ports: 256 bits at the static region's clock); the write queue's rows
@@ -821,10 +822,17 @@ module foldsim_vport #(
             c_done <= c_done + CCW'(b_ncp);
         end
         w_inflight <= w_inflight + CW'(take_wr || fill_aw) - (b_ev ? CW'(b_nreq) : CW'(0));
-        // Drain (reset / move) done: the new base; then (reset) the fill.
-        if (draining && drained && !fill_go) begin
+        // The base: held from a reset or a move until the drain is done (its
+        // writes go to the old region), taken at the drain's end, and otherwise
+        // following `base`. The region is placed by two writes, VMEM_BASE_LO
+        // (the move) and later VMEM_BASE_HI (after the host's clear), so a base
+        // taken only at the drain's end would keep the old high word.
+        if (draining ? (drained && !fill_go) : !(reset || move)) begin
             base_q <= base;
             base_hi1 <= base[63:AL] + 1'b1;
+        end
+        // Drain (reset / move) done: then (reset) the fill.
+        if (draining && drained && !fill_go) begin
             if (fill_more) fill_go <= 1'b1;
             else draining <= 1'b0;
         end

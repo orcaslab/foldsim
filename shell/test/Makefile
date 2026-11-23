@@ -4,7 +4,8 @@
 # run-vmem_engine): rtl/foldsim_vmem_engine.sv linted at the kernel's parameters
 # (-Wall, warnings fatal), then two of them on one foldsim_vmem_share as the
 # kernel binds them (foldsim_vmem_engine/tb.sv), against a step-ordered
-# reference, a few memory latencies and stalls.
+# reference, a few memory latencies and stalls; and the virtual-memory port's
+# region base (run-vport).
 #
 #   make [VERILATOR=<verilator>] [BUILD_DIR=<dir>] [-j]   build and run them all
 #   make run-<variant>                                     one of them
@@ -80,6 +81,22 @@ run-vmem_engine: $(BUILD_DIR)/vmem_engine/Vtb
 	$< +seed=1
 	$< +seed=2 +lmax=5 +stall=0
 	$< +seed=3 +lmax=900 +stall=40
+
+# The virtual-memory port's region base (rtl/foldsim_vport.sv) as the runtime
+# places it: VMEM_BASE_LO (a move), the host's clear, then VMEM_BASE_HI; and a
+# move with writes queued, drained to the old region (foldsim_vport/tb.sv).
+VPORT_DIR := $(SHELL_DIR)/test/foldsim_vport
+all: run-vport
+build: $(BUILD_DIR)/vport/Vtb
+$(BUILD_DIR)/vport/Vtb: $(VPORT_DIR)/tb.sv $(RTL_DIR)/foldsim_vport.sv
+	@mkdir -p $(@D)
+	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-GENUNNAMED --top-module foldsim_vport $(RTL_DIR)/foldsim_vport.sv
+	MAKEFLAGS= $(VERILATOR) --binary --timing --assert -O1 -Wno-fatal -Wno-lint -Wno-style -DSIMULATION -j $(THREADS) \
+		--top-module tb --Mdir $(@D)/obj_dir -o ../Vtb $(VPORT_DIR)/tb.sv $(RTL_DIR)/foldsim_vport.sv
+
+.PHONY: run-vport
+run-vport: $(BUILD_DIR)/vport/Vtb
+	$<
 
 clean:
 	rm -rf $(BUILD_DIR)
