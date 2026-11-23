@@ -29618,10 +29618,37 @@ LogicalResult StaticFolder::buildSim() {
                 hots.push_back(src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
                                                                   select, constant(w, src))
                                            : eq(select, src));
-            SmallVector<Value> ors;
+            // (The OR in groups a LUT can take: a live source with one
+            // other source -- the live value's own select and hold beside
+            // it --, the others three by three; then the groups' OR: two
+            // levels up to 18 sources, as built, whatever a mapper's
+            // decomposition of one wide OR.)
+            auto termOf = [&](unsigned src) -> Value {
+              return comb::MuxOp::create(b, hots[src], pieceOf(src), constant(n, 0));
+            };
+            SmallVector<unsigned> rest;
             for (unsigned src = 0; src <= last; ++src)
-              ors.push_back(comb::MuxOp::create(b, hots[src], pieceOf(src), constant(n, 0)));
-            got = comb::OrOp::create(b, ors, false);
+              if (!live[src])
+                rest.push_back(src);
+            SmallVector<Value> groups;
+            auto orOf = [&](SmallVector<Value> vs) -> Value {
+              return vs.size() == 1 ? vs[0] : Value(comb::OrOp::create(b, vs, false));
+            };
+            size_t next = 0;
+            for (unsigned src = 0; src <= last; ++src)
+              if (live[src]) {
+                SmallVector<Value> g{termOf(src)};
+                if (next < rest.size())
+                  g.push_back(termOf(rest[next++]));
+                groups.push_back(orOf(g));
+              }
+            while (next < rest.size()) {
+              SmallVector<Value> g;
+              for (unsigned k = 0; k < 3 && next < rest.size(); ++k)
+                g.push_back(termOf(rest[next++]));
+              groups.push_back(orOf(g));
+            }
+            got = orOf(groups);
             ++liveLastReads;
           } else {
             SmallVector<Value> elements;
