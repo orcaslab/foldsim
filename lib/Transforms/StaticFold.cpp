@@ -31832,6 +31832,23 @@ LogicalResult StaticFolder::buildSim() {
             Value next = comb::MuxOp::create(b, advance, onStepBit, nextAt(inst));
             bit = resetReg(next, vm.name + "_pending_ahead", 0);
           }
+        } else if (readyAhead && advance && hw::getBitWidth(pending.getType()) == 1 &&
+                   (!vm.pages || vm.pendingNext)) {
+          // `ready-ahead` with one pending bit (no instance to select: a
+          // class of one instance, a window of one slot): the register holds
+          // the bit's next value, whatever the decision -- the copy's
+          // `pending_next` for a page column, else this host cycle's issue
+          // set and answer cleared.
+          Value next;
+          if (vm.pendingNext) {
+            next = copies[c].getResult(vm.firstOutput + 9);
+          } else {
+            Value issued = copies[c].getResult(vm.firstOutput);
+            Value answered = copies[c].getOperand(vm.firstInput);
+            next = comb::AndOp::create(b, comb::OrOp::create(b, pending, issued),
+                                       notOf(answered));
+          }
+          bit = resetReg(next, vm.name + "_pending_ahead", 0);
         }
         terms.push_back(comb::OrOp::create(b, notOf(used), notOf(bit)));
       }
