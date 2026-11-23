@@ -494,7 +494,7 @@ def endpoint_slr(gdir, names):
     """The SLR the generation pins its folded memory endpoint to (foldsim --mem-endpoint-slr: FOLDSIM_MEM_ENDPOINT_SLR
     in foldsim_sim.vh; the flow pins the kernel's mem_fold_ep, its PC demux and their masters there), or None."""
     try:
-        m = re.search(r'^`define FOLDSIM_MEM_ENDPOINT_SLR "?(\d+)"?', open(os.path.join(gdir, 'foldsim_sim.vh')).read(), re.M)
+        m = re.search(r'^`define FOLDSIM_MEM_ENDPOINT_SLR "SLR(\d+)"', open(os.path.join(gdir, 'foldsim_sim.vh')).read(), re.M)
     except OSError:
         return None
     return f'SLR{m.group(1)}' if m and f'SLR{m.group(1)}' in names else None

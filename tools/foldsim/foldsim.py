@@ -3898,6 +3898,10 @@ def main():
     a = foldsim_manifest.parse_args(ap)
     if a.vport_copy_queue < 32 or a.vport_copy_queue & (a.vport_copy_queue - 1):
         ap.error(f'--vport-copy-queue {a.vport_copy_queue}: a power of two, 32 or more')
+    # (An SLR's name, as the floorplan and the flow take it: a bare number reached the floorplan as
+    # USER_SLR_ASSIGNMENT 0 and the flow's binding, which reads SLR<n>, ignored it -- S64 11-23.)
+    if getattr(a, 'mem_endpoint_slr', '') and not re.fullmatch(r'SLR\d+', a.mem_endpoint_slr):
+        ap.error(f'--mem-endpoint-slr {a.mem_endpoint_slr}: an SLR name (SLR0, SLR1, ...)')
     if a.degree_estimator != 'foldsim_cost.py':
         sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
         import foldsim_degree
