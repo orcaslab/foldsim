@@ -30721,7 +30721,7 @@ LogicalResult StaticFolder::buildSim() {
       // (`byTag`, ready-ahead-terms: a term's group is the one it is built
       // in -- its op's group tag, else the level --, not its sources'; at
       // most `per` terms a partial; a term that is a register already is
-      // kept as it is, not counted; and a term that selects by a register
+      // kept as it is, not counted (per 1); and a term that selects by a register
       // is taken too: its leads' logic is its own group's.)
       auto partialize = [&](ArrayRef<Value> ts, StringRef prefix, bool byRegs,
                             unsigned &nTerms, unsigned &nLeft, unsigned &nRegs,
@@ -30731,7 +30731,10 @@ LogicalResult StaticFolder::buildSim() {
       DenseMap<Value, bool> resetOne;   // a lead's term at its registers' reset values
       SmallVector<Value> kept;
       for (Value t : ts) {
-        if (byTag && t.getDefiningOp<seq::FirRegOp>()) {
+        // (With more than one term a register, a term that is a register
+        // already joins its group's AND too: the decision then ANDs a few
+        // registers a group, not every room register.)
+        if (byTag && per <= 1 && t.getDefiningOp<seq::FirRegOp>()) {
           kept.push_back(t);
           continue;
         }
