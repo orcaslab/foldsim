@@ -1202,6 +1202,10 @@ public:
   bool lastAhead = false;
   /// `link-live-last`: a link read's this-host-cycle source chosen last.
   bool linkLiveLast = false;
+  /// `end-ahead`: the lookahead registers' frame end from a register.
+  bool endAhead = false;
+  /// `ring-landed-split`: a class-control group's readiness a term a ring.
+  bool ringLandedSplit = false;
   /// `pp-write-reg`: a PP class's on-chip column writes registered.
   bool ppWriteReg = false;
   unsigned readyAheadTermsPer = 1;
@@ -29572,46 +29576,58 @@ LogicalResult StaticFolder::buildSim() {
         unsigned w = llvm::Log2_32_Ceil(sources.size());
         // The choice, in pieces of at most `regionBits` bits, each chosen by
         // its own copy of the select.
-        // (`link-live-last`: a source whose value is this host cycle's -- its
-        // logic reads an instance's output, not registers alone -- chosen
-        // after the others' select, by its compare with the select
-        // register, so it passes one select level, not the whole tree. Its
-        // entry in the tree is zero: the compare picks it wherever the
-        // select does. The same value.)
+        // (`link-live-last`: with a source whose value is this host cycle's
+        // -- its logic reads an instance's output, not registers alone --
+        // the choice an AND-OR by registered compares (below), not the
+        // select's tree, so the live source passes two levels: the read's
+        // own logic as shallow as that, whatever its inputs' arrival. The
+        // same value.)
         SmallVector<bool> live(sources.size(), false);
         if (linkLiveLast)
           for (unsigned s = 0; s < sources.size(); ++s)
             live[s] = readsInstanceNow(sourceData[s]);
         SmallVector<Value> chosen;
+        bool anyLive = llvm::is_contained(live, true);
         for (unsigned low = 0; low < width; low += regionBits) {
           unsigned n = std::min<unsigned>(regionBits, width - low);
-          Value select = tableThenReg(b, ctl.inst2, rows, w, [&](Value v) {
-            return copyReg(v, consumer.name + "_select" + Twine(at) + "_" + Twine(low));
-          });
           auto pieceOf = [&](uint64_t s) -> Value {
             return b.createOrFold<comb::ExtractOp>(b.getIntegerType(n), sourceData[s], low);
           };
-          bool anyLive = llvm::is_contained(live, true);
-          bool allLive = llvm::all_of(live, [](bool l) { return l; });
-          SmallVector<Value> elements;
-          for (uint64_t s = (uint64_t(1) << w); s-- > 0;) {
-            uint64_t src = std::min<uint64_t>(s, sources.size() - 1);
-            elements.push_back(anyLive && !allLive && live[src] ? constant(n, 0)
-                                                                : pieceOf(src));
-          }
-          Value got = hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, elements), select);
-          if (anyLive && !allLive) {
-            // (Indices past the last source read the last one's value.)
-            unsigned last = sources.size() - 1;
-            for (unsigned src = 0; src <= last; ++src)
-              if (live[src])
-                got = comb::MuxOp::create(
-                    b,
-                    src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge, select,
+          // (With a live source, the choice is an AND-OR by a register a
+          // source, each its compare of the select's next value, registered
+          // with it (the last source's: past it, as the select's padding):
+          // a source passes an AND and the OR, two levels, whatever the
+          // sources' count.)
+          unsigned last = sources.size() - 1;
+          SmallVector<Value> hots;
+          Value select = tableThenReg(b, ctl.inst2, rows, w, [&](Value v) {
+            if (anyLive)
+              for (unsigned src = 0; src <= last; ++src)
+                hots.push_back(copyReg(
+                    src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge, v,
                                                        constant(w, src))
-                                : eq(select, src),
-                    pieceOf(src), got);
+                                : eq(v, src),
+                    consumer.name + "_hot" + Twine(at) + "_" + Twine(low) + "_" + Twine(src)));
+            return copyReg(v, consumer.name + "_select" + Twine(at) + "_" + Twine(low));
+          });
+          Value got;
+          if (anyLive) {
+            // (A select taken as a register already: its compares.)
+            if (hots.empty())
+              for (unsigned src = 0; src <= last; ++src)
+                hots.push_back(src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
+                                                                  select, constant(w, src))
+                                           : eq(select, src));
+            SmallVector<Value> ors;
+            for (unsigned src = 0; src <= last; ++src)
+              ors.push_back(comb::MuxOp::create(b, hots[src], pieceOf(src), constant(n, 0)));
+            got = comb::OrOp::create(b, ors, false);
             ++liveLastReads;
+          } else {
+            SmallVector<Value> elements;
+            for (uint64_t s = (uint64_t(1) << w); s-- > 0;)
+              elements.push_back(pieceOf(std::min<uint64_t>(s, last)));
+            got = hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, elements), select);
           }
           chosen.push_back(got);
         }
@@ -31171,6 +31187,24 @@ LogicalResult StaticFolder::buildSim() {
     // a lookahead register (the table at the position's next). A readiness
     // term's lead (ready-ahead-terms) then reads registers, not posD's
     // increment and the compare after it. The same value every host cycle.
+    // `end-ahead`: the frame's end (posD at ii - 1 or ii), which every
+    // lookahead register's next selects by, from a register of its own as
+    // `last-ahead`'s: its next a select by the decision of two constants
+    // and a lookahead register (the end at the position after). The
+    // registers built after it read the register, not posD's compares.
+    if (endAhead && lookaheadTables && advance) {
+      SmallVector<uint64_t> row(ii + 1, 0);
+      row[ii - 1] = row[ii] = 1;
+      Value onStep = comb::MuxOp::create(
+          b, end,
+          comb::MuxOp::create(b, go, constant(1, row[0]), constant(1, row[ii])),
+          atNext(row, 1));
+      auto self = backedges.get(i1);
+      // posD resets to `ii`: the register to the end there.
+      Value r = resetReg(comb::MuxOp::create(b, advance, onStep, self), "vend_ahead", row[ii]);
+      self.setValue(r);
+      end = r;
+    }
     Value lastAheadReg;
     auto lastAt = [&]() -> Value {
       if (!lastAhead || !lookaheadTables || !advance)
@@ -31871,6 +31905,18 @@ LogicalResult StaticFolder::buildSim() {
               if (gi.first == grp)
                 all.push_back(ringBuilt.at(key).landed);
             landedBits = all.size() == 1 ? all.front() : Value(comb::AndOp::create(b, all, false));
+          }
+          // (`ring-landed-split`: a term a ring, each its own landed bit at
+          // the entry -- the AND's bit is the bits' AND -- so that a term's
+          // lead is one ring's landing, not the group's AND of them.)
+          if (ringLandedSplit && grp) {
+            for (auto &[key, gi] : ringGroupOf)
+              if (gi.first == grp)
+                terms.push_back(comb::OrOp::create(
+                    b, ValueRange{notOf(uv), skip,
+                                  bitAt(ringBuilt.at(key).landed, plan.entries, entry, eb)},
+                    false));
+            continue;
           }
           Value landed = bitAt(landedBits, plan.entries, entry, eb);
           terms.push_back(comb::OrOp::create(b, ValueRange{notOf(uv), skip, landed}, false));
@@ -36937,6 +36983,8 @@ void FoldStaticPass::runOnOperation() {
   folder.lookaheadStepRegs = lookaheadStepRegs;
   folder.lastAhead = lastAhead;
   folder.linkLiveLast = linkLiveLast;
+  folder.endAhead = endAhead;
+  folder.ringLandedSplit = ringLandedSplit;
   folder.ppWriteReg = ppWriteReg;
   folder.readyAheadTermsPer = readyAheadTermsPer;
   if (advancePartialsAt != "source" && advancePartialsAt != "reader") {

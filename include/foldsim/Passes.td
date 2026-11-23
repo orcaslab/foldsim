@@ -1585,11 +1585,22 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "(ready-ahead-terms) no longer starts at the position's increment "
            "and compare. The same values: no schedule or host cycle moves">,
     Option<"linkLiveLast", "link-live-last", "bool", "false",
-           "A link read of several sources: a source whose value is this "
-           "host cycle's (its logic reads an instance's output) chosen after "
-           "the other sources' select, by its compare with the select "
-           "register, its entry in the select zero: it passes one select "
-           "level, not the whole tree. The same values">,
+           "A link read of several sources one of which is this host "
+           "cycle's (its logic reads an instance's output): the choice an "
+           "AND-OR by a register a source (its compare of the select's next "
+           "value), not the select's tree, so a source passes two levels. "
+           "The same values">,
+    Option<"endAhead", "end-ahead", "bool", "false",
+           "With lookahead-tables: the frame's end (the position at ii - 1 "
+           "or ii) that each lookahead register's next selects by, from a "
+           "register of its own (its next a select by the decision of two "
+           "constants and a lookahead register), not the position's "
+           "compares. The same values">,
+    Option<"ringLandedSplit", "ring-landed-split", "bool", "false",
+           "With vmem-ring-class-control and virtual readiness: a group's "
+           "readiness a term per ring (each ring's landed bit at the entry), "
+           "not one term of the rings' landed bits ANDed: each term's lead "
+           "reads one ring's landing. The same values">,
     Option<"ppWriteReg", "pp-write-reg", "bool", "false",
            "state-in-ram-pp: each on-chip column's write (data, lane enables, "
            "enable, address) registered a host cycle, off the state pass's "

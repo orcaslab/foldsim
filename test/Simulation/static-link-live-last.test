@@ -1,8 +1,8 @@
 # REQUIRES: verilator
 # --link-live-last: a link read of several sources, one of whose values is this
-# host cycle's (its logic reads an instance's output), chooses that source
-# after the other sources' select, by its compare with the select register (its
-# entry in the select zero): it passes one select level, not the tree. The same
+# host cycle's (its logic reads an instance's output), chooses by an AND-OR of
+# registers a source (each its compare of the select's next value), not the
+# select's tree: a source passes two levels whatever the sources. The same
 # MATCH in the same host cycles as without it (Driver/Inputs/late, tb_late): one
 # copy and two copies; stalls.
 # RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/late

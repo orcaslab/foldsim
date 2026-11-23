@@ -436,6 +436,10 @@ def frame_options(a):
         fold += ' last-ahead'
     if getattr(a, 'link_live_last', False):
         fold += ' link-live-last'
+    if getattr(a, 'end_ahead', False):
+        fold += ' end-ahead'
+    if getattr(a, 'ring_landed_split', False):
+        fold += ' ring-landed-split'
     if getattr(a, 'ready_ahead_terms', False):
         fold += ' ready-ahead-terms'
         if getattr(a, 'ready_ahead_terms_per', 1) != 1:
@@ -2932,9 +2936,15 @@ def build_parser():
                          '(its next a select of constants and a lookahead register): a readiness term\'s lead no '
                          'longer starts at the position\'s increment; the same values (fold-static last-ahead)')
     ap.add_argument('--link-live-last', action='store_true',
-                    help='a link read of several sources: a source read this host cycle (from an instance output) '
-                         'chosen after the others\' select by its compare with the select register: one select '
-                         'level, not the tree; the same values (fold-static link-live-last)')
+                    help='a link read of several sources, one read this host cycle (from an instance output): the '
+                         'choice an AND-OR by registered compares, not the select tree; the same values (fold-static '
+                         'link-live-last)')
+    ap.add_argument('--end-ahead', action='store_true',
+                    help='the lookahead registers\' frame end from a register of its own, not the position\'s '
+                         'compares; the same values (fold-static end-ahead)')
+    ap.add_argument('--ring-landed-split', action='store_true',
+                    help='with vmem ring class control: a readiness term per ring (its landed bit at the entry), '
+                         'not the rings\' landed bits ANDed; the same values (fold-static ring-landed-split)')
     ap.add_argument('--pp-write-reg', action='store_true',
                     help='state-in-ram-pp: on-chip column writes registered a host cycle (needs II >= 4; fold-static '
                          'pp-write-reg)')
