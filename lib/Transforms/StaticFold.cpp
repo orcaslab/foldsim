@@ -1001,6 +1001,8 @@ public:
   /// `slr-env-home` (with slr-group-env): an output channel a group
   /// computes gets its elastic buffer in that group.
   bool slrEnvHome = false;
+  /// `slr-env-valid-reg`: an output channel's presented valid a register.
+  bool slrEnvValidReg = false;
   /// `slr-env-in-home` (with slr-group-env and slr-group-own): an input's
   /// first stage read by one group alone is that group's.
   bool slrEnvInHome = false;
@@ -30773,6 +30775,12 @@ LogicalResult StaticFolder::buildSim() {
         late.push_back(advance);
       if (goValue && !goValue.getDefiningOp<hw::ConstantOp>())
         late.push_back(goValue);
+      // (`byTag`, ready-ahead-terms: `go` the last select, beside the
+      // register: the frame's start is the deeper of the two (every
+      // environment input's token, an AND of ports until slr-group-env
+      // stages them), the advance an AND of the terms' registers.)
+      if (byTag && late.size() == 2)
+        std::swap(late[0], late[1]);
       auto cofactor = [&](Value root, ArrayRef<std::pair<Value, bool>> at) -> Value {
         DenseMap<Value, Value> memo;
         for (auto [v, c] : at)
@@ -33555,6 +33563,19 @@ LogicalResult StaticFolder::extractGroups() {
           b, loc, push, andOf({full, notOf(fired)})));
       auto p1 = rreg(fired, chan + "_envshown");    // next set below
       Value o = andOf({full, notOf(p1), notOf(fired), notOf(rst)});
+      // `slr-env-valid-reg`: the presented valid a register of its own,
+      // its next the same function a host cycle ahead (full's next, shown
+      // = the valid itself, fired's next = the stages' first registers),
+      // the reset taken a host cycle earlier: the channel leaves its group
+      // from registers alone. Equal to the logic valid in every host cycle
+      // but the first of a reset (the buffer, full, resets then anyway,
+      // as the stages see the reset late under slr-group-reset).
+      if (slrEnvValidReg) {
+        auto v = rreg(fired, chan + "_envvalid");  // next set below
+        Value firedNext = andOf({o1, y1});
+        v.getNextMutable().assign(andOf({full.getNext(), notOf(v), notOf(firedNext), notOf(rst)}));
+        o = v;
+      }
       p1.getNextMutable().assign(o);
       o1.getNextMutable().assign(o);
       y.replaceAllUsesExcept(notOf(full), y1);
@@ -36531,6 +36552,7 @@ void FoldStaticPass::runOnOperation() {
   gUramCascadeMax = uramCascadeMax;
   folder.slrGroupEnv = slrGroupEnv;
   folder.slrEnvHome = slrEnvHome;
+  folder.slrEnvValidReg = slrEnvValidReg;
   folder.slrEnvInHome = slrEnvInHome;
   folder.slrCrossCofactor = slrCrossCofactor;
   folder.slrCrossCofactorOutputs = slrCrossCofactorOutputs;

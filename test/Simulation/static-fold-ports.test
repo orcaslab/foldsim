@@ -76,6 +76,14 @@
 # RUN: %t/eb/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +lo=100 +hi=400 +stall=20 | FileCheck %s --check-prefix=EH3
 # EH2: {{^}}MATCH 196 cycles in 14740 host cycles
 # EH3: {{^}}MATCH 196 cycles in 71403 host cycles
+# --slr-env-valid-reg on top: each output channel's presented valid a register
+# (its next a host cycle ahead): the same MATCH in the same host cycles.
+# RUN: foldsim --srcs top.f --top Top --out %t/ev --static --nest --modulo --fold-ports 'mp_([0-9]+)_(.*)' --fold-ports-reset rst --copies Unit:2 --slr-groups --slr-region v80 --slr-assign Unit:0,Unit_copy1:1,Top_model:2 --slr-group-control --slr-group-reset --slr-level 2 --slr-group-ports --slr-group-env --slr-group-own 1000 --slr-env-home --slr-env-valid-reg Unit > %t/ev.log 2>&1
+# RUN: FileCheck %s --check-prefix=EV < %t/ev/foldsim_sim.sv
+# EV: req_envvalid{{(_[0-9]+)?}} <=
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/ev -Mdir %t/ev/obj %S/Inputs/tb_ports.sv top.sv %t/ev/foldsim_sim.sv > %t/ev/build.log 2>&1
+# RUN: %t/ev/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +lo=1 +hi=60 +stall=30 | FileCheck %s --check-prefix=EH2
+# RUN: %t/ev/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +lo=100 +hi=400 +stall=20 | FileCheck %s --check-prefix=EH3
 # --slr-cross-cofactor 3 on top: the registers reading another partition's
 # one-bit values through logic take them in a select: the same MATCH in the
 # same host cycles.

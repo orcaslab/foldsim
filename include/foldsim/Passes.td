@@ -1031,6 +1031,13 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "(the folded memory endpoint, --mem-endpoint-slr) no longer "
            "detours through the level's SLR. The same registers, the same "
            "values in every host cycle">,
+    Option<"slrEnvValidReg", "slr-env-valid-reg", "bool", "false",
+           "With slr-group-env: an output channel's presented valid is a "
+           "register of its own (its next the buffer's valid function a "
+           "host cycle ahead, the reset taken a host cycle earlier), not a "
+           "LUT over the buffer's registers: the channel leaves its group "
+           "(slr-env-home) from registers alone. The same valid in every "
+           "host cycle but a reset's first">,
     Option<"slrEnvHome", "slr-env-home", "bool", "false",
            "With slr-group-env: an output channel whose valid and data one "
            "group computes (a folded port record built in its producers' "

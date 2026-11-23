@@ -650,6 +650,8 @@ def frame_options(a):
         fold += ' slr-group-ports'
     if getattr(a, 'slr_env_home', False):
         fold += ' slr-env-home'
+    if getattr(a, 'slr_env_valid_reg', False):
+        fold += ' slr-env-valid-reg'
     if getattr(a, 'slr_env_in_home', False):
         fold += ' slr-env-in-home'
     if getattr(a, 'slr_group_outputs', False):
@@ -3375,6 +3377,10 @@ def build_parser():
                          'one SLR group alone is in that group, not the level (foldsim-fold-static slr-env-in-home): '
                          'S64 11-23, v16k\'s folded memory response (endpoint in SLR0, reader in SLR1) went through '
                          'the level\'s first stage in SLR2')
+    ap.add_argument('--slr-env-valid-reg', action='store_true',
+                    help='with --slr-group-env: an output channel\'s presented valid a register (its next the valid a '
+                         'host cycle ahead): the channel leaves its group from registers alone (fold-static '
+                         'slr-env-valid-reg)')
     ap.add_argument('--slr-env-home', action='store_true',
                     help='with --slr-group-env: an output channel one SLR group computes (a folded record, with '
                          '--slr-group-ports) gets its elastic buffer in that group (foldsim-fold-static slr-env-home; '
