@@ -1196,6 +1196,10 @@ public:
   /// groups' decision is that register. The same values (advance-partials'
   /// leads, grouped by the term's own group, not by its sources).
   bool readyAheadTerms = false;
+  /// `lookahead-step-regs`: each lookahead register's step from a register.
+  bool lookaheadStepRegs = false;
+  /// `pp-write-reg`: a PP class's on-chip column writes registered.
+  bool ppWriteReg = false;
   unsigned readyAheadTermsPer = 1;
   unsigned rtermTerms = 0, rtermLeft = 0, rtermRegs = 0;
   unsigned partialTerms = 0, partialLeft = 0, partialRegs = 0, partialReplicas = 0;
@@ -21020,6 +21024,11 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
                          hw::getBitWidth(res3.getType()) ==
                              std::max(1u, llvm::Log2_32_Ceil(resPow)))) &&
            "a partly resident PP class without its resident index input");
+    if (ppWriteReg && ii < 4) {
+      model.emitError() << "pp-write-reg: " << cls.name << ": II " << ii
+                        << " < 4 (a row's write would land after its next read)";
+      return failure();
+    }
     for (unsigned c = 0; c < columns; ++c) {
       if (c % 16 == 0) {
         Group g;
@@ -21303,7 +21312,23 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
         enable = comb::AndOp::create(b, enable, mask);
         mask = Value();
       }
-      seq::FirMemWriteOp::create(b, col.memory, g.wAddr, hostClock, enable, data,
+      Value wAddr = g.wAddr;
+      // (`pp-write-reg`: the write a host cycle later, from registers. A
+      // row's pass reads it two host cycles after its stage-3 decision and
+      // writes it three after; its next pass (the next frame's) is at least
+      // II host cycles on, so a write one later lands before that read when
+      // II >= 4: checked by the pass.)
+      if (ppWriteReg) {
+        auto wreg = [&](Value v, const Twine &what) {
+          return keepReg(v, "pp_col" + Twine(c) + "_w" + what);
+        };
+        enable = wreg(enable, "en");
+        data = wreg(data, "data");
+        wAddr = wreg(wAddr, "addr");
+        if (mask)
+          mask = wreg(mask, "mask");
+      }
+      seq::FirMemWriteOp::create(b, col.memory, wAddr, hostClock, enable, data,
                                  mask);
     }
     if (compactCols)
@@ -30984,7 +31009,11 @@ LogicalResult StaticFolder::buildSim() {
     DenseMap<Value, AheadParts> aheadOf;
     /// `ready-ahead`: each instance register's step register, one a class.
     DenseMap<Value, Value> stepAheadOf;
+    std::function<Value(ArrayRef<uint64_t>, unsigned, bool)> atNextImpl;
     auto atNext = [&](ArrayRef<uint64_t> row, unsigned width) -> Value {
+      return atNextImpl(row, width, lookaheadStepRegs);
+    };
+    atNextImpl = [&](ArrayRef<uint64_t> row, unsigned width, bool stepReg) -> Value {
       if (!lookaheadTables)
         return table(b, next, row, width);
       bool uniform = llvm::all_of(row, [&](uint64_t v) { return v == row[0]; });
@@ -30993,7 +31022,19 @@ LogicalResult StaticFolder::buildSim() {
       SmallVector<uint64_t> step(ii + 1, 0);
       for (unsigned p = 0; p <= ii; ++p)
         step[p] = row[nx(nx(p))];       // posD + 1 within the frame
-      Value stepRead = table(b, posD, step, width);
+      // (`lookahead-step-regs`: the step a lookahead register of its own --
+      // the table one position on, at the position's next: within the
+      // frame, the step's table at the position, as ready-ahead's index
+      // register -- whose own step is a table: one level of registers.)
+      Value stepRead;
+      if (stepReg) {
+        SmallVector<uint64_t> row2(ii + 1, 0);
+        for (unsigned p = 0; p <= ii; ++p)
+          row2[p] = row[nx(p)];
+        stepRead = atNextImpl(row2, width, false);
+      } else {
+        stepRead = table(b, posD, step, width);
+      }
       Value onStep = comb::MuxOp::create(
           b, end, comb::MuxOp::create(b, go, constant(width, row[nx(0)]),
                                       constant(width, row[nx(ii)])),
@@ -36737,6 +36778,8 @@ void FoldStaticPass::runOnOperation() {
   folder.advancePartialsTerms = advancePartialsTerms;
   folder.goPartials = goPartials;
   folder.readyAheadTerms = readyAheadTerms;
+  folder.lookaheadStepRegs = lookaheadStepRegs;
+  folder.ppWriteReg = ppWriteReg;
   folder.readyAheadTermsPer = readyAheadTermsPer;
   if (advancePartialsAt != "source" && advancePartialsAt != "reader") {
     getOperation().emitError("fold-static: advance-partials-at is source or reader");

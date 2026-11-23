@@ -1,0 +1,31 @@
+# REQUIRES: verilator
+# --lookahead-step-regs: each lookahead register's step within the frame (the
+# table at the position after its next) is read from a lookahead register of
+# its own, not from a table of the position in front of its select, so a
+# lookahead register's next is a select of registers and a readiness term's
+# lead (--ready-ahead-terms) starts at registers. The same decision every host
+# cycle: the same MATCH in the same host cycles as without the option
+# (Driver/Inputs/vmem_multi: eight rings, one class control, bubbles, two SLR
+# groups, tb_vmem_multi with RNG_STREAMS), and twice the lookahead registers.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/base --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms Leaf > %t/base.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/st --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs Leaf > %t/st.log 2>&1
+# RUN: grep -c "vready_ahead[0-9]* = seq.firreg" %t/base/foldsim_sim.mlir | FileCheck %s --check-prefix=BASE
+# RUN: grep -c "vready_ahead[0-9]* = seq.firreg" %t/st/foldsim_sim.mlir | FileCheck %s --check-prefix=ST
+# BASE: {{^}}26
+# ST: {{^}}52
+# RUN: python3 %S/Inputs/vmem_bind.py %t/base/foldsim_sim.json %t/base
+# RUN: python3 %S/Inputs/vmem_bind.py %t/st/foldsim_sim.json %t/st
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/base --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/base/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/base/foldsim_sim.sv > %t/base/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/st --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/st/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/st/foldsim_sim.sv > %t/st/build.log 2>&1
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/base/r1.txt
+# RUN: %t/st/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/st/r1.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/base/r2.txt
+# RUN: %t/st/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/st/r2.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/base/r3.txt
+# RUN: %t/st/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/st/r3.txt
+# RUN: FileCheck %s < %t/st/r3.txt
+# RUN: diff %t/base/r1.txt %t/st/r1.txt
+# RUN: diff %t/base/r2.txt %t/st/r2.txt
+# RUN: diff %t/base/r3.txt %t/st/r3.txt
+# CHECK: {{^}}MATCH 196 cycles in

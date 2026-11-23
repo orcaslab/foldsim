@@ -428,6 +428,10 @@ def frame_options(a):
         fold += ' room-ahead-and-groups'
     if getattr(a, 'ring_cands_home', False):
         fold += ' ring-cands-home'
+    if getattr(a, 'lookahead_step_regs', False):
+        fold += ' lookahead-step-regs'
+    if getattr(a, 'pp_write_reg', False):
+        fold += ' pp-write-reg'
     if getattr(a, 'ready_ahead_terms', False):
         fold += ' ready-ahead-terms'
         if getattr(a, 'ready_ahead_terms_per', 1) != 1:
@@ -2915,6 +2919,13 @@ def build_parser():
     ap.add_argument('--ring-cands-home', action='store_true',
                     help='with shared vmem ring images and SLR groups: each image grant candidate register in its '
                          'ring\'s group; the same values (fold-static ring-cands-home)')
+    ap.add_argument('--lookahead-step-regs', action='store_true',
+                    help='each lookahead register\'s step within the frame from a lookahead register of its own, not '
+                         'a table of the position: a readiness term\'s lead starts at registers (fold-static '
+                         'lookahead-step-regs)')
+    ap.add_argument('--pp-write-reg', action='store_true',
+                    help='state-in-ram-pp: on-chip column writes registered a host cycle (needs II >= 4; fold-static '
+                         'pp-write-reg)')
     ap.add_argument('--ready-ahead-terms', action='store_true',
                     help='with --static and virtual memories: each readiness term of the frame decision whose '
                          'logic reads only registers (a vmem ring use\'s landed bit, a pending term) computed a '

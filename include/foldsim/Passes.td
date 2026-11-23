@@ -1567,6 +1567,22 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "candidate register of the image's pick in the group of the "
            "ring logic it takes (its ring's), not the image's: the pick "
            "reads registers across an SLR. The same values">,
+    Option<"lookaheadStepRegs", "lookahead-step-regs", "bool", "false",
+           "With lookahead-tables: each lookahead register's step within the "
+           "frame (the table at the position after its next) read from a "
+           "lookahead register of its own, as ready-ahead does for the pending "
+           "select's index, not from a table of the position in front of its "
+           "select: a register's next is then a select of registers, and a "
+           "readiness term's lead (ready-ahead-terms) no longer starts at the "
+           "position's compares. The same values: no schedule or host cycle "
+           "moves">,
+    Option<"ppWriteReg", "pp-write-reg", "bool", "false",
+           "state-in-ram-pp: each on-chip column's write (data, lane enables, "
+           "enable, address) registered a host cycle, off the state pass's "
+           "next-state logic. Every row is passed once a frame, so a row's "
+           "next read comes at least II host cycles after its write: the "
+           "write lands before it when II >= 4 (refused below). The same "
+           "values: no schedule or host cycle moves">,
     Option<"readyAheadTerms", "ready-ahead-terms", "bool", "false",
            "With virtual memories: each term of the frame decision's "
            "readiness whose logic reads only registers (a vmem ring use's "
