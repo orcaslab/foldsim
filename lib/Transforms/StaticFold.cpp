@@ -11149,7 +11149,8 @@ LogicalResult StaticFolder::chooseGroups() {
     }
     return std::make_pair(bnd, cut);
   };
-  auto overflowOf = [&](ArrayRef<int> at) -> double {
+  std::string overflowWhat;
+  auto overflowOf = [&](ArrayRef<int> at, bool describe = false) -> double {
     SmallVector<uint64_t> u(slrGroups, 0);
     SmallVector<SmallVector<uint64_t>> um(slrGroups, SmallVector<uint64_t>(moreKinds, 0));
     for (unsigned c = 0; c < n; ++c) {
@@ -11158,20 +11159,29 @@ LogicalResult StaticFolder::chooseGroups() {
         um[at[c]][r] += moreOf(c, r);
     }
     double o = 0;
-    auto add = [&](uint64_t used, uint64_t cap) {
-      if (cap && used > cap)
+    if (describe)
+      overflowWhat.clear();
+    SmallVector<StringRef> kindNames;
+    StringRef(slrResources).split(kindNames, ',', -1, false);
+    auto add = [&](uint64_t used, uint64_t cap, const std::string &what) {
+      if (cap && used > cap) {
         o += double(used - cap) / double(cap);
+        if (describe)
+          overflowWhat += (overflowWhat.empty() ? "" : ", ") + what + " +" + std::to_string(used - cap) +
+                          " of " + std::to_string(cap);
+      }
     };
     for (unsigned g = 0; g < slrGroups; ++g) {
-      add(u[g], slrCaps[g]);
+      add(u[g], slrCaps[g], "group " + std::to_string(g) + " sites");
       for (size_t r = 0; r < moreKinds; ++r)
-        add(um[g][r], slrCapsMore[g][r]);
+        add(um[g][r], slrCapsMore[g][r],
+            "group " + std::to_string(g) + " " + (r < kindNames.size() ? kindNames[r].str() : "resource"));
     }
     if (budgeted) {
       SmallVector<uint64_t> over;
       boundaryOf(at, over);
-      for (auto x : over)
-        add(x, sllBudget);
+      for (auto [b, x] : llvm::enumerate(over))
+        add(x, sllBudget, "boundary " + std::to_string(b) + "-" + std::to_string(b + 1) + " link bits");
     }
     if (slrAdjacent && !slrCapacitySpecs.empty())
       for (unsigned x = 0; x < n; ++x) {
@@ -11258,13 +11268,30 @@ LogicalResult StaticFolder::chooseGroups() {
       llvm::errs() << "foldsim-fold-static: slr-groups: the repaired greedy assignment fits ("
                    << cut << " link wires between groups)\n";
     } else {
-      repairLeft = llvm::formatv("{0:f4}", o).str() + " (sum of overflow fractions)";
+      overflowOf(at, true);
+      repairLeft = llvm::formatv("{0:f4}", o).str() + " (sum of overflow fractions: " + overflowWhat + ")";
     }
   }
   // (Where the classes need more than the groups hold in all, no assignment
   // fits whatever the order: the search runs unpruned by room, for its
   // least-overflow message.)
   bool roomPrune = !roomShort(0);
+  {
+    // The classes' demand against the groups' room in all, each resource.
+    SmallVector<StringRef> kinds;
+    StringRef(slrResources).split(kinds, ',', -1, false);
+    std::string line = "foldsim-fold-static: slr-groups: demand in all: sites " +
+                       std::to_string(restSites[0]) + " of " +
+                       std::to_string(std::accumulate(slrCaps.begin(), slrCaps.end(), uint64_t(0)));
+    for (size_t r = 0; r < moreKinds; ++r) {
+      uint64_t room = 0;
+      for (unsigned g = 0; g < slrGroups; ++g)
+        room += slrCapsMore[g][r];
+      line += ", " + (r < kinds.size() ? kinds[r].str() : "resource " + std::to_string(r + 1)) + " " +
+              std::to_string(restMore[0][r]) + " of " + std::to_string(room);
+    }
+    llvm::errs() << line << (roomPrune ? "" : " (past the groups' room in all: no assignment fits)") << "\n";
+  }
   std::function<void(unsigned, unsigned, uint64_t, uint64_t)> visit =
       [&](unsigned k, unsigned opened, uint64_t cut, uint64_t bound) {
         if (++visited > slrSearchNodes ||
