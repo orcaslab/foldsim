@@ -345,6 +345,12 @@ struct Class {
     /// alone; 0 for a memory of the model (the class's instances).
     bool pages = false;
     unsigned instWidth = 0, instances = 0;
+    /// `ready-ahead` on a page column: the copy also outputs its pending
+    /// bits' next value (`pending_next`, at firstOutput + 9), which the
+    /// simulator's lookahead register reads at the next instance (a page's
+    /// pending bits follow their own fetch-count rule, not the issue and
+    /// answer ports).
+    bool pendingNext = false;
     /// Mask lanes of this many bits (not whole bytes), each padded to whole
     /// bytes in the row (dataWidth, maskWidth the padded ones); 0: none.
     unsigned laneBits = 0;
@@ -22102,6 +22108,13 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
                                            "wr_data",  "wr_mask", "pending"};
     for (auto [what, value] : llvm::zip(ArrayRef<StringRef>(kPortNames), values))
       ports.push_back({b.getStringAttr(name + what), value});
+    // (`ready-ahead`: the pending register's next value too, as the copy
+    // computes it; its reset is the simulator's, as the lookahead register's.)
+    if (readyAhead)
+      if (auto reg = values[8].getDefiningOp<seq::FirRegOp>()) {
+        ports.push_back({b.getStringAttr(name + "pending_next"), reg.getNext()});
+        vm.pendingNext = true;
+      }
     copy.appendOutputs(ports);
   }
   // pp-idle-skip: the clean output after every other.
@@ -31717,9 +31730,10 @@ LogicalResult StaticFolder::buildSim() {
           // value (as the copy computes it: set by this host cycle's issue,
           // cleared by its answer, zero after a reset), so the register
           // holds the bit above every host cycle and the decision ANDs
-          // registers. (Off-chip pages keep their own pending logic.)
+          // registers. (An off-chip page column's bits follow its fetch
+          // count: their next value is the copy's `pending_next` output.)
           auto ahead = aheadOf.find(inst);
-          if (readyAhead && !vm.pages && advance && ahead != aheadOf.end()) {
+          if (readyAhead && (!vm.pages || vm.pendingNext) && advance && ahead != aheadOf.end()) {
             auto parts = ahead->second;
             // The step's index from a lookahead register of its own (the
             // table one position on, at the position's next: within the
@@ -31747,7 +31761,13 @@ LogicalResult StaticFolder::buildSim() {
             };
             unsigned cw = std::max({pw, iw, (unsigned)hw::getBitWidth(issuedInst.getType()),
                                     (unsigned)hw::getBitWidth(answeredInst.getType())});
+            // (A page column's pending bits: the copy's own next value.)
+            Value pendingNextOut =
+                vm.pendingNext ? copies[c].getResult(vm.firstOutput + 9) : Value();
             auto nextAt = [&](Value idx) -> Value {
+              if (pendingNextOut)
+                return b.createOrFold<comb::ExtractOp>(
+                    i1, comb::ShrUOp::create(b, pendingNextOut, fit(idx, pw)), 0);
               Value cur = b.createOrFold<comb::ExtractOp>(
                   i1, comb::ShrUOp::create(b, pending, fit(idx, pw)), 0);
               Value set = comb::AndOp::create(

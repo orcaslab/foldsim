@@ -1,0 +1,61 @@
+# REQUIRES: verilator
+# --ready-ahead on page columns: a page column's pending bits (a streamed PP
+# class's window slots', --state-in-ram-pp; an off-chip page column's
+# instances, --storage pages=hbm) follow their own fetch-count rule (set at a
+# fetch's first page, cleared when its last page comes in), not the copy's
+# issue and answer ports. The copy outputs its pending register's next value
+# (`vm<k>_pending_next`) and the simulator's lookahead register
+# (`<vm>_pending_ahead`) reads it at the next position's instance, so the
+# decision ANDs a register here too. The same decision every host cycle: the
+# same MATCH in the same host cycles as without the option (Inputs/tb_pages.sv),
+# at response latencies of 1-60 host cycles, stalls, full controllers and
+# bubbles. (A mutant reading the current bits instead moves the host cycles of
+# eight of these nine runs.)
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: cd %S/../Driver/Inputs/paged16 && env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/btb --static --nest --modulo --bubbles --state-in-ram Leaf::4 --state-scratch-bits 4000 --state-in-ram-pp --page-engines 4 --page-engines-pp --pp-beat-bits 144 Leaf > %t/btb.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged16 && env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/btbr --static --nest --modulo --bubbles --state-in-ram Leaf::4 --state-scratch-bits 4000 --state-in-ram-pp --page-engines 4 --page-engines-pp --pp-beat-bits 144 --ready-ahead Leaf > %t/btbr.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged && env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/p4b --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --bubbles --modulo Leaf > %t/p4b.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged && env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/p4br --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --bubbles --modulo --ready-ahead Leaf > %t/p4br.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged && foldsim --srcs top.f --top Top --out %t/win --static --page 3 --storage Leaf:pages=hbm --page-hbm-window 4 --nest --bubbles --modulo --page-hbm-column-bits 64 Leaf > %t/win.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged && foldsim --srcs top.f --top Top --out %t/winr --static --page 3 --storage Leaf:pages=hbm --page-hbm-window 4 --nest --bubbles --modulo --page-hbm-column-bits 64 --ready-ahead Leaf > %t/winr.log 2>&1
+# RUN: FileCheck %s --check-prefix=IR < %t/p4br/foldsim_sim.mlir
+# IR: out vm0_pending_next : i2
+# IR: %pps0_rows_pending_ahead = seq.firreg {{%[^ ]+}} clock %hostClock reset sync %hostReset
+# RUN: FileCheck %s --check-prefix=WIN < %t/winr/foldsim_sim.mlir
+# WIN: _pending_ahead = seq.firreg
+# RUN: cd %S/../Driver/Inputs/paged16 && %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/btb -DBUBBLES -Mdir %t/btb/obj %S/Inputs/tb_pages.sv top.sv %t/btb/foldsim_sim.sv > %t/btb/build.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged16 && %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/btbr -DBUBBLES -Mdir %t/btbr/obj %S/Inputs/tb_pages.sv top.sv %t/btbr/foldsim_sim.sv > %t/btbr/build.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged && %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p4b -DBUBBLES -Mdir %t/p4b/obj %S/Inputs/tb_pages.sv top.sv %t/p4b/foldsim_sim.sv > %t/p4b/build.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged && %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p4br -DBUBBLES -Mdir %t/p4br/obj %S/Inputs/tb_pages.sv top.sv %t/p4br/foldsim_sim.sv > %t/p4br/build.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged && %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/win -DBUBBLES -Mdir %t/win/obj %S/Inputs/tb_pages.sv top.sv %t/win/foldsim_sim.sv > %t/win/build.log 2>&1
+# RUN: cd %S/../Driver/Inputs/paged && %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/winr -DBUBBLES -Mdir %t/winr/obj %S/Inputs/tb_pages.sv top.sv %t/winr/foldsim_sim.sv > %t/winr/build.log 2>&1
+# RUN: %t/btb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | grep -E 'MATCH|PROTOCOL' > %t/btb/r1.txt
+# RUN: %t/btb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | grep -E 'MATCH|PROTOCOL' > %t/btb/r2.txt
+# RUN: %t/btb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +bubble=30 +full=10 | grep -E 'MATCH|PROTOCOL' > %t/btb/r3.txt
+# RUN: %t/btbr/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | grep -E 'MATCH|PROTOCOL' > %t/btbr/r1.txt
+# RUN: %t/btbr/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | grep -E 'MATCH|PROTOCOL' > %t/btbr/r2.txt
+# RUN: %t/btbr/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +bubble=30 +full=10 | grep -E 'MATCH|PROTOCOL' > %t/btbr/r3.txt
+# RUN: %t/p4b/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | grep -E 'MATCH|PROTOCOL' > %t/p4b/r1.txt
+# RUN: %t/p4b/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | grep -E 'MATCH|PROTOCOL' > %t/p4b/r2.txt
+# RUN: %t/p4b/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +bubble=30 +full=10 | grep -E 'MATCH|PROTOCOL' > %t/p4b/r3.txt
+# RUN: %t/p4br/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | grep -E 'MATCH|PROTOCOL' > %t/p4br/r1.txt
+# RUN: %t/p4br/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | grep -E 'MATCH|PROTOCOL' > %t/p4br/r2.txt
+# RUN: %t/p4br/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +bubble=30 +full=10 | grep -E 'MATCH|PROTOCOL' > %t/p4br/r3.txt
+# RUN: %t/win/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | grep -E 'MATCH|PROTOCOL' > %t/win/r1.txt
+# RUN: %t/win/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | grep -E 'MATCH|PROTOCOL' > %t/win/r2.txt
+# RUN: %t/win/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +bubble=30 +full=10 | grep -E 'MATCH|PROTOCOL' > %t/win/r3.txt
+# RUN: %t/winr/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | grep -E 'MATCH|PROTOCOL' > %t/winr/r1.txt
+# RUN: %t/winr/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | grep -E 'MATCH|PROTOCOL' > %t/winr/r2.txt
+# RUN: %t/winr/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +bubble=30 +full=10 | grep -E 'MATCH|PROTOCOL' > %t/winr/r3.txt
+# RUN: cat %t/btbr/r1.txt %t/btbr/r2.txt %t/btbr/r3.txt %t/p4br/r1.txt %t/p4br/r2.txt %t/p4br/r3.txt %t/winr/r1.txt %t/winr/r2.txt %t/winr/r3.txt | FileCheck %s
+# RUN: diff %t/btb/r1.txt %t/btbr/r1.txt
+# RUN: diff %t/btb/r2.txt %t/btbr/r2.txt
+# RUN: diff %t/btb/r3.txt %t/btbr/r3.txt
+# RUN: diff %t/p4b/r1.txt %t/p4br/r1.txt
+# RUN: diff %t/p4b/r2.txt %t/p4br/r2.txt
+# RUN: diff %t/p4b/r3.txt %t/p4br/r3.txt
+# RUN: diff %t/win/r1.txt %t/winr/r1.txt
+# RUN: diff %t/win/r2.txt %t/winr/r2.txt
+# RUN: diff %t/win/r3.txt %t/winr/r3.txt
+# CHECK-COUNT-9: {{^}}MATCH 196 cycles in
+# CHECK-NOT: PROTOCOL
