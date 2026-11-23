@@ -642,6 +642,8 @@ def frame_options(a):
         fold += ' slr-group-ports'
     if getattr(a, 'slr_env_home', False):
         fold += ' slr-env-home'
+    if getattr(a, 'slr_env_in_home', False):
+        fold += ' slr-env-in-home'
     if getattr(a, 'slr_group_outputs', False):
         fold += ' slr-group-outputs'
     if getattr(a, 'ports_room_ahead', False):
@@ -3335,6 +3337,11 @@ def build_parser():
                     help='with --slr-groups: an unfolded output one group produces built in that group (its link '
                          'reads, queue and dues; foldsim-fold-static slr-group-outputs; the same logic): a32-X16 11-19, '
                          'the env-sink outputs busy / dcr_rsp met the target model\'s outputs in the level across SLR1|SLR2')
+    ap.add_argument('--slr-env-in-home', action='store_true',
+                    help='with --slr-group-env and --slr-group-own: an input channel\'s first stage register read by '
+                         'one SLR group alone is in that group, not the level (foldsim-fold-static slr-env-in-home): '
+                         'S64 11-23, v16k\'s folded memory response (endpoint in SLR0, reader in SLR1) went through '
+                         'the level\'s first stage in SLR2')
     ap.add_argument('--slr-env-home', action='store_true',
                     help='with --slr-group-env: an output channel one SLR group computes (a folded record, with '
                          '--slr-group-ports) gets its elastic buffer in that group (foldsim-fold-static slr-env-home; '

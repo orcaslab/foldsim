@@ -999,6 +999,9 @@ public:
   /// `slr-env-home` (with slr-group-env): an output channel a group
   /// computes gets its elastic buffer in that group.
   bool slrEnvHome = false;
+  /// `slr-env-in-home` (with slr-group-env and slr-group-own): an input's
+  /// first stage read by one group alone is that group's.
+  bool slrEnvInHome = false;
   /// `vmem-ready-reads`: a virtual memory no ready pass reads is waited for
   /// by the state pass alone (and needs its answer by the next one).
   bool vmemReadyReads = false;
@@ -33770,6 +33773,69 @@ LogicalResult StaticFolder::extractGroups() {
       llvm::errs() << ")\n";
     }
   }
+  // `slr-env-in-home`: an environment input's first stage (kEnvStage1) that
+  // only one group's ops read -- the second stages slr-group-own replicated
+  // into the groups reading the channel; a level op without users of its own
+  // (an original left dead by the replicas) does not count -- moves to that
+  // group: the input port then loads that group's SLR alone, and a channel
+  // from a kernel end beside it does not detour through the level's SLR.
+  if (slrEnvInHome && slrGroupEnv && slrGroupOwn) {
+    DenseMap<Operation *, unsigned> groupOf;
+    for (unsigned g = 0; g < opsOf.size(); ++g)
+      for (auto *op : opsOf[g])
+        groupOf[op] = g;
+    unsigned homedIn = 0, kept = 0;
+    // (A level op is dead when nothing reads it but other dead level ops: the
+    // originals slr-group-own replicated, e.g. a channel's second stage and
+    // buffer, whose readers now read the replicas. The terminator is a
+    // reader.)
+    DenseMap<Operation *, bool> deadMemo;
+    std::function<bool(Operation *, unsigned)> deadLevel = [&](Operation *op, unsigned depth) -> bool {
+      if (groupOf.count(op) || isa<hw::OutputOp>(op) || depth > 64)
+        return false;
+      if (auto it = deadMemo.find(op); it != deadMemo.end())
+        return it->second;
+      deadMemo[op] = true;  // (a cycle through registers alone is dead)
+      bool dead = true;
+      for (Operation *u : op->getUsers())
+        if (u != op && !deadLevel(u, depth + 1)) {
+          dead = false;
+          break;
+        }
+      deadMemo[op] = dead;
+      return dead;
+    };
+    for (auto &op : *body) {
+      if (!op.hasAttr(kEnvStage1) || groupOf.count(&op))
+        continue;
+      int home = -1;
+      bool one = true;
+      for (Operation *user : op.getUsers()) {
+        auto it = groupOf.find(user);
+        if (it == groupOf.end()) {
+          if (deadLevel(user, 0))
+            continue;
+          one = false;
+          break;
+        }
+        if (home >= 0 && home != int(it->second)) {
+          one = false;
+          break;
+        }
+        home = it->second;
+      }
+      if (!one || home < 0) {
+        ++kept;
+        continue;
+      }
+      opsOf[home].push_back(&op);
+      groupOf[&op] = home;
+      ++homedIn;
+    }
+    llvm::errs() << "foldsim-fold-static: slr-env-in-home: " << homedIn
+                 << " input first stages in the one group reading them, " << kept
+                 << " kept in the level\n";
+  }
   // `slr-group-local`: a group's operand that the level computes with logic
   // (not a register, memory, instance, constant or port) is computed in the
   // group instead: the level's cone of it, back to those, cloned into the
@@ -36265,6 +36331,7 @@ void FoldStaticPass::runOnOperation() {
   gUramCascadeMax = uramCascadeMax;
   folder.slrGroupEnv = slrGroupEnv;
   folder.slrEnvHome = slrEnvHome;
+  folder.slrEnvInHome = slrEnvInHome;
   folder.slrCrossCofactor = slrCrossCofactor;
   folder.slrCrossCofactorOutputs = slrCrossCofactorOutputs;
   folder.portsRoomAhead = portsRoomAhead;

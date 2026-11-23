@@ -1006,6 +1006,15 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "elastic buffer (credit in, present-and-confirm out), and the "
            "reset through one level register: no input port loads more than "
            "one SLR. The same tokens in the same order; host cycles move">,
+    Option<"slrEnvInHome", "slr-env-in-home", "bool", "false",
+           "With slr-group-env and slr-group-own: an environment input's "
+           "first stage register whose every reader is one group's (the "
+           "second stages slr-group-own replicated into it) is that group's "
+           "too, not the level's: the port loads that group's SLR alone (one "
+           "SLR, as before), and a channel from a kernel end beside that SLR "
+           "(the folded memory endpoint, --mem-endpoint-slr) no longer "
+           "detours through the level's SLR. The same registers, the same "
+           "values in every host cycle">,
     Option<"slrEnvHome", "slr-env-home", "bool", "false",
            "With slr-group-env: an output channel whose valid and data one "
            "group computes (a folded port record built in its producers' "
