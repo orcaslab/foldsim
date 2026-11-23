@@ -966,7 +966,7 @@ def master_ports(noc):
     return [p for p in noc.get('ports', []) if 'HBM' in p.get('targets', ()) and (not tags or p.get('tag') in tags)]
 
 
-def vmem_slls(ctrls, shares, top_spread, names, noc, mode, masters=0, pinned=None):
+def vmem_slls(ctrls, shares, top_spread, names, noc, mode, masters=0, pinned=None, taken=()):
     """Each boundary's SLLs of the virtual-memory wiring with the controllers
     placed by `mode` (--vmem-engines), and each controller's placement.
 
@@ -986,7 +986,9 @@ def vmem_slls(ctrls, shares, top_spread, names, noc, mode, masters=0, pinned=Non
     per boundary], [{name, cls, slr, slls}])."""
     n = len(names)
     at = {nm: i for i, nm in enumerate(names)}
-    hbm = sorted({at[p['slr']] for p in master_ports(noc) if p.get('slr') in at})
+    # (`taken`: SLRs whose HBM ports the folded endpoint owns, --mem-endpoint-slr through its PC demux: the
+    # controllers' masters bind to the nearest other SLR's, as vmem_ports.py --sp binds them.)
+    hbm = sorted({at[p['slr']] for p in master_ports(noc) if p.get('slr') in at and p['slr'] not in taken})
     if not hbm:
         raise SystemExit('foldsim_sll_check.py: the region\'s noc section names no NMU reaching HBM')
     near = lambda i: min(hbm, key=lambda j: (abs(i - j), j))
@@ -1574,7 +1576,8 @@ def main():
                 if a.vmem_engines != 'flat' and 'noc' in region:
                     vm, vmem_rows = vmem_slls(vmem_controllers(gdir, stext), shares, top_spread, names,
                                               region['noc'], a.vmem_engines, a.vmem_masters,
-                                              vpins if a.vmem_engines == 'slr' else None)
+                                              vpins if a.vmem_engines == 'slr' else None,
+                                              (ep_slr,) if ep_res else ())
                     vmem_cross = (sum(1 for r in vmem_rows if r['cls'] and sum(r['slls']) > 0.5),
                                   [r for r in vmem_rows if r['cls']])
                     mrow = [r for r in vmem_rows if r['name'] == 'masters' and not r['cls']]

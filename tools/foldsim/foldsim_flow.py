@@ -300,7 +300,7 @@ def kernel_srcs(a):
         thr = os.path.join(os.path.abspath(a.threaded or d), 'foldsim_mem_threaded.sv')
         if not os.path.exists(thr):
             sys.exit(f'kernel-srcs: the simulator folds its memory ports, and there is no {thr} (portfold_gen.sh)')
-        files += [thr, os.path.join(d, 'foldsim_mem_fold.sv')]
+        files += [thr, os.path.join(d, 'foldsim_mem_fold.sv'), os.path.join(d, 'foldsim_vmem_rfifo.sv'), os.path.join(d, 'foldsim_mem_pcdemux.sv')]
     # Static ports (FOLDSIM_VPORTS), or static ports in the virtual memories'
     # controllers' place (FOLDSIM_VMEM_VPORT: foldsim_vport_ctl around one).
     text = open(sim_vh(a)).read()
@@ -332,7 +332,14 @@ def cfg(a, m):
     vp = vports(a, m)
     if vp:
         cmd.append('--hbm-direct=' + ','.join(str(k) for _, k, _ in vp))
-    return subprocess.run(cmd, check=True, text=True, capture_output=True).stdout
+    text = subprocess.run(cmd, check=True, text=True, capture_output=True).stdout
+    # The folded endpoint pinned in an SLR of its own ports (foldsim --mem-endpoint-slr): its 4 masters, master k the
+    # target memory's PC k, on that SLR's MEM_<SLR>_k (vmem_ports.py --port-masters: 4 through the kernel's PC demux).
+    ep = re.search(r'^`define FOLDSIM_MEM_ENDPOINT_SLR "(SLR\d+)"', open(sim_vh(a)).read(), re.M)
+    if ep and vmem_ports(a, mem_ports(m), '--port-masters').strip() == '4':
+        text = re.sub(r'^(sp=\S+\.m_axi_mem_([0-3])):\S+$', lambda x: f'{x.group(1)}:MEM_{ep.group(1)}_{x.group(2)}',
+                      text, flags=re.M)
+    return text
 
 
 def lift(a, m):

@@ -378,13 +378,15 @@ def main():
         if m == n and not nv and not ne:
             of = mslr = None
     if a.sp:
-        tags, level = {}, []
+        tags, level, slr_of = {}, [], {}
         for line in open(a.sp):
             f = line.split()
             if len(f) >= 4 and f[0] == 'group':
                 tags[int(f[1])] = f[3:]
+                slr_of[int(f[1])] = f[2]
             elif len(f) >= 3 and f[0] == 'level':
                 level = f[2:]
+                slr_of[-1] = f[1]
         if not level:
             sys.exit(f'vmem_ports.py: {a.sp} has no level line')
         if of is not None:
@@ -394,13 +396,32 @@ def main():
         else:
             mgroup = [-1] * m
         out, used = [], {}
+        ep = endpoint_slr(a.sim_vh)
+        owned = [f'MEM_{ep}_{i}' for i in range(4)] if ep and p == 4 else []
         for i in range(p):
-            out.append(level[i % len(level)])
+            # (The folded endpoint pinned in an SLR of its own ports, foldsim --mem-endpoint-slr: master k on its PC k,
+            # that SLR's MEM_<SLR>_k.)
+            out.append(owned[i] if owned else level[i % len(level)])
+        # The controllers' masters never share a port the endpoint owns (two masters on one MEM_<SLR>_k tag is unproven
+        # on the V80 shell: S64 11-23): a group whose SLR's ports the endpoint owns takes the nearest SLR's free
+        # ports, after that SLR's own masters (one count per port list).
+        lists = {g: [t for t in tl if t not in owned] for g, tl in tags.items()}
+        lists[-1] = [t for t in level if t not in owned] or level
+        num = lambda x: int(re.sub(r'\D', '', x) or 0)
+        for g, tl in list(lists.items()):
+            if tl:
+                continue
+            here = num(slr_of.get(g, '0'))
+            cand = sorted((abs(num(slr_of[h]) - here), num(slr_of[h]), h) for h, hl in lists.items() if hl and h != g)
+            if not cand:
+                sys.exit(f'vmem_ports.py: group {g}\'s ports are all the endpoint\'s, and no SLR has a free one')
+            lists[g] = lists[cand[0][2]]
         for j in range(m):
-            g = mgroup[j]
-            t = tags.get(g, level) if g >= 0 else level
-            out.append(t[used.get(g, 0) % len(t)])
-            used[g] = used.get(g, 0) + 1
+            g = mgroup[j] if mgroup[j] in lists else -1
+            t = lists[g]
+            key = id(t)
+            out.append(t[used.get(key, 0) % len(t)])
+            used[key] = used.get(key, 0) + 1
         for i, t in enumerate(out):
             print(f'sp={a.sp_kernel}.m_axi_mem_{i}:{t}' if a.sp_kernel else f'm_axi_mem_{i} {t}')
         return
@@ -410,6 +431,9 @@ def main():
     if a.masters:
         print(p + m)
         return
+    if not a.floorplan and endpoint_slr(a.sim_vh) and p == 4:
+        # The folded endpoint's PC demux (foldsim --mem-endpoint-slr): its 4 masters, master k the target's PC k.
+        print('`define FOLDSIM_MEM_PC_DEMUX 4')
     if not a.floorplan:
         # Each static port's queue (foldsim --vport-copy-queue: FOLDSIM_VPORT<p>_QUEUE in foldsim_sim.vh), else
         # the kernel's 32.

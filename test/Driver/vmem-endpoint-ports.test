@@ -1,0 +1,28 @@
+# The folded memory endpoint pinned in SLR0 (foldsim --mem-endpoint-slr SLR0, its PC demux on MEM_SLR0_0..3) owns
+# those ports: the controllers' masters never share one (two masters on one MEM_<SLR>_k tag is unproven on the V80
+# shell). vmem_ports.py --sp binds SLR0's group's masters to the nearest SLR's free ports, after that SLR's own
+# masters; the SLL check places them the same way (vmem_slls `taken`): their master wires cross SLR1-SLR0.
+# Inputs/vmem-slr/foldsim_sim.vh: SLR groups 0 (SLR2: G0 G1), 1 (SLR1: G2 G3), 2 (SLR0: G4), G5 unplaced.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: cp %S/Inputs/vmem-slr/foldsim_sim.vh %t/plain.vh && printf '`define FOLDSIM_PORTS 16\n' >> %t/plain.vh
+# RUN: cp %t/plain.vh %t/ep.vh && printf '`define FOLDSIM_MEM_ENDPOINT_SLR "SLR0"\n' >> %t/ep.vh
+# RUN: python3 %foldsim_tools/flow/v80/vmem_ports.py --sim-vh %t/ep.vh --mem-ports 16 --sp %S/Inputs/vmem-endpoint/foldsim_sp.txt | FileCheck %s --check-prefix=EP
+# EP: m_axi_mem_0 MEM_SLR0_0
+# EP-NEXT: m_axi_mem_1 MEM_SLR0_1
+# EP-NEXT: m_axi_mem_2 MEM_SLR0_2
+# EP-NEXT: m_axi_mem_3 MEM_SLR0_3
+# EP-NEXT: m_axi_mem_4 MEM
+# EP-NEXT: m_axi_mem_5 MEM
+# EP-NEXT: m_axi_mem_6 MEM_SLR1_0
+# EP-NEXT: m_axi_mem_7 MEM_SLR1_1
+# EP-NEXT: m_axi_mem_8 MEM_SLR1_2
+# EP-NEXT: m_axi_mem_9 MEM
+# EP-NOT: MEM_SLR0
+# Without the pin: one endpoint master on MEM, SLR0's group on its own ports.
+# RUN: python3 %foldsim_tools/flow/v80/vmem_ports.py --sim-vh %t/plain.vh --mem-ports 16 --sp %S/Inputs/vmem-endpoint/foldsim_sp.txt | FileCheck %s --check-prefix=PLAIN
+# PLAIN: m_axi_mem_0 MEM
+# PLAIN: m_axi_mem_5 MEM_SLR0_0
+# The check: one controller with its members in SLR0, slr mode, one master: in SLR0 on its own ports no master wire
+# crosses; with SLR0's ports the endpoint's, its master's 1,290 wires cross SLR1-SLR0 (km 1).
+# RUN: python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import foldsim_sll_check as sc; noc = dict(ports=[dict(slr=s, targets=['HBM'], tag=t) for s, t in (('SLR2', 'MEM'), ('SLR1', 'MEM_SLR1_0'), ('SLR0', 'MEM_SLR0_0'))], master_bits=1290, sll_per_port_bit=1.0, sll_per_master_bit=1.0); c = [dict(name='c0', cls='A', port_bits=100)]; sh = {'A': {'lut': [0.0, 0.0, 1.0]}}; top = [dict(lut=1.0)] * 3; print(sc.vmem_slls(c, sh, top, ['SLR2', 'SLR1', 'SLR0'], noc, 'slr', 1)[0], sc.vmem_slls(c, sh, top, ['SLR2', 'SLR1', 'SLR0'], noc, 'slr', 1, None, ('SLR0',))[0])" %foldsim_tools | FileCheck %s --check-prefix=SLL
+# SLL: [0.0, 0.0] [0.0, 1290.0]

@@ -199,8 +199,16 @@ module foldsim_afu #(
     // The memory ports' device-memory masters (m_axi_mem_0 ..).
     localparam MEM_MASTERS = `FOLDSIM_MEM_MASTERS;
 `ifdef FOLDSIM_PORTS
-    if (MEM_MASTERS != 1) begin : g_masters_check
-        $error("foldsim_afu: folded memory ports have one master, not %0d", MEM_MASTERS);
+    // The folded endpoint's masters: one, or one per PC of the target memory
+    // (FOLDSIM_MEM_PC_DEMUX: foldsim_mem_pcdemux, port k reaching PC k, the
+    // endpoint pinned in the SLR of those ports: foldsim --mem-endpoint-slr).
+`ifdef FOLDSIM_MEM_PC_DEMUX
+    localparam PF_NPM = `FOLDSIM_MEM_PC_DEMUX;
+`else
+    localparam PF_NPM = 1;
+`endif
+    if (MEM_MASTERS != PF_NPM) begin : g_masters_check
+        $error("foldsim_afu: folded memory ports have %0d masters, not %0d", PF_NPM, MEM_MASTERS);
     end
 `else
     if (MEM_MASTERS != PORTS) begin : g_masters_check
@@ -292,6 +300,9 @@ module foldsim_afu #(
     wire [7:0]             hbm_arlen   [MEM_MASTERS];
     wire                   hbm_rvalid  [MEM_MASTERS], hbm_rready [MEM_MASTERS];
     wire [DATA_W-1:0]      hbm_rdata   [MEM_MASTERS];
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire                   hbm_rlast   [MEM_MASTERS];   // (the folded endpoint's PC demux)
+    /* verilator lint_on UNUSEDSIGNAL */
 
 `define FOLDSIM_HBM(i) \
     assign m_axi_mem_``i``_awvalid = hbm_awvalid[i]; \
@@ -313,7 +324,8 @@ module foldsim_afu #(
     assign m_axi_mem_``i``_arlen   = hbm_arlen[i]; \
     assign hbm_rvalid[i]           = m_axi_mem_``i``_rvalid; \
     assign m_axi_mem_``i``_rready  = hbm_rready[i]; \
-    assign hbm_rdata[i]            = m_axi_mem_``i``_rdata
+    assign hbm_rdata[i]            = m_axi_mem_``i``_rdata; \
+    assign hbm_rlast[i]            = m_axi_mem_``i``_rlast
 
 `ifndef FOLDSIM_VMEM_ON_PORTS
     `FOLDSIM_MEM_REPEAT0(FOLDSIM_HBM, FOLDSIM_SEMI)
@@ -1264,6 +1276,7 @@ module foldsim_afu #(
             assign hbm_rvalid[p]  = pm_rvalid[p];
             assign pm_rready[p]   = hbm_rready[p];
             assign hbm_rdata[p]   = pm_rdata[p];
+            assign hbm_rlast[p]   = pm_rlast[p];
             /* verilator lint_off UNUSEDSIGNAL */
             wire unused = (|pm_bid[p]) | (|pm_rid[p]) | pm_rlast[p];
             /* verilator lint_on UNUSEDSIGNAL */
@@ -1304,6 +1317,7 @@ module foldsim_afu #(
             assign hbm_rvalid[p]  = s_rvalid[0];
             assign s_rready[0]    = hbm_rready[p];
             assign hbm_rdata[p]   = s_rdata[0];
+            assign hbm_rlast[p]   = s_rlast[0];
             /* verilator lint_off UNUSEDSIGNAL */
             wire unused = (|s_bid[0]) | (|s_rid[0]) | s_rlast[0];
             /* verilator lint_on UNUSEDSIGNAL */
@@ -1914,6 +1928,13 @@ module foldsim_afu #(
     wire [7:0]          pf_awlen, pf_arlen;
     wire [DATA_W-1:0]   pf_wdata, pf_rdata;
     wire [DATA_W/8-1:0] pf_wstrb;
+    // (Its instance name: the floorplan pins mem_fold_ep, the endpoint behind
+    // the PC demux, to the SLR of the masters.)
+`ifdef FOLDSIM_MEM_PC_DEMUX
+`define FOLDSIM_PF_INST mem_fold_ep
+`else
+`define FOLDSIM_PF_INST mem_fold
+`endif
     foldsim_mem_fold #(
         .PORTS    (PORTS),
         .ID_W     (TARGET_ID_W),
@@ -1926,7 +1947,7 @@ module foldsim_afu #(
         .CW       (PF_CW),
         .REQ_W    (`FOLDSIM_PORTS_REQ_W),
         .RSP_W    (`FOLDSIM_PORTS_RSP_W)
-    ) mem_fold (
+    ) `FOLDSIM_PF_INST (
         .clk           (ap_clk),
         .reset         (reset),
         .base          (mem_base),
@@ -1964,24 +1985,30 @@ module foldsim_afu #(
         .m_arvalid (pf_arvalid), .m_arready (pf_arready), .m_araddr  (pf_araddr), .m_arlen (pf_arlen),
         .m_rvalid  (pf_rvalid),  .m_rready  (pf_rready),  .m_rdata   (pf_rdata)
     );
-    assign hbm_awvalid[0] = pf_awvalid;
-    assign pf_awready     = hbm_awready[0];
-    assign hbm_awaddr[0]  = pf_awaddr;
-    assign hbm_awlen[0]   = pf_awlen;
-    assign hbm_wvalid[0]  = pf_wvalid;
-    assign pf_wready      = hbm_wready[0];
-    assign hbm_wdata[0]   = pf_wdata;
-    assign hbm_wstrb[0]   = pf_wstrb;
-    assign hbm_wlast[0]   = pf_wlast;
-    assign pf_bvalid      = hbm_bvalid[0];
-    assign hbm_bready[0]  = pf_bready;
-    assign hbm_arvalid[0] = pf_arvalid;
-    assign pf_arready     = hbm_arready[0];
-    assign hbm_araddr[0]  = pf_araddr;
-    assign hbm_arlen[0]   = pf_arlen;
-    assign pf_rvalid      = hbm_rvalid[0];
-    assign hbm_rready[0]  = pf_rready;
-    assign pf_rdata       = hbm_rdata[0];
+`undef FOLDSIM_PF_INST
+    // Its masters: by the target address's PC (NPM 1: wires).
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [0:0] pf_awid [MEM_MASTERS], pf_arid [MEM_MASTERS];
+    /* verilator lint_on UNUSEDSIGNAL */
+    foldsim_mem_pcdemux #(
+        .NPM      (PF_NPM),
+        .PC_SHIFT (30),
+        .AW       (64),
+        .DW       (DATA_W),
+        .ID_W     (1)
+    ) mem_pcdemux (
+        .clk (ap_clk), .reset (reset), .base (mem_base),
+        .s_awvalid (pf_awvalid), .s_awready (pf_awready), .s_awaddr (pf_awaddr), .s_awlen (pf_awlen),
+        .s_wvalid  (pf_wvalid),  .s_wready  (pf_wready),  .s_wdata  (pf_wdata),  .s_wstrb (pf_wstrb),
+        .s_wlast   (pf_wlast),   .s_bvalid  (pf_bvalid),  .s_bready  (pf_bready),
+        .s_arvalid (pf_arvalid), .s_arready (pf_arready), .s_araddr  (pf_araddr), .s_arlen (pf_arlen),
+        .s_rvalid  (pf_rvalid),  .s_rready  (pf_rready),  .s_rdata   (pf_rdata),
+        .m_awvalid (hbm_awvalid), .m_awready (hbm_awready), .m_awaddr (hbm_awaddr), .m_awid (pf_awid), .m_awlen (hbm_awlen),
+        .m_wvalid  (hbm_wvalid),  .m_wready  (hbm_wready),  .m_wdata  (hbm_wdata),  .m_wstrb (hbm_wstrb), .m_wlast (hbm_wlast),
+        .m_bvalid  (hbm_bvalid),  .m_bready  (hbm_bready),
+        .m_arvalid (hbm_arvalid), .m_arready (hbm_arready), .m_araddr (hbm_araddr), .m_arid (pf_arid), .m_arlen (hbm_arlen),
+        .m_rvalid  (hbm_rvalid),  .m_rready  (hbm_rready),  .m_rdata  (hbm_rdata),  .m_rlast (hbm_rlast)
+    );
 `else
     for (genvar p = 0; p < PORTS; ++p) begin : g_mem
         foldsim_mem #(

@@ -1,0 +1,49 @@
+# REQUIRES: verilator
+# The folded memory endpoint pinned in an SLR of its own ports (foldsim --mem-endpoint-slr SLR0: FOLDSIM_MEM_ENDPOINT_SLR
+# in foldsim_sim.vh) in the foldsim shell's kernel flow: 4 masters through the kernel's PC demux (FOLDSIM_MEM_PC_DEMUX 4,
+# master k the target memory's PC k), bound to that SLR's MEM_SLR0_0..3; the kernel's sources list
+# foldsim_mem_pcdemux.sv; its top instantiates the endpoint as mem_fold_ep and the demux as mem_pcdemux (the cells the
+# generation's floorplan pins), NPM 4. Without the pin: one master on MEM, the demux a pass-through (NPM 1).
+# RUN: rm -rf %t && mkdir -p %t/ep %t/plain %t/thr
+# A stand-in simulator (Inputs/flow/vport_stub.py: the control endpoint's ports, no static port) with folded ports.
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/ep && python3 %S/Inputs/flow/vport_stub.py 0 %t/plain
+# RUN: printf '`define FOLDSIM_PORTS 16\n`define FOLDSIM_MEM_ENDPOINT_SLR "SLR0"\n' >> %t/ep/foldsim_sim.vh
+# RUN: printf '`define FOLDSIM_PORTS 16\n' >> %t/plain/foldsim_sim.vh
+# RUN: python3 -c "import json, sys; [json.dump(dict(json.load(open(f)), port_bundles={'count': 16}), open(f + '.new', 'w')) for f in sys.argv[1:]]" %t/ep/foldsim_sim.json %t/plain/foldsim_sim.json
+# RUN: mv %t/ep/foldsim_sim.json.new %t/ep/foldsim_sim.json && mv %t/plain/foldsim_sim.json.new %t/plain/foldsim_sim.json && touch %t/thr/foldsim_mem_threaded.sv
+# RUN: cat %S/Inputs/flow/axi16.toml > %t/m.toml && sed -n '/platform.control/,$p' %S/Inputs/flow/vport32.toml >> %t/m.toml
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/m.toml --gen %t/ep -o %t/ep/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=VH < %t/ep/foldsim_kernel.vh
+# VH: `define FOLDSIM_MEM_MASTERS 4
+# VH: `define FOLDSIM_MEM_PC_DEMUX 4
+# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --manifest %t/m.toml --gen %t/ep | FileCheck %s --check-prefix=CFG
+# CFG: sp=foldsim_afu_0.m_axi_mem_0:MEM_SLR0_0
+# CFG-NEXT: sp=foldsim_afu_0.m_axi_mem_1:MEM_SLR0_1
+# CFG-NEXT: sp=foldsim_afu_0.m_axi_mem_2:MEM_SLR0_2
+# CFG-NEXT: sp=foldsim_afu_0.m_axi_mem_3:MEM_SLR0_3
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/ep --rtl-dir %S/../../shell/rtl --threaded %t/thr | FileCheck %s --check-prefix=SRCS
+# SRCS: foldsim_mem_fold.sv
+# SRCS-NEXT: foldsim_vmem_rfifo.sv
+# SRCS-NEXT: foldsim_mem_pcdemux.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/m.toml --gen %t/ep --rtl-dir %S/../../shell/rtl -o %t/ep/foldsim_afu.sv
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/ep %t/ep/foldsim_afu.sv | sed -E 's/^ +//' > %t/ep/top.sv
+# RUN: FileCheck %s --check-prefix=TOP < %t/ep/top.sv
+# TOP: localparam PF_NPM = 4;
+# TOP: ) mem_fold_ep (
+# TOP: foldsim_mem_pcdemux #(
+# TOP-NEXT: .NPM (PF_NPM),
+# TOP: ) mem_pcdemux (
+# No pin: one master on MEM, the demux passes through.
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/m.toml --gen %t/plain -o %t/plain/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=PVH < %t/plain/foldsim_kernel.vh
+# PVH: `define FOLDSIM_MEM_MASTERS 1
+# PVH-NOT: FOLDSIM_MEM_PC_DEMUX
+# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --manifest %t/m.toml --gen %t/plain | FileCheck %s --check-prefix=PCFG
+# PCFG: sp=foldsim_afu_0.m_axi_mem_0:MEM
+# PCFG-NOT: MEM_SLR
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/m.toml --gen %t/plain --rtl-dir %S/../../shell/rtl -o %t/plain/foldsim_afu.sv
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/plain %t/plain/foldsim_afu.sv | sed -E 's/^ +//' > %t/plain/top.sv
+# RUN: FileCheck %s --check-prefix=PTOP < %t/plain/top.sv
+# PTOP: localparam PF_NPM = 1;
+# PTOP: ) mem_fold (
+# PTOP: ) mem_pcdemux (
