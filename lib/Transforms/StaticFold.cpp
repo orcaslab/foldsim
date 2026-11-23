@@ -24373,8 +24373,14 @@ LogicalResult StaticFolder::buildSim() {
                           pageEngineOf.count({unsigned(c), unsigned(k)})))
           continue;
         uint64_t load = std::max<uint64_t>({1, cls.ring->prefetches, cls.threads()});
+        // (An image never spans classes: its rings' answers come back on one
+        // response bus, which each member class decodes, so an image of two
+        // classes in different SLR groups made one read the other's bus across
+        // the SLRs -- S64 11-23, v16k: VX_core's rings, in SLR0, decoding
+        // vm108's, an icache image in SLR2.)
         if (!members.empty() &&
-            (vmemRingImageEach || members.size() + 1 > perLead || loadSum + load > ii / 2))
+            (vmemRingImageEach || members.back().first != unsigned(c) || members.size() + 1 > perLead ||
+             loadSum + load > ii / 2))
           flush();
         members.push_back({unsigned(c), unsigned(k)});
         loadSum += load;
