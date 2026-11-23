@@ -971,6 +971,7 @@ public:
   /// `slr-hop-registers`: a link between groups k > 1 apart (groups in die
   /// order) is registered once per SLR boundary.
   bool slrHopRegisters = false;
+  bool slrSerialReceive = false;
   /// `slr-kept`: the SLR group assignments chooseGroups schedules.
   unsigned slrKept = 8;
   /// `slr-group-control`: each class's controls built in its class's group.
@@ -1500,10 +1501,11 @@ private:
   /// 1 (its register), with slr-serialize k + 1 (the pass's bits held, then
   /// k chunks sent, each in a register fed only by registers), with
   /// slr-hop-registers one more per SLR boundary past the first (k + hops
-  /// serialized).
+  /// serialized), with slr-serial-receive one more for the reader's
+  /// register of each chunk.
   unsigned crossLatency(int c, int to) const {
     unsigned k = serialOf(c);
-    return k > 1 ? k + slrHops(c, to) : slrHops(c, to);
+    return k > 1 ? k + slrHops(c, to) + (slrSerialReceive ? 1 : 0) : slrHops(c, to);
   }
   int crossDelay(int p, int c) const {
     return crosses(p, c) ? int(crossLatency(p, slrOf[c])) : 0;
@@ -26795,7 +26797,11 @@ LogicalResult StaticFolder::buildSim() {
               tagGroup(sent.getDefiningOp(), slrOf[c] + int(j) * dir);
             }
             // The reader's side (tagged with the reader's group by the
-            // input): chunk j shifted k - 1 - j times.
+            // input): chunk j shifted k - 1 - j times; with
+            // slr-serial-receive each chunk first in a register there, the
+            // crossing route ending at it alone.
+            if (slrSerialReceive)
+              sent = copyReg(sent, crossName + "_recv");
             SmallVector<Value> parts{sent};
             for (unsigned j = 1; j < serial; ++j)
               parts.push_back(copyReg(parts.back(), crossName + "_shift" +
@@ -36350,6 +36356,7 @@ void FoldStaticPass::runOnOperation() {
   folder.slrSllExport = slrSllExport;
   folder.slrSllMeasured.assign(slrSllMeasured.begin(), slrSllMeasured.end());
   folder.slrHopRegisters = slrHopRegisters;
+  folder.slrSerialReceive = slrSerialReceive;
   folder.slrGroupControl = slrGroupControl;
   folder.slrGroupReset = slrGroupReset;
   folder.slrGroupLocal = slrGroupLocal;

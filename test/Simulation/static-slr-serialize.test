@@ -19,6 +19,17 @@
 # RUN: %t/b/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +bubble=0 | FileCheck %s
 # RUN: %t/b/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +bubble=50 | FileCheck %s
 # RUN: %t/b/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=30 +stall=30 | FileCheck %s
+# --slr-serial-receive: each chunk taken into a register in the reader's group first (Unit_out_slr1_0_recv), the link a
+# host cycle longer; exact as above, plain and with bubbles.
+# RUN: foldsim --srcs top.f --top Top --out %t/s2r --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --slr-groups --slr-count 2 --slr-assign Unit:0,Reader:1,Top_model:1 --slr-serialize 2 --slr-serial-receive Unit Reader > %t/s2r.log 2>&1
+# RUN: FileCheck %s --check-prefix=S2RSIM < %t/s2r/foldsim_sim.mlir
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/s2r/obj %S/Inputs/tb_reset.sv top.sv %t/s2r/foldsim_sim.sv > %t/s2r/build.log 2>&1
+# RUN: %t/s2r/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=0 | FileCheck %s
+# RUN: %t/s2r/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/br --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --slr-groups --slr-count 2 --slr-assign Unit:0,Reader:1,Top_model:1 --slr-serialize Unit:4,Reader:2 --slr-serial-receive Unit Reader > %t/br.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -Mdir %t/br/obj %S/Inputs/tb_reset.sv top.sv %t/br/foldsim_sim.sv > %t/br/build.log 2>&1
+# RUN: %t/br/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +bubble=0 | FileCheck %s
+# RUN: %t/br/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=30 +stall=30 | FileCheck %s
 # Late links (zero latency within a group), a chain over three groups.
 # RUN: cd %S/../Driver/Inputs/late
 # RUN: foldsim --srcs top.f --top Top --out %t/l3 --static --no-drop-dead-inputs --no-staged-link-direct --copies Leaf:3 --zero-latency-links --zero-latency-chains --slr-groups --slr-count 3 --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:1,Top_model:2 --slr-serialize 3 Leaf > /dev/null 2>&1
@@ -33,6 +44,10 @@
 # S2: Unit -> Reader: 1 links, 32 bits, 2 host cycles on 16 wires
 # S2SIM: hw.module private @foldsim_sim_slr0({{.*}}out Unit_out_slr1_0 : i16)
 # S2SIM: %Unit_out_slr1_0_hold = seq.compreg.ce
+# The reader's register of the chunk, in the reader's group, the one load of the crossing output.
+# S2RSIM: hw.module private @foldsim_sim_slr1(
+# S2RSIM: %Unit_out_slr1_0_recv = seq.firreg %foldsim_slr0_Unit_out_slr1_0 clock
+# S2RSIM-NEXT: %Unit_out_slr1_0_shift1 = seq.firreg %Unit_out_slr1_0_recv clock
 # MIX: Unit -> Reader: 1 links, 32 bits, 4 host cycles on 8 wires
 # MIX: Reader -> Unit: 1 links, 32 bits, 2 host cycles on 16 wires
 # CHECK: {{^}}MATCH

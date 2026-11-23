@@ -656,6 +656,8 @@ def frame_options(a):
         fold += ' slr-cross-cofactor-outputs'
     if getattr(a, 'slr_hop_registers', False):
         fold += ' slr-hop-registers'
+    if getattr(a, 'slr_serial_receive', False):
+        fold += ' slr-serial-receive'
     if getattr(a, 'slr_group_control', False):
         fold += ' slr-group-control'
     if getattr(a, 'slr_group_reset', False):
@@ -3307,6 +3309,10 @@ def build_parser():
                     help='with --slr-groups: the assignments (fewest link bits between groups) scheduled to choose '
                          'the shortest frame, stopping at one at the modulo lower bound (foldsim-fold-static '
                          'slr-kept; default 8)')
+    ap.add_argument('--slr-serial-receive', action='store_true',
+                    help='with --slr-serialize: each chunk of a serialized link taken into a register in the reader\'s '
+                         'group first, so the crossing route ends at one load; the link one host cycle longer '
+                         '(foldsim-fold-static slr-serial-receive)')
     ap.add_argument('--slr-hop-registers', action='store_true',
                     help='with --slr-groups: a link between groups k > 1 SLRs apart is registered once per SLR '
                          'boundary, k host cycles (foldsim-fold-static slr-hop-registers); else one register whose '

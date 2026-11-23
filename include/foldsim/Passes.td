@@ -888,6 +888,14 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "chosen; the first whose frame is the modulo search's lower bound "
            "is chosen at once (none can beat it). Each is a whole schedule: at "
            "32 SMs tens of seconds">,
+    Option<"slrSerialReceive", "slr-serial-receive", "bool", "false",
+           "With slr-serialize: the reader's side of a serialized link "
+           "takes each chunk into a register in the reader's group before "
+           "its shift registers and the reader's logic read it, so the "
+           "chunk register's route across the SLRs ends at one load, not at "
+           "every reader of the link's bits (a socket's response link: "
+           "1,076 loads in another SLR); the link one host cycle longer "
+           "(its cross latency k + hops + 1), every chunk alike">,
     Option<"slrHopRegisters", "slr-hop-registers", "bool", "false",
            "With SLR groups in die order (as --slr-region lists the SLRs): a "
            "link between groups k > 1 apart is registered once per SLR "
