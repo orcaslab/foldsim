@@ -1452,6 +1452,17 @@ def slr_options(a, foldsim_opt, models, fold, out):
                 sites[c] = round(measured[c]['lut'] * spl)
         print(f'foldsim: copy sites measured from {a.slr_sites} ({sum(c in measured for c in sites)} of {len(sites)})',
               file=sys.stderr)
+        if rams:
+            # An SLL check's copies hold the links read into them and their resident state RAMs (its netlist
+            # resources charge a link to its reader), and its level and kernel are reserved below: fold-static's own
+            # charge of them (slr-charge-links, slr-level-reserve) would count them twice.
+            if getattr(a, 'slr_charge_links', False):
+                a.slr_charge_links = False
+                print(f'foldsim: --slr-charge-links left out: the links and resident state are in {a.slr_sites}\'s '
+                      'copies', file=sys.stderr)
+            if getattr(a, 'slr_level_reserve', ''):
+                sys.exit(f'foldsim: --slr-level-reserve with --slr-sites {a.slr_sites}: the level and the kernel are '
+                         "that SLL check's (measured)")
     if a.slr_region:
         # Unequal SLRs: group g is the region's g-th SLR, each with its own
         # capacity (its LUTs, with margin, in LUT sites); the floorplan names it.

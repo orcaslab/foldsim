@@ -10614,7 +10614,8 @@ LogicalResult StaticFolder::chargeSlrGroups() {
         continue;
       double lut = x->getNumber("lut").value_or(0.0);
       double ram = x->getNumber("lutram").value_or(0.0);
-      linkSites[c] += uint64_t(lut * spl + 0.5);
+      // (Distributed RAM takes LUT sites too, as the SLL check counts it.)
+      linkSites[c] += uint64_t((lut + ram) * spl + 0.5);
       if (lutram >= 0)
         extra[c][lutram] += uint64_t(ram + 0.5);
       glueLut += lut;
