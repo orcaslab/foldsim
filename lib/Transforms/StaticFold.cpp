@@ -1198,6 +1198,10 @@ public:
   bool readyAheadTerms = false;
   /// `lookahead-step-regs`: each lookahead register's step from a register.
   bool lookaheadStepRegs = false;
+  /// `last-ahead`: a ring skip term's frame-last compare from a register.
+  bool lastAhead = false;
+  /// `link-live-last`: a link read's this-host-cycle source chosen last.
+  bool linkLiveLast = false;
   /// `pp-write-reg`: a PP class's on-chip column writes registered.
   bool ppWriteReg = false;
   unsigned readyAheadTermsPer = 1;
@@ -21318,29 +21322,64 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       // writes it three after; its next pass (the next frame's) is at least
       // II host cycles on, so a write one later lands before that read when
       // II >= 4: checked by the pass.)
-      // (The rows' words registered before the column's pick, which then
-      // selects by its select a host cycle later: the pass's next-state
-      // logic ends at the registers.)
+      // (The column's pick in two stages around the registers: its first
+      // level -- a select of at most four rows by the select's low bits,
+      // one LUT -- before them, the rest by the select's high bits a host
+      // cycle later. The pass's next-state logic ends a select level after
+      // the words, and a register holds a group of four rows, not each
+      // row's word.)
       if (ppWriteReg) {
         auto wreg = [&](Value v, const Twine &what) {
           return keepReg(v, "pp_col" + Twine(c) + "_w" + what);
         };
         bool laneMask = masked && lanes == 1;
-        SmallVector<Value> rwords, rmasks;
-        // (Only the rows the pick reads: the others' words stay as they are,
-        // unread.)
-        auto read = [&](unsigned j) {
-          return words.size() == 1 || usedRows.empty() || usedRows.size() == rowsPow ||
-                 llvm::is_contained(usedRows, j);
+        // The rows the pick reads, by the select's value (as `pick`).
+        auto chosenOf = [&](ArrayRef<Value> items) -> SmallVector<Value> {
+          if (items.size() == 1)
+            return {items[0]};
+          if (usedRows.size() == 1)
+            return {items[usedRows[0]]};
+          SmallVector<Value> chosen;
+          if (usedRows.size() > 1 && usedRows.size() < rowsPow) {
+            for (unsigned j : usedRows)
+              chosen.push_back(items[j]);
+          } else {
+            chosen.assign(items.begin(), items.end());
+          }
+          return chosen;
         };
-        for (auto [j, w] : llvm::enumerate(words))
-          rwords.push_back(read(j) ? wreg(w, "data" + Twine(j)) : w);
-        if (masked)
-          for (auto [j, m] : llvm::enumerate(masks))
-            rmasks.push_back(read(j) ? wreg(m, "mask" + Twine(j)) : m);
-        sel = wreg(sel, "sel");
-        data = pick(rwords);
-        mask = masked ? pick(rmasks) : Value();
+        Value selNow = sel;
+        Value selReg = wreg(sel, "sel");
+        unsigned sw = hw::getBitWidth(sel.getType());
+        auto getOf = [&](SmallVector<Value> items, Value index) -> Value {
+          // (Padded to the index's range with the last item: an index the
+          // select never takes.)
+          items.resize(size_t(1) << hw::getBitWidth(index.getType()), items.back());
+          SmallVector<Value> high(items.rbegin(), items.rend());
+          return hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, high), index);
+        };
+        auto staged = [&](ArrayRef<Value> items, const Twine &what) -> Value {
+          SmallVector<Value> chosen = chosenOf(items);
+          if (chosen.size() == 1)
+            return wreg(chosen[0], what + "0");
+          unsigned lb = std::min(sw, 2u);
+          unsigned group = 1u << lb;
+          Value low = b.createOrFold<comb::ExtractOp>(b.getIntegerType(lb), selNow, 0);
+          SmallVector<Value> groups;
+          for (unsigned k = 0; k < chosen.size(); k += group) {
+            SmallVector<Value> members(chosen.begin() + k,
+                                       chosen.begin() + std::min<size_t>(k + group, chosen.size()));
+            Value v = members.size() == 1 ? members[0] : getOf(members, low);
+            groups.push_back(wreg(v, what + Twine(k / group)));
+          }
+          if (groups.size() == 1)
+            return groups[0];
+          Value high =
+              b.createOrFold<comb::ExtractOp>(b.getIntegerType(sw - lb), selReg, lb);
+          return getOf(groups, high);
+        };
+        data = staged(words, "data");
+        mask = masked ? staged(masks, "mask") : Value();
         enable = wreg(g.wValid, "en");
         if (laneMask) {
           enable = comb::AndOp::create(b, enable, mask);
@@ -27211,8 +27250,30 @@ LogicalResult StaticFolder::buildSim() {
            syncReads = 0, earlyReads = 0, pagedReads = 0, streamReads = 0,
            stagedDirectReads = 0, singleReads = 0, doubleReads = 0,
            partialStreamReads = 0, partialMaskedReads = 0, ringReads = 0,
-           ringHeld = 0, sharedReads = 0, linkEngineReads = 0;
+           ringHeld = 0, sharedReads = 0, linkEngineReads = 0, liveLastReads = 0;
   uint64_t singleBits = 0, ringBits = 0, ringFullBits = 0;
+  // `link-live-last`: whether a link source's value reads an instance's
+  // output this host cycle (its logic, up to registers, memory reads and
+  // ports, reaches an instance's result): the copy's, taken now.
+  auto readsInstanceNow = [&](Value root) -> bool {
+    DenseSet<Operation *> seen;
+    SmallVector<Value> work{root};
+    while (!work.empty() && seen.size() < 4096) {
+      Value v = work.pop_back_val();
+      Operation *def = v.getDefiningOp();
+      if (!def || !seen.insert(def).second)
+        continue;
+      if (isa<hw::InstanceOp>(def))
+        return true;
+      if (isa<seq::FirRegOp, seq::CompRegOp, seq::CompRegClockEnabledOp, seq::FirMemReadOp,
+              hw::ConstantOp>(def) ||
+          def->getNumRegions() || !mlir::isMemoryEffectFree(def))
+        continue;
+      for (Value o : def->getOperands())
+        work.push_back(o);
+    }
+    return false;
+  };
   // link-reader-ram-report: the link pieces as reader-indexed RAMs would take
   // them (an entry per reader instance, written at each producer's write):
   // the pieces, their bits, those with two writes or more in a host cycle,
@@ -29511,19 +29572,48 @@ LogicalResult StaticFolder::buildSim() {
         unsigned w = llvm::Log2_32_Ceil(sources.size());
         // The choice, in pieces of at most `regionBits` bits, each chosen by
         // its own copy of the select.
+        // (`link-live-last`: a source whose value is this host cycle's -- its
+        // logic reads an instance's output, not registers alone -- chosen
+        // after the others' select, by its compare with the select
+        // register, so it passes one select level, not the whole tree. Its
+        // entry in the tree is zero: the compare picks it wherever the
+        // select does. The same value.)
+        SmallVector<bool> live(sources.size(), false);
+        if (linkLiveLast)
+          for (unsigned s = 0; s < sources.size(); ++s)
+            live[s] = readsInstanceNow(sourceData[s]);
         SmallVector<Value> chosen;
         for (unsigned low = 0; low < width; low += regionBits) {
           unsigned n = std::min<unsigned>(regionBits, width - low);
           Value select = tableThenReg(b, ctl.inst2, rows, w, [&](Value v) {
             return copyReg(v, consumer.name + "_select" + Twine(at) + "_" + Twine(low));
           });
+          auto pieceOf = [&](uint64_t s) -> Value {
+            return b.createOrFold<comb::ExtractOp>(b.getIntegerType(n), sourceData[s], low);
+          };
+          bool anyLive = llvm::is_contained(live, true);
+          bool allLive = llvm::all_of(live, [](bool l) { return l; });
           SmallVector<Value> elements;
-          for (uint64_t s = (uint64_t(1) << w); s-- > 0;)
-            elements.push_back(b.createOrFold<comb::ExtractOp>(
-                b.getIntegerType(n),
-                sourceData[std::min<uint64_t>(s, sources.size() - 1)], low));
-          chosen.push_back(hw::ArrayGetOp::create(
-              b, hw::ArrayCreateOp::create(b, elements), select));
+          for (uint64_t s = (uint64_t(1) << w); s-- > 0;) {
+            uint64_t src = std::min<uint64_t>(s, sources.size() - 1);
+            elements.push_back(anyLive && !allLive && live[src] ? constant(n, 0)
+                                                                : pieceOf(src));
+          }
+          Value got = hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, elements), select);
+          if (anyLive && !allLive) {
+            // (Indices past the last source read the last one's value.)
+            unsigned last = sources.size() - 1;
+            for (unsigned src = 0; src <= last; ++src)
+              if (live[src])
+                got = comb::MuxOp::create(
+                    b,
+                    src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge, select,
+                                                       constant(w, src))
+                                : eq(select, src),
+                    pieceOf(src), got);
+            ++liveLastReads;
+          }
+          chosen.push_back(got);
         }
         data = chosen.size() == 1
                    ? chosen[0]
@@ -29916,6 +30006,8 @@ LogicalResult StaticFolder::buildSim() {
          << ")";
     if (pagedReads)
       os << "; paged " << pagedReads;
+    if (liveLastReads)
+      os << "; live-last " << liveLastReads;
     if (linkEngineReads)
       os << "; vmem-link-engine " << linkEngineReads;
     if (streamReads)
@@ -31071,6 +31163,33 @@ LogicalResult StaticFolder::buildSim() {
                     SmallVector<uint64_t>(row.begin(), row.end()), width};
       return r;
     };
+    // `last-ahead`: the frame's last position (posD == ii - 1), which a
+    // ring's skip term reads, from a register of its own: it holds the
+    // compare at posD, its next a select by the decision (as a lookahead
+    // register's) of two constants (a frame's end: the next frame's first
+    // position, or none) and, within the frame, the compare at posD + 1 --
+    // a lookahead register (the table at the position's next). A readiness
+    // term's lead (ready-ahead-terms) then reads registers, not posD's
+    // increment and the compare after it. The same value every host cycle.
+    Value lastAheadReg;
+    auto lastAt = [&]() -> Value {
+      if (!lastAhead || !lookaheadTables || !advance)
+        return eq(posD, ii - 1);
+      if (lastAheadReg)
+        return lastAheadReg;
+      SmallVector<uint64_t> row(ii + 1, 0);
+      row[ii - 1] = 1;
+      Value onStep = comb::MuxOp::create(
+          b, end,
+          comb::MuxOp::create(b, go, constant(1, row[0]), constant(1, row[ii])),
+          atNext(row, 1));
+      auto self = backedges.get(i1);
+      // posD resets to `ii`: the register to the compare there.
+      lastAheadReg = resetReg(comb::MuxOp::create(b, advance, onStep, self), "vlast_ahead",
+                              row[ii]);
+      self.setValue(lastAheadReg);
+      return lastAheadReg;
+    };
     SmallVector<Value> terms;
     // A ring image's room and grants (vmem-rings), by image.
     struct ImageShare {
@@ -31423,7 +31542,7 @@ LogicalResult StaticFolder::buildSim() {
             unsigned eb = llvm::Log2_32_Ceil(plan.entries);
             Value uv = atNext(plan.useValid, 1);
             Value entry = atNext(plan.useEntry, eb);
-            Value seen = comb::OrOp::create(b, rb.seen, eq(posD, ii - 1));
+            Value seen = comb::OrOp::create(b, rb.seen, lastAt());
             Value skip = comb::AndOp::create(b, atNext(plan.useCross, 1), notOf(seen));
             Value landed = b.createOrFold<comb::ExtractOp>(
                 i1,
@@ -31739,7 +31858,7 @@ LogicalResult StaticFolder::buildSim() {
           }
           Value uv = atNext(plan.useValid, 1);
           Value entry = atNext(plan.useEntry, eb);
-          Value seen = comb::OrOp::create(b, rb.seen, eq(posD, ii - 1));
+          Value seen = comb::OrOp::create(b, rb.seen, lastAt());
           Value skip = comb::AndOp::create(b, atNext(plan.useCross, 1), notOf(seen));
           // (Class control: one term a group, its rings' landed bits ANDed
           // first, at its first ring.)
@@ -36816,6 +36935,8 @@ void FoldStaticPass::runOnOperation() {
   folder.goPartials = goPartials;
   folder.readyAheadTerms = readyAheadTerms;
   folder.lookaheadStepRegs = lookaheadStepRegs;
+  folder.lastAhead = lastAhead;
+  folder.linkLiveLast = linkLiveLast;
   folder.ppWriteReg = ppWriteReg;
   folder.readyAheadTermsPer = readyAheadTermsPer;
   if (advancePartialsAt != "source" && advancePartialsAt != "reader") {

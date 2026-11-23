@@ -1576,6 +1576,20 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "readiness term's lead (ready-ahead-terms) no longer starts at the "
            "position's compares. The same values: no schedule or host cycle "
            "moves">,
+    Option<"lastAhead", "last-ahead", "bool", "false",
+           "With lookahead-tables and vmem-rings: the frame's last position "
+           "a ring's skip term reads (the position at ii - 1) from a register "
+           "of its own, its next a select by the decision of two constants "
+           "and a lookahead register (the compare at the position after), "
+           "not the position's compare: a readiness term's lead "
+           "(ready-ahead-terms) no longer starts at the position's increment "
+           "and compare. The same values: no schedule or host cycle moves">,
+    Option<"linkLiveLast", "link-live-last", "bool", "false",
+           "A link read of several sources: a source whose value is this "
+           "host cycle's (its logic reads an instance's output) chosen after "
+           "the other sources' select, by its compare with the select "
+           "register, its entry in the select zero: it passes one select "
+           "level, not the whole tree. The same values">,
     Option<"ppWriteReg", "pp-write-reg", "bool", "false",
            "state-in-ram-pp: each on-chip column's write (data, lane enables, "
            "enable, address) registered a host cycle, off the state pass's "
