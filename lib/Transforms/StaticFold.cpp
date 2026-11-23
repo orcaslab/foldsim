@@ -1196,6 +1196,13 @@ public:
   /// `room-ahead-and` (with room-ahead): the controllers' room compares
   /// ANDed, then one register (`vroom_and`) in place of one each.
   bool roomAheadAnd = false;
+  /// `room-ahead-and-groups` (with room-ahead-and and SLR groups): one
+  /// `vroom_and_s<g>` a group, of the controllers whose answers the group
+  /// reads (where the controller is placed), built in that group.
+  bool roomAheadAndGroups = false;
+  /// `ring-cands-home` (with SLR groups): a shared ring image's grant
+  /// candidate registers each in its ring's group, not the image's.
+  bool ringCandsHome = false;
   /// `room-regions` (with room-ahead): the controllers' `free` registered as
   /// it enters, the compare after it (four entries more).
   bool roomRegions = false;
@@ -31783,8 +31790,16 @@ LogicalResult StaticFolder::buildSim() {
       auto pick = [&](ArrayRef<Value> live, const Twine &n, bool direct) -> std::pair<SmallVector<Value>, Value> {
         unsigned r = live.size();
         SmallVector<Value> cands;
-        for (auto [j, x] : llvm::enumerate(live))
+        for (auto [j, x] : llvm::enumerate(live)) {
           cands.push_back(direct ? x : resetReg(x, share.prefix + n + "_cand" + Twine(j), 0));
+          // (`ring-cands-home`: the candidate register in its ring's group,
+          // the group of the logic it takes: the image's pick then reads
+          // registers across the SLR, not that logic.)
+          if (!direct && ringCandsHome)
+            if (Operation *d = x.getDefiningOp())
+              if (auto a = d->getAttrOfType<IntegerAttr>(kSlrAttr))
+                tagGroup(cands.back().getDefiningOp(), int(a.getInt()));
+        }
         unsigned pb = llvm::Log2_32_Ceil(r);
         auto ptrNext = backedges.get(b.getIntegerType(pb));
         Value ptr = resetReg(ptrNext, share.prefix + n + "_turn", 0);
@@ -31838,6 +31853,7 @@ LogicalResult StaticFolder::buildSim() {
     }
     // `room-ahead-and`: the room compares, ANDed and registered once below.
     SmallVector<Value> roomAnd;
+    SmallVector<unsigned> roomAndOf;   // (each compare's virtual memory)
     for (auto &v : simVirtuals) {
       // `vmem-rings`: an image's requests (its queued prefetches and its
       // answers' writes) leave only within its room, not at decisions.
@@ -31882,6 +31898,7 @@ LogicalResult StaticFolder::buildSim() {
                                            constant(16, need));
           if (roomAheadAnd) {
             roomAnd.push_back(cmp);
+            roomAndOf.push_back(&v - simVirtuals.data());
             continue;
           }
           terms.push_back(roomAhead ? resetReg(cmp, "vproom_ahead" + Twine(&v - simVirtuals.data()) +
@@ -31929,9 +31946,11 @@ LogicalResult StaticFolder::buildSim() {
         return netlist.emitError("room-ahead: a controller's room ")
                << room << " + 2 is past the " << kStaggerRoom
                << " entries an idle group or pool member shows";
-      } else if (roomAheadAnd)
+      } else if (roomAheadAnd) {
         roomAnd.push_back(comb::ICmpOp::create(b, comb::ICmpPredicate::uge, free,
                                                constant(kVirtualFreeWidth, room + 2)));
+        roomAndOf.push_back(&v - simVirtuals.data());
+      }
       else if (roomAhead)
         terms.push_back(resetReg(
             comb::ICmpOp::create(b, comb::ICmpPredicate::uge, free,
@@ -31940,6 +31959,48 @@ LogicalResult StaticFolder::buildSim() {
       else
         terms.push_back(comb::ICmpOp::create(b, comb::ICmpPredicate::uge, free,
                                              constant(kVirtualFreeWidth, room)));
+    }
+    // `room-ahead-and-groups`: the compares of the controllers whose
+    // answers a group reads (the group the controller is placed with: its
+    // ports' group) ANDed and registered there, `vroom_and_s<g>`; the
+    // others (no group reads their answers) in the level's `vroom_and`.
+    // Each controller's `free` then loads its own SLR's logic alone and
+    // what crosses into the decision is a register. The same AND of the
+    // same registered compares: no value moves.
+    if (roomAheadAndGroups && !roomAnd.empty() && !slrOf.empty()) {
+      auto answerGroup = [&](unsigned i) -> int {
+        std::map<int, unsigned> n;
+        for (Operation *u : body->getArgument(simVirtuals[i].firstInput).getUsers())
+          if (auto a = u->getAttrOfType<IntegerAttr>(kSlrAttr))
+            ++n[int(a.getInt())];
+        int best = -1;
+        unsigned most = 0;
+        for (auto &[g, c] : n)
+          if (c > most)
+            best = g, most = c;
+        return best;
+      };
+      std::map<int, SmallVector<Value>> byGroup;
+      for (auto [x, i] : llvm::zip(roomAnd, roomAndOf))
+        byGroup[answerGroup(i)].push_back(x);
+      SmallVector<Value> rest;
+      for (auto &[g, xs] : byGroup) {
+        if (g < 0) {
+          rest.append(xs.begin(), xs.end());
+          continue;
+        }
+        for (Value x : xs)
+          tagGroup(x.getDefiningOp(), g);
+        Value a = xs.size() == 1 ? xs.front() : Value(comb::AndOp::create(b, xs, false));
+        tagGroup(a.getDefiningOp(), g);
+        Value r = resetReg(a, "vroom_and_s" + Twine(g), 0);
+        tagGroup(r.getDefiningOp(), g);
+        terms.push_back(r);
+      }
+      llvm::errs() << "foldsim-fold-static: room-ahead-and-groups: " << roomAnd.size() << " compares in "
+                   << byGroup.size() - (rest.empty() ? 0 : 1) << " group registers, " << rest.size()
+                   << " in the level's\n";
+      roomAnd = rest;
     }
     if (!roomAnd.empty())
       terms.push_back(resetReg(roomAnd.size() == 1 ? roomAnd.front()
@@ -36639,6 +36700,8 @@ void FoldStaticPass::runOnOperation() {
   folder.advancePartialsAtReader = advancePartialsAt == "reader";
   folder.roomAhead = roomAhead;
   folder.roomAheadAnd = roomAheadAnd;
+  folder.roomAheadAndGroups = roomAheadAndGroups;
+  folder.ringCandsHome = ringCandsHome;
   if (roomAheadAnd && (!roomAhead || roomRegions)) {
     getOperation().emitError("fold-static: room-ahead-and needs room-ahead, and not room-regions");
     return signalPassFailure();

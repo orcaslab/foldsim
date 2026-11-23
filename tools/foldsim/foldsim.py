@@ -424,6 +424,10 @@ def frame_options(a):
             fold += f' advance-partials-terms={a.advance_partials_terms}'
     if getattr(a, 'go_partials', False):
         fold += ' go-partials'
+    if getattr(a, 'room_ahead_and_groups', False):
+        fold += ' room-ahead-and-groups'
+    if getattr(a, 'ring_cands_home', False):
+        fold += ' ring-cands-home'
     if getattr(a, 'ready_ahead_terms', False):
         fold += ' ready-ahead-terms'
         if getattr(a, 'ready_ahead_terms_per', 1) != 1:
@@ -2902,6 +2906,13 @@ def build_parser():
                     help='with --static and virtual memories: the pending-read bits the frame decision waits '
                          'on read a host cycle ahead into registers (the decision an AND of registers), each '
                          'class\'s bubble register kept apart; the same values (fold-static ready-ahead)')
+    ap.add_argument('--room-ahead-and-groups', action='store_true',
+                    help='with --room-ahead-and and SLR groups: a room register a group (vroom_and_s<g>) of the '
+                         'controllers whose answers it reads, built there; the same values '
+                         '(fold-static room-ahead-and-groups)')
+    ap.add_argument('--ring-cands-home', action='store_true',
+                    help='with shared vmem ring images and SLR groups: each image grant candidate register in its '
+                         'ring\'s group; the same values (fold-static ring-cands-home)')
     ap.add_argument('--ready-ahead-terms', action='store_true',
                     help='with --static and virtual memories: each readiness term of the frame decision whose '
                          'logic reads only registers (a vmem ring use\'s landed bit, a pending term) computed a '

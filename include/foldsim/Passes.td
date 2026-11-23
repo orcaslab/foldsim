@@ -1547,6 +1547,19 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "With advance-partials: at most this many terms a partial (a "
            "group's terms spread over as many partials as that takes; 0: one "
            "partial a group)">,
+    Option<"roomAheadAndGroups", "room-ahead-and-groups", "bool", "false",
+           "With room-ahead-and and SLR groups: one room register a group "
+           "(`vroom_and_s<g>`), the AND of the registered room compares of "
+           "the controllers whose answers that group reads (the controllers "
+           "placed with it), built in that group; the rest in the level's "
+           "`vroom_and`. A controller's `free` then loads its own SLR's "
+           "logic and what crosses into the decision is a register. The "
+           "same values">,
+    Option<"ringCandsHome", "ring-cands-home", "bool", "false",
+           "With vmem-rings sharing an image and SLR groups: each grant "
+           "candidate register of the image's pick in the group of the "
+           "ring logic it takes (its ring's), not the image's: the pick "
+           "reads registers across an SLR. The same values">,
     Option<"readyAheadTerms", "ready-ahead-terms", "bool", "false",
            "With virtual memories: each term of the frame decision's "
            "readiness whose logic reads only registers (a vmem ring use's "
