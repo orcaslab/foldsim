@@ -1181,6 +1181,15 @@ public:
   /// `go-partials` (with advance-partials): the frame's start (go) retimed
   /// into partials alike (`gpart_s<g>`, `gpart_level`).
   bool goPartials = false;
+  /// `ready-ahead-terms`: each readiness term of the frame decision whose
+  /// logic reads only registers computed a host cycle ahead into a register
+  /// of its own (or `readyAheadTermsPer` terms a register) in the SLR group
+  /// it is built in (its classes' vmem group): what crosses into the other
+  /// groups' decision is that register. The same values (advance-partials'
+  /// leads, grouped by the term's own group, not by its sources).
+  bool readyAheadTerms = false;
+  unsigned readyAheadTermsPer = 1;
+  unsigned rtermTerms = 0, rtermLeft = 0, rtermRegs = 0;
   unsigned partialTerms = 0, partialLeft = 0, partialRegs = 0, partialReplicas = 0;
   /// `room-ahead`: the controllers' room terms registered (two entries more).
   bool roomAhead = false;
@@ -30700,13 +30709,23 @@ LogicalResult StaticFolder::buildSim() {
         return false;
       };
       unsigned selectLeft = 0;
+      // (`byTag`, ready-ahead-terms: a term's group is the one it is built
+      // in -- its op's group tag, else the level --, not its sources'; at
+      // most `per` terms a partial; a term that is a register already is
+      // kept as it is, not counted; and a term that selects by a register
+      // is taken too: its leads' logic is its own group's.)
       auto partialize = [&](ArrayRef<Value> ts, StringRef prefix, bool byRegs,
                             unsigned &nTerms, unsigned &nLeft, unsigned &nRegs,
-                            std::map<int, unsigned> &bySource) -> SmallVector<Value> {
+                            std::map<int, unsigned> &bySource, bool byTag = false,
+                            unsigned per = 0) -> SmallVector<Value> {
       std::map<int, SmallVector<Value>> leads;
       DenseMap<Value, bool> resetOne;   // a lead's term at its registers' reset values
       SmallVector<Value> kept;
       for (Value t : ts) {
+        if (byTag && t.getDefiningOp<seq::FirRegOp>()) {
+          kept.push_back(t);
+          continue;
+        }
         Value l = t.getType().isInteger(1) ? leadOf(t, 0) : Value();
         auto rv = l ? dyn_cast_or_null<IntegerAttr>(resetOf(t)) : IntegerAttr();
         if (!l || !rv) {
@@ -30714,13 +30733,20 @@ LogicalResult StaticFolder::buildSim() {
           ++nLeft;
           continue;
         }
-        if (selectsByRegister(t)) {
+        if (!byTag && selectsByRegister(t)) {
           kept.push_back(t);
           ++nLeft;
           ++selectLeft;
           continue;
         }
-        int g = byRegs ? sourceByRegs(l) : sourceOf(l);
+        int g = -1;
+        if (byTag) {
+          if (auto a = t.getDefiningOp() ? t.getDefiningOp()->getAttrOfType<IntegerAttr>(kSlrAttr)
+                                         : IntegerAttr())
+            g = int(a.getInt());
+        } else {
+          g = byRegs ? sourceByRegs(l) : sourceOf(l);
+        }
         leads[g].push_back(l);
         resetOne[l] = rv.getValue().isOne();
         ++nTerms;
@@ -30814,7 +30840,7 @@ LogicalResult StaticFolder::buildSim() {
       // more registers.)
       std::vector<std::pair<int, SmallVector<Value>>> chunks;
       for (auto &[g, ls] : leads) {
-        unsigned n = advancePartialsTerms ? advancePartialsTerms : unsigned(ls.size());
+        unsigned n = per ? per : advancePartialsTerms ? advancePartialsTerms : unsigned(ls.size());
         unsigned k = (ls.size() + n - 1) / n;
         for (unsigned c = 0; c < k; ++c) {
           SmallVector<Value> part;
@@ -32051,6 +32077,28 @@ LogicalResult StaticFolder::buildSim() {
     // is also their power-on value, the presets being the reset values). The
     // decision ANDs the partials, the same value in every host cycle.
     // (Only this AND moves; the term registers keep their other readers.)
+    // `ready-ahead-terms`: each term a register of its own group a host
+    // cycle ahead (advance-partials' leads and cofactored select), grouped
+    // by where the term is built: a vmem ring's use term (its landed bit at
+    // the next use's entry) and a pending term, built in the class's vmem
+    // group, cross into the other groups' decision as registers.
+    if (readyAheadTerms && !terms.empty()) {
+      runGoPartials();
+      std::map<int, unsigned> bySource;
+      SmallVector<Value> parts = partialize(terms, "rterm", /*byRegs=*/false, rtermTerms, rtermLeft,
+                                            rtermRegs, bySource, /*byTag=*/true,
+                                            std::max(1u, readyAheadTermsPer));
+      llvm::errs() << "foldsim-fold-static: ready-ahead-terms: " << rtermTerms << " terms in "
+                   << rtermRegs << " registers (";
+      bool first = true;
+      for (auto &[g, n] : bySource) {
+        llvm::errs() << (first ? "" : ", ") << (g < 0 ? std::string("level") : "group " + std::to_string(g))
+                     << " " << n;
+        first = false;
+      }
+      llvm::errs() << "), " << rtermLeft << " left as they are (not register logic)\n";
+      terms.assign(parts.begin(), parts.end());
+    }
     if (advancePartials && !terms.empty()) {
       runGoPartials();
       std::map<int, unsigned> bySource;
@@ -36582,6 +36630,8 @@ void FoldStaticPass::runOnOperation() {
   folder.advancePartialsCofactor = advancePartialsCofactor;
   folder.advancePartialsTerms = advancePartialsTerms;
   folder.goPartials = goPartials;
+  folder.readyAheadTerms = readyAheadTerms;
+  folder.readyAheadTermsPer = readyAheadTermsPer;
   if (advancePartialsAt != "source" && advancePartialsAt != "reader") {
     getOperation().emitError("fold-static: advance-partials-at is source or reader");
     return signalPassFailure();

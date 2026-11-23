@@ -1547,6 +1547,20 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "With advance-partials: at most this many terms a partial (a "
            "group's terms spread over as many partials as that takes; 0: one "
            "partial a group)">,
+    Option<"readyAheadTerms", "ready-ahead-terms", "bool", "false",
+           "With virtual memories: each term of the frame decision's "
+           "readiness whose logic reads only registers (a vmem ring use's "
+           "landed bit at its next entry, a pending term) computed a host "
+           "cycle ahead (advance-partials' leads: its logic over the "
+           "registers' next values, a select by advance and go of its "
+           "cofactors) into a register in the SLR group the term is built in "
+           "(ready-ahead-terms-per terms a register), replicated for each "
+           "group reading it as advance-partials-at says: what crosses an "
+           "SLR into the decision is a register. The same values: no "
+           "schedule or host cycle moves">,
+    Option<"readyAheadTermsPer", "ready-ahead-terms-per", "unsigned", "1",
+           "With ready-ahead-terms: at most this many terms of one group a "
+           "register (ANDed)">,
     Option<"goPartials", "go-partials", "bool", "false",
            "The frame's start (go: every input's token and every output's "
            "room) retimed as advance-partials retimes the advance (before it, "

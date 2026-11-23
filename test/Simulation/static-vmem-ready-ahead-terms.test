@@ -1,0 +1,77 @@
+# REQUIRES: verilator
+# --ready-ahead-terms: each readiness term of the frame decision that is logic
+# over registers is computed a host cycle ahead (its logic over the registers'
+# next values, a select by advance and go of its cofactors) into a register of
+# its own in the SLR group it is built in (`rterm_s<g>`), replicated for each
+# other group reading it (`rterm_s<g>_g<h>`): a vmem ring's use term (its
+# landed bit at the next use's entry, the cross and seen terms) and a pending
+# term cross into the decision as registers. The same decision every host
+# cycle: the same MATCH in the same host cycles as without the option
+# (tb_vmem_multi with RNG_STREAMS: each model's random stream its own).
+# (1) Driver/Inputs/vmem_multi: eight rings, one class control, bubbles, the
+# leaf (its rings, --slr-group-vmem) in group 1, the level in group 0, the
+# rooms registered (--room-ahead); (1b) without the class control: a use term
+# a ring.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/base --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem Leaf > /dev/null 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/rt --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms Leaf > %t/rt.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/rt.log
+# LOG: ready-ahead-terms: 1 terms in 1 registers (group 1 1), 0 left as they are
+# RUN: FileCheck %s --check-prefix=IR < %t/rt/foldsim_sim.mlir
+# IR-LABEL: hw.module private @foldsim_sim_slr1(
+# IR: %rterm_s1 = seq.firreg {{%[^ ]+}} clock %hostClock reset sync %hostReset
+# IR-LABEL: hw.module @foldsim_sim(
+# RUN: python3 %S/Inputs/vmem_bind.py %t/base/foldsim_sim.json %t/base
+# RUN: python3 %S/Inputs/vmem_bind.py %t/rt/foldsim_sim.json %t/rt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/base --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/base/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/base/foldsim_sim.sv > %t/base/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/rt --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/rt/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/rt/foldsim_sim.sv > %t/rt/build.log 2>&1
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/base/r1.txt
+# RUN: %t/rt/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/rt/r1.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/base/r2.txt
+# RUN: %t/rt/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/rt/r2.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/base/r3.txt
+# RUN: %t/rt/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/rt/r3.txt
+# RUN: FileCheck %s < %t/rt/r1.txt
+# RUN: FileCheck %s < %t/rt/r3.txt
+# RUN: diff %t/base/r1.txt %t/rt/r1.txt
+# RUN: diff %t/base/r2.txt %t/rt/r2.txt
+# RUN: diff %t/base/r3.txt %t/rt/r3.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/pb --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem Leaf > /dev/null 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/pr --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms Leaf > %t/pr.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLOG < %t/pr.log
+# PLOG: ready-ahead-terms: 8 terms in 8 registers (group 1 8), 0 left as they are
+# RUN: python3 %S/Inputs/vmem_bind.py %t/pb/foldsim_sim.json %t/pb
+# RUN: python3 %S/Inputs/vmem_bind.py %t/pr/foldsim_sim.json %t/pr
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/pb --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/pb/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/pb/foldsim_sim.sv > %t/pb/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/pr --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/pr/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/pr/foldsim_sim.sv > %t/pr/build.log 2>&1
+# RUN: %t/pb/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/pb/r2.txt
+# RUN: %t/pr/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/pr/r2.txt
+# RUN: %t/pb/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/pb/r3.txt
+# RUN: %t/pr/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/pr/r3.txt
+# RUN: FileCheck %s < %t/pr/r3.txt
+# RUN: diff %t/pb/r2.txt %t/pr/r2.txt
+# RUN: diff %t/pb/r3.txt %t/pr/r3.txt
+# CHECK: {{^}}MATCH
+# (2) Driver/Inputs/vmem: two copies in two SLR groups (pending terms, with
+# room-ahead, --slr-group-vmem): each copy's term registered in its own
+# group, replicated into the other; also two terms a register (--ready-ahead-terms-per 2).
+# RUN: cd %S/../Driver/Inputs/vmem
+# RUN: foldsim --srcs top.f --top Top --out %t/c0 --static --virtual-memories ram --ready-ahead --room-ahead --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --slr-group-vmem Leaf > /dev/null 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/c1 --static --virtual-memories ram --ready-ahead --room-ahead --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --slr-group-vmem --ready-ahead-terms Leaf > %t/c1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/c2 --static --virtual-memories ram --ready-ahead --room-ahead --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --slr-group-vmem --ready-ahead-terms --ready-ahead-terms-per 2 Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=CLOG < %t/c1.log
+# CLOG: ready-ahead-terms: 2 terms in 2 registers (group 0 1, group 1 1), 0 left as they are
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/c0/obj %S/Inputs/tb_vmem.sv top.sv %t/c0/foldsim_sim.sv > %t/c0/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/c1/obj %S/Inputs/tb_vmem.sv top.sv %t/c1/foldsim_sim.sv > %t/c1/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/c2/obj %S/Inputs/tb_vmem.sv top.sv %t/c2/foldsim_sim.sv > %t/c2/build.log 2>&1
+# RUN: %t/c0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | grep MATCH > %t/c0/r1.txt
+# RUN: %t/c1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | grep MATCH > %t/c1/r1.txt
+# RUN: %t/c2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | grep MATCH > %t/c2/r1.txt
+# RUN: %t/c0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/c0/r2.txt
+# RUN: %t/c1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/c1/r2.txt
+# RUN: %t/c2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/c2/r2.txt
+# RUN: FileCheck %s < %t/c1/r1.txt
+# RUN: diff %t/c0/r1.txt %t/c1/r1.txt
+# RUN: diff %t/c0/r1.txt %t/c2/r1.txt
+# RUN: diff %t/c0/r2.txt %t/c1/r2.txt
+# RUN: diff %t/c0/r2.txt %t/c2/r2.txt

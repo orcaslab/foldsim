@@ -424,6 +424,10 @@ def frame_options(a):
             fold += f' advance-partials-terms={a.advance_partials_terms}'
     if getattr(a, 'go_partials', False):
         fold += ' go-partials'
+    if getattr(a, 'ready_ahead_terms', False):
+        fold += ' ready-ahead-terms'
+        if getattr(a, 'ready_ahead_terms_per', 1) != 1:
+            fold += f' ready-ahead-terms-per={a.ready_ahead_terms_per}'
     if getattr(a, 'room_ahead', False):
         fold += ' room-ahead'
         if getattr(a, 'room_regions', False):
@@ -2898,6 +2902,13 @@ def build_parser():
                     help='with --static and virtual memories: the pending-read bits the frame decision waits '
                          'on read a host cycle ahead into registers (the decision an AND of registers), each '
                          'class\'s bubble register kept apart; the same values (fold-static ready-ahead)')
+    ap.add_argument('--ready-ahead-terms', action='store_true',
+                    help='with --static and virtual memories: each readiness term of the frame decision whose '
+                         'logic reads only registers (a vmem ring use\'s landed bit, a pending term) computed a '
+                         'host cycle ahead into a register in the SLR group it is built in, so what crosses into '
+                         'other groups\' decision is a register; the same values (fold-static ready-ahead-terms)')
+    ap.add_argument('--ready-ahead-terms-per', type=int, default=1,
+                    help='with --ready-ahead-terms: at most this many terms of one group a register (ANDed)')
     ap.add_argument('--go-partials', action='store_true',
                     help='the frame\'s start (go: every input token and output room), with or without virtual memories, '
                          'retimed into partials alike, a register a source group (foldsim-fold-static '
