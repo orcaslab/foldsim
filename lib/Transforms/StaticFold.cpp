@@ -29677,7 +29677,29 @@ LogicalResult StaticFolder::buildSim() {
             SmallVector<uint64_t> readRow(rThreads, 0);
             for (unsigned i = 0; i < rThreads; ++i)
               readRow[i] = rowOfReader[i] >= 0 ? uint64_t(rowOfReader[i]) : 0;
-            inst = table(b, inst, readRow, rowBits);
+            // An early read's row is read a host cycle ahead, at inst3: a
+            // table of a table of the position (the instance's decoder into
+            // the rows' table, 14-16 levels on a 16-SM switch network). As
+            // a link read's address a host cycle ahead (address2): one read
+            // at the position itself, the rows composed (readRow at each
+            // position's instance; the idle position's instance row 0, as
+            // inst3 reads it), then the register: the same value in every
+            // host cycle, one decoder, or one table's depth where the
+            // composed rows do not decode.
+            auto &instAt = rctl.instRow3;
+            if (box.early && rctl.at3 && !instAt.empty()) {
+              SmallVector<uint64_t> composed(instAt.size(), 0);
+              for (auto [p, i] : llvm::enumerate(instAt))
+                composed[p] = i < rThreads ? readRow[i] : 0;
+              inst = tryDecodeTable(b, rctl.at3, composed, rowBits);
+              if (!inst) {
+                gTableRaw = true;
+                inst = table(b, rctl.at3, composed, rowBits);
+                gTableRaw = false;
+              }
+            } else {
+              inst = table(b, inst, readRow, rowBits);
+            }
           }
           readAddress.push_back(copyReg(inst, name + "_rrow"));
         }
