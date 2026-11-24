@@ -438,6 +438,8 @@ def frame_options(a):
         fold += ' link-live-last'
     if getattr(a, 'link_live_defer', False):
         fold += ' link-live-defer'
+    if getattr(a, 'ready_ahead_split', False):
+        fold += ' ready-ahead-split'
     if getattr(a, 'end_ahead', False):
         fold += ' end-ahead'
     if getattr(a, 'ring_landed_split', False):
@@ -2960,6 +2962,10 @@ def build_parser():
                          'logic reads only registers (a vmem ring use\'s landed bit, a pending term) computed a '
                          'host cycle ahead into a register in the SLR group it is built in, so what crosses into '
                          'other groups\' decision is a register; the same values (fold-static ready-ahead-terms)')
+    ap.add_argument('--ready-ahead-split', action='store_true',
+                    help='with --ready-ahead-terms: each term register split by the decision\'s late values (advance, go) '
+                         'into a register a cofactor, read as a select by the late values registered: no term '
+                         'register\'s next reads them; the same values (fold-static ready-ahead-split)')
     ap.add_argument('--ready-ahead-terms-per', type=int, default=1,
                     help='with --ready-ahead-terms: at most this many terms of one group a register (ANDed)')
     ap.add_argument('--go-partials', action='store_true',

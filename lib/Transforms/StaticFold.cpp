@@ -1196,6 +1196,11 @@ public:
   /// groups' decision is that register. The same values (advance-partials'
   /// leads, grouped by the term's own group, not by its sources).
   bool readyAheadTerms = false;
+  /// `ready-ahead-split`: with ready-ahead-terms, each term register split
+  /// by the advance into two registers (its next with the advance 1 and 0),
+  /// the decision reading a select of them by the advance registered: no
+  /// term register's next reads the advance.
+  bool readyAheadSplit = false;
   /// `lookahead-step-regs`: each lookahead register's step from a register.
   bool lookaheadStepRegs = false;
   /// `last-ahead`: a ring skip term's frame-last compare from a register.
@@ -30986,6 +30991,9 @@ LogicalResult StaticFolder::buildSim() {
       // most `per` terms a partial; a term that is a register already is
       // kept as it is, not counted (per 1); and a term that selects by a register
       // is taken too: its leads' logic is its own group's.)
+      // (`ready-ahead-split`: the advance registered, and the term registers split.)
+      DenseMap<Value, Value> lateQ;
+      unsigned splitRegs = 0;
       auto partialize = [&](ArrayRef<Value> ts, StringRef prefix, bool byRegs,
                             unsigned &nTerms, unsigned &nLeft, unsigned &nRegs,
                             std::map<int, unsigned> &bySource, bool byTag = false,
@@ -31131,11 +31139,68 @@ LogicalResult StaticFolder::buildSim() {
         }
       }
       std::map<int, unsigned> chunkOf;
+      // (`ready-ahead-split`: a term register R whose next is a select by
+      // the decision's late values (advance, go) of its cofactors' ANDs,
+      // R(t + 1) = sel(late(t))(A_x(t)), is a register R_x a cofactor,
+      // R_x(t + 1) = A_x(t), read as the same select by the late values
+      // registered, late_q(t + 1) = late(t): the same value in every host
+      // cycle (every R_x is R's reset value from a reset cycle on, whatever
+      // late_q). The late values -- the advance an AND of every group's
+      // terms, go of every group's go partial -- then reach no term
+      // register's next: a group's terms cross into the others' decision as
+      // registers, and the decision's AND is the last of what crosses.)
+      bool split = byTag && readyAheadSplit && !late.empty() && advancePartialsCofactor;
       for (auto &[g, ls] : chunks) {
+        uint64_t init = llvm::all_of(ls, [&](Value l) { return resetOne.lookup(l); }) ? 1 : 0;
+        if (split) {
+          // The cofactors' ANDs, by the late values' assignments (bit i of
+          // `x`: late[i]'s value).
+          SmallVector<Value> nexts;
+          for (unsigned x = 0; x < (1u << late.size()); ++x) {
+            SmallVector<std::pair<Value, bool>> at;
+            for (unsigned i = 0; i < late.size(); ++i)
+              at.push_back({late[i], bool((x >> i) & 1)});
+            Value n = selectOf(ls, at, late.size());
+            if (!n)
+              break;
+            nexts.push_back(n);
+          }
+          if (nexts.size() == (1u << late.size())) {
+            unsigned idx = chunkOf[g]++;
+            std::string name = prefix.str() + (g < 0 ? std::string("_level") : "_s" + std::to_string(g)) +
+                               (idx ? "_" + std::to_string(idx) : std::string());
+            SmallVector<Value> regs;
+            for (auto [x, next] : llvm::enumerate(nexts)) {
+              std::string suffix;
+              for (unsigned i = 0; i < late.size(); ++i)
+                suffix += std::string(late[i] == advance ? "_a" : "_g") + ((x >> i) & 1 ? "1" : "0");
+              auto reg = seq::FirRegOp::create(b, next, hostClock, b.getStringAttr(name + suffix), hostReset,
+                                               constant(1, init), hw::InnerSymAttr{}, /*isAsync=*/false,
+                                               b.getIntegerAttr(b.getI1Type(), init));
+              reg->setAttr(kPartialAttr, UnitAttr::get(context));
+              if (g >= 0)
+                tagGroup(reg, g);
+              regs.push_back(reg);
+              ++nRegs;
+            }
+            // The select, late[0] outermost (as selectOf builds it).
+            std::function<Value(unsigned, unsigned)> pick = [&](unsigned i, unsigned x) -> Value {
+              if (i == late.size())
+                return regs[x];
+              Value &q = lateQ[late[i]];
+              if (!q)
+                q = seq::FirRegOp::create(b, late[i], hostClock,
+                                          b.getStringAttr(late[i] == advance ? "advance_q" : "go_q"));
+              return comb::MuxOp::create(b, q, pick(i + 1, x | (1u << i)), pick(i + 1, x));
+            };
+            parts.push_back(pick(0, 0));
+            ++splitRegs;
+            continue;
+          }
+        }
         Value next = advancePartialsCofactor ? selectOf(ls, {}, 0) : Value();
         if (!next)
           next = andOf(ls);
-        uint64_t init = llvm::all_of(ls, [&](Value l) { return resetOne.lookup(l); }) ? 1 : 0;
         unsigned idx = chunkOf[g]++;
         auto reg = seq::FirRegOp::create(
             b, next, hostClock,
@@ -32552,7 +32617,10 @@ LogicalResult StaticFolder::buildSim() {
                      << " " << n;
         first = false;
       }
-      llvm::errs() << "), " << rtermLeft << " left as they are (not register logic)\n";
+      llvm::errs() << "), " << rtermLeft << " left as they are (not register logic)";
+      if (readyAheadSplit)
+        llvm::errs() << "; split by the late values: " << splitRegs << " terms a register a cofactor";
+      llvm::errs() << "\n";
       terms.assign(parts.begin(), parts.end());
     }
     if (advancePartials && !terms.empty()) {
@@ -37105,6 +37173,7 @@ void FoldStaticPass::runOnOperation() {
   folder.lastAhead = lastAhead;
   folder.linkLiveLast = linkLiveLast;
   folder.linkLiveDefer = linkLiveDefer;
+  folder.readyAheadSplit = readyAheadSplit;
   folder.endAhead = endAhead;
   folder.ringLandedSplit = ringLandedSplit;
   folder.ppWriteReg = ppWriteReg;

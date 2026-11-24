@@ -1627,6 +1627,14 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "group reading it as advance-partials-at says: what crosses an "
            "SLR into the decision is a register. The same values: no "
            "schedule or host cycle moves">,
+    Option<"readyAheadSplit", "ready-ahead-split", "bool", "false",
+           "With ready-ahead-terms: each term register split by the "
+           "decision's late values (advance, go) into a register a "
+           "cofactor (its next with them constant), the decision reading "
+           "the same select of them by the late values registered "
+           "(advance_q, go_q): no term register's next reads the advance "
+           "(the AND of every group's terms, crossings included) or go. "
+           "The same values: no schedule or host cycle moves">,
     Option<"readyAheadTermsPer", "ready-ahead-terms-per", "unsigned", "1",
            "With ready-ahead-terms: at most this many terms of one group a "
            "register (ANDed)">,

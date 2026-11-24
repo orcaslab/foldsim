@@ -1,0 +1,32 @@
+# REQUIRES: verilator
+# --ready-ahead-split: each ready-ahead-terms register R, whose next is a
+# select by the decision's late values (go, advance) of its cofactors, is a
+# register a cofactor (rterm_*_g<go>_a<advance>), the decision reading the
+# same select of them by the late values registered (go_q, advance_q): no
+# term register's next reads the advance (the AND of every group's terms) or
+# go (the 16-SM v16zh's image_verify XLOAD 6: rterm_s0_4 -> advance AND ->
+# rterm_s1_5.d). The same values in the same host cycles as without it
+# (Driver/Inputs/vmem_multi: two copies of Leaf in two SLR groups,
+# tb_vmem_multi with RNG_STREAMS; a select with its arms swapped MISMATCHes).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --end-ahead --ring-landed-split --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --room-ahead-and --room-ahead-and-groups --ring-cands-home --go-partials --link-live-last --copies Leaf:2 --last-ahead Leaf > %t/b.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --end-ahead --ring-landed-split --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --room-ahead-and --room-ahead-and-groups --ring-cands-home --go-partials --link-live-last --copies Leaf:2 --last-ahead --ready-ahead-split Leaf > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# LOG: ready-ahead-terms: 16 terms in 64 registers {{.*}}; split by the late values: 16 terms a register a cofactor
+# RUN: grep -c "rterm_s[01][_0-9]*_g[01]_a[01] = seq.firreg" %t/s/foldsim_sim.mlir | FileCheck %s --check-prefix=REGS
+# REGS: 64
+# RUN: python3 %S/Inputs/vmem_bind.py %t/b/foldsim_sim.json %t/b
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/b --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/b/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/b/foldsim_sim.sv > %t/b/build.log 2>&1
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/b/r1.txt
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/b/r2.txt
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/b/r3.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/s/foldsim_sim.json %t/s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/s --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/s/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/s/foldsim_sim.sv > %t/s/build.log 2>&1
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/s/r1.txt
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/s/r2.txt
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/s/r3.txt
+# RUN: FileCheck %s --check-prefix=MATCH < %t/s/r1.txt
+# RUN: diff %t/b/r1.txt %t/s/r1.txt
+# RUN: diff %t/b/r2.txt %t/s/r2.txt
+# RUN: diff %t/b/r3.txt %t/s/r3.txt
+# MATCH: {{^}}MATCH 196 cycles in
