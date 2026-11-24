@@ -8711,10 +8711,18 @@ void StaticFolder::frameGraph(ArrayRef<bool> ready, ReadyWrites &writes,
             auto &producer = producers[piece.producer];
             if (producer.cls < 0 || !producer.late)
               continue;
+            // (`link-live-defer`: a zero-latency link of a select's source
+            // whose producer is the reader's own copy -- one evaluation a host
+            // cycle, so never read in the write's host cycle, the next one
+            // forwarded -- waits as other links do.)
+            bool zero = zeroLink(piece.producer, c, input) &&
+                        !(producer.cls == int(c) &&
+                          !(c < readyLanes.size() && readyLanes[c]) &&
+                          liveDefer(unsigned(piece.producer), unsigned(k)));
             // A staged reader reads its stages before its state pass.
             lateReads[c][i].push_back(
                 {input, unsigned(piece.producer), piece.inst,
-                 zeroLink(piece.producer, c, input)
+                 zero
                      ? 0
                      : int(linkLatency + crossDelay(producer.cls, c) +
                            splitDelayP(int(piece.producer)) + cls.stages) +

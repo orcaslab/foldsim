@@ -33,3 +33,30 @@
 # RUN: diff %t/b/r2.txt %t/l/r2.txt
 # RUN: diff %t/b/r3.txt %t/l/r3.txt
 # MATCH: {{^}}MATCH 196 cycles{{$}}
+# A zero-latency link (zero-latency-chains) whose producer is the reader's own
+# copy is never read in the write's host cycle (one evaluation a host cycle):
+# the next instance's read was forwarded into its select (Driver/Inputs/late:
+# l1 and l2 read the Leaf before them, l0 the frame's x). Deferred, it waits as
+# other links do: no live-last read; here the chain is the frame, so II 8 ->
+# 10 (the 16-SM v16zn: II 2129 both). The same MATCH in the same target cycles.
+# RUN: cd %S/../Driver/Inputs/late
+# RUN: foldsim --srcs top.f --top Top --out %t/zb --static --modulo --bubbles --zero-latency-links --zero-latency-chains --link-live-last Leaf > %t/zb.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/zd --static --modulo --bubbles --zero-latency-links --zero-latency-chains --link-live-last --link-live-defer Leaf > %t/zd.log 2>&1
+# RUN: FileCheck %s --check-prefix=ZBASE < %t/zb.log
+# RUN: FileCheck %s --check-prefix=ZDEFER < %t/zd.log
+# ZBASE: II = 8
+# ZBASE: link reads: 2, forwarded 1 {{.*}}; live-last 1
+# ZDEFER: II = 10
+# ZDEFER: link reads: 2, forwarded 0 ({{.*}}no link){{$}}
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -Mdir %t/zb/obj %S/Inputs/tb_late.sv top.sv %t/zb/foldsim_sim.sv > %t/zb/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -Mdir %t/zd/obj %S/Inputs/tb_late.sv top.sv %t/zd/foldsim_sim.sv > %t/zd/build.log 2>&1
+# RUN: %t/zb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep MATCH | cut -d' ' -f1-3 > %t/zb/r1.txt
+# RUN: %t/zb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 +bubble=20 | grep MATCH | cut -d' ' -f1-3 > %t/zb/r2.txt
+# RUN: %t/zb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=10 | grep MATCH | cut -d' ' -f1-3 > %t/zb/r3.txt
+# RUN: %t/zd/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep MATCH | cut -d' ' -f1-3 > %t/zd/r1.txt
+# RUN: %t/zd/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 +bubble=20 | grep MATCH | cut -d' ' -f1-3 > %t/zd/r2.txt
+# RUN: %t/zd/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=10 | grep MATCH | cut -d' ' -f1-3 > %t/zd/r3.txt
+# RUN: FileCheck %s --check-prefix=MATCH < %t/zd/r1.txt
+# RUN: diff %t/zb/r1.txt %t/zd/r1.txt
+# RUN: diff %t/zb/r2.txt %t/zd/r2.txt
+# RUN: diff %t/zb/r3.txt %t/zd/r3.txt
