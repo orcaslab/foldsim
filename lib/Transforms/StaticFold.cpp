@@ -31251,6 +31251,12 @@ LogicalResult StaticFolder::buildSim() {
       self.setValue(lastAheadReg);
       return lastAheadReg;
     };
+    // (The register, with its lookahead register, is one for every ring's
+    // skip: built here, in the level, as `vend_ahead`, not in the SLR group
+    // of the control that first reads it -- slr-group-local copies it into
+    // each group that reads it, so no group reads another group's.)
+    if (lastAhead && lookaheadTables && advance)
+      (void)lastAt();
     SmallVector<Value> terms;
     // A ring image's room and grants (vmem-rings), by image.
     struct ImageShare {
