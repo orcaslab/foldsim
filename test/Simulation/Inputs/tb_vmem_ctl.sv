@@ -60,6 +60,12 @@ module tb;
 
     reg stop = 0;
     integer hi = 40, stall = 0, errors = 0, reads = 0, answered = 0, writes = 0, pairs = 0, hazards = 0, resets = 0;
+    // +zmix=P: a read every cycle the room allows (a write with 5% of them,
+    // to the low half of the rows only), of the high half (never written: known
+    // zero, answered on chip) P% of the time, else of the low half (memory).
+    // With many instances, multi-beat rows and a fast memory, the port's
+    // answers stream back to back while the zero answers wait for a gap.
+    integer zmix = 0;
     // The reference RAM, and each instance's pending read's expected row.
     reg [DB-1:0] ram [INST][ROWS];
     reg [DB-1:0] expect_row [INST];
@@ -179,7 +185,7 @@ module tb;
         end
         rd_valid <= 0; wr_valid <= 0;
         // (free does not yet count the last cycle's requests: room for both.)
-        if (!reset && !stop && free >= 4 && ($urandom % 100) < 70) begin
+        if (!reset && !stop && free >= 4 && ($urandom % 100) < ((zmix > 0) ? 100 : 70)) begin
             reg [IW-1:0] i;
             reg [AW-1:0] r, w;
             reg dr, dw;
@@ -191,6 +197,12 @@ module tb;
             dw = 1'($urandom % 2);
             if ($urandom % 4 == 0) begin r = AW'($urandom); w = AW'($urandom); end
             if ($urandom % 3 == 0) w = r;
+            if (zmix > 0) begin
+                r = (($urandom % 100) < zmix) ? AW'(ROWS / 2 + $urandom % (ROWS / 2)) : AW'($urandom % (ROWS / 2));
+                w = AW'($urandom % (ROWS / 2));
+                dr = 1'b1;
+                dw = ($urandom % 100) < 5;
+            end
             if (!pending[i] && (dr || dw)) begin
                 reg [DB-1:0] d;
                 reg [MW-1:0] m;
@@ -216,6 +228,7 @@ module tb;
         void'($value$plusargs("hi=%d", hi));
         void'($value$plusargs("stall=%d", stall));
         void'($value$plusargs("resets=%d", resets));
+        void'($value$plusargs("zmix=%d", zmix));
         for (int i = 0; i < INST; ++i) begin
             pending[i] = 0;
             for (int r = 0; r < ROWS; ++r) ram[i][r] = '0;
