@@ -1202,6 +1202,11 @@ public:
   bool lastAhead = false;
   /// `link-live-last`: a link read's this-host-cycle source chosen last.
   bool linkLiveLast = false;
+  /// `link-live-defer`: a link read of several sources schedules each of
+  /// its sources' writes a host cycle further ahead of the read than
+  /// forwarding needs (`liveDefer`), so no source is forwarded from its
+  /// producer's instance output into the select.
+  bool linkLiveDefer = false;
   /// `end-ahead`: the lookahead registers' frame end from a register.
   bool endAhead = false;
   /// `ring-landed-split`: a class-control group's readiness a term a ring.
@@ -1547,6 +1552,66 @@ private:
   int crossDelay(int p, int c) const {
     return crosses(p, c) ? int(crossLatency(p, slrOf[c])) : 0;
   }
+  /// `link-live-defer`: the host cycles a read of producer `p` (its class's
+  /// output) by consumer `k` waits beyond the link's latency: 1 where the
+  /// read is a choice of several sources (a bit range of `k` whose source,
+  /// (producer, bit), differs by instance, as buildSim's link reads cut
+  /// them) one of which is `p`, and the link is forwarded on its own group
+  /// (one-cycle-links, no crossing): its source then always reads the
+  /// link's storage or its write register, never the producer's instance
+  /// output of the host cycle, so the select's own levels follow a register.
+  /// 0 elsewhere.
+  int liveDefer(unsigned p, unsigned k) {
+    if (!linkLiveDefer || !oneCycleLinks)
+      return 0;
+    auto &producer = producers[p];
+    auto &consumer = consumers[k];
+    if (producer.cls < 0 || consumer.cls < 0 || crosses(producer.cls, consumer.cls))
+      return 0;
+    if (liveDeferPairs.empty() && !liveDeferBuilt) {
+      liveDeferBuilt = true;
+      for (auto [kk, cons] : llvm::enumerate(consumers)) {
+        if (cons.cls < 0 || cons.pieces.size() < 2)
+          continue;
+        // Every instance's piece boundaries: the read's bit ranges.
+        std::set<unsigned> cuts{cons.width};
+        for (auto &pieces : cons.pieces) {
+          unsigned at = 0;
+          for (auto &piece : pieces) {
+            cuts.insert(at);
+            at += piece.width;
+          }
+        }
+        unsigned at = 0;
+        for (unsigned end : cuts) {
+          if (end == at)
+            continue;
+          std::set<std::pair<int, unsigned>> keys;
+          for (auto &pieces : cons.pieces) {
+            unsigned base = 0;
+            for (auto &piece : pieces) {
+              if (at >= base && at < base + piece.width) {
+                keys.insert(piece.producer >= 0
+                                ? std::pair<int, unsigned>{piece.producer,
+                                                           piece.low + at - base}
+                                : std::pair<int, unsigned>{-1, 0});
+                break;
+              }
+              base += piece.width;
+            }
+          }
+          if (keys.size() > 1)
+            for (auto &key : keys)
+              if (key.first >= 0)
+                liveDeferPairs.insert({unsigned(kk), unsigned(key.first)});
+          at = end;
+        }
+      }
+    }
+    return liveDeferPairs.count({k, p}) ? 1 : 0;
+  }
+  std::set<std::pair<unsigned, unsigned>> liveDeferPairs;
+  bool liveDeferBuilt = false;
   /// `slr-serialize`: the spacing of each class's passes of one kind (its
   /// k, where a link of it crosses groups and k > 1; else 0).
   SmallVector<unsigned> serialSpacing() const {
@@ -8647,7 +8712,8 @@ void StaticFolder::frameGraph(ArrayRef<bool> ready, ReadyWrites &writes,
                  zeroLink(piece.producer, c, input)
                      ? 0
                      : int(linkLatency + crossDelay(producer.cls, c) +
-                           splitDelayP(int(piece.producer)) + cls.stages)});
+                           splitDelayP(int(piece.producer)) + cls.stages) +
+                           liveDefer(unsigned(piece.producer), unsigned(k))});
           }
         }
     }
@@ -8950,7 +9016,9 @@ unsigned StaticFolder::place(ArrayRef<bool> ready,
         length = std::max(length, written - first(consumer.cls, i) +
                                       linkLatency +
                                       crossDelay(producer.cls, consumer.cls) +
-                                      int(splitDelayP(int(piece.producer))));
+                                      int(splitDelayP(int(piece.producer))) +
+                                      liveDefer(unsigned(piece.producer),
+                                                unsigned(&consumer - &consumers[0])));
       }
   }
 
@@ -9631,7 +9699,9 @@ unsigned StaticFolder::placeModulo(
           int written = slots[producer.cls * 2 + kState][piece.inst];
           if (written - first(consumer.cls, i) + linkLatency +
                       crossDelay(producer.cls, consumer.cls) +
-                      int(splitDelayP(int(piece.producer))) >
+                      int(splitDelayP(int(piece.producer))) +
+                      liveDefer(unsigned(piece.producer),
+                                unsigned(&consumer - &consumers[0])) >
                   int(period) ||
               last(consumer.cls, i) - written >= int(period)) {
             if (ok)
@@ -37034,6 +37104,7 @@ void FoldStaticPass::runOnOperation() {
   folder.lookaheadStepRegs = lookaheadStepRegs;
   folder.lastAhead = lastAhead;
   folder.linkLiveLast = linkLiveLast;
+  folder.linkLiveDefer = linkLiveDefer;
   folder.endAhead = endAhead;
   folder.ringLandedSplit = ringLandedSplit;
   folder.ppWriteReg = ppWriteReg;

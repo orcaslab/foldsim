@@ -1590,6 +1590,14 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "AND-OR by a register a source (its compare of the select's next "
            "value), not the select's tree, so a source passes two levels. "
            "The same values">,
+    Option<"linkLiveDefer", "link-live-defer", "bool", "false",
+           "With one-cycle-links: a link read of several sources (a bit "
+           "range whose source differs by instance) schedules each source's "
+           "write a host cycle further ahead of the read than forwarding "
+           "needs, within its SLR group: no source is forwarded from its "
+           "producer's instance output into the select, whose levels then "
+           "follow a register. The schedule may move (II reported); the "
+           "same target values">,
     Option<"endAhead", "end-ahead", "bool", "false",
            "With lookahead-tables: the frame's end (the position at ii - 1 "
            "or ii) that each lookahead register's next selects by, from a "

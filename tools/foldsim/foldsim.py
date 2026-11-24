@@ -436,6 +436,8 @@ def frame_options(a):
         fold += ' last-ahead'
     if getattr(a, 'link_live_last', False):
         fold += ' link-live-last'
+    if getattr(a, 'link_live_defer', False):
+        fold += ' link-live-defer'
     if getattr(a, 'end_ahead', False):
         fold += ' end-ahead'
     if getattr(a, 'ring_landed_split', False):
@@ -2939,6 +2941,11 @@ def build_parser():
                     help='a link read of several sources, one read this host cycle (from an instance output): the '
                          'choice an AND-OR by registered compares, not the select tree; the same values (fold-static '
                          'link-live-last)')
+    ap.add_argument('--link-live-defer', action='store_true',
+                    help='a link read of several sources: each source\'s write scheduled a host cycle further ahead '
+                         'of the read than forwarding needs (same SLR group), so none is forwarded from an instance '
+                         'output into the select; the schedule may move, the same values (fold-static '
+                         'link-live-defer)')
     ap.add_argument('--end-ahead', action='store_true',
                     help='the lookahead registers\' frame end from a register of its own, not the position\'s '
                          'compares; the same values (fold-static end-ahead)')
