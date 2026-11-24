@@ -75,6 +75,31 @@ import foldsim_storage  # noqa: E402
 import foldsim_manifest  # noqa: E402
 
 
+# One argument longer than the kernel lets an argument be (a large design's port lists in a pass pipeline)
+# goes to foldsim-opt in a response file, whichever call here runs it. FOLDSIM_LONG_ARGUMENT: the length
+# from which it does (default 100,000; smaller for a test on a small design).
+_spawn = subprocess.run
+LONG_ARG = int(os.environ.get('FOLDSIM_LONG_ARGUMENT', 100000))
+
+
+def _spawn_long(cmd, *args, **kw):
+    _spawn = kw.pop('spawn', globals()['_spawn'])
+    if isinstance(cmd, (list, tuple)) and os.path.basename(str(cmd[0])).startswith('foldsim-opt') \
+            and any(isinstance(x, str) and len(x) > LONG_ARG for x in cmd):
+        import tempfile
+        fd, rsp = tempfile.mkstemp(suffix='.args')
+        with os.fdopen(fd, 'w') as f:
+            f.write('\n'.join('"' + x.replace('\\', '\\\\').replace('"', '\\"') + '"' for x in cmd[1:]) + '\n')
+        try:
+            return _spawn([cmd[0], '@' + rsp], *args, **kw)
+        finally:
+            os.remove(rsp)
+    return _spawn(cmd, *args, **kw)
+
+
+subprocess.run = _spawn_long
+
+
 def run(cmd, check=True, **kw):
     print('+', ' '.join(cmd), file=sys.stderr)
     return subprocess.run(cmd, check=check, text=True, **kw)
@@ -2776,7 +2801,8 @@ def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None, entries=None):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    # (`@FILE`: arguments read from FILE, one a line -- lists longer than one argument may be.)
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0], fromfile_prefix_chars='@')
     ap.add_argument('--manifest', default='', metavar='FILE',
                     help="the design's target manifest (foldsim_manifest.py): its options are "
                          "the defaults, each overridden by the command line's")
@@ -4145,6 +4171,9 @@ def main():
             with open(design, 'w') as f:
                 f.write(text)
             a.classes = a.classes + new
+    # A class named twice (in the list and by another option's argument) is
+    # one class.
+    a.classes = list(dict.fromkeys(a.classes))
     groups = [c.split('+') for c in a.classes if '+' in c]
     if any(len(g) != 2 for g in groups):
         sys.exit('a fused class is two modules, A+B')
