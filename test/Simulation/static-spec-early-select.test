@@ -1,0 +1,25 @@
+# REQUIRES: verilator
+# A spec group whose select output is early (--axi-spec: a read channel's
+# m_rready a register of the target, so its token is the next frame's value):
+# the offered values a frame loads are chosen by the valid input and the
+# select OF THE FRAME BEFORE, that is the select pushed a frame earlier, not
+# the one the frame before has just pushed. The target takes beats under
+# back-pressure (m_rready rises and falls by an LFSR) and folds each beat
+# taken into its output, so a beat lost or taken twice shows. Matches the
+# target at depth 1 and 2, with the channels unstalled and stalled (a frame
+# held for a token loads after the frame before has pushed).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/spec_early
+# RUN: foldsim --srcs top.f --top Top --out %t/d1 --static --axi-spec=1 Leaf > %t/d1.log 2>&1
+# RUN: FileCheck %s --check-prefix=EARLY < %t/d1/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=1 -Mdir %t/d1/obj %S/Inputs/tb_spec.sv top.sv %t/d1/foldsim_sim.sv > %t/d1/build.log 2>&1
+# RUN: %t/d1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/d1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 | FileCheck %s
+# RUN: %t/d1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=60 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/d2 --static --axi-spec=2 Leaf > %t/d2.log 2>&1
+# RUN: FileCheck %s --check-prefix=EARLY < %t/d2/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=2 -DDEPTH2 -Mdir %t/d2/obj %S/Inputs/tb_spec.sv top.sv %t/d2/foldsim_sim.sv > %t/d2/build.log 2>&1
+# RUN: %t/d2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/d2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=30 | FileCheck %s
+# RUN: %t/d2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=60 | FileCheck %s
+# EARLY: output m_rready @{{[0-9]+}} (next)
+# CHECK: {{^}}MATCH 384 cycles

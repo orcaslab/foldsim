@@ -30350,6 +30350,24 @@ LogicalResult StaticFolder::buildSim() {
       auto selNext = backedges.get(i1);
       Value sel = resetReg(selNext, consumer.name + "_select", 0);
       selNext.setValue(comb::MuxOp::create(b, push, data, sel));
+      // An early select output's push is the NEXT frame's value: the frame
+      // t's push holds t + 1's, so the load of t + 1, which pairs the valid
+      // input of t with the select of t, takes the value pushed in t - 1.
+      // That is `sel` only when t's push falls on the load's own host cycle
+      // (the output's slot the frame's last, and the next frame not held for
+      // a token); otherwise t's push has landed and the value is the one
+      // before it. A frame's push never comes after the next frame's load, so
+      // the pushes landed are the loads done or one fewer: one bit tells.
+      if (outputEarly[k]) {
+        auto beforeNext = backedges.get(i1);
+        Value before = resetReg(beforeNext, consumer.name + "_select_before", 0);
+        beforeNext.setValue(comb::MuxOp::create(b, push, sel, before));
+        auto behindNext = backedges.get(i1);
+        Value behind = resetReg(behindNext, consumer.name + "_select_behind", 0);
+        behindNext.setValue(comb::XorOp::create(
+            b, behind, comb::XorOp::create(b, push, load)));
+        sel = comb::MuxOp::create(b, behind, sel, before);
+      }
       unsigned v = specGroups[g].valid;
       groupSelect[g].setValue(comb::AndOp::create(
           b, portRows && folded(v) ? rowsFrameValue(v) : frameInput[v], sel));
