@@ -30395,9 +30395,13 @@ LogicalResult StaticFolder::buildSim() {
       dueNext.setValue(comb::MuxOp::create(
           b, starting, comb::MuxOp::create(b, push, due, duePlus),
           comb::MuxOp::create(b, push, dueMinus, due)));
-      Value dueNow = comb::MuxOp::create(b, push, dueMinus, due);
+      // (A push this host cycle is still counted here: it lands in the
+      // queue unless it is taken at once, and `count` has it only from the
+      // next host cycle. Leaving it out let a frame be decided at a full
+      // queue -- a push on a deciding host cycle, the queue held by a
+      // stalled consumer -- and its token was dropped.)
       room = comb::ICmpOp::create(b, comb::ICmpPredicate::ult,
-                                  comb::AddOp::create(b, count, dueNow),
+                                  comb::AddOp::create(b, count, due),
                                   constant(qWidth, capacity));
       if (portsRoomAhead)
         roomAheadDue = due;

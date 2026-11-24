@@ -1,0 +1,23 @@
+# REQUIRES: verilator
+# An output queue under a stalled consumer, where an output's push falls on a
+# host cycle that decides the next frame: a top with no class (the whole
+# design one model, Driver/Inputs/lane_split/xfer.sv: II 3, its outputs
+# pushed three host cycles after the frame's first position -- the idle wait
+# or the next frame's decision). The queue's room counts the push of that
+# host cycle (the queue's count has it only from the next one): left out, a
+# frame was decided at a full queue and its token dropped, every later token
+# a target cycle late. With the consumers and the inputs stalled on 40% of
+# the host cycles, at seeds that dropped a token (target cycles 1049, 1919),
+# and unstalled (the frame unchanged: H 3.00).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/lane_split
+# RUN: foldsim --srcs xfer.f --top XferRow --define N=4 --static --out %t/a > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=FRAME < %t/a/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DTOP=XferRow -Mdir %t/a4 %S/Inputs/tb_perow.sv xfer.sv %t/a/foldsim_sim.sv > %t/a4.log 2>&1
+# RUN: %t/a4/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=PLAIN
+# RUN: %t/a4/Vtb +verilator+rand+reset+2 +verilator+seed+51 +stall=40 | FileCheck %s
+# RUN: %t/a4/Vtb +verilator+rand+reset+2 +verilator+seed+53 +stall=40 | FileCheck %s
+# RUN: %t/a4/Vtb +verilator+rand+reset+2 +verilator+seed+60 +stall=40 | FileCheck %s
+# FRAME: II = 3
+# FRAME: output total @0 (next)
+# PLAIN: MATCH N=4: 2999 target cycles ({{[0-9]+}} with a total) in {{[0-9]+}} host cycles, H 3.00
+# CHECK: MATCH N=
