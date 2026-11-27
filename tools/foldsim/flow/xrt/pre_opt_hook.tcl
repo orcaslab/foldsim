@@ -12,7 +12,10 @@
 #   SLRs that hold it, from the SLR of the device memory (HBM) up: each resource it uses (LUT, LUTRAM, flip-flops,
 #   block RAM, ultra RAM, DSP) within the placement fill of those SLRs' dynamic pblocks (the V80 placement model's:
 #   70 % of the logic, 95 % of the RAM and DSP columns, foldsim_v80_slr.json placement.fill). A kernel that needs every
-#   SLR is left to the placer.
+#   SLR is left to the placer (with a critical warning when it is past the whole region's fill in a resource).
+# The demand and each SLR's capacity are printed (INFO lines), as the check saw them.
+# For a cell that needs a pblock of its own (a nested reconfigurable partition), flow/xrt/child_pblock.tcl places
+# it by the rules that keep the shell routable.
 #
 # The kernel is the instance of $::env(FOLDSIM_KERNEL) (default foldsim_afu: its compute unit <kernel>_<n>).
 
@@ -106,6 +109,15 @@ if {$fs_pinned == 0} {
       }
     }
     if {$best eq ""} {
+      # The whole region: past its placement fill in a resource, the kernel is unlikely to place or route.
+      set over {}
+      dict for {k v} $need {
+        set have 0.0; foreach c $caps { set have [expr {$have + [dict get $c $k]}] }
+        if {$v > [dict get $fill $k] * $have} { lappend over "$k $v of [expr {int($have)}]" }
+      }
+      if {[llength $over]} {
+        puts "CRITICAL WARNING: foldsim xrt placement: $kc past the dynamic region's placement fill: [join $over {, }]"
+      }
       puts "INFO: foldsim xrt placement: $kc ($need) needs every SLR; left to the placer"
       continue
     }
