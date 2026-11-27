@@ -18,4 +18,4 @@
 # CFG-NEXT: prop=run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED=true
 # CFG-NEXT: prop=run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE=AggressiveExplore
 # CFG-NEXT: prop=run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST={{.*}}/flow/xrt/post_route_phys_opt_hook.tcl
-# CFG-NEXT: prop=run.__KERNEL__.STEPS.SYNTH_DESIGN.ARGS.GLOBAL_RETIMING=on
+# CFG-NEXT: prop=run.ulp_foldsim_afu_1_0_synth_1.STEPS.SYNTH_DESIGN.ARGS.GLOBAL_RETIMING=on
