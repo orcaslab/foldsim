@@ -1914,10 +1914,39 @@ module foldsim_afu #(
     /* verilator lint_off UNUSEDSIGNAL */
     wire pf_unused_reset = &{1'b0, mem_reset_valid, mem_reset_bits};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire pf_idle, pf_error, pf_stall;
-    assign mem_idle  = {PORTS{pf_idle}};
-    assign mem_error = {PORTS{pf_error}};
-    assign mem_stall = {PORTS{pf_stall}};
+    // The endpoint's status, registered at the control's input: the endpoint
+    // may sit in another SLR (the floorplan's mem_fold_ep), and every
+    // crossing is flop to flop (its outputs are registers). A late idle
+    // shows busy longer; an endpoint goes busy on a request of the target,
+    // whose own busy ends only after that request's answer, a round trip
+    // later. The error bits are sticky or held by the endpoint.
+    wire                  pf_idle, pf_error, pf_stall, pf_rsp_error;
+    wire [PORTS*8*64-1:0] pf_stats;
+    wire [PORTS*8*32-1:0] pf_axi;
+    wire [PORTS*32-1:0]   pf_dbg;
+    reg                   pf_idle_q, pf_error_q, pf_stall_q, pf_rsp_error_q;
+    reg  [PORTS*8*64-1:0] pf_stats_q;
+    reg  [PORTS*8*32-1:0] pf_axi_q;
+    reg  [PORTS*32-1:0]   pf_dbg_q;
+    always @(posedge ap_clk) begin
+        pf_idle_q      <= pf_idle;
+        pf_error_q     <= pf_error;
+        pf_stall_q     <= pf_stall;
+        pf_rsp_error_q <= pf_rsp_error;
+        pf_stats_q     <= pf_stats;
+        pf_axi_q       <= pf_axi;
+        pf_dbg_q       <= pf_dbg;
+    end
+    assign mem_idle  = {PORTS{pf_idle_q}};
+    assign mem_error = {PORTS{pf_error_q | pf_rsp_error_q}};
+    assign mem_stall = {PORTS{pf_stall_q}};
+    assign mem_stats = pf_stats_q;
+    assign mem_axi   = pf_axi_q;
+    assign mem_dbg   = pf_dbg_q;
+    // The endpoint's RSP records, pushed from its registers to its RSP stage.
+    wire                            pf_ep_valid;
+    wire [PF_CW-1:0]                pf_ep_chan;
+    wire [`FOLDSIM_PORTS_RSP_W-1:0] pf_ep_bits;
     // One memory endpoint threaded PORTS ways (foldsim_mem_fold, the threaded
     // module from a portfold_gen.sh snapshot made for these parameters) and
     // one AXI master (m_axi_mem_0): every port's data at base plus its target
@@ -1964,9 +1993,9 @@ module foldsim_afu #(
         .cfg_refresh   (mem_refresh),
         .cfg_refi      (mem_refi),
         .cfg_rfc       (mem_rfc),
-        .stats         (mem_stats),
-        .axi_stats     (mem_axi),
-        .dbg           (mem_dbg),
+        .stats         (pf_stats),
+        .axi_stats     (pf_axi),
+        .dbg           (pf_dbg),
         .idle          (pf_idle),
         .error         (pf_error),
         .stall         (pf_stall),
@@ -1975,10 +2004,9 @@ module foldsim_afu #(
         .req_chan      (pf_req_chan),
         .req_treset    (pf_req_treset),
         .req_bits      (pf_req_bits),
-        .rsp_valid     (pf_rsp_valid),
-        .rsp_ready     (pf_rsp_ready),
-        .rsp_chan      (pf_rsp_chan),
-        .rsp_bits      (pf_rsp_bits),
+        .rsp_valid     (pf_ep_valid),
+        .rsp_chan      (pf_ep_chan),
+        .rsp_bits      (pf_ep_bits),
         .m_awvalid (pf_awvalid), .m_awready (pf_awready), .m_awaddr (pf_awaddr), .m_awlen (pf_awlen),
         .m_wvalid  (pf_wvalid),  .m_wready  (pf_wready),  .m_wdata  (pf_wdata),  .m_wstrb (pf_wstrb),
         .m_wlast   (pf_wlast),   .m_bvalid  (pf_bvalid),  .m_bready  (pf_bready),
@@ -1986,6 +2014,24 @@ module foldsim_afu #(
         .m_rvalid  (pf_rvalid),  .m_rready  (pf_rready),  .m_rdata   (pf_rdata)
     );
 `undef FOLDSIM_PF_INST
+    // Its RSP stage, the simulator's side of the stream (its instance name:
+    // the floorplan pins mem_fold_rsp with the simulator level).
+    foldsim_mem_xrsp #(
+        .PORTS (PORTS),
+        .CW    (PF_CW),
+        .RSP_W (`FOLDSIM_PORTS_RSP_W)
+    ) mem_fold_rsp (
+        .clk       (ap_clk),
+        .reset     (reset),
+        .in_valid  (pf_ep_valid),
+        .in_chan   (pf_ep_chan),
+        .in_bits   (pf_ep_bits),
+        .rsp_valid (pf_rsp_valid),
+        .rsp_ready (pf_rsp_ready),
+        .rsp_chan  (pf_rsp_chan),
+        .rsp_bits  (pf_rsp_bits),
+        .error     (pf_rsp_error)
+    );
     // Its masters: by the target address's PC (NPM 1: wires).
     /* verilator lint_off UNUSEDSIGNAL */
     wire [0:0] pf_awid [MEM_MASTERS], pf_arid [MEM_MASTERS];

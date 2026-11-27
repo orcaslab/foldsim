@@ -301,6 +301,11 @@ def kernel_srcs(a):
         if not os.path.exists(thr):
             sys.exit(f'kernel-srcs: the simulator folds its memory ports, and there is no {thr} (portfold_gen.sh)')
         files += [thr, os.path.join(d, 'foldsim_mem_fold.sv'), os.path.join(d, 'foldsim_vmem_rfifo.sv'), os.path.join(d, 'foldsim_mem_pcdemux.sv')]
+        # The folded endpoint's RSP stage (the AFU's mem_fold_rsp), in a shell whose endpoint has one: its boundary
+        # registered, the endpoint pushes its records to it (a kernel RTL from before it has no such file).
+        xrsp = os.path.join(d, 'foldsim_mem_xrsp.sv')
+        if os.path.exists(xrsp):
+            files.append(xrsp)
     # Static ports (FOLDSIM_VPORTS), or static ports in the virtual memories'
     # controllers' place (FOLDSIM_VMEM_VPORT: foldsim_vport_ctl around one).
     text = open(sim_vh(a)).read()
@@ -314,6 +319,28 @@ def kernel_srcs(a):
         files.append(os.path.join(d, 'foldsim_vmem_engine.sv'))
     files += [os.path.join(d, 'foldsim_ctrl.sv'), os.path.abspath(a.afu or os.path.join(gen, 'foldsim_afu.sv'))]
     return '\n'.join([f'+incdir+{d}', f'+incdir+{gen}', os.path.join(gen, 'foldsim_sim.sv')] + files) + '\n'
+
+
+def floorplan(a):
+    """The generation's floorplan (<gen>/foldsim_floorplan.tcl) with the kernel shell's own pins: the folded
+    endpoint's RSP stage (the AFU's mem_fold_rsp, a shell with foldsim_mem_xrsp.sv) in the simulator level's SLR,
+    where the generation pins the level (foldsim --slr-level): the RSP stream's one SLR crossing is then the
+    endpoint's registers to the stage's, flop to flop, wherever the endpoint sits (--mem-endpoint-slr). Unchanged
+    when the generation pins no level, folds no memory ports or the shell has no stage; the stage's pin is written
+    once."""
+    fp = os.path.join(a.gen, 'foldsim_floorplan.tcl')
+    if not os.path.exists(fp):
+        sys.exit(f'floorplan: no {fp}')
+    text = open(fp).read()
+    level = re.search(r'NAME !~ "\*/foldsim_slr\*"\} \$sim/\*\]\s*\n\s*if \{\[llength \$c\] > 0\} '
+                      r'\{ set_property USER_SLR_ASSIGNMENT (\S+) \$c \}', text)
+    folded = re.search(r'^`define FOLDSIM_PORTS ', open(sim_vh(a)).read(), re.M)
+    stage = os.path.exists(os.path.join(rtl_dir(a), 'foldsim_mem_xrsp.sv'))
+    if level and folded and stage and 'get_cells -quiet -hierarchical mem_fold_rsp]' not in text:
+        text += ('# The folded endpoint\'s RSP stage beside the simulator level (kernel shell, foldsim_flow.py floorplan).\n'
+                 'set c [get_cells -quiet -hierarchical mem_fold_rsp]\n'
+                 f'if {{[llength $c] == 1}} {{ set_property USER_SLR_ASSIGNMENT {level.group(1)} $c }}\n')
+    return text
 
 
 def freq(a, m):
@@ -358,7 +385,7 @@ def lift(a, m):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('what', choices=('lift', 'kernel-vh', 'afu', 'kernel-srcs', 'cfg', 'ooc-xdc'))
+    ap.add_argument('what', choices=('lift', 'kernel-vh', 'afu', 'kernel-srcs', 'cfg', 'floorplan', 'ooc-xdc'))
     ap.add_argument('--manifest', default='')
     ap.add_argument('--var', action='append', default=[], metavar='VAR=VALUE')
     ap.add_argument('--set', action='append', default=[], metavar='SEC.KEY=JSON', help='override a manifest value')
@@ -380,10 +407,10 @@ def main():
         if not (a.srcs and a.out):
             ap.error('lift needs --srcs and --out')
         lift(a, m)
-    if a.what in ('kernel-vh', 'afu', 'kernel-srcs', 'cfg') and not a.gen:
+    if a.what in ('kernel-vh', 'afu', 'kernel-srcs', 'cfg', 'floorplan') and not a.gen:
         ap.error(f'{a.what} needs --gen')
     text = {'kernel-vh': lambda: kernel_vh(a, m), 'afu': lambda: afu(a, m), 'kernel-srcs': lambda: kernel_srcs(a),
-            'cfg': lambda: cfg(a, m),
+            'cfg': lambda: cfg(a, m), 'floorplan': lambda: floorplan(a),
             'ooc-xdc': lambda: 'create_clock -name ap_clk -period %s [get_ports ap_clk]\n'
                                % round(1000 / freq(a, m), 3)}[a.what]()
     if a.output == '-':

@@ -111,8 +111,13 @@ module foldsim_mem_pcdemux #(
         localparam RPW = $clog2(RDEPTH);
         localparam WPW = $clog2(WDEPTH);
         localparam LW = PC_SHIFT + MW;
-        wire [LW-1:0] ar_off = s_araddr[LW-1:0] - base[LW-1:0];
-        wire [LW-1:0] aw_off = s_awaddr[LW-1:0] - base[LW-1:0];
+        // base, registered: quasi-static (set before a run), and the demux
+        // may sit in another SLR than the control that drives it.
+        reg  [AW-1:0] base_q;
+        always @(posedge clk)
+            base_q <= base;
+        wire [LW-1:0] ar_off = s_araddr[LW-1:0] - base_q[LW-1:0];
+        wire [LW-1:0] aw_off = s_awaddr[LW-1:0] - base_q[LW-1:0];
         wire [MW-1:0] ar_m = ar_off[PC_SHIFT +: MW];
         wire [MW-1:0] aw_m = aw_off[PC_SHIFT +: MW];
 
@@ -179,7 +184,7 @@ module foldsim_mem_pcdemux #(
         foldsim_vmem_rfifo #(.W(MW), .DEPTH(WDEPTH)) bo (
             .clk(clk), .push(aw_take), .din(aw_m), .pop(bo_pop), .valid(bo_valid), .dout(bo_m), .used(bo_used), .count(bo_count));
         /* verilator lint_off UNUSEDSIGNAL */
-        wire unused = reset | (|s_araddr) | (|s_awaddr) | (|base) | (|ar_off) | (|aw_off);
+        wire unused = reset | (|s_araddr) | (|s_awaddr) | (|base_q) | (|ar_off) | (|aw_off);
         /* verilator lint_on UNUSEDSIGNAL */
     end
 endmodule
