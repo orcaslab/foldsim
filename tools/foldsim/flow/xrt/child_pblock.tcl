@@ -18,6 +18,8 @@
 #    out of the SLR's pblock instead (the two never share a site).
 # 4. Every top-level cell of the dynamic region without a pblock, and with no pblock member below it, goes into the
 #    region's pblock (adding a hierarchy would take its members out of their own pblocks).
+# 5. It holds no clock region with a hard-IP site of the dynamic region (found by querying the device's sites, not
+#    named: on the U55C the HBM interface row of SLR0).
 # The new pblock is a child of the dynamic region's pblock: the caller adds the cell and sets its DFX properties
 # (CONTAIN_ROUTING, EXCLUDE_PLACEMENT, SNAPPING_MODE) as the flow needs.
 
@@ -43,6 +45,17 @@ proc fs_xrt_child_pblock {cell need {first ""} {margin 1.5}} {
     }
   }
   set shell [lsort -integer -unique $shell]
+  # Rule 5: the clock regions holding hard-IP sites of the dynamic region (every site that is not fabric -- logic,
+  # block and ultra RAM, DSP, the SLR crossings, the clock buffers): the platform's own ULP cells may need them (on
+  # the U55C the HBM interface, HBM_SNGLBLI and its neighbours in SLR0's lowest row; a child carved there left the
+  # platform's hbm_one_stack_intf unplaceable, VPL 30-1093), and a nested partition's rectangle must not hold them.
+  set hardcr {}
+  set hard [get_sites -quiet -of_objects $dyn -filter {SITE_TYPE !~ SLICE* && SITE_TYPE !~ RAMB* && SITE_TYPE !~ URAM* &&
+      SITE_TYPE !~ DSP* && SITE_TYPE !~ LAGUNA* && SITE_TYPE !~ BUFCE* && SITE_TYPE !~ BUFGCE* && SITE_TYPE !~ BUFG_* &&
+      SITE_TYPE !~ HARD_SYNC*}]
+  foreach t [lsort -unique [get_property SITE_TYPE $hard]] {
+    foreach cr [get_clock_regions -quiet -of_objects [filter $hard "SITE_TYPE == $t"]] { dict lappend hardcr $cr $t }
+  }
   # Candidate clock regions: whole regions of an SLR's dynamic pblock, outside the shell's columns.
   set cand [dict create]; set room [dict create]
   foreach slrPb [get_pblocks -quiet pblock_dynamic_SLR*] {
@@ -50,7 +63,7 @@ proc fs_xrt_child_pblock {cell need {first ""} {margin 1.5}} {
     foreach rg [get_property GRID_RANGES $slrPb] {
       if {![regexp {^CLOCKREGION_X(\d+)Y(\d+):CLOCKREGION_X(\d+)Y(\d+)$} $rg -> x0 y0 x1 y1]} continue
       for {set x $x0} {$x <= $x1} {incr x} { for {set y $y0} {$y <= $y1} {incr y} {
-        if {[lsearch -exact $shell $x] >= 0} continue
+        if {[lsearch -exact $shell $x] >= 0 || [dict exists $hardcr "X${x}Y${y}"]} continue
         set c [fs_xrt_cr_capacity "X${x}Y${y}"]
         dict set cand "$x $y" [list $slr $c]
         dict incr room $slr [dict get $c lut]
@@ -79,7 +92,7 @@ proc fs_xrt_child_pblock {cell need {first ""} {margin 1.5}} {
     } } } }
     if {$best ne ""} break
   }
-  if {$best eq ""} { error "fs_xrt_child_pblock: no rectangle of clock regions in one SLR, clear of the shell's columns $shell, holds $margin x $need" }
+  if {$best eq ""} { error "fs_xrt_child_pblock: no rectangle of clock regions in one SLR, clear of the shell's columns $shell and the hard-IP clock regions [lsort [dict keys $hardcr]], holds $margin x $need" }
   lassign $best x0 y0 x1 y1
   set range "CLOCKREGION_X${x0}Y${y0}:CLOCKREGION_X${x1}Y${y1}"
   # Rule 3: carved out of the SLR's pblock; its cells stay.
@@ -107,6 +120,6 @@ proc fs_xrt_child_pblock {cell need {first ""} {margin 1.5}} {
     if {$below} continue
     add_cells_to_pblock $dyn $top; incr k
   }
-  puts "INFO: foldsim xrt child pblock: $pb $range ($bslr), shell columns $shell kept clear, need $need x $margin; $k pblock-less cells of $ulp into [get_property NAME $dyn]"
+  puts "INFO: foldsim xrt child pblock: $pb $range ($bslr), shell columns $shell and hard-IP clock regions [lsort [dict keys $hardcr]] kept clear, need $need x $margin; $k pblock-less cells of $ulp into [get_property NAME $dyn]"
   return [list $pb $range $bslr]
 }
