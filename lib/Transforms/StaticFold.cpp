@@ -14856,6 +14856,65 @@ static void setRamStyle(Operation *op, StringRef kind) {
   });
 }
 
+/// Gives an ultra RAM with more than one read port one copy per read port,
+/// each with the memory's write port and one of its reads. A URAM288 has two
+/// ports, so a memory read twice and written once cannot be one URAM array:
+/// Vivado then ignores ram_style "ultra" without a word and builds it of block
+/// RAM (Vivado 2025.2 on the V80, 262,144 x 32 with two reads and a byte-
+/// masked write: 512 RAMB36 against 32 URAM288 for the same memory read
+/// once). The copies are what the cost model prices (a read port beyond the
+/// first is a copy), so the build now matches the count. Every copy takes
+/// every write, so each read sees the contents the one memory would hold.
+/// A memory with a read-write port or more than one write port is left as it
+/// is: copies of it would still need three ports.
+static unsigned splitUltraReadPorts(ModuleOp top) {
+  unsigned split = 0;
+  SmallVector<seq::FirMemOp> mems;
+  top.walk([&](seq::FirMemOp mem) { mems.push_back(mem); });
+  for (auto mem : mems) {
+    bool ultra = false;
+    if (auto attrs = sv::getSVAttributes(mem))
+      for (auto attr : attrs.getAsRange<sv::SVAttributeAttr>())
+        ultra |= attr.getName().getValue() == "ram_style" &&
+                 attr.getExpression().getValue() == "\"ultra\"";
+    if (!ultra)
+      continue;
+    SmallVector<seq::FirMemReadOp> reads;
+    SmallVector<seq::FirMemWriteOp> writes;
+    bool other = false;
+    for (auto *user : mem->getUsers()) {
+      if (auto read = dyn_cast<seq::FirMemReadOp>(user))
+        reads.push_back(read);
+      else if (auto write = dyn_cast<seq::FirMemWriteOp>(user))
+        writes.push_back(write);
+      else
+        other = true;
+    }
+    if (other || reads.size() < 2 || writes.size() > 1)
+      continue;
+    // Keep the source order of the reads, so that copy k is read port k.
+    llvm::sort(reads, [](seq::FirMemReadOp a, seq::FirMemReadOp b) {
+      return a->isBeforeInBlock(b);
+    });
+    OpBuilder builder(mem);
+    for (unsigned k = 1; k < reads.size(); ++k) {
+      auto copy = cast<seq::FirMemOp>(builder.clone(*mem));
+      copy->removeAttr("inner_sym");
+      if (auto name = mem.getNameAttr())
+        copy.setNameAttr(
+            builder.getStringAttr(name.getValue() + "_r" + Twine(k)));
+      reads[k]->setOperand(0, copy.getResult());
+      for (auto write : writes) {
+        OpBuilder after(write);
+        after.setInsertionPointAfter(write);
+        after.clone(*write)->setOperand(0, copy.getResult());
+      }
+    }
+    ++split;
+  }
+  return split;
+}
+
 LogicalResult StaticFolder::parseStorage() {
   for (auto &spec : storageSpecs) {
     auto [model, rest] = StringRef(spec).split(':');
@@ -36877,6 +36936,10 @@ LogicalResult StaticFolder::run() {
         file << "physical domains:\n" << domainReport;
     }
   }
+  if (unsigned n = splitUltraReadPorts(top))
+    llvm::errs() << "foldsim-fold-static: ultra RAMs with more than one read "
+                    "port built as one copy per read port: "
+                 << n << "\n";
   netlist.erase();
   for (auto *callee : inlined)
     callee->erase();
