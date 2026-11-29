@@ -37,6 +37,18 @@
 //    window, for every write taken before the window (as class mode).
 //  - write after read (a read-first pair, wr_pair): the write leaves once
 //    every read taken up to its cycle has its last beat back.
+// A read waits only for writes taken before it (with rd_new, its own
+// cycle's too): a number names a write the read waits for only if that write
+// is in flight as the read is taken. The numbers are CW bits, so a table
+// entry not written for 2^CW writes or more names, modulo 2^CW, a later
+// write -- possibly one taken after the read, behind a read-first pair's
+// write that waits for this read: a wait that would never end. Checked once,
+// as the read is taken (the in-flight writes then are all older than it), a
+// bit with the number; a request whose wait is over stays ready; and no
+// request is taken while the oldest one waiting in a queue is 2^(CW-3) or
+// more requests of the other kind old (AR or AW held back that long), so
+// every compare of two counts stays within half the counters' range,
+// whatever the memory's latency.
 // A late answer is a bubble in the simulator, never a wrong row.
 //
 // Bursts (MAX_BURST > 1): while the head request cannot leave for want of
@@ -223,6 +235,13 @@ module foldsim_vport #(
     // number with the read, the older wait of the two -- see in_need_w.)
     localparam CF    = (HZ > 0 && NEED_IN == 0) ? 1 : 0;
     localparam NDW   = (CF != 0) ? 2 * CW : CW;
+    // (Above the numbers, a bit each: the number names a write in flight as
+    // the read was taken, one it must wait for -- see in_haz.)
+    localparam NV    = (CF != 0) ? 2 : 1;
+    localparam NDX   = NDW + NV;
+    // (A request's age: the top AGB bits of the other kind's count as it was
+    // taken -- see the age guard.)
+    localparam AGB   = 3;
     localparam RDB   = (AXI_RD_OUT != 0) ? AXI_RD_OUT : OUTSTANDING;
     localparam WRB   = (AXI_WR_OUT != 0) ? AXI_WR_OUT : WRITES_OUT;
     localparam MB    = (MAX_BURST > 1) ? 1 : 0;
@@ -301,8 +320,8 @@ module foldsim_vport #(
     // (The fields of a request as below, RQF bits; the queue keeps only the
     // fields its features use: copies' with COPY, the contiguity bit with
     // MAX_BURST > 1.)
-    localparam RQF = OW + LRW + TW + NDW + 3 + CNW;
-    localparam RQW = OW + LRW + TW + NDW + ((COPY != 0) ? 2 + CNW : 0) + ((MAX_BURST > 1) ? 1 : 0);
+    localparam RQF = OW + LRW + TW + AGB + NDX + 3 + CNW;
+    localparam RQW = OW + LRW + TW + AGB + NDX + ((COPY != 0) ? 2 + CNW : 0) + ((MAX_BURST > 1) ? 1 : 0);
     reg  [RQW-1:0] rq_mem [QUEUE];
     reg  [QW:0]    rq_head, rq_tail;
     // ---- write queue: meta {addr, len, pair, epoch, reads taken by it};
@@ -392,18 +411,39 @@ module foldsim_vport #(
     assign w_count = 16'(w_taken);
     wire [NDW-1:0] in_need   = (CF != 0) ? NDW'({in_need_w, in_need_b})
                              : NDW'((TAB != 0) ? in_need_b : in_need_c);
+    // A number is a wait only if it names a write in flight as the read is
+    // taken: (w_done, w_taken], and with rd_new its own cycle's write (w_taken
+    // + 1). Those writes are all older than the read (or its write-first
+    // pair's), and none of them waits for it. A table's number (the sender's
+    // or the port's) may be 2^CW writes old or more -- an entry not written
+    // since (a row read many times, written once) -- and then names, modulo
+    // 2^CW, a later write; one taken after the read may be a read-first
+    // pair's, which waits for this read (16-SM card hang, 11-29: controller
+    // livelocked, its head read fenced, its head write waiting for that read).
+    // (The copy table's window, (c_done, c_in] at issue, is this rule for copies.)
+    wire [CW-1:0]  in_win    = w_inflight + CW'(rd_new && take_wr);
+    function automatic in_flight(input [CW-1:0] n);
+        in_flight = CW'(n - w_done - 1'b1) < in_win;
+    endfunction
+    wire [NV-1:0]  in_haz    = (CF != 0) ? NV'({in_flight(in_need_w), in_flight(in_need_b)})
+                             : NV'(in_flight((TAB != 0) ? in_need_b : in_need_c));
     // (A difference's sign bit, not a compare after it.) Table numbers: the
     // write is in flight while its number is in (w_done, w_done + w_inflight].
-    function automatic fence_ok(input [NDW-1:0] need);
+    // A number that was no wait as the read was taken (its bit clear) is none.
+    function automatic fence_ok(input [NDX-1:0] needx);
         /* verilator lint_off UNUSEDSIGNAL */
-        reg [CW-1:0] dw;
+        reg [CW-1:0]  dw;
         /* verilator lint_on UNUSEDSIGNAL */
+        reg [NDW-1:0] need;
+        reg [NV-1:0]  hz;
+        need = needx[NDW-1:0];
+        hz   = needx[NDX-1 -: NV];
         dw = w_done - need[CW-1:0];
         if (CF != 0)
-            fence_ok = (CW'(need[CW-1:0] - w_done - 1'b1) >= w_inflight)
-                    || (CW'(need[NDW-1 -: CW] - w_done - 1'b1) >= w_inflight);
+            fence_ok = !hz[0] || (CW'(need[CW-1:0] - w_done - 1'b1) >= w_inflight)
+                    || !hz[NV-1] || (CW'(need[NDW-1 -: CW] - w_done - 1'b1) >= w_inflight);
         else
-            fence_ok = (TAB != 0) ? ((need[CW-1:0] - w_done - 1'b1) >= w_inflight) : !dw[CW-1];
+            fence_ok = !hz[0] || ((TAB != 0) ? ((need[CW-1:0] - w_done - 1'b1) >= w_inflight) : !dw[CW-1]);
     endfunction
     function automatic after_ok(input af, input [CNW-1:0] cn);
         /* verilator lint_off UNUSEDSIGNAL */
@@ -480,7 +520,7 @@ module foldsim_vport #(
     wire           wr_cont = (MB != 0) && w_end_ok && !take_cp && wr_addr == w_end && page_beat(wr_addr) != 6'd0;
     always @(posedge clk) begin
         if (take_rd) begin
-            rq_mem[rq_tail[QW-1:0]] <= rq_pack({rd_addr, rd_len, rd_tag, in_need, take_cp,
+            rq_mem[rq_tail[QW-1:0]] <= rq_pack({rd_addr, rd_len, rd_tag, w_taken[CW-1 -: AGB], in_haz, in_need, take_cp,
                                                 rd_after_copies && (CP != 0), in_cn, rd_cont});
             r_end <= rd_addr + OW'(rd_len) + 1'b1;
         end
@@ -540,7 +580,8 @@ module foldsim_vport #(
     wire [OW-1:0]  rh_addr = rh[RQF-1 -: OW];
     wire [LRW-1:0] rh_len  = rh[RQF-OW-1 -: LRW];
     wire [TW-1:0]  rh_tag  = rh[RQF-OW-LRW-1 -: TW];
-    wire [NDW-1:0] rh_need = rh[CNW+3 +: NDW];
+    wire [NDX-1:0] rh_need = rh[CNW+3 +: NDX];
+    wire [AGB-1:0] rh_age  = rh[CNW+3+NDX +: AGB];
     wire           rh_cp   = rh[CNW+2];
     wire           rh_af   = rh[CNW+1];
     wire [CNW-1:0] rh_cn   = rh[CNW:1];
@@ -549,13 +590,13 @@ module foldsim_vport #(
     reg  [OW-1:0]  p_addr;
     reg  [LRW-1:0] p_len;
     reg  [TW-1:0]  p_tag;
-    reg  [NDW-1:0] p_need;
+    reg  [NDX-1:0] p_need;
     reg  [CNW-1:0] p_cn;
     reg            h_valid, h_ok, h_af, h_cp;
     reg  [TW-1:0]  h_tag;
     reg  [OW-1:0]  h_addr;
     reg  [BLW-1:0] h_blen;
-    reg  [NDW-1:0] h_need;
+    reg  [NDX-1:0] h_need;
     reg  [CNW-1:0] h_cn;
     reg            r_room, of_room;
     wire           ar_rdy;
@@ -577,8 +618,11 @@ module foldsim_vport #(
     wire           h_load  = rq_any && (!p_valid || promote || merge);
 
     always @(posedge clk) begin
-        h_ok <= promote ? (fence_ok(p_need) && after_ok(p_af, p_cn)) : (fence_ok(h_need) && after_ok(h_af, h_cn));
-        p_ok <= !h_load && fence_ok(p_need) && after_ok(p_af, p_cn);
+        // (Once ready, ready: B's and answers only add, and a count compared
+        // again much later could wrap.)
+        h_ok <= promote ? (p_ok || (fence_ok(p_need) && after_ok(p_af, p_cn)))
+                        : (h_ok || (fence_ok(h_need) && after_ok(h_af, h_cn)));
+        p_ok <= !h_load && (p_ok || (fence_ok(p_need) && after_ok(p_af, p_cn)));
         r_room  <= ar_cnt < ACW'(RDB - 1);
         of_room <= (of_tail - of_head) < (OFW+1)'(OFD - 2);
         if (h_load) begin
@@ -682,7 +726,9 @@ module foldsim_vport #(
     // (Without merging the head's pair check is its registers' now, as
     // 3dde835's: a write-after-read pair leaves the host cycle its reads are
     // back, not a host cycle later.)
-    wire           g_okx     = (MB != 0) ? g_ok : pair_ok(g_pair, g_ep, g_rcnt);
+    // (Once its reads are back, ready: g_okd holds it, as h_ok for reads.)
+    reg            g_okd;
+    wire           g_okx     = (MB != 0) ? g_ok : (g_okd || pair_ok(g_pair, g_ep, g_rcnt));
     wire           aw_go     = g_valid && g_okx && w_room && aw_rdy;
     wire           pw_can    = wq_any && (!cs_head || cs_filled || cs_void);
     wire           px_valid  = (MB != 0) ? pw_valid : pw_can;
@@ -694,8 +740,9 @@ module foldsim_vport #(
     assign cq_adv  = pw_load && cs_head;
 
     always @(posedge clk) begin
-        g_ok  <= w_promote ? pair_ok(px_pair, px_ep, px_rcnt) : pair_ok(g_pair, g_ep, g_rcnt);
-        pw_ok <= !pw_load && pair_ok(pw_pair, pw_ep, pw_rcnt);
+        g_ok  <= w_promote ? (pw_ok || pair_ok(px_pair, px_ep, px_rcnt)) : (g_ok || pair_ok(g_pair, g_ep, g_rcnt));
+        pw_ok <= !pw_load && (pw_ok || pair_ok(pw_pair, pw_ep, pw_rcnt));
+        g_okd <= g_valid && !w_promote && g_okx;
         w_room <= bq_cnt < BCW'(WRB - 1);
         if (pw_load) begin
             pw_addr  <= wl_addr;
@@ -723,6 +770,21 @@ module foldsim_vport #(
             g_nreq <= g_nreq + NRW'(!pw_cp);
             g_ncp  <= g_ncp + NRW'(pw_cp);
         end
+    end
+
+    // ---- the age guard: the oldest read waiting in the read queue (its head)
+    // taken 2^(CW-2) writes ago or more (by the write count's top AGB bits as
+    // it was taken), or the oldest write in the write queue with a read-first
+    // pair taken as many reads ago: no request of the other kind is taken
+    // until it leaves the queue. Its wait needs only memory's answers (what it
+    // waits for was taken before it), so the guard only holds the counts within
+    // half their range of every queued request's, as the compares above need.
+    // (Past the queues the stages' readiness holds once true.) Never on in
+    // practice: AR or AW held back for 2^(CW-2) requests of the other kind.
+    reg            rq_old, wq_old;
+    always @(posedge clk) begin
+        rq_old <= rq_any && AGB'(w_taken[CW-1 -: AGB] - rh_age) >= AGB'(2);
+        wq_old <= wq_any && !cs_head && wh[CW+5] && AGB'(r_in[CW-1 -: AGB] - wh[CW -: AGB]) >= AGB'(2);
     end
 
     // ---- the zero fill (after a reset's drain): 4 KiB bursts of zeros.
@@ -841,11 +903,11 @@ module foldsim_vport #(
             draining <= 1'b0;
         end
         // Room, from registers (a cycle conservative).
-        rd_free <= draining ? '0 : FW'(QUEUE - 32'((QW+1)'(rq_tail - rq_head)) - 32'(h_valid) - 32'(p_valid) - 32'(take_rd));
+        rd_free <= (draining || wq_old) ? '0 : FW'(QUEUE - 32'((QW+1)'(rq_tail - rq_head)) - 32'(h_valid) - 32'(p_valid) - 32'(take_rd));
         // (A slot returns once the AXI side has read its row: in clk the
         // release pointer is the streamer's read pointer itself, exact and
         // cheaper than counting the head stages.)
-        wr_free <= draining ? '0 : FW'(QUEUE - 32'((QW+1)'(wq_tail - w_rel)) - 32'(take_wr) - 32'(take_cp));
+        wr_free <= (draining || rq_old) ? '0 : FW'(QUEUE - 32'((QW+1)'(wq_tail - w_rel)) - 32'(take_wr) - 32'(take_cp));
         // Reset: drop the reads not yet on AXI (and the answers to those on
         // it), keep the writes; a move keeps everything and only drains.
         if (reset) begin
@@ -1227,7 +1289,8 @@ module foldsim_vport #(
         clean = 1'b0; z_q = 1'b0; base_q = '0; base_hi1 = (64-AL)'(1); fill_at = '0; fill_left = '0;
         r_end = '0; w_end = '0; w_end_ok = 1'b0;
         p_valid = 1'b0; h_valid = 1'b0; p_ok = 1'b0; h_ok = 1'b0; r_room = 1'b0; of_room = 1'b0;
-        pw_valid = 1'b0; g_valid = 1'b0; pw_ok = 1'b0; g_ok = 1'b0; w_room = 1'b0;
+        pw_valid = 1'b0; g_valid = 1'b0; pw_ok = 1'b0; g_ok = 1'b0; g_okd = 1'b0; w_room = 1'b0;
+        rq_old = 1'b0; wq_old = 1'b0;
         of_head = '0; of_tail = '0; of_iss = '0; r_beat = '0; ar_cnt = '0; bq_cnt = '0;
         for (int i = 0; i < FCLASSES; i++) w_ring[i] = '0;
         m_arvalid = 1'b0; m_awvalid = 1'b0; m_wvalid = 1'b0; rsp_valid = 1'b0; rsp_copied = 1'b0;
