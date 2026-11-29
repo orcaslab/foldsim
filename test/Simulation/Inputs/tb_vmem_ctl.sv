@@ -330,12 +330,12 @@ module tb;
                 $display("FAIL: instance %0d's read never answered", i);
                 errors = errors + 1;
             end
-        $display("%0d reads (%0d answered), %0d writes, %0d same-row pairs, hi %0d, stall %0d", reads, answered, writes,
-                 pairs, hi, stall);
         // (The controller's telemetry: reads, writes, on-chip answers, host
         // cycles the head read / head write waited, without room, a read on AXI.)
         $display("tel: %0d %0d %0d %0d %0d %0d %0d at host cycle %0d", tel[0 +: 48], tel[48 +: 48], tel[96 +: 48],
                  tel[144 +: 48], tel[192 +: 48], tel[240 +: 48], tel[288 +: 48], now);
+        $display("%0d reads (%0d answered), %0d writes, %0d same-row pairs, hi %0d, stall %0d", reads, answered, writes,
+                 pairs, hi, stall);
         if (errors == 0 && (reads > 100 || alias_n > 0)) $display("PASS");
         else $display("FAILED: %0d", errors);
         $finish;
