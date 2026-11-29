@@ -30,6 +30,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 using namespace foldsim;
 
@@ -93,7 +94,11 @@ class foldsim_emul::Impl {
 public:
   Impl()
       : mem_latency_(env_or("FOLDSIM_EMUL_MEM_LATENCY", 100)),
-        mmio_cycles_(env_or("FOLDSIM_EMUL_MMIO_CYCLES", 250)) {}
+        mmio_cycles_(env_or("FOLDSIM_EMUL_MMIO_CYCLES", 250)),
+        stall_(env_or("FOLDSIM_EMUL_STALL", 0)),
+        stall_from_(env_or("FOLDSIM_EMUL_STALL_FROM", 0)),
+        jitter_(env_or("FOLDSIM_EMUL_MEM_JITTER", 0)),
+        rng_(env_or("FOLDSIM_EMUL_SEED", 1) | 1) {}
 
   ~Impl() {
     // What the virtual memories' controllers asked of device memory.
@@ -239,6 +244,8 @@ private:
   struct response_t {
     uint64_t at;
     id_t id;
+    // (Stressed memory: the burst's beats, applied at its B.)
+    std::vector<std::pair<uint64_t, std::array<uint8_t, 2 * kBeat>>> beats;
   };
 
   // One of the kernel's device-memory masters: its signals, and what memory
@@ -255,6 +262,9 @@ private:
     std::deque<std::array<uint8_t, 2 * kBeat>> w;
     std::deque<response_t> writes;
     uint64_t n_ar = 0, n_aw = 0, n_r = 0, n_w = 0;
+    bool r_up = false, b_up = false;   // R / B valid raised and not yet taken
+    // (Stressed memory: the beats of the write burst being received.)
+    std::vector<std::pair<uint64_t, std::array<uint8_t, 2 * kBeat>>> pend;
   };
 
 #define FOLDSIM_PORT(i)                                                                     \
@@ -396,19 +406,46 @@ private:
   // answered in order on its port once its latency has passed, with its id; a
   // burst's beats back to back, the last with rlast, and one B after a write
   // burst's last beat.
+  //
+  // Stressed memory (FOLDSIM_EMUL_STALL=<percent>, FOLDSIM_EMUL_MEM_JITTER=<cycles>,
+  // on masters FOLDSIM_EMUL_STALL_FROM and up, seed FOLDSIM_EMUL_SEED): as an
+  // AXI4 slave may, AWREADY, WREADY and ARREADY low at random, a read's beats and
+  // a write's B raised only at random once due (and held, as AXI requires, until
+  // taken), each answer up to JITTER cycles later than the latency (in order per
+  // port); a write reaches memory only at its B, a read takes memory as its AR is
+  // taken. A design that relies on a memory faster, readier or more eager than
+  // AXI promises shows it here.
+  bool stressed(int k) const { return (stall_ != 0 || jitter_ != 0) && uint64_t(k) >= stall_from_; }
+  bool coin(int k) {
+    if (!stressed(k) || stall_ == 0)
+      return true;
+    rng_ ^= rng_ << 13; rng_ ^= rng_ >> 7; rng_ ^= rng_ << 17;
+    return (rng_ % 100) >= stall_;
+  }
+  uint64_t due(int k, const uint64_t last) {
+    uint64_t at = cycle_ + mem_latency_;
+    if (stressed(k) && jitter_ != 0) {
+      rng_ ^= rng_ << 13; rng_ ^= rng_ >> 7; rng_ ^= rng_ << 17;
+      at += rng_ % (jitter_ + 1);
+    }
+    return at < last ? last : at;
+  }
   void drive_memory() {
-    for (auto& p : ports_) {
-      *p.awready = 1;
-      *p.wready = 1;
-      *p.arready = 1;
-      bool r = !p.reads.empty() && p.reads.front().at <= cycle_;
+    for (int k = 0; k < FOLDSIM_AXI_PORTS; ++k) {
+      auto& p = ports_[k];
+      *p.awready = coin(k);
+      *p.wready = coin(k);
+      *p.arready = coin(k);
+      const bool r = p.r_up || (!p.reads.empty() && p.reads.front().at <= cycle_ && coin(k));
+      p.r_up = r;
       *p.rvalid = r;
       if (r)
         std::memcpy(p.rdata->data(), p.reads.front().data.data(), kBeat);
       *p.rlast = r ? p.reads.front().last : 1;
       *p.rid = r ? p.reads.front().id : 0;
       *p.rresp = 0;
-      const bool b = !p.writes.empty() && p.writes.front().at <= cycle_;
+      const bool b = p.b_up || (!p.writes.empty() && p.writes.front().at <= cycle_ && coin(k));
+      p.b_up = b;
       *p.bvalid = b;
       *p.bid = b ? p.writes.front().id : 0;
       *p.bresp = 0;
@@ -433,15 +470,15 @@ private:
     for (int k = 0; k < FOLDSIM_AXI_PORTS; ++k) {
       auto& p = ports_[k];
       auto& x = smp[k];
-      x.ar = *p.arvalid;
+      x.ar = *p.arvalid && *p.arready;
       x.araddr = *p.araddr;
       x.arlen = *p.arlen;
       x.arid = *p.arid;
-      x.aw = *p.awvalid;
+      x.aw = *p.awvalid && *p.awready;
       x.awaddr = *p.awaddr;
       x.awlen = *p.awlen;
       x.awid = *p.awid;
-      x.w = *p.wvalid;
+      x.w = *p.wvalid && *p.wready;
       if (x.w) {
         std::memcpy(x.wdata, p.wdata->data(), kBeat);
         uint64_t s = *p.wstrb;
@@ -486,7 +523,7 @@ private:
         ++p.n_ar;
         for (uint32_t i = 0; i <= x.arlen; ++i) {
           request_t req;
-          req.at = cycle_ + mem_latency_;
+          req.at = due(k, p.reads.empty() ? 0 : p.reads.back().at);
           memory_.read(x.araddr + uint64_t(i) * kBeat, req.data.data(), kBeat);
           req.id = x.arid;
           req.last = (i == x.arlen);
@@ -496,6 +533,7 @@ private:
       if (x.r_fire) {
         ++p.n_r;
         p.reads.pop_front();
+        p.r_up = false;
       }
       if (x.aw) {
         ++p.n_aw;
@@ -510,15 +548,23 @@ private:
       }
       while (!p.aw.empty() && !p.w.empty()) {
         auto& a = p.aw.front();
-        memory_.write(a.addr + uint64_t(a.done) * kBeat, p.w.front().data(), kBeat, p.w.front().data() + kBeat);
+        if (stressed(k))
+          p.pend.emplace_back(a.addr + uint64_t(a.done) * kBeat, p.w.front());
+        else
+          memory_.write(a.addr + uint64_t(a.done) * kBeat, p.w.front().data(), kBeat, p.w.front().data() + kBeat);
         p.w.pop_front();
         if (++a.done == a.beats) {
-          p.writes.push_back({cycle_ + mem_latency_, a.id});
+          p.writes.push_back({due(k, p.writes.empty() ? 0 : p.writes.back().at), a.id, std::move(p.pend)});
+          p.pend.clear();
           p.aw.pop_front();
         }
       }
-      if (x.b_fire)
+      if (x.b_fire) {
+        for (const auto& bt : p.writes.front().beats)
+          memory_.write(bt.first, bt.second.data(), kBeat, bt.second.data() + kBeat);
         p.writes.pop_front();
+        p.b_up = false;
+      }
     }
   }
 
@@ -532,6 +578,7 @@ private:
   memory_t memory_;
   uint64_t cycle_ = 0;
   uint64_t mem_latency_, mmio_cycles_;
+  uint64_t stall_, stall_from_, jitter_, rng_;
   FILE* trace_ = nullptr;
   FILE* axi_trace_ = nullptr;
   FILE* reg_trace_ = nullptr;
