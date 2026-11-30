@@ -223,17 +223,17 @@ module foldsim_vmem_pool #(
         assign push[m]      = rd_valid[m] | wr_valid[m];
         assign grant_pop[m] = grant[m] & room_ok & ~c_reset;
         always @(posedge clk) begin
-            if (hard) begin
-                rp <= wp;
-            end else begin
-                if (push[m]) begin
-                    mem[wp] <= {rd_valid[m], wr_valid[m], rd_inst[m][I-1:0], wr_inst[m][I-1:0],
-                                rd_row[m][A-1:0], wr_row[m][A-1:0], wr_data[m][D-1:0], wr_mask[m][K-1:0]};
-                    wp <= wp + 1'b1;
-                end
-                if (grant_pop[m])
-                    rp <= rp + 1'b1;
+            if (push[m]) begin
+                mem[wp] <= {rd_valid[m], wr_valid[m], rd_inst[m][I-1:0], wr_inst[m][I-1:0],
+                            rd_row[m][A-1:0], wr_row[m][A-1:0], wr_data[m][D-1:0], wr_mask[m][K-1:0]};
+                wp <= wp + 1'b1;
             end
+            // (A hard reset drops every entry, this cycle's included; the
+            // RAM's write stays the push alone.)
+            if (hard)
+                rp <= wp + PW'(push[m]);
+            else if (grant_pop[m])
+                rp <= rp + 1'b1;
             cnt <= hard ? '0 : cnt_next[m];
         end
         assign cnt_next[m] = cnt + CW'(push[m]) - CW'(grant_pop[m]);
