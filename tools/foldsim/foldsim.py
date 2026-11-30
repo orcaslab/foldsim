@@ -4754,7 +4754,8 @@ def main():
         if any(p['name'] == 'advance' for p in info['ports']):
             f.write('`define FOLDSIM_ADVANCE\n')
         # (--announced-env: each input channel has a `_soon`.)
-        if getattr(a, 'announced_env', False):
+        names = {p['name'] for p in info['ports']}
+        if any(p['name'].endswith('_soon') and p['name'][:-5] + '_valid' in names for p in info['ports']):
             f.write('`define FOLDSIM_ANNOUNCED\n')
         if 'port_bundles' in info:
             pf = info['port_bundles']
