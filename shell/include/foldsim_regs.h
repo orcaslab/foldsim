@@ -149,6 +149,32 @@ enum {
 #define FOLDSIM_MEM_DBG_FAST_ROOM   (1u << 30)  // the fast path waits for room
 #define FOLDSIM_MEM_DBG_ERROR       (1u << 31)
 
+// The kernel's drain-then-reset (foldsim_afu_reset), 0x1000-0x101F (foldsim_regs.vh has the fields). A kernel without
+// it reads FOLDSIM_ID at FOLDSIM_REG_RST_ID; the words written here fall on its read-only VERSION and STATUS.
+#define FOLDSIM_RST_ID              0x46525354u
+#define FOLDSIM_REG_RST_ID          0x1000u
+#define FOLDSIM_REG_RST_CTRL        0x1004u  // write: FOLDSIM_RST_GO, FOLDSIM_RST_WDOG_CLEAR
+#define FOLDSIM_REG_RST_STATUS      0x1008u
+#define FOLDSIM_REG_RST_WDOG        0x100Cu  // [15:0] limit (65,536 host cycles); reads [31:16] the count now
+#define FOLDSIM_REG_RST_GATES       0x1010u
+#define FOLDSIM_REG_RST_BUSY        0x1014u
+#define FOLDSIM_REG_RST_REFUSED     0x1018u
+#define FOLDSIM_REG_RST_CYCLES      0x101Cu
+#define FOLDSIM_RST_GO              0x1u
+#define FOLDSIM_RST_WDOG_CLEAR      0x2u
+#define FOLDSIM_RST_STATUS_BUSY      (1u << 0)
+#define FOLDSIM_RST_STATUS_DONE      (1u << 1)
+#define FOLDSIM_RST_STATUS_REFUSED   (1u << 2)
+#define FOLDSIM_RST_STATUS_UNSETTLED (1u << 3)
+#define FOLDSIM_RST_STATUS_DIRTY     (1u << 4)
+#define FOLDSIM_RST_STATUS_DRAINED   (1u << 5)
+#define FOLDSIM_RST_STATUS_WDOG      (1u << 6)
+#define FOLDSIM_RST_STATUS_ISOLATED  (1u << 7)
+#define FOLDSIM_RST_STATUS_STEP(s)   (((s) >> 8) & 0xfu)
+#define FOLDSIM_RST_STATUS_ACTIVE    (1u << 12)
+#define FOLDSIM_RST_STATUS_CTL_LOST  (1u << 13)  // a control-endpoint access timed out (answered here)
+#define FOLDSIM_RST_STATUS_COUNT(s)  ((s) >> 16)
+
 #define FOLDSIM_STATUS_BUSY     0x1u  // queued, running, or memory in flight
 #define FOLDSIM_STATUS_FULL     0x2u  // the command queue is full
 #define FOLDSIM_STATUS_RSP      0x4u  // a DCR read has its response

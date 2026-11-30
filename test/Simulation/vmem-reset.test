@@ -1,0 +1,20 @@
+# REQUIRES: verilator
+# The drain-then-reset of a pooled virtual-memory controller as the 16-SM kernel binds it (Inputs/tb_vmem_reset.sv:
+# foldsim_vmem_pool with a static port in the controller's place, its master behind a foldsim_axi_drain gate on a
+# stressed memory, the sequencer foldsim_afu_reset): random traffic, a sequence, random traffic again, every answer
+# checked, the memory slow and stalled; and tb_vmem_ctl.sv's +alias sequences (a read 2^16 writes after its row's
+# last write, with its pair's write) followed by a sequence. On a static port from before 7d74337f those reads never
+# answer (the 11-29 card) and the pool's own reset waits for a controller that takes nothing; the sequence's hard
+# reset frees it, where ap_rst_n does not (that RTL's foldsim_vport.sv in place of today's; +nohard: the pool not told,
+# the controller stays stuck). Here the fixed port: no stuck read, the sequence DONE, the controller answering after.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -I%S/../../shell/rtl --top-module tb -Mdir %t/v %S/Inputs/tb_vmem_reset.sv %S/Inputs/axi_stress_mem.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv %S/../../shell/rtl/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_afu_reset.sv > %t/v.log 2>&1
+# RUN: %t/v/Vtb +verilator+seed+21 +hi=600 +stall=30 | FileCheck %s
+# RUN: %t/v/Vtb +verilator+seed+22 +hi=100 +stall=20 +jitter=300 | FileCheck %s
+# RUN: %t/v/Vtb +verilator+seed+15 +alias +hi=40 | FileCheck %s --check-prefixes=CHECK,ALIAS
+# RUN: %t/v/Vtb +verilator+seed+16 +alias=131071 +alias_wf=1 +alias_hot=12 +hi=600 +stall=30 | FileCheck %s --check-prefixes=CHECK,ALIAS
+# ALIAS: stuck: no
+# CHECK-NOT: FAIL
+# CHECK-NOT: %Error
+# CHECK: sequence: status {{[0-9a-f]+}} (DONE)
+# CHECK: PASS

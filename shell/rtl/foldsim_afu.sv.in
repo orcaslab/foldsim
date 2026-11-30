@@ -236,12 +236,206 @@ module foldsim_afu #(
     // controller) in a cycle; on a three-SLR kernel (FSD 1,024 nodes, 11-12)
     // those paths had ~5 ns of route. Every block sees reset in the same host
     // cycle, a cycle later than before.
-    reg reset_root;
-    always @(posedge ap_clk)
-        reset_root <= ~ap_rst_n;
+    // The host's drain-then-reset (foldsim_afu_reset) resets the kernel the
+    // same way (core_reset), its virtual memories' pools hard (reset_hard:
+    // their controllers reset at once, their FIFOs dropped).
+    wire core_reset;
+    reg  reset_root, reset_hard_root;
+    always @(posedge ap_clk) begin
+        reset_root      <= ~ap_rst_n | core_reset;
+        reset_hard_root <= core_reset;
+    end
     (* max_fanout = 256 *) reg reset;
-    always @(posedge ap_clk)
-        reset <= reset_root;
+    // (Only the virtual memories' pools and groups take reset_hard.)
+    /* verilator lint_off UNUSEDSIGNAL */
+    (* max_fanout = 256 *) reg reset_hard;
+    /* verilator lint_on UNUSEDSIGNAL */
+    always @(posedge ap_clk) begin
+        reset      <= reset_root;
+        reset_hard <= reset_hard_root;
+    end
+
+    // ---- The masters' drain gates (foldsim_axi_drain): each m_axi_* port
+    // behind one, the kernel's master on its fs_axi_* side. Their command is
+    // the drain-then-reset's; their answers are ANDed (at, ack) or ORed over
+    // them, by macro lists that may be empty. ----
+`define FOLDSIM_NONE
+    wire [1:0] drn_cmd;
+    wire       drn_on;
+// A master's wires on the kernel's side, its gate's status and ids on the
+// interconnect side (drn_*id_<tag>), and the gate.
+`define FOLDSIM_DRAIN_GATE(nm, tag, clk_, idw, dw, async_, idx) \
+    wire                      fs_axi_``nm``_awvalid, fs_axi_``nm``_awready; \
+    wire [63:0]               fs_axi_``nm``_awaddr, fs_axi_``nm``_araddr; \
+    wire [idw-1:0]            fs_axi_``nm``_awid, fs_axi_``nm``_arid, fs_axi_``nm``_bid, fs_axi_``nm``_rid; \
+    wire [7:0]                fs_axi_``nm``_awlen, fs_axi_``nm``_arlen; \
+    wire                      fs_axi_``nm``_wvalid, fs_axi_``nm``_wready, fs_axi_``nm``_wlast; \
+    wire [dw-1:0]             fs_axi_``nm``_wdata, fs_axi_``nm``_rdata; \
+    wire [dw/8-1:0]           fs_axi_``nm``_wstrb; \
+    wire                      fs_axi_``nm``_bvalid, fs_axi_``nm``_bready; \
+    wire                      fs_axi_``nm``_arvalid, fs_axi_``nm``_arready; \
+    wire                      fs_axi_``nm``_rvalid, fs_axi_``nm``_rready, fs_axi_``nm``_rlast; \
+    wire                      drn_at_``tag, drn_ack_``tag, drn_busy_``tag, drn_sunk_``tag, drn_fill_``tag; \
+    wire [31:0]               drn_bm_``tag = 32'(drn_busy_``tag) << (idx); \
+    wire [idw-1:0]            drn_awid_``tag, drn_arid_``tag, drn_bid_``tag, drn_rid_``tag; \
+    foldsim_axi_drain #( \
+            .ID_W   (idw), \
+            .DATA_W (dw), \
+            .ADDR_W (64), \
+            .ASYNC  (async_) \
+        ) drain_``tag ( \
+            .clk       (clk_), \
+            .ctl_clk   (ap_clk), \
+            .cmd       (drn_cmd), \
+            .at        (drn_at_``tag), \
+            .ack       (drn_ack_``tag), \
+            .busy      (drn_busy_``tag), \
+            .sunk      (drn_sunk_``tag), \
+            .filled    (drn_fill_``tag), \
+            .s_awvalid (fs_axi_``nm``_awvalid), .s_awready (fs_axi_``nm``_awready), \
+            .s_awaddr  (fs_axi_``nm``_awaddr), .s_awid (fs_axi_``nm``_awid), .s_awlen (fs_axi_``nm``_awlen), \
+            .s_wvalid  (fs_axi_``nm``_wvalid), .s_wready (fs_axi_``nm``_wready), .s_wdata (fs_axi_``nm``_wdata), \
+            .s_wstrb   (fs_axi_``nm``_wstrb), .s_wlast (fs_axi_``nm``_wlast), \
+            .s_bvalid  (fs_axi_``nm``_bvalid), .s_bready (fs_axi_``nm``_bready), .s_bid (fs_axi_``nm``_bid), \
+            .s_arvalid (fs_axi_``nm``_arvalid), .s_arready (fs_axi_``nm``_arready), \
+            .s_araddr  (fs_axi_``nm``_araddr), .s_arid (fs_axi_``nm``_arid), .s_arlen (fs_axi_``nm``_arlen), \
+            .s_rvalid  (fs_axi_``nm``_rvalid), .s_rready (fs_axi_``nm``_rready), .s_rdata (fs_axi_``nm``_rdata), \
+            .s_rlast   (fs_axi_``nm``_rlast), .s_rid (fs_axi_``nm``_rid), \
+            .m_awid    (drn_awid_``tag), .m_bid (drn_bid_``tag), .m_arid (drn_arid_``tag), .m_rid (drn_rid_``tag), \
+            .m_awvalid (m_axi_``nm``_awvalid), .m_awready (m_axi_``nm``_awready), \
+            .m_awaddr  (m_axi_``nm``_awaddr), .m_awlen (m_axi_``nm``_awlen), \
+            .m_wvalid  (m_axi_``nm``_wvalid), .m_wready (m_axi_``nm``_wready), .m_wdata (m_axi_``nm``_wdata), \
+            .m_wstrb   (m_axi_``nm``_wstrb), .m_wlast (m_axi_``nm``_wlast), \
+            .m_bvalid  (m_axi_``nm``_bvalid), .m_bready (m_axi_``nm``_bready), \
+            .m_arvalid (m_axi_``nm``_arvalid), .m_arready (m_axi_``nm``_arready), \
+            .m_araddr  (m_axi_``nm``_araddr), .m_arlen (m_axi_``nm``_arlen), \
+            .m_rvalid  (m_axi_``nm``_rvalid), .m_rready (m_axi_``nm``_rready), .m_rdata (m_axi_``nm``_rdata), \
+            .m_rlast   (m_axi_``nm``_rlast) \
+        )
+    // The device-memory masters (m_axi_mem_<i>): ids of C_M_AXI_MEM_ID_WIDTH,
+    // bit i of the busy mask. (Not every master uses every wire of its side:
+    // the memory ports' have no ids.)
+`define FOLDSIM_DRAIN_MEM(i) \
+    `FOLDSIM_DRAIN_GATE(mem_``i, m``i, ap_clk, C_M_AXI_MEM_ID_WIDTH, C_M_AXI_MEM_DATA_WIDTH, 0, i); \
+    assign m_axi_mem_``i``_awid = drn_awid_m``i; \
+    assign m_axi_mem_``i``_arid = drn_arid_m``i; \
+    assign drn_bid_m``i         = m_axi_mem_``i``_bid; \
+    assign drn_rid_m``i         = m_axi_mem_``i``_rid
+`define FOLDSIM_DRAIN_MEM2(p, k) `FOLDSIM_DRAIN_MEM(p)
+`define FOLDSIM_DRAIN_AT(i)   & drn_at_m``i
+`define FOLDSIM_DRAIN_ACK(i)  & drn_ack_m``i
+`define FOLDSIM_DRAIN_BM(i)   | drn_bm_m``i
+`define FOLDSIM_DRAIN_DIRTY(i) | drn_sunk_m``i | drn_fill_m``i
+`define FOLDSIM_DRAIN_ONE(i)  + 1
+`define FOLDSIM_DRAIN_AT2(p, k)    `FOLDSIM_DRAIN_AT(p)
+`define FOLDSIM_DRAIN_ACK2(p, k)   `FOLDSIM_DRAIN_ACK(p)
+`define FOLDSIM_DRAIN_BM2(p, k)    `FOLDSIM_DRAIN_BM(p)
+`define FOLDSIM_DRAIN_DIRTY2(p, k) `FOLDSIM_DRAIN_DIRTY(p)
+`define FOLDSIM_DRAIN_ONE2(p, k)   + 1
+    /* verilator lint_off UNUSEDSIGNAL */
+    `FOLDSIM_MEM_REPEAT0(FOLDSIM_DRAIN_MEM, FOLDSIM_SEMI)
+    `FOLDSIM_MEM_REPEAT1(FOLDSIM_DRAIN_MEM, FOLDSIM_SEMI)
+    `FOLDSIM_MEM_REPEAT2(FOLDSIM_DRAIN_MEM, FOLDSIM_SEMI)
+    `FOLDSIM_MEM_REPEAT3(FOLDSIM_DRAIN_MEM, FOLDSIM_SEMI);
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire drn_at_mem    = 1'b1 `FOLDSIM_MEM_REPEAT0(FOLDSIM_DRAIN_AT, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT1(FOLDSIM_DRAIN_AT, FOLDSIM_NONE)
+                              `FOLDSIM_MEM_REPEAT2(FOLDSIM_DRAIN_AT, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT3(FOLDSIM_DRAIN_AT, FOLDSIM_NONE);
+    wire drn_ack_mem   = 1'b1 `FOLDSIM_MEM_REPEAT0(FOLDSIM_DRAIN_ACK, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT1(FOLDSIM_DRAIN_ACK, FOLDSIM_NONE)
+                              `FOLDSIM_MEM_REPEAT2(FOLDSIM_DRAIN_ACK, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT3(FOLDSIM_DRAIN_ACK, FOLDSIM_NONE);
+    wire drn_dirty_mem = 1'b0 `FOLDSIM_MEM_REPEAT0(FOLDSIM_DRAIN_DIRTY, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT1(FOLDSIM_DRAIN_DIRTY, FOLDSIM_NONE)
+                              `FOLDSIM_MEM_REPEAT2(FOLDSIM_DRAIN_DIRTY, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT3(FOLDSIM_DRAIN_DIRTY, FOLDSIM_NONE);
+    wire [31:0] drn_bm_mem = 32'd0 `FOLDSIM_MEM_REPEAT0(FOLDSIM_DRAIN_BM, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT1(FOLDSIM_DRAIN_BM, FOLDSIM_NONE)
+                              `FOLDSIM_MEM_REPEAT2(FOLDSIM_DRAIN_BM, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT3(FOLDSIM_DRAIN_BM, FOLDSIM_NONE);
+    localparam DRN_MEM = 0 `FOLDSIM_MEM_REPEAT0(FOLDSIM_DRAIN_ONE, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT1(FOLDSIM_DRAIN_ONE, FOLDSIM_NONE)
+                           `FOLDSIM_MEM_REPEAT2(FOLDSIM_DRAIN_ONE, FOLDSIM_NONE) `FOLDSIM_MEM_REPEAT3(FOLDSIM_DRAIN_ONE, FOLDSIM_NONE);
+    // The virtual memories' masters, after the memory ports' (as the ports
+    // list them).
+`define FOLDSIM_DRAIN_VMEM_LIST(f, s) `FOLDSIM_NONE_LIST(f, s)
+`define FOLDSIM_NONE_LIST(f, s)
+`ifdef FOLDSIM_VMEM_REGION
+`ifndef FOLDSIM_VMEM_ON_PORTS
+`undef FOLDSIM_DRAIN_VMEM_LIST
+`ifdef FOLDSIM_VMEM_MASTERS
+`define FOLDSIM_DRAIN_VMEM_LIST(f, s) `FOLDSIM_VMEM_MASTER_REPEAT(f, s)
+`else
+`define FOLDSIM_DRAIN_VMEM_LIST(f, s) `FOLDSIM_VMEM_REPEAT(f, s)
+`endif
+`endif
+`endif
+    /* verilator lint_off UNUSEDSIGNAL */
+    `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_MEM2, FOLDSIM_SEMI);
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire        drn_at_vm    = 1'b1  `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_AT2, FOLDSIM_NONE);
+    wire        drn_ack_vm   = 1'b1  `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_ACK2, FOLDSIM_NONE);
+    wire        drn_dirty_vm = 1'b0  `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_DIRTY2, FOLDSIM_NONE);
+    wire [31:0] drn_bm_vm    = 32'd0 `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_BM2, FOLDSIM_NONE);
+    localparam  DRN_VM       = 0     `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_ONE2, FOLDSIM_NONE);
+`ifdef FOLDSIM_VPORT_DIRECT
+    // The direct static ports' masters, in hbm_clk: the gates cross to it.
+    // Their reset-free logic needs no hbm_clk reset.
+`define FOLDSIM_DRAIN_HBM(p) \
+    `FOLDSIM_DRAIN_GATE(hbm_``p, h``p, hbm_clk, 1, 256, 1, 24 + p); \
+    assign drn_bid_h``p          = 1'b0; \
+    assign drn_rid_h``p          = 1'b0; \
+    assign fs_axi_hbm_``p``_awid = 1'b0; \
+    assign fs_axi_hbm_``p``_arid = 1'b0
+`define FOLDSIM_DRAIN_ATH(p)    & drn_at_h``p
+`define FOLDSIM_DRAIN_ACKH(p)   & drn_ack_h``p
+`define FOLDSIM_DRAIN_BMH(p)    | drn_bm_h``p
+`define FOLDSIM_DRAIN_DIRTYH(p) | drn_sunk_h``p | drn_fill_h``p
+`define FOLDSIM_DRAIN_ONEH(p)   + 1
+`define FOLDSIM_DRAIN_HBM_ALL(f) \
+    `FOLDSIM_VPORT_REPEAT0(f, FOLDSIM_NONE) `FOLDSIM_VPORT_REPEAT1(f, FOLDSIM_NONE) \
+    `FOLDSIM_VPORT_REPEAT2(f, FOLDSIM_NONE) `FOLDSIM_VPORT_REPEAT3(f, FOLDSIM_NONE) \
+    `FOLDSIM_VPORT_REPEAT4(f, FOLDSIM_NONE) `FOLDSIM_VPORT_REPEAT5(f, FOLDSIM_NONE) \
+    `FOLDSIM_VPORT_REPEAT6(f, FOLDSIM_NONE) `FOLDSIM_VPORT_REPEAT7(f, FOLDSIM_NONE)
+    /* verilator lint_off UNUSEDSIGNAL */
+    `FOLDSIM_VPORT_REPEAT0(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
+    `FOLDSIM_VPORT_REPEAT1(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
+    `FOLDSIM_VPORT_REPEAT2(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
+    `FOLDSIM_VPORT_REPEAT3(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
+    `FOLDSIM_VPORT_REPEAT4(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
+    `FOLDSIM_VPORT_REPEAT5(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
+    `FOLDSIM_VPORT_REPEAT6(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
+    `FOLDSIM_VPORT_REPEAT7(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI);
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire        drn_at_hbm    = 1'b1  `FOLDSIM_DRAIN_HBM_ALL(FOLDSIM_DRAIN_ATH);
+    wire        drn_ack_hbm   = 1'b1  `FOLDSIM_DRAIN_HBM_ALL(FOLDSIM_DRAIN_ACKH);
+    wire        drn_dirty_hbm = 1'b0  `FOLDSIM_DRAIN_HBM_ALL(FOLDSIM_DRAIN_DIRTYH);
+    wire [31:0] drn_bm_hbm    = 32'd0 `FOLDSIM_DRAIN_HBM_ALL(FOLDSIM_DRAIN_BMH);
+    localparam  DRN_HBM       = 0     `FOLDSIM_DRAIN_HBM_ALL(FOLDSIM_DRAIN_ONEH);
+`undef FOLDSIM_DRAIN_HBM
+`undef FOLDSIM_DRAIN_ATH
+`undef FOLDSIM_DRAIN_ACKH
+`undef FOLDSIM_DRAIN_BMH
+`undef FOLDSIM_DRAIN_DIRTYH
+`undef FOLDSIM_DRAIN_ONEH
+`undef FOLDSIM_DRAIN_HBM_ALL
+`else
+    wire        drn_at_hbm = 1'b1, drn_ack_hbm = 1'b1, drn_dirty_hbm = 1'b0;
+    wire [31:0] drn_bm_hbm = 32'd0;
+    localparam  DRN_HBM    = 0;
+`endif
+    wire        drn_at    = drn_at_mem & drn_at_vm & drn_at_hbm;
+    wire        drn_ack   = drn_ack_mem & drn_ack_vm & drn_ack_hbm;
+    wire        drn_dirty = drn_dirty_mem | drn_dirty_vm | drn_dirty_hbm;
+    wire [31:0] drn_busy  = drn_bm_mem | drn_bm_vm | drn_bm_hbm;
+    localparam  DRN_GATES = DRN_MEM + DRN_VM + DRN_HBM;
+`undef FOLDSIM_DRAIN_VMEM_LIST
+`undef FOLDSIM_NONE_LIST
+`undef FOLDSIM_DRAIN_GATE
+`undef FOLDSIM_DRAIN_MEM
+`undef FOLDSIM_DRAIN_MEM2
+`undef FOLDSIM_DRAIN_AT
+`undef FOLDSIM_DRAIN_ACK
+`undef FOLDSIM_DRAIN_BM
+`undef FOLDSIM_DRAIN_DIRTY
+`undef FOLDSIM_DRAIN_ONE
+`undef FOLDSIM_DRAIN_AT2
+`undef FOLDSIM_DRAIN_ACK2
+`undef FOLDSIM_DRAIN_BM2
+`undef FOLDSIM_DRAIN_DIRTY2
+`undef FOLDSIM_DRAIN_ONE2
 
     // ---- The simulator's channels, named after the target's ports ----
 `define FOLDSIM_CH(name, w) \
@@ -305,27 +499,27 @@ module foldsim_afu #(
     /* verilator lint_on UNUSEDSIGNAL */
 
 `define FOLDSIM_HBM(i) \
-    assign m_axi_mem_``i``_awvalid = hbm_awvalid[i]; \
-    assign hbm_awready[i]          = m_axi_mem_``i``_awready; \
-    assign m_axi_mem_``i``_awaddr  = hbm_awaddr[i]; \
-    assign m_axi_mem_``i``_awid    = '0; \
-    assign m_axi_mem_``i``_awlen   = hbm_awlen[i]; \
-    assign m_axi_mem_``i``_wvalid  = hbm_wvalid[i]; \
-    assign hbm_wready[i]           = m_axi_mem_``i``_wready; \
-    assign m_axi_mem_``i``_wdata   = hbm_wdata[i]; \
-    assign m_axi_mem_``i``_wstrb   = hbm_wstrb[i]; \
-    assign m_axi_mem_``i``_wlast   = hbm_wlast[i]; \
-    assign hbm_bvalid[i]           = m_axi_mem_``i``_bvalid; \
-    assign m_axi_mem_``i``_bready  = hbm_bready[i]; \
-    assign m_axi_mem_``i``_arvalid = hbm_arvalid[i]; \
-    assign hbm_arready[i]          = m_axi_mem_``i``_arready; \
-    assign m_axi_mem_``i``_araddr  = hbm_araddr[i]; \
-    assign m_axi_mem_``i``_arid    = '0; \
-    assign m_axi_mem_``i``_arlen   = hbm_arlen[i]; \
-    assign hbm_rvalid[i]           = m_axi_mem_``i``_rvalid; \
-    assign m_axi_mem_``i``_rready  = hbm_rready[i]; \
-    assign hbm_rdata[i]            = m_axi_mem_``i``_rdata; \
-    assign hbm_rlast[i]            = m_axi_mem_``i``_rlast
+    assign fs_axi_mem_``i``_awvalid = hbm_awvalid[i]; \
+    assign hbm_awready[i]          = fs_axi_mem_``i``_awready; \
+    assign fs_axi_mem_``i``_awaddr  = hbm_awaddr[i]; \
+    assign fs_axi_mem_``i``_awid    = '0; \
+    assign fs_axi_mem_``i``_awlen   = hbm_awlen[i]; \
+    assign fs_axi_mem_``i``_wvalid  = hbm_wvalid[i]; \
+    assign hbm_wready[i]           = fs_axi_mem_``i``_wready; \
+    assign fs_axi_mem_``i``_wdata   = hbm_wdata[i]; \
+    assign fs_axi_mem_``i``_wstrb   = hbm_wstrb[i]; \
+    assign fs_axi_mem_``i``_wlast   = hbm_wlast[i]; \
+    assign hbm_bvalid[i]           = fs_axi_mem_``i``_bvalid; \
+    assign fs_axi_mem_``i``_bready  = hbm_bready[i]; \
+    assign fs_axi_mem_``i``_arvalid = hbm_arvalid[i]; \
+    assign hbm_arready[i]          = fs_axi_mem_``i``_arready; \
+    assign fs_axi_mem_``i``_araddr  = hbm_araddr[i]; \
+    assign fs_axi_mem_``i``_arid    = '0; \
+    assign fs_axi_mem_``i``_arlen   = hbm_arlen[i]; \
+    assign hbm_rvalid[i]           = fs_axi_mem_``i``_rvalid; \
+    assign fs_axi_mem_``i``_rready  = hbm_rready[i]; \
+    assign hbm_rdata[i]            = fs_axi_mem_``i``_rdata; \
+    assign hbm_rlast[i]            = fs_axi_mem_``i``_rlast
 
 `ifndef FOLDSIM_VMEM_ON_PORTS
     `FOLDSIM_MEM_REPEAT0(FOLDSIM_HBM, FOLDSIM_SEMI)
@@ -570,7 +764,7 @@ module foldsim_afu #(
 `undef FOLDSIM_VMEM_SHARED
 `define FOLDSIM_VMEM_AXI(p, k, s) vmc_``s[k]
 `else
-`define FOLDSIM_VMEM_AXI(p, k, s) m_axi_mem_``p``_``s
+`define FOLDSIM_VMEM_AXI(p, k, s) fs_axi_mem_``p``_``s
 `endif
 
 `ifdef FOLDSIM_VMEM_VPORT
@@ -934,6 +1128,7 @@ module foldsim_afu #(
         ) group ( \
             .clk       (ap_clk), \
             .reset     (reset), \
+            .hard      (reset_hard), \
             .rd_valid  (vg``g``_rd_valid), \
             .rd_inst   (vg``g``_rd_inst), \
             .rd_row    (vg``g``_rd_row), \
@@ -988,6 +1183,7 @@ module foldsim_afu #(
         ) group ( \
             .clk       (ap_clk), \
             .reset     (reset), \
+            .hard      (reset_hard), \
             .rd_valid  (vg``g``_rd_valid), \
             .rd_inst   (vg``g``_rd_inst), \
             .rd_row    (vg``g``_rd_row), \
@@ -1204,29 +1400,29 @@ module foldsim_afu #(
         );
     end
 `define FOLDSIM_VMEM_PORT(p, j) \
-    assign m_axi_mem_``p``_awvalid = vmm_awvalid[j]; \
-    assign vmm_awready[j]          = m_axi_mem_``p``_awready; \
-    assign m_axi_mem_``p``_awaddr  = vmm_awaddr[j]; \
-    assign m_axi_mem_``p``_awid    = vmm_awid[j]; \
-    assign m_axi_mem_``p``_awlen   = vmm_awlen[j]; \
-    assign m_axi_mem_``p``_wvalid  = vmm_wvalid[j]; \
-    assign vmm_wready[j]           = m_axi_mem_``p``_wready; \
-    assign m_axi_mem_``p``_wdata   = vmm_wdata[j]; \
-    assign m_axi_mem_``p``_wstrb   = vmm_wstrb[j]; \
-    assign m_axi_mem_``p``_wlast   = vmm_wlast[j]; \
-    assign vmm_bvalid[j]           = m_axi_mem_``p``_bvalid; \
-    assign m_axi_mem_``p``_bready  = vmm_bready[j]; \
-    assign vmm_bid[j]              = m_axi_mem_``p``_bid; \
-    assign m_axi_mem_``p``_arvalid = vmm_arvalid[j]; \
-    assign vmm_arready[j]          = m_axi_mem_``p``_arready; \
-    assign m_axi_mem_``p``_araddr  = vmm_araddr[j]; \
-    assign m_axi_mem_``p``_arid    = vmm_arid[j]; \
-    assign m_axi_mem_``p``_arlen   = vmm_arlen[j]; \
-    assign vmm_rvalid[j]           = m_axi_mem_``p``_rvalid; \
-    assign m_axi_mem_``p``_rready  = vmm_rready[j]; \
-    assign vmm_rdata[j]            = m_axi_mem_``p``_rdata; \
-    assign vmm_rid[j]              = m_axi_mem_``p``_rid; \
-    assign vmm_rlast[j]            = m_axi_mem_``p``_rlast
+    assign fs_axi_mem_``p``_awvalid = vmm_awvalid[j]; \
+    assign vmm_awready[j]          = fs_axi_mem_``p``_awready; \
+    assign fs_axi_mem_``p``_awaddr  = vmm_awaddr[j]; \
+    assign fs_axi_mem_``p``_awid    = vmm_awid[j]; \
+    assign fs_axi_mem_``p``_awlen   = vmm_awlen[j]; \
+    assign fs_axi_mem_``p``_wvalid  = vmm_wvalid[j]; \
+    assign vmm_wready[j]           = fs_axi_mem_``p``_wready; \
+    assign fs_axi_mem_``p``_wdata   = vmm_wdata[j]; \
+    assign fs_axi_mem_``p``_wstrb   = vmm_wstrb[j]; \
+    assign fs_axi_mem_``p``_wlast   = vmm_wlast[j]; \
+    assign vmm_bvalid[j]           = fs_axi_mem_``p``_bvalid; \
+    assign fs_axi_mem_``p``_bready  = vmm_bready[j]; \
+    assign vmm_bid[j]              = fs_axi_mem_``p``_bid; \
+    assign fs_axi_mem_``p``_arvalid = vmm_arvalid[j]; \
+    assign vmm_arready[j]          = fs_axi_mem_``p``_arready; \
+    assign fs_axi_mem_``p``_araddr  = vmm_araddr[j]; \
+    assign fs_axi_mem_``p``_arid    = vmm_arid[j]; \
+    assign fs_axi_mem_``p``_arlen   = vmm_arlen[j]; \
+    assign vmm_rvalid[j]           = fs_axi_mem_``p``_rvalid; \
+    assign fs_axi_mem_``p``_rready  = vmm_rready[j]; \
+    assign vmm_rdata[j]            = fs_axi_mem_``p``_rdata; \
+    assign vmm_rid[j]              = fs_axi_mem_``p``_rid; \
+    assign vmm_rlast[j]            = fs_axi_mem_``p``_rlast
     `FOLDSIM_VMEM_MASTER_REPEAT(FOLDSIM_VMEM_PORT, FOLDSIM_SEMI);
 `undef FOLDSIM_VMEM_PORT
 `endif
@@ -1377,29 +1573,29 @@ module foldsim_afu #(
         end
     end
 `define FOLDSIM_PORT_HBM(i) \
-    assign m_axi_mem_``i``_awvalid = pm_awvalid[i]; \
-    assign pm_awready[i]           = m_axi_mem_``i``_awready; \
-    assign m_axi_mem_``i``_awaddr  = pm_awaddr[i]; \
-    assign m_axi_mem_``i``_awid    = pm_awid[i]; \
-    assign m_axi_mem_``i``_awlen   = pm_awlen[i]; \
-    assign m_axi_mem_``i``_wvalid  = pm_wvalid[i]; \
-    assign pm_wready[i]            = m_axi_mem_``i``_wready; \
-    assign m_axi_mem_``i``_wdata   = pm_wdata[i]; \
-    assign m_axi_mem_``i``_wstrb   = pm_wstrb[i]; \
-    assign m_axi_mem_``i``_wlast   = pm_wlast[i]; \
-    assign pm_bvalid[i]            = m_axi_mem_``i``_bvalid; \
-    assign m_axi_mem_``i``_bready  = pm_bready[i]; \
-    assign pm_bid[i]               = m_axi_mem_``i``_bid; \
-    assign m_axi_mem_``i``_arvalid = pm_arvalid[i]; \
-    assign pm_arready[i]           = m_axi_mem_``i``_arready; \
-    assign m_axi_mem_``i``_araddr  = pm_araddr[i]; \
-    assign m_axi_mem_``i``_arid    = pm_arid[i]; \
-    assign m_axi_mem_``i``_arlen   = pm_arlen[i]; \
-    assign pm_rvalid[i]            = m_axi_mem_``i``_rvalid; \
-    assign m_axi_mem_``i``_rready  = pm_rready[i]; \
-    assign pm_rdata[i]             = m_axi_mem_``i``_rdata; \
-    assign pm_rid[i]               = m_axi_mem_``i``_rid; \
-    assign pm_rlast[i]             = m_axi_mem_``i``_rlast
+    assign fs_axi_mem_``i``_awvalid = pm_awvalid[i]; \
+    assign pm_awready[i]           = fs_axi_mem_``i``_awready; \
+    assign fs_axi_mem_``i``_awaddr  = pm_awaddr[i]; \
+    assign fs_axi_mem_``i``_awid    = pm_awid[i]; \
+    assign fs_axi_mem_``i``_awlen   = pm_awlen[i]; \
+    assign fs_axi_mem_``i``_wvalid  = pm_wvalid[i]; \
+    assign pm_wready[i]            = fs_axi_mem_``i``_wready; \
+    assign fs_axi_mem_``i``_wdata   = pm_wdata[i]; \
+    assign fs_axi_mem_``i``_wstrb   = pm_wstrb[i]; \
+    assign fs_axi_mem_``i``_wlast   = pm_wlast[i]; \
+    assign pm_bvalid[i]            = fs_axi_mem_``i``_bvalid; \
+    assign fs_axi_mem_``i``_bready  = pm_bready[i]; \
+    assign pm_bid[i]               = fs_axi_mem_``i``_bid; \
+    assign fs_axi_mem_``i``_arvalid = pm_arvalid[i]; \
+    assign pm_arready[i]           = fs_axi_mem_``i``_arready; \
+    assign fs_axi_mem_``i``_araddr  = pm_araddr[i]; \
+    assign fs_axi_mem_``i``_arid    = pm_arid[i]; \
+    assign fs_axi_mem_``i``_arlen   = pm_arlen[i]; \
+    assign pm_rvalid[i]            = fs_axi_mem_``i``_rvalid; \
+    assign fs_axi_mem_``i``_rready  = pm_rready[i]; \
+    assign pm_rdata[i]             = fs_axi_mem_``i``_rdata; \
+    assign pm_rid[i]               = fs_axi_mem_``i``_rid; \
+    assign pm_rlast[i]             = fs_axi_mem_``i``_rlast
     `FOLDSIM_MEM_REPEAT0(FOLDSIM_PORT_HBM, FOLDSIM_SEMI)
     `FOLDSIM_MEM_REPEAT1(FOLDSIM_PORT_HBM, FOLDSIM_SEMI)
     `FOLDSIM_MEM_REPEAT2(FOLDSIM_PORT_HBM, FOLDSIM_SEMI)
@@ -1437,7 +1633,7 @@ module foldsim_afu #(
     wire [VPORTS-1:0] vp_busy;
 `ifdef FOLDSIM_VPORT_DIRECT
     localparam VP_ASYNC = 1, VP_ALIGNED = 1, VP_BURST = 8, VP_RD_OUT = 16, VP_WR_OUT = 16, VP_WRITES = 64, VP_OUT = 128;
-`define FOLDSIM_VP_AXI(p, s) m_axi_hbm_``p``_``s
+`define FOLDSIM_VP_AXI(p, s) fs_axi_hbm_``p``_``s
 `define FOLDSIM_VP_BASE(p) `FOLDSIM_VPORT``p``_ADDR
 `define FOLDSIM_VP_MCLK hbm_clk
 `define FOLDSIM_VP_MEM(p)
@@ -2122,6 +2318,76 @@ module foldsim_afu #(
 `endif
 `undef FOLDSIM_MEM
 
+    // ---- The host's control port: the drain-then-reset's registers, the
+    // control endpoint's through it (foldsim_afu_reset) ----
+    wire        c_awvalid, c_awready, c_wvalid, c_wready, c_bvalid, c_bready;
+    wire        c_arvalid, c_arready, c_rvalid, c_rready;
+    wire [11:0] c_awaddr, c_araddr;
+    wire [31:0] c_wdata, c_rdata;
+    foldsim_afu_reset #(
+        .ADDR_W (C_S_AXI_CONTROL_ADDR_WIDTH),
+        .GATES  (DRN_GATES)
+    ) afu_reset (
+        .clk           (ap_clk),
+        .s_awvalid     (s_axi_control_awvalid),
+        .s_awready     (s_axi_control_awready),
+        .s_awaddr      (s_axi_control_awaddr),
+        .s_wvalid      (s_axi_control_wvalid),
+        .s_wready      (s_axi_control_wready),
+        .s_wdata       (s_axi_control_wdata),
+        .s_bvalid      (s_axi_control_bvalid),
+        .s_bready      (s_axi_control_bready),
+        .s_arvalid     (s_axi_control_arvalid),
+        .s_arready     (s_axi_control_arready),
+        .s_araddr      (s_axi_control_araddr),
+        .s_rvalid      (s_axi_control_rvalid),
+        .s_rready      (s_axi_control_rready),
+        .s_rdata       (s_axi_control_rdata),
+        .c_awvalid     (c_awvalid),
+        .c_awready     (c_awready),
+        .c_awaddr      (c_awaddr),
+        .c_wvalid      (c_wvalid),
+        .c_wready      (c_wready),
+        .c_wdata       (c_wdata),
+        .c_bvalid      (c_bvalid),
+        .c_bready      (c_bready),
+        .c_arvalid     (c_arvalid),
+        .c_arready     (c_arready),
+        .c_araddr      (c_araddr),
+        .c_rvalid      (c_rvalid),
+        .c_rready      (c_rready),
+        .c_rdata       (c_rdata),
+        .gate_cmd      (drn_cmd),
+        .drain_on      (drn_on),
+        .gate_at       (drn_at),
+        .gate_ack      (drn_ack),
+        .gate_busy     (drn_busy),
+        .gate_dirty    (drn_dirty),
+        .core_reset    (core_reset),
+        .core_in_reset (reset),
+        // A target cycle finished: the first memory port's reset token taken.
+        .progress      (mem_reset_valid[0] & mem_reset_ready[0])
+    );
+
+    // `zero` held low while a drain-then-reset runs: a controller that finds
+    // it high when a reset starts writes zeros over its image after the
+    // reset's drain, at the region's base the reset has just cleared. The
+    // host places and clears the region again after the reset.
+`ifdef FOLDSIM_VMEM_REGION
+`define FOLDSIM_DRAIN_ZERO
+`elsif FOLDSIM_VPORT_DIRECT
+`define FOLDSIM_DRAIN_ZERO
+`endif
+`ifdef FOLDSIM_DRAIN_ZERO
+    wire vmem_zero_ctl;
+    assign vmem_zero = vmem_zero_ctl & ~drn_on;
+`undef FOLDSIM_DRAIN_ZERO
+`else
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire drn_on_unused = drn_on;
+    /* verilator lint_on UNUSEDSIGNAL */
+`endif
+
     foldsim_ctrl #(
         .DCR_ADDR_W  (DCR_ADDR_W),
         .DCR_DATA_W  (DCR_DATA_W),
@@ -2141,20 +2407,20 @@ module foldsim_afu #(
     ) ctrl (
         .clk               (ap_clk),
         .reset             (reset),
-        .s_awvalid         (s_axi_control_awvalid),
-        .s_awready         (s_axi_control_awready),
-        .s_awaddr          (s_axi_control_awaddr[11:0]),
-        .s_wvalid          (s_axi_control_wvalid),
-        .s_wready          (s_axi_control_wready),
-        .s_wdata           (s_axi_control_wdata),
-        .s_bvalid          (s_axi_control_bvalid),
-        .s_bready          (s_axi_control_bready),
-        .s_arvalid         (s_axi_control_arvalid),
-        .s_arready         (s_axi_control_arready),
-        .s_araddr          (s_axi_control_araddr[11:0]),
-        .s_rvalid          (s_axi_control_rvalid),
-        .s_rready          (s_axi_control_rready),
-        .s_rdata           (s_axi_control_rdata),
+        .s_awvalid         (c_awvalid),
+        .s_awready         (c_awready),
+        .s_awaddr          (c_awaddr),
+        .s_wvalid          (c_wvalid),
+        .s_wready          (c_wready),
+        .s_wdata           (c_wdata),
+        .s_bvalid          (c_bvalid),
+        .s_bready          (c_bready),
+        .s_arvalid         (c_arvalid),
+        .s_arready         (c_arready),
+        .s_araddr          (c_araddr),
+        .s_rvalid          (c_rvalid),
+        .s_rready          (c_rready),
+        .s_rdata           (c_rdata),
         .mem_base          (mem_base),
         .mem_clock         (mem_clock),
         .mem_latency       (mem_latency),
@@ -2169,7 +2435,7 @@ module foldsim_afu #(
 `ifdef FOLDSIM_VMEM_REGION
         .vmem_base         (vmem_base),
         .vmem_on           (vmem_on),
-        .vmem_zero         (vmem_zero),
+        .vmem_zero         (vmem_zero_ctl),
         .vmem_move         (vmem_move),
 `ifdef FOLDSIM_VPORT_DIRECT
         .vmem_moving       ((|vmem_moving) | (|vp_busy)),
@@ -2181,7 +2447,7 @@ module foldsim_afu #(
 `elsif FOLDSIM_VPORT_DIRECT
         .vmem_base         (vmem_base),
         .vmem_on           (vmem_on),
-        .vmem_zero         (vmem_zero),
+        .vmem_zero         (vmem_zero_ctl),
         .vmem_move         (vmem_move),
         .vmem_moving       (|vp_busy),
         /* verilator lint_off PINCONNECTEMPTY */

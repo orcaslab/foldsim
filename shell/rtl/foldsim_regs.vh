@@ -87,6 +87,41 @@
 // for p < 32: just past the device-memory telemetry of 24 ports.
 `define FOLDSIM_REG_MEM_DBG     12'h780
 
+// The kernel's drain-then-reset (foldsim_afu_reset): the 32 bytes at 0x1000,
+// past the 4 KiB the control endpoint decodes. A kernel without them reads
+// its first registers there (0x1000 reads FOLDSIM_ID, not FOLDSIM_RST_ID),
+// and the two words a host writes here fall on read-only registers of
+// theirs: RST_CTRL on VERSION, RST_WDOG on STATUS.
+//   RST_CTRL    write: [0] start a sequence; [1] clear the watchdog.
+//   RST_STATUS  [0] a sequence runs; [1] DONE: the last one drained, reset
+//               and reopened the kernel; [2] REFUSED: a master did not drain,
+//               nothing was reset and the masters stay quiesced; [3]
+//               UNSETTLED: reset, but the kernel did not go quiet: its masters
+//               stay isolated; [4] DIRTY: answers were dropped or write beats
+//               filled (load a new image before the next run); [5] DRAINED
+//               now: no master has a transaction in flight; [6] the watchdog
+//               fired; [7] the masters are isolated; [11:8] the sequence's
+//               step; [12] ACTIVE: the kernel still issued requests when the
+//               sequence closed (it runs on after its reset; DONE all the
+//               same); [13] a host access the control endpoint never
+//               answered was answered here (sticky); [31:16] sequences ended
+//               (DONE, REFUSED or UNSETTLED).
+//   RST_WDOG    [15:0] the watchdog's limit, host cycles / 65,536 without a
+//               target cycle (0: off); reads [31:16] that count now.
+//   RST_GATES   the masters gated; RST_BUSY, bit g: master g (m_axi_mem_g,
+//               m_axi_hbm_p at 24 + p) has transactions in flight; RST_REFUSED:
+//               RST_BUSY when the last sequence was refused; RST_CYCLES: the
+//               host cycles the last sequence took.
+`define FOLDSIM_RST_ID           32'h46525354
+`define FOLDSIM_REG_RST_ID       16'h1000
+`define FOLDSIM_REG_RST_CTRL     16'h1004
+`define FOLDSIM_REG_RST_STATUS   16'h1008
+`define FOLDSIM_REG_RST_WDOG     16'h100C
+`define FOLDSIM_REG_RST_GATES    16'h1010
+`define FOLDSIM_REG_RST_BUSY     16'h1014
+`define FOLDSIM_REG_RST_REFUSED  16'h1018
+`define FOLDSIM_REG_RST_CYCLES   16'h101C
+
 `define FOLDSIM_CMD_NONE        3'd0
 `define FOLDSIM_CMD_DCR_WRITE   3'd1
 `define FOLDSIM_CMD_DCR_READ    3'd2

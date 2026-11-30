@@ -24,7 +24,7 @@
 # RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/gen %t/gen/foldsim_afu.sv | FileCheck %s --check-prefix=TOP
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs.f > %t/lint.log 2>&1
 # RUN: grep -E '^%%(Warning|Error)' %t/lint.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
-# RUN: circt-verilog --ir-hw --allow-use-before-declare -DSYNTHESIS -I %S/../../shell/rtl -I %t/gen --top foldsim_afu %t/gen/foldsim_sim.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_mem_bmap.sv %S/../../shell/rtl/foldsim_mem_bank.sv %S/../../shell/rtl/foldsim_mem.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vmem_share.sv %S/../../shell/rtl/foldsim_vmem_group.sv %S/../../shell/rtl/foldsim_vport.sv %S/../../shell/rtl/foldsim_ctrl.sv %t/gen/foldsim_afu.sv -o %t/afu.mlir
+# RUN: circt-verilog --ir-hw --allow-use-before-declare -DSYNTHESIS -I %S/../../shell/rtl -I %t/gen --top foldsim_afu %t/gen/foldsim_sim.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_mem_bmap.sv %S/../../shell/rtl/foldsim_mem_bank.sv %S/../../shell/rtl/foldsim_mem.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vmem_share.sv %S/../../shell/rtl/foldsim_vmem_group.sv %S/../../shell/rtl/foldsim_vport.sv %S/../../shell/rtl/foldsim_ctrl.sv %S/../../shell/rtl/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_afu_reset.sv %t/gen/foldsim_afu.sv -o %t/afu.mlir
 # RUN: grep -o 'hw.instance "vport[0-9]*" @foldsim_vport' %t/afu.mlir | wc -l | FileCheck %s --check-prefix=N32
 # RUN: grep -o 'm_clk: %%hbm_clk' %t/afu.mlir | wc -l | FileCheck %s --check-prefix=N32
 # RUN: grep -o 'out m_axi_hbm_[0-9]*_wdata : i256' %t/afu.mlir | wc -l | FileCheck %s --check-prefix=N32
@@ -50,6 +50,8 @@
 # VH: `define FOLDSIM_VPORT_REPEAT3(f,s) `s `f(24) `s `f(25) `s `f(26) `s `f(27) `s `f(28) `s `f(29) `s `f(30) `s `f(31)
 # VH-NEXT: `define FOLDSIM_VPORT_REPEAT4(f,s) {{$}}
 # SRCS: shell/rtl/foldsim_vport.sv
+# SRCS-NEXT: shell/rtl/foldsim_axi_drain.sv
+# SRCS-NEXT: shell/rtl/foldsim_afu_reset.sv
 # SRCS-NEXT: shell/rtl/foldsim_ctrl.sv
 # CFG: sp=foldsim_afu_0.m_axi_mem_0:MEM
 # CFG-NEXT: sp=foldsim_afu_0.m_axi_hbm_0:HBM0:DIRECT
