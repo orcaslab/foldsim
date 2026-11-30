@@ -103,7 +103,8 @@ module foldsim_mem #(
     // after -- R's candidates of the next cycle all have their data. Told
     // from the endpoint's registers and the cycle's finish; low where it is
     // not known by then (data arriving in this very host cycle, a reset
-    // cycle, SPEC 0 and 1), which is always allowed.
+    // cycle; with SPEC 0 and 1, any read out at memory), which is always
+    // allowed.
     output wire                  soon,
     // Why a target cycle has not finished, as of the host cycle before (telemetry): [0] R's data is in for every
     // candidate offered, [1] the bank model's DRAM clocks are done, [2] every input token is in, [3] every output
@@ -577,7 +578,11 @@ module foldsim_mem #(
         wire [SW-1:0] q = bk_c_slot_n[n*SW +: SW];
         assign soon_arr[x] = ~bk_c_valid_n[x] | arrived[q];
     end
-    assign soon = (SPEC == 2) & take & (&soon_arr);
+    // SPEC 0 and 1: R's candidates are reads the endpoint has taken, and a
+    // taken read's data is in once memory has answered every read sent: with
+    // none out as the cycle ends (and none taken by it), all are.
+    wire soon_none = (rd_out == 0) & ~arq_push;
+    assign soon = take & ((SPEC == 2) ? (&soon_arr) : soon_none);
 `ifndef SYNTHESIS
     // What was announced is offered: every output channel's valid, the host
     // cycle after.
