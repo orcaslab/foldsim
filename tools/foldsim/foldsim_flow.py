@@ -284,6 +284,8 @@ def afu(a, m):
         elif not name:
             ties += [f'    assign {chan}_valid = 1\'b1;', f'    assign {chan}_bits = \'0;']
     sim = [f'        `FOLDSIM_IN({name})' for _, _, _, _, name, _ in bind if name]
+    # (foldsim --announced-env: the control endpoint's tokens are not announced.)
+    sim += [f"        .{name}_soon (1'b0)" for _, _, _, _, name, _ in bind if name and f'{name}_soon' in ports]
     ctrl = [f'        `FOLDSIM_IN({port})' if chan == port else
             f'        .{port}_valid ({chan}_valid), .{port}_ready ({chan}_ready), .{port}_bits ({chan}_bits)'
             for port, _, _, chan, _, _ in bind]

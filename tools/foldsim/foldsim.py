@@ -4753,6 +4753,9 @@ def main():
                 f'`define FOLDSIM_NUM_CLASSES {len(info["threads"])}\n')
         if any(p['name'] == 'advance' for p in info['ports']):
             f.write('`define FOLDSIM_ADVANCE\n')
+        # (--announced-env: each input channel has a `_soon`.)
+        if getattr(a, 'announced_env', False):
+            f.write('`define FOLDSIM_ANNOUNCED\n')
         if 'port_bundles' in info:
             pf = info['port_bundles']
             f.write(f'`define FOLDSIM_PORTS {pf["count"]}\n')

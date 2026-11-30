@@ -126,6 +126,10 @@ module foldsim_mem_bank #(
     // The ready queue's first four slots, the next cycle's candidates by
     // R's fire.
     output wire [4*SW-1:0]       c_slot_n,
+    // Whether each of the next cycle's candidates is valid, as the cycle
+    // ends (a function of the model's registers; high where the port is not
+    // active yet, which a candidate then is not).
+    output wire [3:0]            c_valid_n,
     output wire [4*ID_W-1:0]     c_id,
     output wire [1:0]            c_room,
     output wire [3:0]            c_sf,
@@ -603,12 +607,16 @@ module foldsim_mem_bank #(
         ended <= finish;
     wire             res_go     = (a_state == A_RES) & rr_peek_valid & ~ended;
     wire             res_take   = res_go & ar_pend_f[res_f1];
+    // (The ready reads left as the cycle ends: R's fire of two cycles before
+    // leaves the queue.)
+    wire [SW:0]      rdy_n      = rf_ready - (SW+1)'(fire_p);
     for (genvar x = 0; x < 4; ++x) begin : g_cand
         assign c_valid[x]               = cv[x];
         assign c_slot[x*SW +: SW]       = cs[x];
         assign c_id[x*ID_W +: ID_W]     = ci[x];
         assign c_sf[x]                  = csf[x];
         assign c_slot_n[x*SW +: SW]     = rq_s[x];
+        assign c_valid_n[x]             = (32'((x >> 1) + (x & 1)) < 32'(rdy_n));
     end
     assign c_room       = {croom[1], croom[0]};
     assign ar_take      = (SPEC == 2) & ((finish & ~treset & active & sp2_take) | res_take);
