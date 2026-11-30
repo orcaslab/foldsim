@@ -1,0 +1,83 @@
+# REQUIRES: verilator
+# announced-env: each input channel has a `<name>_soon` on which the
+# environment's endpoint says, a host cycle ahead, that it offers the
+# channel's next token; the frame starts on it, so the environment's round
+# trip is a host cycle shorter. Checked in a closed loop (Inputs/tb_announce.sv:
+# a parent with a memory of its environment over a chain of leaves, the
+# memory an endpoint on the kernel's token ends that announces its next read
+# data as it finishes a cycle) against the design built with 1, 2 and 4
+# leaves, with the endpoint stalled, with its announcement left out (always
+# allowed: the frame then waits for the valid), and with the simulator's
+# request handshakes closed.
+# Early outputs (the request of the parent's registers): a frame of
+# max(leaves + 1, the round trip's half), so 2 at one leaf where the round
+# trip of 4 host cycles (unstaged endpoints, short lead) gives 3.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_envmem
+# RUN: foldsim --srcs top.f --top Top --out %t/no1 --static --unstaged-env --short-lead --define N=1 Leaf > %t/no1.log 2>&1
+# RUN: FileCheck %s --check-prefix=II3 < %t/no1/schedule.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/an1 --static --unstaged-env --short-lead --announced-env --define N=1 Leaf > %t/an1.log 2>&1
+# RUN: FileCheck %s --check-prefix=II2 < %t/an1/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1  -Mdir %t/an1v %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/an1/foldsim_sim.sv > %t/an1v.log 2>&1
+# RUN: %t/an1v/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=H2
+# RUN: %t/an1v/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 | FileCheck %s
+# RUN: %t/an1v/Vtb +verilator+rand+reset+2 +verilator+seed+3 +quiet=100 | FileCheck %s
+# RUN: %t/an1v/Vtb +verilator+rand+reset+2 +verilator+seed+4 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# RUN: FileCheck %s --check-prefix=PORT < %t/an1/foldsim_sim.sv
+# RUN: foldsim --srcs top.f --top Top --out %t/an2 --static --unstaged-env --short-lead --announced-env --define N=2 Leaf > %t/an2.log 2>&1
+# RUN: FileCheck %s --check-prefix=II3 < %t/an2/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2  -Mdir %t/an2v %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/an2/foldsim_sim.sv > %t/an2v.log 2>&1
+# RUN: %t/an2v/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=H3
+# RUN: %t/an2v/Vtb +verilator+rand+reset+2 +verilator+seed+6 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/an4 --static --unstaged-env --short-lead --announced-env --define N=4 Leaf > %t/an4.log 2>&1
+# RUN: FileCheck %s --check-prefix=II5 < %t/an4/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4  -Mdir %t/an4v %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/an4/foldsim_sim.sv > %t/an4v.log 2>&1
+# RUN: %t/an4v/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s --check-prefix=H5
+# RUN: %t/an4v/Vtb +verilator+rand+reset+2 +verilator+seed+8 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# A late output (--define LATE; the request's address also of the cycle's read
+# data): the whole round trip within the frame, leaves + 3 host cycles for
+# leaves + 4.
+# RUN: foldsim --srcs top.f --top Top --out %t/ln1 --static --unstaged-env --short-lead --define LATE --define N=1 Leaf > %t/ln1.log 2>&1
+# RUN: FileCheck %s --check-prefix=II5 < %t/ln1/schedule.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/la1 --static --unstaged-env --short-lead --announced-env --define LATE --define N=1 Leaf > %t/la1.log 2>&1
+# RUN: FileCheck %s --check-prefix=II4 < %t/la1/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DLATE -Mdir %t/la1v %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/la1/foldsim_sim.sv > %t/la1v.log 2>&1
+# RUN: %t/la1v/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s --check-prefix=H4
+# RUN: %t/la1v/Vtb +verilator+rand+reset+2 +verilator+seed+10 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/la4 --static --unstaged-env --short-lead --announced-env --define LATE --define N=4 Leaf > %t/la4.log 2>&1
+# RUN: FileCheck %s --check-prefix=II7 < %t/la4/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DLATE -Mdir %t/la4v %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/la4/foldsim_sim.sv > %t/la4v.log 2>&1
+# RUN: %t/la4v/Vtb +verilator+rand+reset+2 +verilator+seed+11 | FileCheck %s --check-prefix=H7
+# RUN: %t/la4v/Vtb +verilator+rand+reset+2 +verilator+seed+12 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# Staged endpoints and the long lead (the defaults), the late output: the
+# round trip 5 for 6, so a frame of 6 at one leaf for 7.
+# RUN: foldsim --srcs top.f --top Top --out %t/st1 --static --announced-env --define LATE --define N=1 Leaf > %t/st1.log 2>&1
+# RUN: FileCheck %s --check-prefix=II6 < %t/st1/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DSTAGED -DLATE -Mdir %t/st1v %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/st1/foldsim_sim.sv > %t/st1v.log 2>&1
+# RUN: %t/st1v/Vtb +verilator+rand+reset+2 +verilator+seed+13 | FileCheck %s --check-prefix=H6
+# RUN: %t/st1v/Vtb +verilator+rand+reset+2 +verilator+seed+14 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# With bubbles (idle slots at the host's rate).
+# RUN: foldsim --srcs top.f --top Top --out %t/bu1 --static --unstaged-env --short-lead --bubbles --announced-env --define N=1 Leaf > %t/bu1.log 2>&1
+# RUN: FileCheck %s --check-prefix=II2 < %t/bu1/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DBUBBLES -Mdir %t/bu1v %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/bu1/foldsim_sim.sv > %t/bu1v.log 2>&1
+# RUN: %t/bu1v/Vtb +verilator+rand+reset+2 +verilator+seed+15 +bubble=30 +quiet=30 +stall=20 | FileCheck %s
+# What it does not take is refused, by name: folded port bundles' response
+# records (one stream, not a channel each).
+# RUN: cd %S/../Driver/Inputs/ports
+# RUN: not foldsim --srcs top.f --top Top --out %t/fp --static --nest --modulo --announced-env --fold-ports 'mp_([0-9]+)_(.*)' --fold-ports-reset rst Unit > %t/fp.log 2>&1
+# RUN: FileCheck %s --check-prefix=FOLDED < %t/fp.log
+# CHECK: MATCH
+# H2: MATCH {{.*}} H 2.0
+# H3: MATCH {{.*}} H 3.0
+# H4: MATCH {{.*}} H 4.0
+# H5: MATCH {{.*}} H 5.0
+# H6: MATCH {{.*}} H 6.0
+# H7: MATCH {{.*}} H 7.0
+# II2: II = 2
+# II3: II = 3
+# II4: II = 4
+# II5: II = 5
+# II6: II = 6
+# II7: II = 7
+# PORT-DAG: reset_soon,
+# PORT-DAG: input {{.*}}rdata_soon,
+# FOLDED: announced-env: the folded port bundles' response records are one stream

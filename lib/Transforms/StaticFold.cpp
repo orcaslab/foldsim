@@ -1373,6 +1373,12 @@ public:
         envRoundTrip((stagedEnv ? 1 : 0) + 1 + decisionLead()),
         linkLatency(oneCycleLinks ? kForwardedLinkLatency : kLinkLatency) {}
   LogicalResult run();
+  /// `announced-env`: every input channel of the netlist has a `<name>_soon`
+  /// beside its valid, high in a host cycle when the endpoint offers the
+  /// channel's next token (one not offered yet) in the host cycle after. The
+  /// frame's start counts such a token as it counts one offered now, so the
+  /// environment's round trip is a host cycle shorter.
+  bool announcedEnv = false;
 
 private:
   /// Host cycles from the decision on a position (the sequencer's `advance`,
@@ -8369,7 +8375,10 @@ void StaticFolder::planStagedMemories() {
 /// the token is offered at the slot, a staged endpoint takes it the host cycle
 /// after (an unstaged one in that host cycle), finishes its cycle and offers
 /// its next tokens the host cycle after that, and the next frame starts four
-/// host cycles after it is decided on them (three with short-lead).
+/// host cycles after it is decided on them (three with short-lead). With
+/// announced-env the endpoint says in the host cycle it finishes that it
+/// offers its next tokens in the one after (`<input>_soon`), and the frame is
+/// decided on that: a host cycle less.
 
 int StaticFolder::envSlackOf(unsigned k, bool late, int period) const {
   if (envSink[k])
@@ -24514,7 +24523,7 @@ LogicalResult StaticFolder::buildSim() {
   addPort("hostReset", i1, true);
   addPort("profile_finish", IntegerType::get(context, classes.size()), false);
   struct InputPorts {
-    unsigned valid, bits;
+    unsigned valid, bits, soon;
   };
   SmallVector<InputPorts> inputPorts(producers.size());
   auto &pf = portFold;
@@ -24533,7 +24542,23 @@ LogicalResult StaticFolder::buildSim() {
               IntegerType::get(context, producer.width *
                                             (specOf[p] >= 0 ? specValues() : 1)),
               true);
+    // announced-env: the channel's next token is offered the host cycle after.
+    if (announcedEnv) {
+      inputPorts[p].soon = numIn;
+      addPort(producer.name + "_soon", i1, true);
+    }
   }
+  // announced-env is a channel's: a folded bundle's response records come on
+  // one stream, a record a host cycle, whose order the endpoint decides; and
+  // slr-group-env's staged channels show a token two host cycles late.
+  if (announcedEnv && pf.on && pf.rspWidth)
+    return netlist.emitError("announced-env: the folded port bundles' response "
+                             "records are one stream, not announced by channel "
+                             "(fold-ports)");
+  if (announcedEnv && slrGroupEnv)
+    return netlist.emitError("announced-env: slr-group-env stages the "
+                             "environment's channels, and a staged channel's "
+                             "token cannot be announced");
   // Folded port bundles: the response records in, a record a host cycle.
   unsigned rspPort = 0;
   if (pf.on && pf.rspWidth) {
@@ -25697,7 +25722,14 @@ LogicalResult StaticFolder::buildSim() {
       fullNext.setValue(comb::MuxOp::create(
           b, take, constant(1, 1),
           comb::MuxOp::create(b, load, constant(1, 0), full)));
-      inputValid.push_back(comb::OrOp::create(b, full, valid));
+      // (announced-env: or offered the host cycle after, which is before
+      // the frame's load: taken then, as the queue is empty then -- a token
+      // held or taken now is the frame's, and none is announced beyond one
+      // the simulator has not taken.)
+      Value in = comb::OrOp::create(b, full, valid);
+      if (announcedEnv && !folded(p))
+        in = comb::OrOp::create(b, in, body->getArgument(inputPorts[p].soon));
+      inputValid.push_back(in);
       inputReady.push_back({unsigned(p), notOf(full)});
       if (producer.width) {
         auto heldNext = backedges.get(b.getIntegerType(tokenWidth));
@@ -25724,8 +25756,19 @@ LogicalResult StaticFolder::buildSim() {
       // Held, or offered and taken now, beyond the decided frames' tokens.
       Value have = comb::AddOp::create(
           b, count, comb::ConcatOp::create(b, constant(cntWidth - 1, 0), take));
-      inputValid.push_back(comb::ICmpOp::create(b, comb::ICmpPredicate::ugt,
-                                                have, decidedUnloaded));
+      Value in = comb::ICmpOp::create(b, comb::ICmpPredicate::ugt, have,
+                                      decidedUnloaded);
+      // announced-env: or one short of that with the next token offered the
+      // host cycle after (the queue has room for it then: it holds at most
+      // the decided frames' tokens, one fewer than its depth).
+      if (announcedEnv && !folded(p))
+        in = comb::OrOp::create(
+            b, in,
+            comb::AndOp::create(
+                b, body->getArgument(inputPorts[p].soon),
+                comb::ICmpOp::create(b, comb::ICmpPredicate::eq, have,
+                                     decidedUnloaded)));
+      inputValid.push_back(in);
       inputReady.push_back({unsigned(p), space});
       if (producer.width) {
         Value afterPop = comb::MuxOp::create(b, pop, minus, count);
@@ -36852,6 +36895,10 @@ void StaticFolder::staggerPortPushes() {
 }
 
 LogicalResult StaticFolder::run() {
+  // announced-env: the endpoint's next tokens count the host cycle before
+  // they are offered.
+  if (announcedEnv)
+    envRoundTrip -= 1;
   if (failed(splitCsfReadyCones()))
     return failure();
   inlineNetlists();
@@ -37074,6 +37121,7 @@ void FoldStaticPass::runOnOperation() {
                       registeredLinks, shareLinks, stagedLinks, linkBlockDepth,
                       linkUltraDepth, linkKinds, stageLevels, multicycle);
   folder.moduloLinear = moduloLinear;
+  folder.announcedEnv = announcedEnv;
   folder.passSplitSpecs.assign(passSplit.begin(), passSplit.end());
   folder.stateInRamSpecs.assign(stateInRam.begin(), stateInRam.end());
   folder.splitLatencySpecs.assign(splitLatency.begin(), splitLatency.end());

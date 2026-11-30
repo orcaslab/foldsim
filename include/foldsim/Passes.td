@@ -597,6 +597,18 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
     Option<"stagedEnv", "staged-env", "bool", "true",
            "The environment's endpoints take a token a host cycle after it "
            "is offered (registered token ends), not in that host cycle">,
+    Option<"announcedEnv", "announced-env", "bool", "false",
+           "Each input channel of the netlist has a `<name>_soon` beside its "
+           "valid: high in a host cycle when the environment's endpoint "
+           "offers the channel's next token (one it has not offered yet) in "
+           "the host cycle after, and keeps it offered until it is taken. "
+           "The frame's start counts an announced token as one offered now "
+           "(it is taken before the frame's load), so the environment's "
+           "round trip is a host cycle shorter: an endpoint announces its "
+           "next tokens in the host cycle it finishes its cycle. Exact for "
+           "any endpoint: `_soon` low is always allowed (the frame then "
+           "waits for the valid). Refused with fold-ports' response records "
+           "and with slr-group-env">,
     Option<"zeroLatencyChains", "zero-latency-chains", "bool", "false",
            "With zero-latency-links, every late link too, also where its "
            "reader's input reaches an output combinationally: links then "

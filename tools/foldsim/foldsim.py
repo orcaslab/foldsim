@@ -586,6 +586,8 @@ def frame_options(a):
             fold += ' vmem-ring-class-control=true'
     if a.unstaged_env:
         fold += ' staged-env=false'
+    if getattr(a, 'announced_env', False):
+        fold += ' announced-env'
     if getattr(a, 'register_state_entries', None) is not None:
         fold += f' register-state-entries={a.register_state_entries}'
     if getattr(a, 'ready_levels', 'auto') != 'auto':
@@ -3893,6 +3895,12 @@ def build_parser():
     ap.add_argument('--unstaged-env', action='store_true',
                     help="with --static: the endpoints take a token in the host cycle it is offered "
                          "(the kernel's memory endpoints unstaged)")
+    ap.add_argument('--announced-env', action='store_true',
+                    help="with --static: every input channel has a <name>_soon beside its valid, on which an "
+                         "endpoint says a host cycle ahead that it offers the channel's next token (the kernel's "
+                         "memory endpoints do in the host cycle they finish a target cycle); the frame starts on "
+                         "it, so the environment's round trip is a host cycle shorter. An endpoint that leaves "
+                         "_soon low is still exact (foldsim-fold-static announced-env)")
     ap.add_argument('--lane-scan', action='store_true',
                     help='fold the top\'s per-child glue: the instances of each class with at least '
                          '--lane-scan-min instances in the top (or of --lane-scan-modules) are lanes; '
