@@ -91,7 +91,10 @@
 // past the 4 KiB the control endpoint decodes. A kernel without them reads
 // its first registers there (0x1000 reads FOLDSIM_ID, not FOLDSIM_RST_ID),
 // and the two words a host writes here fall on read-only registers of
-// theirs: RST_CTRL on VERSION, RST_WDOG on STATUS.
+// theirs: RST_CTRL on VERSION, RST_WDOG on STATUS. Every read of the block is
+// free of side effects (a status query never starts, stops or clears
+// anything); only writes of RST_CTRL and RST_WDOG act. The map is fixed: a
+// host (the runtime, a card runner, vrtd) may rely on it.
 //   RST_CTRL    write: [0] start a sequence; [1] clear the watchdog.
 //   RST_STATUS  [0] a sequence runs; [1] DONE: the last one drained, reset
 //               and reopened the kernel; [2] REFUSED: a master did not drain,
