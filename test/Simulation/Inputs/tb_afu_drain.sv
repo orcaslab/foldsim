@@ -242,9 +242,25 @@ module tb;
             .arvalid(s_arvalid), .arready(s_arready), .araddr(s_araddr), .arid(s_arid), .arlen(s_arlen),
             .rvalid(s_rvalid), .rready(s_rready), .rdata(s_rdata), .rlast(s_rlast), .rid(s_rid),
             .errors(m_err[g]), .checked(m_chk[g]), .out_r(m_out_r[g]), .out_w(m_out_w[g]));
+        // The gate's status through its receiver (foldsim_drain_rx), as the kernel's AFU wires it.
+        wire [1:0] r_seen;
+        wire       r_at, r_ack, r_busy, r_sunk, r_fill;
+        foldsim_drain_rx rx (
+            .clk(clk), .cmd(cmd), .g_seen(r_seen), .g_at(r_at), .g_ack(r_ack), .g_busy(r_busy), .g_sunk(r_sunk),
+            .g_filled(r_fill), .at(g_at[g]), .ack(g_ack[g]), .busy(g_busy[g]), .sunk(g_sunk[g]), .filled(g_fill[g]));
+        // The sequencer takes a gate's answer only for the command it drives: whenever it sees `at` or `ack`, a
+        // gate in its clock is at that command (an old command's answer taken for a new one would let it reset the
+        // kernel behind a gate still draining).
+        if (!ASYNC) begin : g_chk
+            always @(posedge clk)
+                if (!k_reset && (g_at[g] || g_ack[g]) && gate.mode != cmd) begin
+                    if (errors < 5) $display("FAIL: master %0d's gate answers command %0d at mode %0d", g, cmd, gate.mode);
+                    errors = errors + 1;
+                end
+        end
         foldsim_axi_drain #(.ID_W(ID_W), .DATA_W(DW), .ASYNC(ASYNC), .FILL_AFTER(256), .SINK_AFTER(256), .QUIET(64)) gate (
-            .clk(gclk), .ctl_clk(clk), .cmd(cmd), .at(g_at[g]), .ack(g_ack[g]), .busy(g_busy[g]), .sunk(g_sunk[g]),
-            .filled(g_fill[g]),
+            .clk(gclk), .ctl_clk(clk), .cmd(cmd), .seen(r_seen), .at(r_at), .ack(r_ack), .busy(r_busy), .sunk(r_sunk),
+            .filled(r_fill),
             .s_awvalid(s_awvalid), .s_awready(s_awready), .s_awaddr(s_awaddr), .s_awid(s_awid), .s_awlen(s_awlen),
             .s_wvalid(s_wvalid), .s_wready(s_wready), .s_wdata(s_wdata), .s_wstrb(s_wstrb), .s_wlast(s_wlast),
             .s_bvalid(s_bvalid), .s_bready(s_bready), .s_bid(s_bid),

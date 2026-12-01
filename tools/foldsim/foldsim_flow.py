@@ -317,9 +317,9 @@ def kernel_srcs(a):
     # Fixed engines (FOLDSIM_VENGINES): a foldsim_vmem_engine each.
     if re.search(r'^`define FOLDSIM_VENGINES ', text, re.M):
         files.append(os.path.join(d, 'foldsim_vmem_engine.sv'))
-    # The drain-then-reset (foldsim_afu_reset, a foldsim_axi_drain on every master), in a shell whose AFU has it (a
-    # kernel RTL from before it has neither file).
-    for f in ('foldsim_axi_drain.sv', 'foldsim_afu_reset.sv'):
+    # The drain-then-reset (foldsim_afu_reset, a foldsim_axi_drain on every master, its status received by a
+    # foldsim_drain_rx), in a shell whose AFU has it (a kernel RTL from before it has none of the files).
+    for f in ('foldsim_axi_drain.sv', 'foldsim_drain_rx.sv', 'foldsim_afu_reset.sv'):
         if os.path.exists(os.path.join(d, f)):
             files.append(os.path.join(d, f))
     files += [os.path.join(d, 'foldsim_ctrl.sv'), os.path.abspath(a.afu or os.path.join(gen, 'foldsim_afu.sv'))]

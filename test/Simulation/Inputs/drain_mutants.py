@@ -1,4 +1,5 @@
-"""drain_mutants.py <mutant> <foldsim_axi_drain.sv> <out.sv>: a copy of the drain gate with one defect, for
+"""drain_mutants.py <mutant> <foldsim_axi_drain.sv | foldsim_drain_rx.sv> <out.sv>: a copy of the drain gate (or its
+receiver) with one defect, for
 afu-drain-reset.test to show tb_afu_drain.sv catches it (each must FAIL there)."""
 import sys
 
@@ -13,6 +14,8 @@ MUTANTS = {
     'one_id': ("- COUNT_W'(r_end && (32'(m_rid[IDC-1:0]) == c));", "- COUNT_W'(r_end && (c == 0));"),
     # The block applied at once: an offered AR withdrawn.
     'withdraw': ("wire ar_pass = ~blocked | ar_off;", "wire ar_pass = (mode == PASS);"),
+    # (foldsim_drain_rx.sv) The receiver takes the gate's answer whatever command it answers.
+    'rx_noguard': ("assign ack    = ack_q & (seen_q == cmd);", "assign ack    = ack_q;"),
 }
 
 name, src, dst = sys.argv[1:4]

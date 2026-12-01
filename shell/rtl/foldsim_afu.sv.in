@@ -263,7 +263,9 @@ module foldsim_afu #(
     wire [1:0] drn_cmd;
     wire       drn_on;
 // A master's wires on the kernel's side, its gate's status and ids on the
-// interconnect side (drn_*id_<tag>), and the gate.
+// interconnect side (drn_*id_<tag>), the gate, and its status's receiver
+// (foldsim_drain_rx, in ap_clk: the gate sits beside the master it gates,
+// possibly an SLR from the sequencer; its status arrives in registers).
 `define FOLDSIM_DRAIN_GATE(nm, tag, clk_, idw, dw, async_, idx) \
     wire                      fs_axi_``nm``_awvalid, fs_axi_``nm``_awready; \
     wire [63:0]               fs_axi_``nm``_awaddr, fs_axi_``nm``_araddr; \
@@ -276,6 +278,13 @@ module foldsim_afu #(
     wire                      fs_axi_``nm``_arvalid, fs_axi_``nm``_arready; \
     wire                      fs_axi_``nm``_rvalid, fs_axi_``nm``_rready, fs_axi_``nm``_rlast; \
     wire                      drn_at_``tag, drn_ack_``tag, drn_busy_``tag, drn_sunk_``tag, drn_fill_``tag; \
+    wire [1:0]                drg_seen_``tag; \
+    wire                      drg_at_``tag, drg_ack_``tag, drg_busy_``tag, drg_sunk_``tag, drg_fill_``tag; \
+    foldsim_drain_rx drain_rx_``tag ( \
+            .clk (ap_clk), .cmd (drn_cmd), .g_seen (drg_seen_``tag), .g_at (drg_at_``tag), .g_ack (drg_ack_``tag), \
+            .g_busy (drg_busy_``tag), .g_sunk (drg_sunk_``tag), .g_filled (drg_fill_``tag), \
+            .at (drn_at_``tag), .ack (drn_ack_``tag), .busy (drn_busy_``tag), .sunk (drn_sunk_``tag), \
+            .filled (drn_fill_``tag)); \
     wire [31:0]               drn_bm_``tag = 32'(drn_busy_``tag) << (idx); \
     wire [idw-1:0]            drn_awid_``tag, drn_arid_``tag, drn_bid_``tag, drn_rid_``tag; \
     foldsim_axi_drain #( \
@@ -287,11 +296,12 @@ module foldsim_afu #(
             .clk       (clk_), \
             .ctl_clk   (ap_clk), \
             .cmd       (drn_cmd), \
-            .at        (drn_at_``tag), \
-            .ack       (drn_ack_``tag), \
-            .busy      (drn_busy_``tag), \
-            .sunk      (drn_sunk_``tag), \
-            .filled    (drn_fill_``tag), \
+            .seen      (drg_seen_``tag), \
+            .at        (drg_at_``tag), \
+            .ack       (drg_ack_``tag), \
+            .busy      (drg_busy_``tag), \
+            .sunk      (drg_sunk_``tag), \
+            .filled    (drg_fill_``tag), \
             .s_awvalid (fs_axi_``nm``_awvalid), .s_awready (fs_axi_``nm``_awready), \
             .s_awaddr  (fs_axi_``nm``_awaddr), .s_awid (fs_axi_``nm``_awid), .s_awlen (fs_axi_``nm``_awlen), \
             .s_wvalid  (fs_axi_``nm``_wvalid), .s_wready (fs_axi_``nm``_wready), .s_wdata (fs_axi_``nm``_wdata), \

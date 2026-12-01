@@ -98,8 +98,15 @@ module tb;
 
     wire [1:0] cmd;
     wire g_at, g_ack, g_busy, g_sunk, g_fill;
+    // The gate's status through its receiver (foldsim_drain_rx), as the kernel's AFU wires it.
+    wire [1:0] r_seen;
+    wire       r_at, r_ack, r_busy, r_sunk, r_fill;
+    foldsim_drain_rx rx (
+        .clk(clk), .cmd(cmd), .g_seen(r_seen), .g_at(r_at), .g_ack(r_ack), .g_busy(r_busy), .g_sunk(r_sunk),
+        .g_filled(r_fill), .at(g_at), .ack(g_ack), .busy(g_busy), .sunk(g_sunk), .filled(g_fill));
     foldsim_axi_drain #(.ID_W(1), .DATA_W(512), .QUIET(256)) gate (
-        .clk(clk), .ctl_clk(clk), .cmd(cmd), .at(g_at), .ack(g_ack), .busy(g_busy), .sunk(g_sunk), .filled(g_fill),
+        .clk(clk), .ctl_clk(clk), .cmd(cmd), .seen(r_seen), .at(r_at), .ack(r_ack), .busy(r_busy), .sunk(r_sunk),
+        .filled(r_fill),
         .s_awvalid(s_awvalid), .s_awready(s_awready), .s_awaddr(s_awaddr), .s_awid(s_awid), .s_awlen(s_awlen),
         .s_wvalid(s_wvalid), .s_wready(s_wready), .s_wdata(s_wdata), .s_wstrb(s_wstrb), .s_wlast(s_wlast),
         .s_bvalid(s_bvalid), .s_bready(s_bready), .s_bid(s_bid),

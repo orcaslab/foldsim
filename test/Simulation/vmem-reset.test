@@ -8,7 +8,7 @@
 # reset frees it, where ap_rst_n does not (that RTL's foldsim_vport.sv in place of today's; +nohard: the pool not told,
 # the controller stays stuck). Here the fixed port: no stuck read, the sequence DONE, the controller answering after.
 # RUN: rm -rf %t && mkdir -p %t
-# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -I%S/../../shell/rtl --top-module tb -Mdir %t/v %S/Inputs/tb_vmem_reset.sv %S/Inputs/axi_stress_mem.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv %S/../../shell/rtl/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_afu_reset.sv > %t/v.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -I%S/../../shell/rtl --top-module tb -Mdir %t/v %S/Inputs/tb_vmem_reset.sv %S/Inputs/axi_stress_mem.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv %S/../../shell/rtl/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_drain_rx.sv %S/../../shell/rtl/foldsim_afu_reset.sv > %t/v.log 2>&1
 # RUN: %t/v/Vtb +verilator+seed+21 +hi=600 +stall=30 | FileCheck %s
 # RUN: %t/v/Vtb +verilator+seed+22 +hi=100 +stall=20 +jitter=300 | FileCheck %s
 # RUN: %t/v/Vtb +verilator+seed+15 +alias +hi=40 | FileCheck %s --check-prefixes=CHECK,ALIAS

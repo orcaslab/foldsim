@@ -48,12 +48,16 @@
 //    beats) and takes nothing new; `ack` once done. Then PASS: an offer the
 //    master holds goes to the interconnect as a new one.
 //
-// `ack` is the gate at `cmd` with that mode's condition met (PASS: at it;
-// QUIESCE: drained; ABSORB: quiet; CLOSE: done), `at` the gate at `cmd`, held
-// low for a few cycles after every change so a value of the mode before
-// never reads as one of the new. ASYNC: clk is not the sequencer's
-// (ctl_clk): cmd crosses into clk, the status into ctl_clk, through two
-// flops each.
+// `ack` is the gate at the command it has seen (`seen`) with that mode's
+// condition met (PASS: at it; QUIESCE: drained; ABSORB: quiet; CLOSE: done),
+// `at` the gate at `seen`, held low for a few cycles after every change so a
+// value of the mode before never reads as one of the new. The sequencer takes
+// `at` and `ack` only while `seen` is its `cmd` (foldsim_drain_rx). The
+// control interface is register to register: `cmd` enters through a register
+// and every status output leaves one, so a gate may sit in another SLR than
+// its sequencer, beside the master it gates (each master's AXI paths pass
+// through it combinationally). ASYNC: clk is not the sequencer's (ctl_clk):
+// cmd crosses into clk, the status into ctl_clk, through two flops each.
 //
 // Nothing here has a reset. The shell resets the kernel (ap_rst_n) when it
 // reprograms the kernel clock, at every open and before every design write,
@@ -78,6 +82,9 @@ module foldsim_axi_drain #(
     input  wire                ctl_clk,
 
     input  wire [1:0]          cmd,
+    // In ctl_clk, registered: the command the gate has seen, and its state at
+    // that command (the sequencer compares `seen` with its `cmd`).
+    output wire [1:0]          seen,
     output wire                at,
     output wire                ack,
     // In ctl_clk: transactions in flight on the interconnect side; answers
@@ -159,7 +166,14 @@ module foldsim_axi_drain #(
         end
         assign cmd_s = c1;
     end else begin : g_cmd
-        assign cmd_s = cmd;
+        // Registered on entry: the sequencer may be an SLR away.
+        reg [1:0] c0;
+`ifdef SIMULATION
+        initial c0 = '0;
+`endif
+        always @(posedge clk)
+            c0 <= cmd;
+        assign cmd_s = c0;
     end
 
     reg [1:0] mode;
@@ -416,10 +430,10 @@ module foldsim_axi_drain #(
     reg [1:0]    mode_q;
     reg [2:0]    hold;
     reg          at_r, ack_r, sunk_r, filled_r;
-    reg [1:0]    seen;    // the command at_r and ack_r answer
+    reg [1:0]    seen_r;   // the command at_r and ack_r answer
 `ifdef SIMULATION
     initial begin
-        seen     = PASS;
+        seen_r   = PASS;
         qcnt     = '0;
         mode_q   = PASS;
         hold     = '0;
@@ -446,7 +460,7 @@ module foldsim_axi_drain #(
         else if (!quiet)
             qcnt <= qcnt + 1'b1;
         mode_q <= mode;
-        seen   <= cmd_s;
+        seen_r <= cmd_s;
         hold   <= (mode != mode_q) ? 3'd7 : ((hold != '0) ? hold - 3'd1 : '0);
         at_r   <= (mode == cmd_s) & (mode == mode_q) & (hold == '0);
         ack_r  <= (mode == cmd_s) & (mode == mode_q) & (hold == '0) & cond;
@@ -463,36 +477,34 @@ module foldsim_axi_drain #(
     end
     wire busy_c = ~(cnt_zero & lead_zero & ~w_inb);
 
-    // ---- Status, in ctl_clk: `at` and `ack` only for the command the
-    // sequencer drives now (seen), so a gate that has not yet taken a new
-    // command does not answer it with the old one's ----
-    wire [1:0] seen_c;
-    wire       at_c, ack_c;
+    // ---- Status, in ctl_clk, from registers: `at` and `ack` with the command
+    // they answer (`seen`), so the sequencer does not take an old command's
+    // answer for a new one ----
+    reg busy_q;
+`ifdef SIMULATION
+    initial busy_q = 1'b0;
+`endif
+    always @(posedge clk)
+        busy_q <= busy_c;
     if (ASYNC != 0) begin : g_st_sync
-        reg       busy_q;
         (* ASYNC_REG = "TRUE" *) reg [6:0] s0, s1;
 `ifdef SIMULATION
         initial begin
-            busy_q = 1'b0;
-            s0     = '0;
-            s1     = '0;
+            s0 = '0;
+            s1 = '0;
         end
 `endif
-        always @(posedge clk)
-            busy_q <= busy_c;
         always @(posedge ctl_clk) begin
-            s0 <= {seen, at_r, ack_r, busy_q, sunk_r, filled_r};
+            s0 <= {seen_r, at_r, ack_r, busy_q, sunk_r, filled_r};
             s1 <= s0;
         end
-        assign {seen_c, at_c, ack_c, busy, sunk, filled} = s1;
+        assign {seen, at, ack, busy, sunk, filled} = s1;
     end else begin : g_st
         /* verilator lint_off UNUSEDSIGNAL */
         wire unused_ctl_clk = ctl_clk;
         /* verilator lint_on UNUSEDSIGNAL */
-        assign {seen_c, at_c, ack_c, busy, sunk, filled} = {seen, at_r, ack_r, busy_c, sunk_r, filled_r};
+        assign {seen, at, ack, busy, sunk, filled} = {seen_r, at_r, ack_r, busy_q, sunk_r, filled_r};
     end
-    assign at  = at_c & (seen_c == cmd);
-    assign ack = ack_c & (seen_c == cmd);
 
     // ---- The paths ----
     assign m_arvalid = s_arvalid & ar_pass;
