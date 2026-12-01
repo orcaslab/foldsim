@@ -343,6 +343,9 @@ def mux_tree(n):
 # ROM; FOLDSIM_COST_ROM_ARRAYS=0 there, as a select of its entries (before 11-12). The compiler's own choices keep
 # the select (parse's default).
 ROM_ARRAYS = os.environ.get('FOLDSIM_COST_ROM_ARRAYS', '1') != '0'
+# A dict to collect each priced op's LUTs by (module, result) while parse runs (foldsim_slr_glue.py), before the
+# post-pass refunds; None: not collected.
+OP_COSTS = None
 # The fit count's per-slice holds (SLICED_HOLDS): on unless FOLDSIM_COST_SLICED_HOLDS=0 (kit/e1terms counted with
 # them, the fit gate without: 21.6k LUTs apart on y64g34, a32-D1 11-11).
 COUNT_SLICED_HOLDS = os.environ.get('FOLDSIM_COST_SLICED_HOLDS', '1') != '0'
@@ -646,6 +649,8 @@ def _parse(path, roms):
             unknown[op] += 1
             continue
         cur.lut[op.split('.')[1]] += c
+        if OP_COSTS is not None and c and len(res) == 1:
+            OP_COSTS[(cur.name, res[0])] = c
         if op in ('comb.shl', 'comb.shru', 'comb.shrs') and c and len(res) == 1:
             cur.shifts[res[0]] = (c, int_width(result_type(rhs)) or 0, op.split('.')[1])
         if op == 'comb.and' and c and len(res) == 1:

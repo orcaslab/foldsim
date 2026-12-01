@@ -19,6 +19,8 @@
 // +wr=P: percent of issues with a write (50); +cycles=N: run length.
 // +wf=P (not with +far): P percent of a same-row read and write are a write-first pair
 // (rd_new: the read answers the new row; with +copy its copy takes the new row too).
+// +wfx=P (not with +far): P percent of a read and a write of different rows carry rd_new too, as a write-first
+// memory's ports do in most cycles: the read answers its own row (the write is not of it), and need not wait for it.
 // +sparse=P: P percent of the writes enable one run of 0-23 mask bits only (a member's slice of a wide
 // row; the port's burst covers only the beats with a byte enabled); +trim=1 fails a burst of several
 // beats that starts or ends with no byte enabled (outside a fill).
@@ -102,7 +104,7 @@ module tb;
         .m_rlast(m_rlast));
 
     reg stop = 0;
-    integer edgep = 0, wf = 0, wfs = 0, sparse = 0, trim = 0;
+    integer edgep = 0, wf = 0, wfs = 0, wfx = 0, wfxs = 0, sparse = 0, trim = 0;
     integer hi = 40, stall = 0, far = 0, resets = 0, seq = 0, copy = 0, merge = 0, wmerge = 0, clean = 0, wr = 50, cycles = CYCLES;
     integer errors = 0, reads = 0, answered = 0, writes = 0, pairs = 0, copies = 0, img_reads = 0;
     integer ar_beats = 0, aw_beats = 0, ars = 0, aws = 0, ar_out = 0, aw_out = 0, ar_max = 0, aw_max = 0, fill_aws = 0;
@@ -309,7 +311,7 @@ module tb;
         // (free does not yet count the last cycle's requests: room for both, and a copy's write.)
         if (!reset && !stop && rd_free >= 3 && wr_free >= 5 && ($urandom % 100) < 70) begin
             int i, r, w, k;
-            reg dr, dw, sq, cp, ir, iw, nw;
+            reg dr, dw, sq, cp, ir, iw, nw, nx;
             sq = ($urandom % 100) < seq;
             i = int'($urandom % INST);
             r = int'($urandom % ((AW > 2) ? 4 : ROWS));
@@ -345,6 +347,11 @@ module tb;
                 // (Nested: without +wf the random stream is the one before it.)
                 if (dr && dw && !ir && !iw && w == r && ($urandom % 100) < wf) nw = 1;
             end
+            nx = 0;
+            if (wfx != 0 && !far) begin
+                // (Nested: without +wfx the random stream is the one before it.)
+                if (dr && dw && !ir && !iw && w != r && ($urandom % 100) < wfx) nx = 1;
+            end
             if (!pending[i] && (dr || dw)) begin
                 reg [DW-1:0] d;
                 reg [MW-1:0] m;
@@ -372,7 +379,7 @@ module tb;
                     rd_copy <= cp; rd_copy_addr <= img_of(i, k); rd_after <= ir;
                     pending[i] = 1; is_copy[i] = cp; beat_at[i] = 0; reads <= reads + 1;
                     expect_row[i] = ir ? img[i][k] : nw ? merge_row(ram[i][r], d, m) : ram[i][r];
-                    rd_new <= nw; if (nw) wfs <= wfs + 1;
+                    rd_new <= nw || nx; if (nw) wfs <= wfs + 1; if (nx) wfxs <= wfxs + 1;
                     if (cp) begin img[i][k] = expect_row[i]; copies <= copies + 1; last_k[i] = k; end
                     if (ir) img_reads <= img_reads + 1;
                 end
@@ -415,6 +422,7 @@ module tb;
         void'($value$plusargs("far=%d", far));
         void'($value$plusargs("edge=%d", edgep));
         void'($value$plusargs("wf=%d", wf));
+        void'($value$plusargs("wfx=%d", wfx));
         void'($value$plusargs("sparse=%d", sparse));
         void'($value$plusargs("trim=%d", trim));
         for (int q = 0; q < 64; ++q) h_v[q] = 0;
@@ -475,6 +483,7 @@ module tb;
                 errors = errors + 1;
             end
         $display("%0d write-first pairs", wfs);
+        if (wfx != 0) $display("%0d write-first reads of another row", wfxs);
         $display("%0d reads (%0d answered), %0d writes, %0d same-row pairs, %0d copies, %0d image reads, hi %0d, stall %0d, far %0d, resets %0d",
                  reads, answered, writes, pairs, copies, img_reads, hi, stall, far, resets);
         $display("AXI: %0d ARs, %0d AWs, at most %0d reads / %0d writes in flight, bursts of up to %0d / %0d beats", ars, aws,

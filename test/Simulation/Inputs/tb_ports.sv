@@ -194,9 +194,14 @@ module tb;
   end
   initial begin
     automatic bit ok = 1;
-    do @(posedge clk); while (iy < T && cyc < 400000);
+    // (The host cycles allowed: +cmax=, default 400,000; past them the run is a
+    // TIMEOUT and nothing else is printed: $finish does not stop this block
+    // at once under --timing.)
+    automatic int cmax = 400000;
+    void'($value$plusargs("cmax=%d", cmax));
+    do @(posedge clk); while (iy < T && cyc < cmax);
     wait (ref_done);
-    if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; end
+    if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; forever #1; end
     for (int p = 0; p < P; p++)
       if (taken[p] + 1 < iy) begin
         if (ok) $display("ORDER: bundle %0d sent %0d records for %0d cycles", p, taken[p], iy);

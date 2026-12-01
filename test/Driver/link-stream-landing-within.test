@@ -1,0 +1,18 @@
+# An HBM link stream's landing term (the next landings decided and not yet run answered) under lookahead tables:
+# "slot d is one of them" is a one-bit table of the position through its own lookahead register, not the count
+# summed from the window's landing bits (landed_ahead shift registers) and compared. Under --advance-partials the
+# partial composed the decision's step (the shift registers' next) with that adder and compare: Beacon on T7 t7n48
+# found 15 levels pos3 -> vpart_level_2 (VMEM8 11-21). Same values (exact); the count's adder and the shift
+# registers are gone. And advance-partials leaves a term whose logic selects by a register (a shift by a variable
+# amount, an array read at a variable index: the stream's pending bits at its pointer, a table's slice at the
+# position) as it is: its next-value logic put that register's next-value logic (the pointer's adder) before the
+# whole selection tree in the partial's host cycle (14-16 levels lke*_ran -> vpart_level_*); the decision ANDs it
+# directly. Beacon t7n48 with advance-partials: 15 -> 11 levels (no end point at 12 or more). Driver/Inputs/t7n48
+# (T7, N = 48, the v5 recipe + advance-partials).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/t7n48
+# RUN: foldsim --srcs top.f --top Top --out %t/p  --static --nest --modulo --zero-latency-links --zero-latency-chains --zero-chain-hops 2 --bubbles --compact-links --share-links --staged-links --link-block-depth 64 --link-ultra-depth 2048 --memory-registers auto --state-in-ram node::8,lvl2_model::32,lvl1_model::8 --state-in-ram-pp --state-in-ram-h 4096 --stage-levels 10 --registered-links lvl2_model --csf-ready-copies node:2 --csf-ready-cones --fold-store-hbm 32768 --fold-store-ram 32768 --state-scratch-bits 250000000 --csf-single-bank --csf-merge-links 512 --csf-mailbox-builder --csf-mailbox-hbm --vmem-auto-bits 65536 --vmem-rings 96 --vmem-group copy --slot-segments 8 --stage-levels-class Top_model:off --state-scratch-fixed --slot-segments 64 --fold-store-stream --link-rings 64 --csf-mailbox-hbm-chains --csf-mailbox-hbm-split --csf-mailbox-hbm-share --vmem-auto-instance-bits 64 --lane-scan --link-hbm-beat-bits 512 --page-engines auto --page-engines-pp --hbm-round-trip 800 --state-scratch-bits 0 --stream-masters 64 --stream-master-bits 512 --stream-move-bits 256 --stream-stripe 4 --link-engines --vport-engines --vmem-on-engines --vmem-fold-on-engines --vmem-fixed --lane-scan-min 2 --vmem-stagger 8 --vport-copy --vport-hz 8 --affine-auto --affine-auto-bits 0 --retime-memory-reads 64 --localize-read-addresses auto --vmem-sir-engine --room-ahead --vmem-link-engine node lvl1 lvl2 --advance-partials --advance-partials-terms 16 > %t/p.log 2>&1
+# RUN: FileCheck %s < %t/p.log
+# RUN: FileCheck %s --check-prefix=IR < %t/p/foldsim_sim.mlir
+# CHECK: advance-partials: {{[0-9]+}} terms in {{[0-9]+}} partials (level {{[0-9]+}}), {{[0-9]+}} left as they are (not register logic; {{[1-9][0-9]*}} of them select by a register)
+# IR: hw.module @foldsim_sim
+# IR-NOT: landed_ahead

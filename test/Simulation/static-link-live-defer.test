@@ -1,0 +1,62 @@
+# REQUIRES: verilator
+# --link-live-defer: a link read of several sources (a bit range whose source
+# differs by instance) schedules each source's write a host cycle further
+# ahead of the read than forwarding needs (within its SLR group), so no source
+# of the select is its producer's instance output of the host cycle
+# (link-live-last finds none): the select's levels follow a register (the
+# 16-SM v16zg's req_ready_read, 12 levels: 9 of the copy, 3 of the select).
+# The schedule may move (II reported, the same here); the target's values do
+# not: the same MATCH in the same target cycles as without it
+# (Driver/Inputs/vmem_multi: two copies of Leaf in two SLR groups,
+# tb_vmem_multi with RNG_STREAMS; host cycles may differ).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --end-ahead --ring-landed-split --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --room-ahead-and --room-ahead-and-groups --ring-cands-home --go-partials --link-live-last --copies Leaf:2 --last-ahead Leaf > %t/b.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --end-ahead --ring-landed-split --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --room-ahead-and --room-ahead-and-groups --ring-cands-home --go-partials --link-live-last --copies Leaf:2 --last-ahead --link-live-defer Leaf > %t/l.log 2>&1
+# RUN: FileCheck %s --check-prefix=BASE < %t/b.log
+# RUN: FileCheck %s --check-prefix=DEFER < %t/l.log
+# BASE: II = 160
+# BASE: link reads: 4, forwarded 4 {{.*}}; live-last 2
+# DEFER: II = 160
+# DEFER: link reads: 4, forwarded 2 ({{.*}}no link){{$}}
+# RUN: python3 %S/Inputs/vmem_bind.py %t/b/foldsim_sim.json %t/b
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/b --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/b/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/b/foldsim_sim.sv > %t/b/build.log 2>&1
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH | cut -d' ' -f1-3 > %t/b/r1.txt
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH | cut -d' ' -f1-3 > %t/b/r2.txt
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH | cut -d' ' -f1-3 > %t/b/r3.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/l/foldsim_sim.json %t/l
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/l --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/l/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/l/foldsim_sim.sv > %t/l/build.log 2>&1
+# RUN: %t/l/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH | cut -d' ' -f1-3 > %t/l/r1.txt
+# RUN: %t/l/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH | cut -d' ' -f1-3 > %t/l/r2.txt
+# RUN: %t/l/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH | cut -d' ' -f1-3 > %t/l/r3.txt
+# RUN: FileCheck %s --check-prefix=MATCH < %t/l/r1.txt
+# RUN: diff %t/b/r1.txt %t/l/r1.txt
+# RUN: diff %t/b/r2.txt %t/l/r2.txt
+# RUN: diff %t/b/r3.txt %t/l/r3.txt
+# MATCH: {{^}}MATCH 196 cycles{{$}}
+# A zero-latency link (zero-latency-chains) whose producer is the reader's own
+# copy is never read in the write's host cycle (one evaluation a host cycle):
+# the next instance's read was forwarded into its select (Driver/Inputs/late:
+# l1 and l2 read the Leaf before them, l0 the frame's x). Deferred, it waits as
+# other links do: no live-last read; here the chain is the frame, so II 8 ->
+# 10 (the 16-SM v16zn: II 2129 both). The same MATCH in the same target cycles.
+# RUN: cd %S/../Driver/Inputs/late
+# RUN: foldsim --srcs top.f --top Top --out %t/zb --static --modulo --bubbles --zero-latency-links --zero-latency-chains --link-live-last Leaf > %t/zb.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/zd --static --modulo --bubbles --zero-latency-links --zero-latency-chains --link-live-last --link-live-defer Leaf > %t/zd.log 2>&1
+# RUN: FileCheck %s --check-prefix=ZBASE < %t/zb.log
+# RUN: FileCheck %s --check-prefix=ZDEFER < %t/zd.log
+# ZBASE: II = 8
+# ZBASE: link reads: 2, forwarded 1 {{.*}}; live-last 1
+# ZDEFER: II = 10
+# ZDEFER: link reads: 2, forwarded 0 ({{.*}}no link){{$}}
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -Mdir %t/zb/obj %S/Inputs/tb_late.sv top.sv %t/zb/foldsim_sim.sv > %t/zb/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -Mdir %t/zd/obj %S/Inputs/tb_late.sv top.sv %t/zd/foldsim_sim.sv > %t/zd/build.log 2>&1
+# RUN: %t/zb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep MATCH | cut -d' ' -f1-3 > %t/zb/r1.txt
+# RUN: %t/zb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 +bubble=20 | grep MATCH | cut -d' ' -f1-3 > %t/zb/r2.txt
+# RUN: %t/zb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=10 | grep MATCH | cut -d' ' -f1-3 > %t/zb/r3.txt
+# RUN: %t/zd/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep MATCH | cut -d' ' -f1-3 > %t/zd/r1.txt
+# RUN: %t/zd/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 +bubble=20 | grep MATCH | cut -d' ' -f1-3 > %t/zd/r2.txt
+# RUN: %t/zd/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=10 | grep MATCH | cut -d' ' -f1-3 > %t/zd/r3.txt
+# RUN: FileCheck %s --check-prefix=MATCH < %t/zd/r1.txt
+# RUN: diff %t/zb/r1.txt %t/zd/r1.txt
+# RUN: diff %t/zb/r2.txt %t/zd/r2.txt
+# RUN: diff %t/zb/r3.txt %t/zd/r3.txt

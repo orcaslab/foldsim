@@ -1,0 +1,29 @@
+# REQUIRES: verilator
+# --vmem-ready-reads (a32-X16 11-20): a virtual memory no ready pass reads
+# (its read register outside the cone of every output a ready pass writes;
+# Driver/Inputs/vmem_rr: two leaves whose crossed late outputs give the class
+# two ready passes, the RAM feeding a register alone) is waited for by the
+# state pass alone, its answer needed by the next state pass. The same MATCH
+# as waiting at every pass, in fewer host cycles; the mutant
+# (FOLDSIM_READY_READS_MUTANT=1: such a memory waited for by no pass) reads
+# an unanswered row and MISMATCHes.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_rr
+# RUN: foldsim --srcs top.f --top Top --out %t/n --static --virtual-memories ram --ready-ahead --room-ahead Leaf > %t/n.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --virtual-memories ram --ready-ahead --room-ahead --vmem-ready-reads Leaf > %t/r.log 2>&1
+# RUN: env FOLDSIM_READY_READS_MUTANT=1 foldsim --srcs top.f --top Top --out %t/m --static --virtual-memories ram --ready-ahead --room-ahead --vmem-ready-reads Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=SCHED < %t/r/schedule.txt
+# SCHED: Leaf x2 (2 ready passes)
+# RUN: FileCheck %s --check-prefix=LOG < %t/r.log
+# LOG: vmem-ready-reads: Leaf:ram read by no ready pass: waited for by the state pass alone
+# RUN: not grep -q vmem-ready-reads: %t/n.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DIW=1 -Mdir %t/n/obj %S/Inputs/tb_vmem.sv top.sv %t/n/foldsim_sim.sv > %t/n/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DIW=1 -Mdir %t/r/obj %S/Inputs/tb_vmem.sv top.sv %t/r/foldsim_sim.sv > %t/r/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DIW=1 -Mdir %t/m/obj %S/Inputs/tb_vmem.sv top.sv %t/m/foldsim_sim.sv > %t/m/build.log 2>&1
+# RUN: %t/n/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | FileCheck %s --check-prefix=N1
+# N1: MATCH 196 cycles in 11016 host cycles
+# RUN: %t/r/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | FileCheck %s --check-prefix=R1
+# R1: MATCH 196 cycles in 8503 host cycles
+# RUN: %t/r/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +stall=20 | FileCheck %s --check-prefix=R2
+# R2: MATCH 196 cycles
+# RUN: %t/m/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | FileCheck %s --check-prefix=MUT
+# MUT: {{^}}MISMATCH

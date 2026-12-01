@@ -17,6 +17,18 @@
 # RUN: %t/e/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=30 | FileCheck %s
 # RUN: %t/e/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +bubble=30 +stall=30 +lo=1 +hi=30 +full=20 | FileCheck %s
 # RUN: %t/e/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +lo=1 +hi=60 | FileCheck %s
+# --link-engine-span 1: a reader class's streams over as many engines as keep each engine's landings of a pass within
+# 1 (a stream of more its own engine): Reader's two streams on two engines landing side by side (2 and 1 landings a
+# pass, not 3), so Reader's passes are 4 apart, not 5, and the frame 64, not 80. The 4th engine is a 4th virtual
+# memory, which the testbench serves by itself (foldsim_sim.vh), not only on -DVM3: exact as above.
+# RUN: foldsim --srcs top.f --top Top --out %t/s1 --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --page-engines 4 --link-kinds Unit:Reader:hbm,Vnit:Reader:hbm,Reader:Unit:hbm,Reader:Vnit:hbm --link-engines --link-engine-span 1 Unit Vnit Reader > %t/s1.log 2>&1
+# RUN: FileCheck %s --check-prefix=SPAN < %t/s1.log
+# RUN: FileCheck %s --check-prefix=II80 < %t/e.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/s1 -DVM1 -DVM2 -DBUBBLES -Mdir %t/s1/obj %S/Inputs/tb_linkhbm.sv top.sv %t/s1/foldsim_sim.sv > %t/s1/build.log 2>&1
+# RUN: %t/s1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/s1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=30 | FileCheck %s
+# RUN: %t/s1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +bubble=30 +stall=30 +lo=1 +hi=30 +full=20 | FileCheck %s
+# RUN: %t/s1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +lo=1 +hi=60 | FileCheck %s
 # hbm-round-trip 800 (a frame of 1,024): the lead past the round trip, the ring 512 slots deep (its rate: 3 landings a pass, passes 5 apart,
 # not the lead's ceiling of 1,024); exact at latencies 1 to 800, at 700 with no bubble left (H = II), and with every
 # slot in flight (800, stalls, bubbles, `free` low).
@@ -54,6 +66,15 @@
 # ENG-DAG: link engine Unit 1 1
 # ENG-DAG: link engine Vnit 1 1
 # ONE: {{^3$}}
+# II80: II = 80
+# SPAN: II = 64
+# SPAN: Reader x16 state gap 64 depth 1
+# SPAN-NEXT: state: 0 4 8 12
+# SPAN: link engines: 4 engines (3 reader classes, 0 more for write conflicts), 4 streams on them
+# SPAN-DAG: link engine Reader 1 2
+# SPAN-DAG: link engine Reader 1 1
+# SPAN-DAG: link engine Unit 1 1
+# SPAN-DAG: link engine Vnit 1 1
 # RT: link engines: 3 engines (3 reader classes, 0 more for write conflicts), 4 streams on them
 # RT: link engine Reader 2 3 815 512 32
 # HII: {{^}}MATCH 196 cycles in 203782 host cycles, H 1018.91

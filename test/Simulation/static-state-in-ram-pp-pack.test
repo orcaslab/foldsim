@@ -41,3 +41,10 @@
 # NOPACKIR-NOT: _sir = seq.firmem
 # REPL: %pp_col{{[0-9]+}}_out_r0 = seq.firreg
 # CHECK: {{^}}MATCH 196 cycles
+# The packed stores' memory kind (X64 11-20): block RAM up to 1,024 instances by default, the class's `sir` storage
+# rule when it gives one (here ultra RAM), the same fold otherwise: exact.
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/pu --static --state-in-ram Leaf::4 --state-in-ram-pp --storage Leaf:sir=ultra Leaf > %t/pu.log 2>&1
+# RUN: FileCheck %s --check-prefix=SIRU < %t/pu/foldsim_sim.mlir
+# SIRU: _pp_sir = seq.firmem {{.*}}"ram_style" = "\22ultra\22"
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/pu/obj %S/Inputs/tb_late.sv top.sv %t/pu/foldsim_sim.sv > %t/pu/build.log 2>&1
+# RUN: %t/pu/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | FileCheck %s

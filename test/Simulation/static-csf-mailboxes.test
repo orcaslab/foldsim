@@ -42,6 +42,15 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/tz/obj %S/Inputs/tb_reset.sv top.sv %t/tz/foldsim_sim.sv > %t/tz/build.log 2>&1
 # RUN: %t/tz/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=0 | FileCheck %s
 # RUN: %t/tz/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=60 | FileCheck %s
+# tzb: block RAM links, so the join's mailbox is read a host cycle early,
+# and not every slice reads it (rows of the readers alone): its read row is
+# one table read at the slice's sequencer (the instance's rows composed),
+# not the row table read at the instance's table, then the register.
+# RUN: foldsim --srcs top.f --top Top --out %t/tzb --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --compact-links --staged-links --share-links --zero-latency-links --zero-latency-chains --class-at 'sl@*.slice' --class-at 'root@inner:arb' --csf-single-bank --csf-mailbox-builder --link-block-depth 2 2>&1 | FileCheck %s --check-prefix=TZ
+# RUN: grep -B1 '_rrow = seq.firreg' %t/tzb/foldsim_sim.mlir | FileCheck %s --check-prefix=TZBSIM
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/tzb/obj %S/Inputs/tb_reset.sv top.sv %t/tzb/foldsim_sim.sv > %t/tzb/build.log 2>&1
+# RUN: %t/tzb/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=0 | FileCheck %s
+# RUN: %t/tzb/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=60 | FileCheck %s
 # `--csf-mailbox-hbm`: the mailboxes in HBM, a stream of reader rows each
 # (Src -> Sink: two Sink rows of four lanes, a reader-indexed mailbox; Sink ->
 # Src, where each Src reads one Sink row: a producer-indexed stream sliced by
@@ -60,6 +69,7 @@
 # through a lookahead register loaded a host cycle before, like the virtual
 # memories' tables: not decoded from the position in the advance's cone.
 # RUN: FileCheck %s --check-prefix=HBMAHEAD < %t/h40/foldsim_sim.mlir
+# RUN: FileCheck %s --check-prefix=HBMNOLA < %t/h40/foldsim_sim.mlir
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/h40 -DVM1 -DBUBBLES -Mdir %t/h40/obj %S/Inputs/tb_mailbox_hbm.sv top.sv %t/h40/foldsim_sim.sv > %t/h40/build.log 2>&1
 # RUN: %t/h40/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
 # RUN: %t/h40/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 +lo=1 +hi=20 +full=20 +bubble=20 | FileCheck %s
@@ -114,12 +124,13 @@
 # H24: link streams: 2 streams, 11 links, 76 bits
 # H24: link stream Sink Src 3 1 32 8 4 8 6 1
 # H24: link stream Src Sink 8 0 32 32 1 8 2 1
-# The landings-in-flight count is read through lookahead registers (one-bit
-# landing tables summed, as the PP landing windows do), not decoded at `next`.
+# Whether slot d of the landings in flight is one of them is read through lookahead registers (a
+# one-bit table of the position for each d, as the PP landing windows do), not decoded at `next`,
+# and not as a count summed from shifted landing bits and compared (VMEM8 11-21: under
+# advance-partials that count composed the decision's step with an adder and a compare: no
+# landed_ahead shift registers now).
+# HBMNOLA-NOT: landed_ahead
 # HBMAHEAD: %vready_ahead{{[0-9]+}} = seq.firreg {{%[^ ]+}} clock %hostClock reset sync %hostReset, {{%[^ ]+}} preset {{[0-9]+}} : i1
-# A stream's landing table at `next` - d (d < the window): one lookahead table,
-# the others its registers shifted as `next` steps (no table each).
-# HBMAHEAD: %landed_ahead{{[0-9]+}} = seq.firreg {{%[^ ]+}} clock %hostClock reset sync %hostReset, {{%[^ ]+}} preset {{[0-9]+}} : i1
 # HBMVH: FOLDSIM_VMEM_0_DW 8
 # HBMVH-NEXT: FOLDSIM_VMEM_0_MW 1
 # HBMVH: FOLDSIM_VMEM_1_DW 32
@@ -131,5 +142,7 @@
 # A mailbox: a reader row per Sink, written with a byte mask.
 # PLAINSIM: %Src_to_Sink_mbox0_0 = seq.firmem 0, 1, undefined, undefined : <4 x 32, mask 4>
 # BLKSIM: %Src_to_Sink_mbox0_0 = seq.firmem 1, 1, old, undefined {{.*}}block{{.*}} : <4 x 32, mask 4>
+# TZBSIM: %[[ROW:.+]] = hw.array_get %{{.+}}[%sl_seq] : !hw.array<8xi1>
+# TZBSIM-NEXT: %sl_to_sl_mbox0_0_rrow = seq.firreg %[[ROW]] clock
 # CHECK: {{^}}MATCH
 # CHECK-NOT: MISMATCH

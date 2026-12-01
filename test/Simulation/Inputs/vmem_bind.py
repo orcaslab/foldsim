@@ -63,16 +63,19 @@ for p, q in enumerate(info.get('vports', [])):
     lrw = max(1, (q['LMAX'] - 1).bit_length())
     lw = max(1, ((q['DW'] + 511) // 512 - 1).bit_length())
     ow, tw, dw, mw = q['OW'], q['TW'], q['DW'], q['MW']
+    # The port's queue (the kernel's: FOLDSIM_VPORT<p>_QUEUE, else 32) and its free counts' width, clog2(QUEUE + 1).
+    queue = q.get('QUEUE', 32)
+    fw = queue.bit_length()
     decl.append(f'wire vp{p}_rd_valid, vp{p}_rd_new, vp{p}_rd_copy, vp{p}_rd_after, vp{p}_wr_valid, vp{p}_wr_pair; '
                 f'wire [{ow-1}:0] vp{p}_rd_addr, vp{p}_rd_copy_addr, vp{p}_wr_addr; wire [{lrw-1}:0] vp{p}_rd_len, '
                 f'vp{p}_rsp_beat; wire [{lw-1}:0] vp{p}_wr_len; wire [{tw-1}:0] vp{p}_rd_tag, vp{p}_rsp_tag; wire [3:0] vp{p}_rd_fence; '
                 f'wire [15:0] vp{p}_rd_need, vp{p}_w_count; wire [{dw-1}:0] vp{p}_wr_data; wire [{mw-1}:0] vp{p}_wr_mask; '
                 f'wire vp{p}_rsp_valid, vp{p}_rsp_last, vp{p}_rsp_copied; wire [511:0] vp{p}_rsp_data; '
-                f'wire [5:0] vp{p}_rd_room, vp{p}_wr_room;')
+                f'wire [{fw-1}:0] vp{p}_rd_room, vp{p}_wr_room;')
     decl.append(f'wire vp{p}_awvalid, vp{p}_awready, vp{p}_wvalid, vp{p}_wready, vp{p}_wlast, vp{p}_bvalid, vp{p}_bready, '
                 f'vp{p}_arvalid, vp{p}_arready, vp{p}_rvalid, vp{p}_rready, vp{p}_rlast; wire [63:0] vp{p}_awaddr, '
                 f'vp{p}_araddr, vp{p}_wstrb; wire [7:0] vp{p}_awlen, vp{p}_arlen; wire [511:0] vp{p}_wdata, vp{p}_rdata;')
-    decl.append(f"foldsim_vport #(.DW({dw}), .MW({mw}), .TW({tw}), .OW({ow}), .LMAX({q['LMAX']}), .QUEUE(32), "
+    decl.append(f"foldsim_vport #(.DW({dw}), .MW({mw}), .TW({tw}), .OW({ow}), .LMAX({q['LMAX']}), .QUEUE({queue}), "
                 f".OUTSTANDING(128), .AXI_RD_OUT(16), .AXI_WR_OUT(16), .MAX_BURST(8), .FS({q.get('FS', 8)}), .KS({q.get('KS', 0)}), "
                 f".HZ({q['HZ']}), .NEED_IN({q['NEED_IN']}), .COPY({q['COPY']}), .ZERO_FILL({q['ZERO']}), .ASYNC(0), "
                 f".BASE_ALIGNED(1)) vport{p} (.clk, .reset(rst), "
@@ -98,5 +101,34 @@ for p, q in enumerate(info.get('vports', [])):
               'rsp_beat', 'rsp_last', 'rsp_copied', 'rsp_data', 'w_count'):
         ports.append(f'.vp{p}_{x}(vp{p}_{x}),')
     ports.append(f'.vp{p}_rd_free(16\'(vp{p}_rd_room)), .vp{p}_wr_free(16\'(vp{p}_wr_room)),')
+# Fixed engines (fold-static vmem-sir-engine): a foldsim_vmem_engine each on
+# its own vport_axi_model, its region above the static ports'.
+AXI = ('awvalid', 'awready', 'awaddr', 'awlen', 'wvalid', 'wready', 'wdata', 'wstrb', 'wlast', 'bvalid', 'bready',
+       'arvalid', 'arready', 'araddr', 'arlen', 'rvalid', 'rready', 'rdata')
+for k, e in enumerate(info.get('vengines', [])):
+    sw, bw = (e['D'] - 1).bit_length(), e['BW']
+    decl.append(f'wire ve{k}_step, ve{k}_rd_valid, ve{k}_wr_valid, ve{k}_fw_valid, ve{k}_ready_ahead; '
+                f'wire [{bw-1}:0] ve{k}_rd_beat, ve{k}_wr_beat; wire [511:0] ve{k}_wr_data, ve{k}_fw_data, '
+                f've{k}_land_data; wire [63:0] ve{k}_wr_strb; wire [{sw-1}:0] ve{k}_fw_gap;')
+    decl.append(f'wire ve{k}_awvalid, ve{k}_awready, ve{k}_wvalid, ve{k}_wready, ve{k}_wlast, ve{k}_bvalid, '
+                f've{k}_bready, ve{k}_arvalid, ve{k}_arready, ve{k}_rvalid, ve{k}_rready, ve{k}_rlast; wire [63:0] '
+                f've{k}_awaddr, ve{k}_araddr, ve{k}_wstrb; wire [7:0] ve{k}_awlen, ve{k}_arlen; '
+                f'wire [511:0] ve{k}_wdata, ve{k}_rdata;')
+    decl.append(f"foldsim_vmem_engine #(.D({e['D']}), .L({e['L']}), .FENCE({e['FENCE']}), .BW({bw})) vengine{k} "
+                f"(.clk, .reset(rst), "
+                + ', '.join(f'.{x}(ve{k}_{x})' for x in ('step', 'rd_valid', 'rd_beat', 'wr_valid', 'wr_beat',
+                                                         'wr_data', 'wr_strb', 'fw_valid', 'fw_gap', 'fw_data',
+                                                         'ready_ahead', 'land_data'))
+                + f", .ready(), .land_valid(), .base(64'h{(k + 64) << 32:x}), "
+                + ', '.join(f'.m_{x}(ve{k}_{x})' for x in AXI) + ');')
+    # (+vejunk: the engine's region reads junk where never written, and its RAMs start with junk: the engines
+    # must rely neither on a cleared region nor on cleared RAMs.)
+    decl.append(f'initial if ($test$plusargs("vejunk")) begin for (int i = 0; i < {e["D"]}; i++) begin '
+                f'vengine{k}.ring[i] = {{16{{32\'(i) ^ 32\'h5a5aa5a5}}}}; vengine{k}.iss_m[i] = \'1; end end')
+    decl.append(f'vport_axi_model #(.JUNK("vejunk")) axive{k} (.clk, .rst, .cyc, .lo, .hi, .stall(full), '
+                + ', '.join(f'.{x}(ve{k}_{x})' for x in AXI + ('rlast',)) + ');')
+    for x in ('step', 'rd_valid', 'rd_beat', 'wr_valid', 'wr_beat', 'wr_data', 'wr_strb', 'fw_valid', 'fw_gap',
+              'fw_data', 'ready_ahead', 'land_data'):
+        ports.append(f'.ve{k}_{x}(ve{k}_{x}),')
 open(os.path.join(out, 'vm_decl.svh'), 'w').write('\n'.join(decl) + '\n')
 open(os.path.join(out, 'vm_ports.svh'), 'w').write('\n'.join(ports) + '\n')

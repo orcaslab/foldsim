@@ -164,6 +164,10 @@ module tb;
   int stall = 0, bubble = 0, full = 0, lo = 1, hi = 1, maxreads = -1;
   initial if (!$value$plusargs("maxreads=%d", maxreads)) maxreads = -1;
   initial if (!$value$plusargs("stall=%d", stall)) stall = 0;
+  // +ystall=<percent>: the output channel's own stall (default +stall), to fill
+  // the simulator's output queue while the input keeps up.
+  int ystall = -1;
+  initial if (!$value$plusargs("ystall=%d", ystall)) ystall = -1;
   initial if (!$value$plusargs("bubble=%d", bubble)) bubble = 0;
   // +burst=<n>: a bubble starts a run of up to n of them, as a host's long
   // stalls do.
@@ -191,7 +195,7 @@ module tb;
   end
   always @(negedge clk) begin
     vx = ix < T && (trnd() % 100 >= stall);
-    yr = trnd() % 100 >= stall;
+    yr = trnd() % 100 >= (ystall >= 0 ? ystall : stall);
     if (brun > 0) begin
       adv = 0; brun--;
     end else begin

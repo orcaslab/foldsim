@@ -1,0 +1,19 @@
+# The SLL check judges the folded memory endpoint where the image pins it: a generation built with
+# --mem-endpoint-slr (FOLDSIM_MEM_ENDPOINT_SLR in foldsim_sim.vh) has its endpoint (mem_fold_ep, its PC demux and
+# masters) whole in that SLR, not spread with the rest of the kernel by capacity; its port bundle
+# (FOLDSIM_PORTS_REQ_W + FOLDSIM_PORTS_RSP_W wires from the top's model) crosses every boundary between the two.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: printf '`define FOLDSIM_PORTS 16\n`define FOLDSIM_PORTS_REQ_W 742\n`define FOLDSIM_PORTS_RSP_W 2119\n`define FOLDSIM_MEM_ENDPOINT_SLR "SLR0"\n' > %t/foldsim_sim.vh
+# RUN: printf '{"top": "foldsim_target", "port_bundles": {"count": 16}}' > %t/foldsim_sim.json
+# RUN: python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import foldsim_sll_check as sc; print(sc.endpoint_slr(sys.argv[2], ['SLR2', 'SLR1', 'SLR0']), sc.endpoint_slr(sys.argv[2], ['SLR2', 'SLR1']), sc.endpoint_bits(sys.argv[2]))" %foldsim_tools %t | FileCheck %s --check-prefix=EP
+# EP: SLR0 None (2861, 'foldsim_target_model')
+# No pin: the generation without FOLDSIM_MEM_ENDPOINT_SLR; the driver refuses an SLR that is not named SLR<n>.
+# RUN: not foldsim --srcs x.f --top Top --out %t/bad --mem-endpoint-slr 0 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: --mem-endpoint-slr 0: an SLR name (SLR0, SLR1, ...)
+# RUN: mkdir -p %t/nopin && printf '`define FOLDSIM_PORTS 16\n' > %t/nopin/foldsim_sim.vh
+# RUN: python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import foldsim_sll_check as sc; print(sc.endpoint_slr(sys.argv[2], ['SLR2', 'SLR1', 'SLR0']))" %foldsim_tools %t/nopin | FileCheck %s --check-prefix=NOPIN
+# NOPIN: None
+# The level (120 LUT) with a kernel of 100 LUT beside it, of which 60 the endpoint: spread over two equal SLRs, the
+# endpoint pinned in SLR0 is SLR0's whole (60 + half of the other 60); without the pin all of it spreads.
+# RUN: python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import foldsim_sll_check as sc; z = {r: 0.0 for r in sc.RESOURCES}; full = [dict(z, name='SLR1', lut=100.0), dict(z, name='SLR0', lut=100.0)]; top = dict(z, lut=120.0); k = dict(z, lut=100.0); ep = dict(z, lut=60.0); print([round(x['lut']) for x in sc.spread_pinned(top, full, None, k, 'SLR0', ep)], [round(x['lut']) for x in sc.spread_pinned(top, full, None, k, None, ep)])" %foldsim_tools | FileCheck %s --check-prefix=SPREAD
+# SPREAD: [30, 90] [60, 60]

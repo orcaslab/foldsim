@@ -1,0 +1,28 @@
+# REQUIRES: verilator
+# --last-ahead: the frame's last position is one register (with its lookahead
+# register) for every ring's skip, built in the level as --end-ahead's, not in
+# the SLR group of the control that reads it first: slr-group-local copies it
+# into each group that reads it, so no lookahead register crosses into another
+# group's module (an input port of the group; the 16-SM v16ze's vready_ahead9,
+# image_verify XFANOUT 59 / XLOAD 6). The same MATCH in the same host cycles
+# as without --last-ahead (Driver/Inputs/vmem_multi: two copies of Leaf in two
+# SLR groups, tb_vmem_multi with RNG_STREAMS).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --end-ahead --ring-landed-split --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --room-ahead-and --room-ahead-and-groups --ring-cands-home --go-partials --link-live-last --copies Leaf:2 Leaf > %t/b.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --end-ahead --ring-landed-split --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --room-ahead-and --room-ahead-and-groups --ring-cands-home --go-partials --link-live-last --copies Leaf:2 --last-ahead Leaf > %t/l.log 2>&1
+# RUN: not grep -qE "in %(foldsim_slr[0-9]+_)?v(ready|last)_ahead[0-9]* : i1" %t/l/foldsim_sim.mlir
+# RUN: grep -c "%vlast_ahead_g[01] = seq.firreg" %t/l/foldsim_sim.mlir | FileCheck %s --check-prefix=TWO
+# TWO: 2
+# RUN: python3 %S/Inputs/vmem_bind.py %t/b/foldsim_sim.json %t/b
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/b --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/b/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/b/foldsim_sim.sv > %t/b/build.log 2>&1
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/b/r1.txt
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/b/r2.txt
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/b/r3.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/l/foldsim_sim.json %t/l
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/l --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/l/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/l/foldsim_sim.sv > %t/l/build.log 2>&1
+# RUN: %t/l/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/l/r1.txt
+# RUN: %t/l/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/l/r2.txt
+# RUN: %t/l/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/l/r3.txt
+# RUN: diff %t/b/r1.txt %t/l/r1.txt
+# RUN: diff %t/b/r2.txt %t/l/r2.txt
+# RUN: diff %t/b/r3.txt %t/l/r3.txt

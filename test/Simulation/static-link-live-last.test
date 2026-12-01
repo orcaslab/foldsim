@@ -1,0 +1,30 @@
+# REQUIRES: verilator
+# --link-live-last: a link read of several sources, one of whose values is this
+# host cycle's (its logic reads an instance's output), chooses by an AND-OR of
+# registers a source (each its compare of the select's next value), not the
+# select's tree: a source passes two levels whatever the sources. The same
+# MATCH in the same host cycles as without it (Driver/Inputs/late, tb_late): one
+# copy and two copies; stalls.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/late
+# RUN: foldsim --srcs top.f --top Top --out %t/b1 --static Leaf > %t/b1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/l1 --static --link-live-last Leaf > %t/l1.log 2>&1
+# RUN: FileCheck %s --check-prefix=LIVE < %t/l1.log
+# RUN: foldsim --srcs top.f --top Top --out %t/b2 --static --copies Leaf:2 Leaf > %t/b2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/l2 --static --copies Leaf:2 --link-live-last Leaf > %t/l2.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/b1/obj %S/Inputs/tb_late.sv top.sv %t/b1/foldsim_sim.sv > %t/b1/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/l1/obj %S/Inputs/tb_late.sv top.sv %t/l1/foldsim_sim.sv > %t/l1/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/b2/obj %S/Inputs/tb_late.sv top.sv %t/b2/foldsim_sim.sv > %t/b2/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/l2/obj %S/Inputs/tb_late.sv top.sv %t/l2/foldsim_sim.sv > %t/l2/build.log 2>&1
+# RUN: %t/b1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep -E "MATCH|MISMATCH" > %t/b1/r1.txt
+# RUN: %t/l1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep -E "MATCH|MISMATCH" > %t/l1/r1.txt
+# RUN: %t/b1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 | grep -E "MATCH|MISMATCH" > %t/b1/r2.txt
+# RUN: %t/l1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 | grep -E "MATCH|MISMATCH" > %t/l1/r2.txt
+# RUN: %t/b2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=10 | grep -E "MATCH|MISMATCH" > %t/b2/r1.txt
+# RUN: %t/l2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=10 | grep -E "MATCH|MISMATCH" > %t/l2/r1.txt
+# RUN: FileCheck %s < %t/l1/r1.txt
+# RUN: FileCheck %s < %t/l2/r1.txt
+# RUN: diff %t/b1/r1.txt %t/l1/r1.txt
+# RUN: diff %t/b1/r2.txt %t/l1/r2.txt
+# RUN: diff %t/b2/r1.txt %t/l2/r1.txt
+# LIVE: ; live-last 1
+# CHECK: {{^}}MATCH 196 cycles in

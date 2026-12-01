@@ -32,6 +32,40 @@
 // for each returns them to the port that asked, and a request is taken only
 // with room for its tag. A port's W waits in a buffer of its own until its AW
 // is taken, so W beats follow AWs across ports.
+//
+// Every port of this module is a register, or loads only registers / a
+// memory's write port, but the AXI master (to the PC demux beside it) and
+// clk / reset: the endpoint may sit in another SLR than its control
+// (foldsim_ctrl) and its simulator, and every crossing is then flop to flop.
+// - Configuration (base, cfg_*): registered on the way in. Quasi-static (the
+//   runtime sets it before a run); the one value that changes in a run,
+//   cfg_refresh at a reset command, reaches a thread before the reset's
+//   REQ record does: the record leaves the simulator after it has taken the
+//   command's control token, through the simulator's registered outputs and
+//   this module's input register, both later than these two registers.
+// - Status (stats, dbg, axi_stats, idle, error, stall): registers.
+// - REQ: req_ready is a constant 1. Every offered record is taken into the
+//   input register and, the next host cycle, into its port's slots, two a
+//   port. Two cover every record a simulator can have sent and the endpoint
+//   not yet served (rule 2 of PORTFOLD_IFACE.md, causality): RSP (p, t) is
+//   made only after REQ (p, t-1) is served (the endpoint is Moore: its
+//   cycle-t clock starts when its cycle t-1 finished, which takes every token
+//   of REQ (p, t-1)), and a simulator sends REQ (p, t+1) only after it took
+//   RSP (p, t) (its cycle t+1 starts when its cycle t has every input). So
+//   when REQ (p, t+1) is sent, REQ (p, t-1) is served: at most REQ (p, t) and
+//   REQ (p, t+1) are in this module, wherever they are (input register or
+//   slots). A Foldsim simulator sends one at most (a record is sent once its
+//   late fields are pushed, after the frame's inputs are in); two holds for
+//   any token-exact one. A record for a port whose two slots are full (a
+//   sender that breaks causality) sets `error` (sticky): never dropped
+//   silently.
+// - RSP: a push stream from registers (rsp_valid / rsp_chan / rsp_bits), no
+//   ready: a record is sent the host cycle after the turn that completes it,
+//   into foldsim_mem_xrsp (the simulator's side), whose two slots a port
+//   cover the same bound (RSP (p, t+1) is made only after REQ (p, t) is
+//   served, sent only after RSP (p, t-1) was taken). Its per-port ready
+//   and retraction semantics (PORTFOLD_IFACE.md section 7) are xrsp's.
+// Stalls move host cycles only (token semantics): target cycles are exact.
 `include "foldsim_mem_rec.vh"
 
 module foldsim_mem_fold #(
@@ -78,17 +112,20 @@ module foldsim_mem_fold #(
     // Each port's stall-reason word (foldsim_mem's dbg), as of its last turn.
     output wire [PORTS*32-1:0]    dbg,
     output wire                   idle,
+    // Any port's endpoint error (foldsim_mem's), a REQ slot overflow or a
+    // thread out of turn; the last two sticky until reset.
     output wire                   error,
     output wire                   stall,
 
+    // REQ: every record taken (req_ready 1; see the slots' bound above).
     input  wire                   req_valid,
     output wire                   req_ready,
     input  wire [CW-1:0]          req_chan,
     input  wire                   req_treset,
     input  wire [REQ_W-1:0]       req_bits,
 
+    // RSP: pushed from registers, every record taken (foldsim_mem_xrsp).
     output wire                   rsp_valid,
-    input  wire                   rsp_ready,
     output wire [CW-1:0]          rsp_chan,
     output wire [RSP_W-1:0]       rsp_bits,
 
@@ -161,6 +198,30 @@ module foldsim_mem_fold #(
             $error("foldsim_mem_fold: RSP_W %0d is not the fields' %0d", RSP_W, rsp_off(`FMR_RSP_FIELDS));
     end
 
+    // ---- The configuration, registered (see the header) ----
+    reg [63:0]      base_q;
+    reg [15:0]      cfg_data_rate_q, cfg_core_clock_q, cfg_latency_q, cfg_queue_q, cfg_refi_q, cfg_rfc_q;
+    reg [7:0]       cfg_rq_q, cfg_wq_q, cfg_wr_high_q, cfg_wr_low_q;
+    reg [12:0]      cfg_geom_q;
+    reg [18*12-1:0] cfg_t_q;
+    reg [1:0]       cfg_refresh_q;
+    always @(posedge clk) begin
+        base_q           <= base;
+        cfg_data_rate_q  <= cfg_data_rate;
+        cfg_core_clock_q <= cfg_core_clock;
+        cfg_latency_q    <= cfg_latency;
+        cfg_queue_q      <= cfg_queue;
+        cfg_rq_q         <= cfg_rq;
+        cfg_wq_q         <= cfg_wq;
+        cfg_wr_high_q    <= cfg_wr_high;
+        cfg_wr_low_q     <= cfg_wr_low;
+        cfg_geom_q       <= cfg_geom;
+        cfg_t_q          <= cfg_t;
+        cfg_refresh_q    <= cfg_refresh;
+        cfg_refi_q       <= cfg_refi;
+        cfg_rfc_q        <= cfg_rfc;
+    end
+
     // ---- The threaded endpoint: the current thread's channels ----
     // The endpoint threaded PORTS ways (its snapshot made for this module's
     // PORTS, ID_W, DATA_W, CH_SHIFT and SPEC): the current thread.
@@ -175,14 +236,34 @@ module foldsim_mem_fold #(
     reg  [PORTS-1:0] t_rst;
     wire run = fin & ~t_rst[t];
 
-    // Each port's REQ record and the tokens taken of it.
-    reg  [PORTS-1:0]  q_full;
+    // The REQ stream's input register: every offered record.
+    reg               i_valid, i_treset;
+    reg  [CW-1:0]     i_chan;
+    reg  [REQ_W-1:0]  i_bits;
+    assign req_ready = 1'b1;
+    // Each port's REQ records, two slots (slot {p, s} of the memories): the
+    // slots holding one, the next one written, the head (served first); and
+    // the tokens the endpoint has taken of the head.
+    wire [1:0]        q_v [PORTS];
+    reg  [PORTS-1:0]  q_wp, q_hd;
     reg  [QF-1:0]     q_taken [PORTS];
-    (* ram_style = "distributed" *) reg [REQ_W-1:0] q_bits [PORTS];
-    reg  [PORTS-1:0]  q_treset;
-    assign req_ready = !q_full[req_chan];
-    wire [REQ_W-1:0]  qb = q_bits[t];
-    wire [QF-1:0]     q_valid = {QF{q_full[t] & ~t_rst[t]}} & ~q_taken[t];
+    (* ram_style = "distributed" *) reg [REQ_W-1:0] q_bits [2*PORTS];
+    wire [2*PORTS-1:0] q_treset;
+    // A port's slots overflowed: both hold a record (then the next one and
+    // the head are the same slot) and the next one is not the head, which
+    // only a record coming in to two full slots, its head not going out,
+    // leaves (the check reads registers alone, a host cycle late).
+    wire [PORTS-1:0]  q_ovf;
+    // The current thread's head, registered the host cycle before its turn:
+    // the threads take their turns in order (0, 1, .., PORTS-1, one a host
+    // cycle, thread 0 first out of reset), so the next one is known, and its
+    // slots change in between only by a record coming in (served only at its
+    // own turn). h_tq: the thread expected now; another one sets `error`.
+    reg  [CW-1:0]     h_tq;
+    reg               h_full, h_slot, h_treset;
+    wire [CW-1:0]     h_tn = (h_tq == CW'(PORTS - 1)) ? '0 : h_tq + 1'b1;
+    wire [REQ_W-1:0]  qb = q_bits[{t, h_slot}];
+    wire [QF-1:0]     q_valid = {QF{h_full & ~t_rst[t]}} & ~q_taken[t];
     wire [QF-1:0]     q_ready;
 
     // Each port's RSP record, field by field.
@@ -223,9 +304,12 @@ module foldsim_mem_fold #(
     wire [8*64-1:0]    t_stats;
     wire               t_idle, t_error, t_stall;
     reg  [PORTS-1:0]   p_idle, p_error, p_stall;
-    assign idle  = &p_idle;
-    assign error = |p_error;
-    assign stall = |p_stall;
+    // The status, registered (see the header); slot overflow and a thread out
+    // of turn are sticky.
+    reg                idle_q, error_q, stall_q, x_ovf, x_turn;
+    assign idle  = idle_q;
+    assign error = error_q;
+    assign stall = stall_q;
     reg  [8*64-1:0]    p_stats [PORTS];
     wire [31:0]        t_dbg;
     reg  [31:0]        p_dbg [PORTS];
@@ -244,23 +328,23 @@ module foldsim_mem_fold #(
         .threadIdx (t),
         .finish    (fin),
         .reset_sink_valid (1'b1), .reset_sink_bits (t_rst[t]), .reset_sink_ready (),
-        .base_sink_valid (1'b1), .base_sink_bits (base), .base_sink_ready (),
-        .cfg_data_rate_sink_valid (1'b1), .cfg_data_rate_sink_bits (cfg_data_rate), .cfg_data_rate_sink_ready (),
-        .cfg_core_clock_sink_valid (1'b1), .cfg_core_clock_sink_bits (cfg_core_clock), .cfg_core_clock_sink_ready (),
-        .cfg_latency_sink_valid (1'b1), .cfg_latency_sink_bits (cfg_latency), .cfg_latency_sink_ready (),
-        .cfg_queue_sink_valid (1'b1), .cfg_queue_sink_bits (cfg_queue), .cfg_queue_sink_ready (),
-        .cfg_rq_sink_valid (1'b1), .cfg_rq_sink_bits (cfg_rq), .cfg_rq_sink_ready (),
-        .cfg_wq_sink_valid (1'b1), .cfg_wq_sink_bits (cfg_wq), .cfg_wq_sink_ready (),
-        .cfg_wr_high_sink_valid (1'b1), .cfg_wr_high_sink_bits (cfg_wr_high), .cfg_wr_high_sink_ready (),
-        .cfg_wr_low_sink_valid (1'b1), .cfg_wr_low_sink_bits (cfg_wr_low), .cfg_wr_low_sink_ready (),
-        .cfg_geom_sink_valid (1'b1), .cfg_geom_sink_bits (cfg_geom), .cfg_geom_sink_ready (),
-        .cfg_t_sink_valid (1'b1), .cfg_t_sink_bits (cfg_t), .cfg_t_sink_ready (),
-        .cfg_refresh_sink_valid (1'b1), .cfg_refresh_sink_bits (cfg_refresh), .cfg_refresh_sink_ready (),
-        .cfg_refi_sink_valid (1'b1), .cfg_refi_sink_bits (cfg_refi), .cfg_refi_sink_ready (),
-        .cfg_rfc_sink_valid (1'b1), .cfg_rfc_sink_bits (cfg_rfc), .cfg_rfc_sink_ready (),
+        .base_sink_valid (1'b1), .base_sink_bits (base_q), .base_sink_ready (),
+        .cfg_data_rate_sink_valid (1'b1), .cfg_data_rate_sink_bits (cfg_data_rate_q), .cfg_data_rate_sink_ready (),
+        .cfg_core_clock_sink_valid (1'b1), .cfg_core_clock_sink_bits (cfg_core_clock_q), .cfg_core_clock_sink_ready (),
+        .cfg_latency_sink_valid (1'b1), .cfg_latency_sink_bits (cfg_latency_q), .cfg_latency_sink_ready (),
+        .cfg_queue_sink_valid (1'b1), .cfg_queue_sink_bits (cfg_queue_q), .cfg_queue_sink_ready (),
+        .cfg_rq_sink_valid (1'b1), .cfg_rq_sink_bits (cfg_rq_q), .cfg_rq_sink_ready (),
+        .cfg_wq_sink_valid (1'b1), .cfg_wq_sink_bits (cfg_wq_q), .cfg_wq_sink_ready (),
+        .cfg_wr_high_sink_valid (1'b1), .cfg_wr_high_sink_bits (cfg_wr_high_q), .cfg_wr_high_sink_ready (),
+        .cfg_wr_low_sink_valid (1'b1), .cfg_wr_low_sink_bits (cfg_wr_low_q), .cfg_wr_low_sink_ready (),
+        .cfg_geom_sink_valid (1'b1), .cfg_geom_sink_bits (cfg_geom_q), .cfg_geom_sink_ready (),
+        .cfg_t_sink_valid (1'b1), .cfg_t_sink_bits (cfg_t_q), .cfg_t_sink_ready (),
+        .cfg_refresh_sink_valid (1'b1), .cfg_refresh_sink_bits (cfg_refresh_q), .cfg_refresh_sink_ready (),
+        .cfg_refi_sink_valid (1'b1), .cfg_refi_sink_bits (cfg_refi_q), .cfg_refi_sink_ready (),
+        .cfg_rfc_sink_valid (1'b1), .cfg_rfc_sink_bits (cfg_rfc_q), .cfg_rfc_sink_ready (),
         // The port's REQ tokens: the wires the simulator's channels would drive.
         .treset_valid_sink_valid (1'b1), .treset_valid_sink_bits (q_valid[14]), .treset_valid_sink_ready (),
-        .treset_bits_sink_valid (1'b1), .treset_bits_sink_bits (q_treset[t]), .treset_bits_sink_ready (),
+        .treset_bits_sink_valid (1'b1), .treset_bits_sink_bits (h_treset), .treset_bits_sink_ready (),
         .awvalid_valid_sink_valid (1'b1), .awvalid_valid_sink_bits (q_valid[0]), .awvalid_valid_sink_ready (),
         .awvalid_bits_sink_valid (1'b1), .awvalid_bits_sink_bits (`FMF_Q(0)), .awvalid_bits_sink_ready (),
         .awaddr_valid_sink_valid (1'b1), .awaddr_valid_sink_bits (q_valid[1]), .awaddr_valid_sink_ready (),
@@ -421,20 +505,25 @@ module foldsim_mem_fold #(
             x_r_wait   <= x_r_wait + {31'd0, h_rv & ~h_r};
         end
     end
-    assign axi_stats = {{((PORTS - 1) * 8 * 32){1'b0}},
-                        8'(w_n), 8'(x_aw - x_b), 8'(x_ar - x_r), 8'(ar_n),
-                        x_r_wait, x_r_starve, x_b, x_w, x_aw, x_r, x_ar};
+    reg [8*32-1:0] axi_q;
+    always @(posedge clk)
+        axi_q <= {8'(w_n), 8'(x_aw - x_b), 8'(x_ar - x_r), 8'(ar_n),
+                  x_r_wait, x_r_starve, x_b, x_w, x_aw, x_r, x_ar};
+    assign axi_stats = {{((PORTS - 1) * 8 * 32){1'b0}}, axi_q};
 
-    // The RSP stream: a pointer visits the ports one a host cycle, as the
-    // threads take turns, and offers the record of the port it is on when
-    // that record is complete. The receiver's ready is per channel: a record
-    // it cannot take now is offered again at the port's next visit, and
-    // never holds back another port's (PORTFOLD_IFACE.md section 7).
+    // The RSP stream: a port's record is complete at the end of one of its
+    // turns (its fields fire only then) and sent the host cycle after, from
+    // the thread of that turn (sp), into the output register; every one is
+    // taken (foldsim_mem_xrsp), so a port's next turn finds its record sent.
     reg  [CW-1:0]    sp;
     wire [PORTS-1:0] s_done;
-    wire             s_send = s_done[sp] & rsp_ready;
-    assign rsp_valid = s_done[sp];
-    assign rsp_chan  = sp;
+    wire             s_send = s_done[sp];
+    reg              o_valid;
+    reg  [CW-1:0]    o_chan;
+    reg  [RSP_W-1:0] o_bits;
+    assign rsp_valid = o_valid;
+    assign rsp_chan  = o_chan;
+    assign rsp_bits  = o_bits;
 
     wire [QF-1:0] q_fire = {QF{run}} & q_valid & q_ready;
     wire [SF-1:0] s_fire = {SF{run}} & s_valid & s_ready;
@@ -442,13 +531,27 @@ module foldsim_mem_fold #(
     // Each port's surroundings; the current thread's change at its turn.
     for (genvar p = 0; p < PORTS; ++p) begin : g_port
         wire cur = (t == CW'(p));
-        wire req_in = req_valid && req_ready && (req_chan == CW'(p));
+        // A record in (from the input register), and the head served out
+        // (every token of it taken at this turn).
+        wire push = i_valid && (i_chan == CW'(p));
+        wire pop  = cur && run && h_full && (&(q_taken[p] | q_fire));
+        // Its slots holding a record, and their reset tokens: the head's
+        // cleared as it goes out, the next one's set as a record comes in.
+        reg  [1:0] v, tr;
+        wire [1:0] v_out = pop  ? (q_hd[p] ? 2'b10 : 2'b01) : 2'b00;
+        wire [1:0] v_in  = push ? (q_wp[p] ? 2'b10 : 2'b01) : 2'b00;
+        assign q_v[p] = v;
+        assign q_treset[2*p +: 2] = tr;
+        // (A sender breaking the causal bound of the header.)
+        assign q_ovf[p] = (v == 2'b11) && (q_wp[p] != q_hd[p]);
         assign s_done[p] = &s_got[p];
         wire s_take = s_send && (sp == CW'(p));
         always @(posedge clk) begin
             if (reset) begin
                 t_rst[p]   <= 1'b1;
-                q_full[p]  <= 1'b0;
+                v          <= '0;
+                q_wp[p]    <= 1'b0;
+                q_hd[p]    <= 1'b0;
                 q_taken[p] <= '0;
                 s_got[p]   <= '0;
                 r_full[p]  <= 1'b0;
@@ -460,19 +563,18 @@ module foldsim_mem_fold #(
             end else begin
                 if (cur && fin)
                     t_rst[p] <= 1'b0;
-                // Its REQ record: in when the buffer is free (req_ready),
-                // out once the endpoint has taken every token of it.
-                if (req_in) begin
-                    q_full[p]  <= 1'b1;
+                // Its REQ records: the head out once the endpoint has taken
+                // every token of it, a record in at the next slot (after the
+                // head's, so a full head slot freed now takes it).
+                v <= (v & ~v_out) | v_in;
+                if (pop) begin
+                    q_hd[p]    <= ~q_hd[p];
                     q_taken[p] <= '0;
-                end else if (cur && run && q_full[p]) begin
-                    if (&(q_taken[p] | q_fire)) begin
-                        q_full[p]  <= 1'b0;
-                        q_taken[p] <= '0;
-                    end else begin
-                        q_taken[p] <= q_taken[p] | q_fire;
-                    end
+                end else if (cur && run && h_full) begin
+                    q_taken[p] <= q_taken[p] | q_fire;
                 end
+                if (push)
+                    q_wp[p]    <= ~q_wp[p];
                 // Its RSP record: fields in at its turns, out on the stream.
                 if (s_take)
                     s_got[p] <= '0;
@@ -495,8 +597,8 @@ module foldsim_mem_fold #(
                 else if (cur && aw_take)
                     wb_full[p] <= 1'b0;
             end
-            if (req_in)
-                q_treset[p] <= req_treset;
+            if (push)
+                tr <= q_wp[p] ? {i_treset, tr[0]} : {tr[1], i_treset};
             if (cur && run) begin
                 p_stats[p] <= t_stats;
                 p_dbg[p]   <= t_dbg;
@@ -507,8 +609,8 @@ module foldsim_mem_fold #(
     // The ports' wide buffers as memories indexed by port (one write a host
     // cycle each, read at the current thread or the RSP pointer): LUTRAM.
     always @(posedge clk) begin
-        if (req_valid && req_ready)
-            q_bits[req_chan] <= req_bits;
+        if (i_valid)
+            q_bits[{i_chan, q_wp[i_chan]}] <= i_bits;
         if (r_in)
             r_data[r_port] <= m_rdata;
         if (w_take)
@@ -517,13 +619,51 @@ module foldsim_mem_fold #(
     // A port's RSP record, a memory per field: the fields fire at different
     // turns, each written alone.
     wire [RSP_W-1:0] s_rec;
-    assign rsp_bits = s_rec;
     for (genvar f = 0; f < SF; ++f) begin : g_sfield
         (* ram_style = "distributed" *) reg [`FMR_RSP_W(f)-1:0] s_mem [PORTS];
         always @(posedge clk)
             if (s_fire[f])
                 s_mem[t] <= s_in[rsp_off(f) +: `FMR_RSP_W(f)];
         assign s_rec[rsp_off(f) +: `FMR_RSP_W(f)] = s_mem[sp];
+    end
+
+    // The REQ input register, the current thread's head, the RSP output
+    // register and the status.
+    always @(posedge clk) begin
+        i_chan   <= req_chan;
+        i_treset <= req_treset;
+        i_bits   <= req_bits;
+        o_chan   <= sp;
+        o_bits   <= s_rec;
+        // (Its reset token: the head's, or the record coming in to its empty
+        // slots, which is the head then.)
+        h_treset <= (i_valid && (i_chan == h_tn) && !q_v[h_tn][q_hd[h_tn]]) ? i_treset
+                                                                            : q_treset[{h_tn, q_hd[h_tn]}];
+        if (reset) begin
+            h_slot  <= 1'b0;
+            i_valid <= 1'b0;
+            o_valid <= 1'b0;
+            h_tq    <= '0;
+            h_full  <= 1'b0;
+            idle_q  <= 1'b1;
+            error_q <= 1'b0;
+            stall_q <= 1'b0;
+            x_ovf   <= 1'b0;
+            x_turn  <= 1'b0;
+        end else begin
+            i_valid <= req_valid;
+            o_valid <= s_send;
+            h_tq    <= h_tn;
+            h_slot  <= q_hd[h_tn];
+            // (Thread h_tn is not the current one: only a record coming in
+            // changes its slots before its turn.)
+            h_full  <= q_v[h_tn][q_hd[h_tn]] | (i_valid && (i_chan == h_tn));
+            idle_q  <= &p_idle;
+            stall_q <= |p_stall;
+            x_ovf   <= x_ovf | (|q_ovf);
+            x_turn  <= x_turn | (t != h_tq);
+            error_q <= (|p_error) | x_ovf | x_turn;
+        end
     end
 
     // The RSP stream and the shared master.
@@ -534,7 +674,7 @@ module foldsim_mem_fold #(
             ar_h <= '0; ar_t <= '0; aw_h <= '0; aw_t <= '0; w_h <= '0; w_t <= '0;
             rt_h <= '0; rt_t <= '0; bt_h <= '0; bt_t <= '0;
         end else begin
-            sp <= (sp == CW'(PORTS - 1)) ? '0 : sp + 1'b1;
+            sp <= t;
             if (ar_take) begin
                 ar_t <= ar_t + 1'b1;
                 rt_t <= rt_t + 1'b1;

@@ -1,0 +1,15 @@
+# The kernel's fixed engines (foldsim --vmem-sir-engine / --vmem-link-engine, foldsim_sim.json `vengines`) in the
+# fit and SLL checks: each priced at the measured foldsim_vmem_engine (Vivado OOC, xcv80: 808 LUT + 684 LUTRAM, 1,040
+# FF, 11 block RAM tiles, 8 URAM; the same whatever its program), its flops and URAM in the kernel's resources, its
+# ports (3 x 512 + 64 data bits, 2 beats of BW, the gap and flags: 1,672 at BW 26) wired to its SLR group's classes
+# (group 1's: C), and vmem_ports.py --floorplan's pins of its vengine<k> read back. Before, the engines were in none
+# of them (a 64-SM fold's 12 engines, 96 URAM, out of every verdict).
+# RUN: python3 %S/Inputs/state/vengine_price.py %foldsim_tools/foldsim %t | FileCheck %s
+# CHECK: built: [('vengine', 3), ('vport', 1)] uram 24.0 ff 3120.0
+# CHECK: engine: ('vengine', 808.0, 684.0, 11.0, 8.0)
+# CHECK: kernel: {'lut': {{[0-9]+}}, 'lutram': {{[0-9]+}}, 'ff': 3620, 'bram': {{[0-9]+}}, 'uram': 24}
+# CHECK: ctl P0 __pages0 ['__pages0']
+# CHECK: ctl E0 __vengine0 ['A', 'B'] 1672
+# CHECK: ctl E1 __vengine1 ['C'] 1672
+# CHECK: ctl E2 __vengine2 ['C'] 1672
+# CHECK: pins: [('E0', 'SLR2'), ('E1', 'SLR1'), ('E2', 'SLR1')]

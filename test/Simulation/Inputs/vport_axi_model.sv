@@ -6,8 +6,11 @@
 // order, a beat a cycle. So a read the port lets reach AR before the B of an
 // earlier write of its row answers the old row (the fence is checked by the
 // answers). `stall` (percent) holds each ready low at random. Memory starts
-// zero (the host's cleared region).
-module vport_axi_model (
+// zero (the host's cleared region), unless JUNK names a plusarg the run sets:
+// then a row never written reads a pattern of its address (memory as a
+// previous run or the power-up left it; the fixed engines' regions are not
+// cleared by the runtime).
+module vport_axi_model #(parameter string JUNK = "") (
     input  logic        clk, rst,
     input  int          cyc, lo, hi, stall,
     input  logic        awvalid, output logic awready, input logic [63:0] awaddr, input logic [7:0] awlen,
@@ -28,8 +31,17 @@ module vport_axi_model (
   function automatic int lat();
     return lo + int'($urandom % (hi - lo + 1));
   endfunction
+  bit junk;
+  int junk_rows;   // reads of rows never written (each answered with junk)
+  initial junk = JUNK != "" && $test$plusargs(JUNK);
+  final if (junk) $display("vport_axi_model %m: %0d junk rows read", junk_rows);
+  // +axistat: the beats each direction moved and the host cycles (a memory's bandwidth, 64 bytes a beat).
+  longint rd_beats, wr_beats;
+  final if ($test$plusargs("axistat"))
+    $display("axistat %m: %0d read beats, %0d write beats, %0d cycles", rd_beats, wr_beats, cyc);
   function automatic logic [511:0] rd(longint a);
-    return mem.exists(a) ? mem[a] : '0;
+    if (junk && !mem.exists(a)) junk_rows++;
+    return mem.exists(a) ? mem[a] : junk ? {8{64'(a) ^ 64'h9e3779b97f4a7c15}} : '0;
   endfunction
   always @(negedge clk) begin
     awready = ($urandom % 100) >= stall;
@@ -41,7 +53,8 @@ module vport_axi_model (
     rlast   = rq.size() != 0 && rq[0].last;
   end
   always @(posedge clk) begin
-    if (rvalid && rready) void'(rq.pop_front());
+    if (rvalid && rready) begin void'(rq.pop_front()); rd_beats++; end
+    if (wvalid && wready) wr_beats++;
     if (bvalid && bready) begin
       automatic wr_t w = bq.pop_front();
       foreach (w.beats[i]) begin

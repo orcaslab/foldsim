@@ -1,0 +1,26 @@
+# The SLL check places each SLR group module's own part (foldsim_sim_slr<g>: its links' selects and serializers,
+# sequencers, crossing registers, rings) in the SLR the floorplan pins its group to (foldsim_slr<g>), not with the
+# simulator level. (S64 11-21: m64v7's three group modules held 255k of the 696k LUTs the check put in the level's
+# SLR2; the floorplan pins them with their groups: SLR2 56 %, SLR1 135 % as built, not 90 % / 104 %.) A group the
+# floorplan pins to no named SLR (fs_slr<g>, the placer's choice) keeps its part in the level, as before. Three leaves,
+# the first apart, the link between the groups serialized over 4 host cycles (its serializer: the groups' own parts).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/three
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --copies Leaf:3 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:1 --slr-serialize 4 Leaf 2> %t/g.log
+# Named SLRs: each group's own part in its SLR.
+# RUN: sed -e 's/USER_SLR_ASSIGNMENT fs_slr0/USER_SLR_ASSIGNMENT SLR1/' -e 's/USER_SLR_ASSIGNMENT fs_slr1/USER_SLR_ASSIGNMENT SLR0/' %t/g/foldsim_floorplan.tcl > %t/named.tcl
+# RUN: python3 %foldsim_tools/foldsim_sll_check.py %t/g --log %t/g.log --slr-region %S/Inputs/slr-copy-cap/region-split.json --foldsim-opt foldsim-opt --copy-cap none --floorplan %t/named.tcl --out %t/c1 --json %t/c1.json | FileCheck %s --check-prefix=NAMED
+# NAMED: simulator level (spread): lut [[LEVEL:[0-9]+]],
+# NAMED-NEXT: SLR group slr0's own part (foldsim_sim_slr0: {{.*}}; in SLR1 with its group): lut {{[1-9][0-9]*}},
+# NAMED-NEXT: SLR group slr1's own part (foldsim_sim_slr1: {{.*}}; in SLR0 with its group): lut {{[1-9][0-9]*}},
+# NAMED: slr1 -> SLR0 (named)
+# NAMED: g: OK
+# RUN: python3 -c "import json; j = json.load(open('%t/c1.json')); print('glue groups', sorted(j['glue']))" | FileCheck %s --check-prefix=JSON
+# JSON: glue groups ['0', '1']
+# The placer's choice (the generation's own floorplan): the groups' parts stay with the level, which is larger.
+# RUN: python3 %foldsim_tools/foldsim_sll_check.py %t/g --log %t/g.log --slr-region %S/Inputs/slr-copy-cap/region-split.json --foldsim-opt foldsim-opt --copy-cap none --out %t/c2 > %t/c2.txt
+# RUN: FileCheck %s --check-prefix=PLACER < %t/c2.txt
+# PLACER: simulator level (spread): lut
+# PLACER-NOT: own part
+# PLACER: g: OK
+# RUN: python3 -c "import re; a = int(re.search(r'level \(spread\): lut (\d+)', open('%t/c1/sll.txt').read()).group(1)); b = int(re.search(r'level \(spread\): lut (\d+)', open('%t/c2.txt').read()).group(1)); print('level named < placer:', a < b)" | FileCheck %s --check-prefix=CMP
+# CMP: level named < placer: True

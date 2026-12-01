@@ -159,10 +159,6 @@ module foldsim_ctrl #(
     reg [1:0]            mem_refresh_r;
     reg [11:0]           mem_t [18];
 
-    // The refresh in effect from a reset on: the memory endpoint takes it at
-    // the end of every reset cycle, so a reset command's own cycle has it
-    // already.
-    assign mem_refresh = (cur_op == `FOLDSIM_CMD_RESET) ? cur_addr[1:0] : mem_refresh_r;
     for (genvar i = 0; i < 18; ++i) begin : g_mem_t
         assign mem_timing[i*12 +: 12] = mem_t[i];
     end
@@ -274,6 +270,28 @@ module foldsim_ctrl #(
     wire reset_last = (reset_count != 0) ? (reset_count == 32'd1)
                     : ~((cur_op == `FOLDSIM_CMD_RESET) && (cur_data > 1));
     wire pop     = finish & ~q_empty & reset_last;
+
+    // The refresh in effect from a reset on: the memory endpoint takes it at
+    // the end of every reset cycle, so a reset command's own cycle has it
+    // already (the reset command's address while it runs, then
+    // mem_refresh_r). As a register: that select's value of the next host
+    // cycle, from the next values of its inputs (the same function, so the
+    // endpoints see it in the same host cycle as before); a memory endpoint
+    // in another SLR then loads a flop.
+    wire [2:0] mem_refresh_op = reset ? `FOLDSIM_CMD_NONE
+                              : finish ? (pop ? q_op[q_head] : `FOLDSIM_CMD_NONE) : cur_op;
+    wire [1:0] mem_refresh_addr = (!reset && finish) ? q_addr[q_head][1:0] : cur_addr[1:0];
+    wire [1:0] mem_refresh_kept = reset ? 2'd0
+                                : (finish && (cur_op == `FOLDSIM_CMD_RESET)) ? cur_addr[1:0] : mem_refresh_r;
+    reg  [1:0] mem_refresh_q;
+    always @(posedge clk)
+        mem_refresh_q <= (mem_refresh_op == `FOLDSIM_CMD_RESET) ? mem_refresh_addr : mem_refresh_kept;
+    assign mem_refresh = mem_refresh_q;
+`ifdef SIMULATION
+    always @(posedge clk)
+        if (!reset && mem_refresh_q != ((cur_op == `FOLDSIM_CMD_RESET) ? cur_addr[1:0] : mem_refresh_r))
+            $error("foldsim_ctrl: the registered refresh differs from its select");
+`endif
 
     wire status_busy = ~q_empty | (cur_op != `FOLDSIM_CMD_NONE) | start_pending | target_busy
                      | ~mem_idle | (reset_count != 0);

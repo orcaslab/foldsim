@@ -4,7 +4,8 @@
 // cycles, and compares the output tokens from cycle W on (the leaves'
 // registers have no reset). Prints MATCH or the first difference. With
 // BUBBLES defined, `advance` is low on +bubble=<percent> of the host cycles
-// (+burst=<n>: in runs of up to n).
+// (+burst=<n>: in runs of up to n). With VMBIND, the simulator's virtual
+// memories, static ports and engines bound by vmem_bind.py.
 module tb;
   localparam T = 200, W = 4;
   function automatic logic [7:0] stim_x(int t);
@@ -32,7 +33,20 @@ module tb;
   logic vx, yr;
   wire xr, yv;
   wire [7:0] yb;
+`ifdef VMBIND
+  // (vmem_bind.py's binding: static ports and fixed engines on AXI models
+  // answering +lo..+hi host cycles on, ready low on +vstall=<percent>.)
+  int lo = 1, hi = 1, full = 0;
+  initial begin
+    void'($value$plusargs("lo=%d", lo)); if (!$value$plusargs("hi=%d", hi)) hi = lo;
+    void'($value$plusargs("vstall=%d", full));
+  end
+`include "vm_decl.svh"
+`endif
   foldsim_sim dut(.hostClock(clk), .hostReset(rst),
+`ifdef VMBIND
+`include "vm_ports.svh"
+`endif
     .x_valid(vx), .x_bits(stim_x(ix)), .x_ready(xr),
     .y_ready(yr), .y_valid(yv), .y_bits(yb),
 `ifdef BUBBLES
@@ -40,6 +54,9 @@ module tb;
 `endif
     .profile_finish());
   int stall = 0, bubble = 0;
+  // +cmax=<host cycles>: the run's cap (TIMEOUT past it; default 2,000,000).
+  int cmax = 2000000;
+  initial void'($value$plusargs("cmax=%d", cmax));
   logic adv;
   initial if (!$value$plusargs("stall=%d", stall)) stall = 0;
   initial if (!$value$plusargs("bubble=%d", bubble)) bubble = 0;
@@ -66,7 +83,7 @@ module tb;
   end
   initial begin
     automatic bit ok = 1;
-    do @(posedge clk); while (iy < T && cyc < 2000000);
+    do @(posedge clk); while (iy < T && cyc < cmax);
     wait (ref_done);
     if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; end
     for (int t = W; t < T; t++)

@@ -295,12 +295,15 @@ module foldsim_vport_ctl #(
     wire [15:0]    p_need = q2_new ? w_count + 16'd1 : hz_byp ? hz_byp_n : hz_q;
     wire           p_rd   = q2_rd && !z_ans;
 
-    // Zero answers waiting for a cycle without the port's answer.
+    // Zero answers waiting for a cycle without the port's answer (a cycle
+    // with no beat, between rows): while the port's rows stream back to back
+    // they wait, and the room (below) keeps them within the ZQ entries.
     // (QUEUE + the two stages' reads + margin: idle, the room is QUEUE, as
     // foldsim_vmem_group's drain expects of a controller.)
     localparam ZQ  = 64;
+    localparam ZW  = $clog2(ZQ);
     reg  [IT-1:0]  zq_mem [ZQ];
-    reg  [6:0]     zq_head, zq_tail;
+    reg  [ZW:0]    zq_head, zq_tail;
     wire           zq_any = zq_head != zq_tail;
 
     foldsim_vport #(
@@ -354,26 +357,39 @@ module foldsim_vport_ctl #(
     end
     always @(posedge clk) begin
         rsp_valid <= (p_rsp_valid && p_rsp_last) || z_emit;
-        rsp_inst  <= z_emit ? zq_mem[zq_head[5:0]] : p_rsp_tag;
+        rsp_inst  <= z_emit ? zq_mem[zq_head[ZW-1:0]] : p_rsp_tag;
         if (p_rsp_valid) mid_row <= !p_rsp_last;
         if (z_ans) begin
-            zq_mem[zq_tail[5:0]] <= q2_rtag;
+            zq_mem[zq_tail[ZW-1:0]] <= q2_rtag;
             zq_tail <= zq_tail + 1'b1;
         end
         if (z_emit) zq_head <= zq_head + 1'b1;
         if (reset) begin
-            zq_head <= zq_tail + 7'(z_ans);
+            zq_head <= zq_tail + (ZW+1)'(z_ans);
             mid_row <= 1'b0;
         end
     end
 
-    // Room: the port's, less the requests in the input register.
-    wire [6:0]    zq_used  = zq_tail - zq_head;
-    // (Registered: a cycle late, one more entry of margin; 7-bit arithmetic.)
-    wire [6:0]    zq_free  = 7'(ZQ - 4) - zq_used;
+    // Room: the port's, less the requests in the input register; and the
+    // zero queue's. Any read taken may become a zero answer (decided at q2),
+    // so the zero room counts the queue's entries and every read on its way
+    // to it: those in q2 and q, and the one at the input, which the room,
+    // registered here and again as `free`, cannot see when the consumer acts
+    // on it (the consumer's own margin, free >= 2 in foldsim_vmem_group,
+    // covers the read it takes in that cycle). Four entries of margin; the
+    // difference never wraps (no room below zero).
+    wire [ZW:0]   zq_used  = zq_tail - zq_head;
+    wire [ZW+1:0] zq_pend  = (ZW+2)'(zq_used) + (ZW+2)'(q2_rd) + (ZW+2)'(q_rd) + (ZW+2)'(rd_valid && !reset);
+    wire [ZW+1:0] zq_cap   = (ZW+2)'(ZQ - 4);
+    wire [ZW+1:0] zq_free  = (zq_pend >= zq_cap) ? '0 : zq_cap - zq_pend;
     reg  [FW-1:0] zq_room;
     always @(posedge clk)
-        zq_room <= (KZ == 0 || zq_free >= 7'(QUEUE)) ? FW'(QUEUE) : FW'(zq_free);
+        zq_room <= (KZ == 0 || zq_free >= (ZW+2)'(QUEUE)) ? FW'(QUEUE) : FW'(zq_free);
+`ifdef SIMULATION
+    always @(posedge clk)
+        if (!reset && zq_used > (ZW+1)'(ZQ))
+            $error("foldsim_vport_ctl: %0d zero answers waiting, past the queue's %0d", zq_used, ZQ);
+`endif
     wire [FW-1:0] rd_room0 = rd_free - FW'(q_rd) - FW'(q2_rd);
     wire [FW-1:0] rd_room  = (rd_room0 < zq_room) ? rd_room0 : zq_room;
     wire [FW-1:0] wr_room  = wr_free - FW'(q_wr) - FW'(q2_wr);

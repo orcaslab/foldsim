@@ -1,0 +1,26 @@
+# REQUIRES: verilator
+# The kernel's pooled controller (foldsim --vmem-group slr: FOLDSIM_VMEM_POOLS, a group with FOLDSIM_VMEM_G<g>_POOL 1):
+# a stand-in simulator with three virtual memories in one pool (Inputs/flow/vport_stub.py 0 <dir> 3 --pool). The
+# kernel's top instantiates one foldsim_vmem_pool for the group (g_vg0.group, the cell the floorplans pin), its
+# members' descriptors from FOLDSIM_VMEM_<k>_PBASE / _PTW / _IW; lint: only the kernel's own warnings; CIRCT elaborates it.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: grep -v hbm_direct %S/Inputs/flow/vport32.toml > %t/plain.toml
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/gen 3 --pool
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/gen --vmem-masters 1 -o %t/gen/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/plain.toml --gen %t/gen --rtl-dir %S/../../shell/rtl -o %t/gen/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/gen --rtl-dir %S/../../shell/rtl -o %t/srcs.f
+# RUN: FileCheck %s --check-prefix=SRCS < %t/srcs.f
+# SRCS: foldsim_vmem_pool.sv
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/gen %t/gen/foldsim_afu.sv | sed -E 's/^ +//' > %t/top.sv
+# RUN: FileCheck %s --check-prefix=TOP < %t/top.sv
+# TOP: localparam longint VG0_MBASE [VG0_N] = '{0 , 32 , 64};
+# TOP: foldsim_vmem_pool #(
+# TOP-NEXT: .N              (VG0_N),
+# TOP-NEXT: .PIW            (1),
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs.f > %t/lint.log 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/lint.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# LINT-NOT: pool
+# LINT-NOT: %Error
+# RUN: circt-verilog --ir-hw --allow-use-before-declare -DSYNTHESIS -I %S/../../shell/rtl -I %t/gen --top foldsim_afu %t/gen/foldsim_sim.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_mem_bmap.sv %S/../../shell/rtl/foldsim_mem_bank.sv %S/../../shell/rtl/foldsim_mem.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vmem_share.sv %S/../../shell/rtl/foldsim_vmem_group.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vport.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_ctrl.sv %S/../../shell/rtl/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_afu_reset.sv %t/gen/foldsim_afu.sv -o %t/afu.mlir 2> /dev/null
+# RUN: grep -o 'hw.instance "g_vg0.group" @foldsim_vmem_pool' %t/afu.mlir | FileCheck %s --check-prefix=INST
+# INST: hw.instance "g_vg0.group" @foldsim_vmem_pool

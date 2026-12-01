@@ -1,0 +1,52 @@
+# REQUIRES: verilator
+# vmem-sir-engine: a PP class's packed stores (state-in-ram-pp-pack's pp_sir: a row an instance on chip) as a member
+# of a fixed engine (shell/rtl/foldsim_vmem_engine.sv, ports ve<k>_*, json `vengines`, bound by vmem_bind.py on a
+# vport_axi_model). The copy takes the row at its read pass (sir_land) and gives it back a host cycle after its state
+# pass (sir_wvalid / sir_wdata / sir_wmask; the simulator merges the lanes not enabled from the row it landed). Rows
+# are addressed by their pass's rank by position (a counter): no table of instances. A frame of at most D = 4,096
+# forwards each row into the ring at its next read's step (no HBM traffic); a frame past D plus the write's delay
+# writes it to HBM and reads it back L = 1,024 steps ahead. Driver/Inputs/pp_pack against its target from zero
+# state: both regimes, AXI latency to 700 with stalls, ready stalls, bubbles in bursts; a mutant engine (L one less
+# than the program's) must fail; a frame too short for the ring keeps the stores on chip.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/pp_pack
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/fw --static --modulo --bubbles --min-ii 400 --state-in-ram Leaf::4 --state-in-ram-pp --vmem-sir-engine Leaf > %t/fw.log 2>&1
+# RUN: FileCheck %s --check-prefix=FW < %t/fw.log
+# RUN: FileCheck %s --check-prefix=IR < %t/fw/foldsim_sim.mlir
+# RUN: python3 %S/Inputs/vmem_bind.py %t/fw/foldsim_sim.json %t/fw
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/fw -Mdir %t/fw/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/fw/foldsim_sim.sv > %t/fw/build.log 2>&1
+# RUN: %t/fw/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | FileCheck %s
+# RUN: %t/fw/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +stall=30 +bubble=20 +burst=8 | FileCheck %s
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/hbm --static --modulo --bubbles --min-ii 4200 --state-in-ram Leaf::4 --state-in-ram-pp --vmem-sir-engine Leaf > %t/hbm.log 2>&1
+# RUN: FileCheck %s --check-prefix=HBM < %t/hbm.log
+# The kernel's view (foldsim_sim.vh, foldsim_afu FOLDSIM_VENGINES): the engine's parameters, its region (ROWS
+# beats, a power of two of at least 4 KiB) and no SLR group.
+# RUN: FileCheck %s --check-prefix=VH < %t/hbm/foldsim_sim.vh
+# RUN: python3 %S/Inputs/vmem_bind.py %t/hbm/foldsim_sim.json %t/hbm
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/hbm -Mdir %t/hbm/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/hbm/foldsim_sim.sv > %t/hbm/build.log 2>&1
+# RUN: %t/hbm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=700 +hi=700 +stall=20 +vstall=20 +bubble=20 +burst=8 | FileCheck %s
+# RUN: %t/hbm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=5 +hi=900 | FileCheck %s
+# Mutant: the engine's lead one less than the program's (each row lands a step early: another row's slot).
+# RUN: mkdir -p %t/mut && cp %t/hbm/vm_ports.svh %t/mut/ && sed 's/\.L(1024)/.L(1023)/' %t/hbm/vm_decl.svh > %t/mut/vm_decl.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/mut -Mdir %t/mut/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv top.sv %t/hbm/foldsim_sim.sv > %t/mut/build.log 2>&1
+# RUN: %t/mut/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=50 +hi=50 | FileCheck %s --check-prefix=MUT
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/short --static --state-in-ram Leaf::2 --state-in-ram-pp --copies Leaf:2 --vmem-sir-engine Leaf > %t/short.log 2>&1
+# RUN: FileCheck %s --check-prefix=SHORT < %t/short.log
+
+# FW: vmem-sir-engine: Leaf: ve0, a row of 99 bits, the next read {{[0-9]+}} steps on: forwarded in the ring (D 4096, L 1024)
+# IR-NOT: pp_sir
+# IR: ve0_step
+# HBM: vmem-sir-engine: Leaf: ve0, a row of 99 bits, the next read {{[0-9]+}} steps on: through HBM (D 4096, L 1024)
+# VH: {{^}}`define FOLDSIM_VENGINES 1{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE0_D 4096{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE0_L 1024{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE0_FENCE {{[0-9]+}}{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE0_BW 26{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE0_ROWS [[ROWS:[0-9]+]]{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE0_ABW {{[0-9]+}}{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE0_BASE 64'h0{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE0_SLR -1{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE_ALIGN 64'h{{[0-9a-f]+}}000{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE_REGION_BYTES 64'h{{[0-9a-f]+}}000{{$}}
+# SHORT: vmem-sir-engine: Leaf: a frame neither the ring nor the fence fits: its packed stores stay on chip
+# CHECK: MATCH
+# MUT: MISMATCH

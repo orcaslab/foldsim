@@ -25,6 +25,32 @@
 # known-zero rows memory keeps them; pre-reset reads are never answered.
 # RUN: %t/kzb/Vtb +verilator+seed+8 +hi=300 +stall=20 +resets=3 | FileCheck %s
 # RUN: %t/wide/Vtb +verilator+seed+9 +hi=100 +stall=10 +resets=2 | FileCheck %s
+# Zero answers waiting behind back-to-back rows (+zmix): 256 instances, rows of
+# seven beats, known-zero reads half the time, a read every cycle the room
+# allows, memory answering in 1 to 40 host cycles. Every read taken may still
+# become a zero answer, so the room counts those on their way to the queue: it
+# never holds more than its entries (the controller's assertion), and no zero
+# answer is lost or answered twice (16-SM hang, 11-23).
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GIW=8 -GAW=4 -GKNOWN_ZERO=1 -GDW=3584 -GMW=1 -GQUEUE=32 -GOUTSTANDING=128 -Mdir %t/zmix %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/zmix.log 2>&1
+# RUN: %t/zmix/Vtb +verilator+seed+11 +hi=1 +zmix=50 | FileCheck %s
+# RUN: %t/zmix/Vtb +verilator+seed+12 +hi=1 +zmix=80 | FileCheck %s
+# RUN: %t/zmix/Vtb +verilator+seed+14 +hi=40 +zmix=50 +stall=5 | FileCheck %s
+# A row read again 2^16 writes after its last write, its read-first pair's
+# write in that cycle (+alias: the 2^16-th write after the row's, whose 16-bit
+# number the write-number table still holds for the row): the read waits for
+# no write taken after it. Before the fix it waited for its own pair's write,
+# which waits for it: never answered (16-SM V80 card hang, 11-29). Also two and
+# three wraps with pairs on 12 hot rows, a slow memory and stalls; and AR held
+# back for 300k host cycles while 2^14 writes and more pass the waiting reads
+# (the age guard: no write taken until they leave).
+# RUN: %t/wide/Vtb +verilator+seed+15 +alias | FileCheck %s --check-prefix=ALIAS
+# RUN: %t/wide/Vtb +verilator+seed+16 +alias=131071 +alias_wf=1 +alias_hot=12 +hi=600 +stall=30 | FileCheck %s --check-prefix=ALIAS
+# RUN: %t/wide/Vtb +verilator+seed+17 +alias=196607 +alias_wf=1 +alias_hot=12 +hi=600 +stall=30 | FileCheck %s --check-prefix=ALIAS
+# RUN: %t/wide/Vtb +verilator+seed+18 +alias +arhold=300000 +hi=100 +stall=10 | FileCheck %s --check-prefix=ALIAS
+# RUN: %t/wf/Vtb +verilator+seed+19 +alias=131071 +alias_wf=1 +alias_hot=12 +hi=300 +stall=20 | FileCheck %s --check-prefix=ALIAS
+# ALIAS-NOT: FAIL
+# ALIAS: {{[0-9]+}} reads ({{[0-9]+}} answered), {{[0-9]+}} writes
+# ALIAS: PASS
 # CHECK-NOT: FAIL
 # CHECK-NOT: %Error
 # CHECK: {{[0-9]+}} reads ({{[0-9]+}} answered), {{[0-9]+}} writes

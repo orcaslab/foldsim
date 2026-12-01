@@ -1,0 +1,33 @@
+# REQUIRES: verilator
+# --pp-write-reg with a column of more than four rows (Driver/Inputs/pp_rows:
+# eight 96-bit registers, five rows of a column): the column's pick in two
+# stages around the registers -- a select of at most four rows' words by the
+# select's low bits before them, the rest by its high bits a host cycle later.
+# The same MATCH in the same host cycles as without it (tb_late): one copy and
+# two copies; stalls and bubbles.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/pp_rows
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/b1 --static --state-in-ram Leaf::8 --state-in-ram-pp Leaf > %t/b1.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/b1/obj %S/Inputs/tb_late.sv top.sv %t/b1/foldsim_sim.sv > %t/b1/build.log 2>&1
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/b1w --static --state-in-ram Leaf::8 --state-in-ram-pp --pp-write-reg Leaf > %t/b1w.log 2>&1
+# RUN: grep -c "pp_col0_wdata1 = seq.firreg" %t/b1w/foldsim_sim.mlir | FileCheck %s --check-prefix=TWO
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/b1w/obj %S/Inputs/tb_late.sv top.sv %t/b1w/foldsim_sim.sv > %t/b1w/build.log 2>&1
+# RUN: %t/b1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep -E "MATCH|MISMATCH" > %t/b1/r1.txt
+# RUN: %t/b1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 | grep -E "MATCH|MISMATCH" > %t/b1/r2.txt
+# RUN: %t/b1w/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep -E "MATCH|MISMATCH" > %t/b1w/r1.txt
+# RUN: %t/b1w/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 | grep -E "MATCH|MISMATCH" > %t/b1w/r2.txt
+# RUN: FileCheck %s < %t/b1w/r1.txt
+# RUN: diff %t/b1/r1.txt %t/b1w/r1.txt
+# RUN: diff %t/b1/r2.txt %t/b1w/r2.txt
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/b2 --static --state-in-ram Leaf::8 --state-in-ram-pp --copies Leaf:2 Leaf > %t/b2.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/b2/obj %S/Inputs/tb_late.sv top.sv %t/b2/foldsim_sim.sv > %t/b2/build.log 2>&1
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/b2w --static --state-in-ram Leaf::8 --state-in-ram-pp --copies Leaf:2 --pp-write-reg Leaf > %t/b2w.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/b2w/obj %S/Inputs/tb_late.sv top.sv %t/b2w/foldsim_sim.sv > %t/b2w/build.log 2>&1
+# RUN: %t/b2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep -E "MATCH|MISMATCH" > %t/b2/r1.txt
+# RUN: %t/b2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=10 | grep -E "MATCH|MISMATCH" > %t/b2/r2.txt
+# RUN: %t/b2w/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 | grep -E "MATCH|MISMATCH" > %t/b2w/r1.txt
+# RUN: %t/b2w/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=10 | grep -E "MATCH|MISMATCH" > %t/b2w/r2.txt
+# RUN: FileCheck %s < %t/b2w/r1.txt
+# RUN: diff %t/b2/r1.txt %t/b2w/r1.txt
+# RUN: diff %t/b2/r2.txt %t/b2w/r2.txt
+# TWO: {{^}}1
+# CHECK: {{^}}MATCH 196 cycles in

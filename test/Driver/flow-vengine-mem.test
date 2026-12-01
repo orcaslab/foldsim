@@ -1,0 +1,169 @@
+# REQUIRES: verilator
+# The kernel's binding of the simulator's fixed engines (foldsim --vmem-sir-engine / --vmem-link-engine: its
+# ve<k>_* ports, foldsim.vengines entries D:L:FENCE:BW:ROWS[:GROUP]). Inputs/flow/vport_stub.py --engines writes the
+# simulator's side of each and the header lines foldsim.py's own vengines_of / vengine_layout / write_vengines_vh
+# make of those entries: FOLDSIM_VENGINES, FOLDSIM_VENGINE<k>_{D,L,FENCE,BW,ROWS,ABW,BASE,SLR},
+# FOLDSIM_VENGINE_ALIGN and FOLDSIM_VENGINE_REGION_BYTES (a region of ROWS beats a power of two of at least 4 KiB,
+# aligned to its size, largest first after a part start the kernel rounds up to ALIGN).
+# Engines beside 1 memory and 2 static ports (5-field entries): controllers 3..5 after the memory's and the ports'
+# on the virtual memories' masters, each its own (one a controller: 6 masters, no FOLDSIM_VMEM_MASTER_OF),
+# FOLDSIM_VENGINE_REPEAT<q>; kernel-srcs adds foldsim_vmem_engine; afu: a foldsim_vmem_engine each on
+# vmc_*[VMEM_MEMS + VMEM_VPS + k], id 0, BW its ABW, its base the part (rounded up) + BASE registered, its steps
+# gated until the region is placed (ve_on), its idle in vmem_moving, the region the runtime places grown by
+# FOLDSIM_VENGINE_REGION_BYTES. Lint: only the kernel's own two warnings; CIRCT: 3 engines, 6 sharings.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: grep -v hbm_direct %S/Inputs/flow/vport32.toml > %t/plain.toml
+# RUN: python3 %S/Inputs/flow/vport_stub.py 2 %t/gen 1 --engines 4096:1024:3059:26:64,4096:1024:3059:26:1024,4096:1024:3054:26:300 --foldsim %foldsim_tools/foldsim
+# RUN: FileCheck %s --check-prefix=SIM < %t/gen/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/gen -o %t/gen/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=VH < %t/gen/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/plain.toml --gen %t/gen --rtl-dir %S/../../shell/rtl -o %t/gen/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/gen --rtl-dir %S/../../shell/rtl -o %t/srcs.f
+# RUN: FileCheck %s --check-prefix=SRCS < %t/srcs.f
+# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --manifest %t/plain.toml --gen %t/gen -o %t/link.cfg
+# RUN: FileCheck %s --check-prefix=CFG < %t/link.cfg
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/gen %t/gen/foldsim_afu.sv | sed -E 's/^ +//' > %t/top.sv
+# RUN: FileCheck %s --check-prefix=TOP < %t/top.sv
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs.f > %t/lint.log 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/lint.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# RUN: circt-verilog --ir-hw --allow-use-before-declare -DSYNTHESIS -I %S/../../shell/rtl -I %t/gen --top foldsim_afu %t/gen/foldsim_sim.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_mem_bmap.sv %S/../../shell/rtl/foldsim_mem_bank.sv %S/../../shell/rtl/foldsim_mem.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vmem_share.sv %S/../../shell/rtl/foldsim_vmem_group.sv %S/../../shell/rtl/foldsim_vport.sv %S/../../shell/rtl/foldsim_vmem_engine.sv %S/../../shell/rtl/foldsim_ctrl.sv %S/../../shell/rtl/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_afu_reset.sv %t/gen/foldsim_afu.sv -o %t/afu.mlir 2> /dev/null
+# RUN: grep -o 'hw.instance "vengine[0-9]*" @foldsim_vmem_engine' %t/afu.mlir | wc -l | FileCheck %s --check-prefix=N3
+# RUN: grep -o 'hw.instance "vport[0-9]*" @foldsim_vport' %t/afu.mlir | wc -l | FileCheck %s --check-prefix=N2
+# RUN: grep -o 'hw.instance "g_vmem_master_[0-9]*.share" @foldsim_vmem_share' %t/afu.mlir | wc -l | FileCheck %s --check-prefix=N6
+# SLR groups (6-field entries, foldsim --vmem-slr-groups: FOLDSIM_VENGINE<k>_SLR its GROUP; -1 none): with fewer
+# masters than controllers the masters split by group count the engines, each engine on a master of its group
+# (FOLDSIM_VMEM_MASTER_OF), the ungrouped engine on the level's; the floorplan places vengine<k>. The 6-field form
+# without --vmem-slr-groups: every SLR -1.
+# RUN: python3 %S/Inputs/flow/vport_stub.py 2 %t/slr 2 --slr-groups --engines 4096:1024:3059:26:64:0,4096:1024:3059:26:1024:2,4096:1024:3054:26:300:1,4096:1024:3054:26:16 --foldsim %foldsim_tools/foldsim
+# RUN: FileCheck %s --check-prefix=SIMSLR < %t/slr/foldsim_sim.vh
+# RUN: cat %S/Inputs/flow/vengine_slr.vh >> %t/slr/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/flow/v80/vmem_ports.py --sim-vh %t/slr/foldsim_sim.vh --mem-ports 1 --vmem-masters 4 | FileCheck %s --check-prefix=SLR
+# RUN: python3 %foldsim_tools/flow/v80/vmem_ports.py --sim-vh %t/slr/foldsim_sim.vh --mem-ports 1 --vmem-masters 4 --floorplan | FileCheck %s --check-prefix=FP
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/slr --vmem-masters 4 -o %t/slr/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/plain.toml --gen %t/slr --rtl-dir %S/../../shell/rtl -o %t/slr/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/slr --rtl-dir %S/../../shell/rtl -o %t/srcs_slr.f
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs_slr.f > %t/lint_slr.log 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/lint_slr.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# RUN: circt-verilog --ir-hw --allow-use-before-declare -DSYNTHESIS -I %S/../../shell/rtl -I %t/slr --top foldsim_afu %t/slr/foldsim_sim.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_mem_bmap.sv %S/../../shell/rtl/foldsim_mem_bank.sv %S/../../shell/rtl/foldsim_mem.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vmem_share.sv %S/../../shell/rtl/foldsim_vmem_group.sv %S/../../shell/rtl/foldsim_vport.sv %S/../../shell/rtl/foldsim_vmem_engine.sv %S/../../shell/rtl/foldsim_ctrl.sv %S/../../shell/rtl/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_afu_reset.sv %t/slr/foldsim_afu.sv -o %t/afu_slr.mlir 2> /dev/null
+# RUN: grep -o 'hw.instance "vengine[0-9]*" @foldsim_vmem_engine' %t/afu_slr.mlir | wc -l | FileCheck %s --check-prefix=N4
+# RUN: grep -o 'hw.instance "g_vmem_master_[0-9]*.share" @foldsim_vmem_share' %t/afu_slr.mlir | wc -l | FileCheck %s --check-prefix=N4
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/nog --engines 4096:1024:3059:26:64:1 --foldsim %foldsim_tools/foldsim
+# RUN: FileCheck %s --check-prefix=NOG < %t/nog/foldsim_sim.vh
+# Engines alone (no memory, no static port): their region alone, one master; and beside direct static ports
+# (hbm_direct): the ports on their HBM channels, the engines on the virtual memories' masters.
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/alone --engines 4096:1024:3059:26:64 --foldsim %foldsim_tools/foldsim
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/alone -o %t/alone/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=VHA < %t/alone/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/plain.toml --gen %t/alone --rtl-dir %S/../../shell/rtl -o %t/alone/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/alone --rtl-dir %S/../../shell/rtl -o %t/srcs_alone.f
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/alone %t/alone/foldsim_afu.sv | sed -E 's/^ +//' > %t/top_alone.sv
+# RUN: FileCheck %s --check-prefix=TOPA < %t/top_alone.sv
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs_alone.f > %t/lint_alone.log 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/lint_alone.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# RUN: python3 %S/Inputs/flow/vport_stub.py 32 %t/direct --engines 4096:1024:3059:26:64,4096:1024:3059:26:1024 --foldsim %foldsim_tools/foldsim
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %S/Inputs/flow/vport32.toml --gen %t/direct -o %t/direct/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=VHD < %t/direct/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %S/Inputs/flow/vport32.toml --gen %t/direct --rtl-dir %S/../../shell/rtl -o %t/direct/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/direct --rtl-dir %S/../../shell/rtl -o %t/srcs_direct.f
+# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --manifest %S/Inputs/flow/vport32.toml --gen %t/direct -o %t/link_direct.cfg
+# RUN: grep -c ':DIRECT$' %t/link_direct.cfg | FileCheck %s --check-prefix=N32
+# RUN: grep -c 'm_axi_mem_' %t/link_direct.cfg | FileCheck %s --check-prefix=N3
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs_direct.f > %t/lint_direct.log 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/lint_direct.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# SIM: {{^}}`define FOLDSIM_VENGINES 3{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_D 4096{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_L 1024{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_FENCE 3059{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_BW 26{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_ROWS 64{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_ABW 6{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_BASE 64'h18000{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_SLR -1{{$}}
+# SIM: {{^}}`define FOLDSIM_VENGINE1_ABW 10{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE1_BASE 64'h0{{$}}
+# SIM: {{^}}`define FOLDSIM_VENGINE2_FENCE 3054{{$}}
+# SIM: {{^}}`define FOLDSIM_VENGINE2_ABW 9{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE2_BASE 64'h10000{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE2_SLR -1{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE_ALIGN 64'h10000{{$}}
+# SIM-NEXT: {{^}}`define FOLDSIM_VENGINE_REGION_BYTES 64'h28000{{$}}
+# VH: {{^}}`define FOLDSIM_VMEM_REPEAT(f,s) `f(1, 0){{$}}
+# VH: {{^}}`define FOLDSIM_VMEM_MASTERS 6{{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VMEM_MASTER_REPEAT(f,s) `f(1, 0) `s `f(2, 1) `s `f(3, 2) `s `f(4, 3) `s `f(5, 4) `s `f(6, 5){{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VPORT_REPEAT0(f,s) `f(0) `s `f(1){{$}}
+# VH: {{^}}`define FOLDSIM_VENGINE_REPEAT0(f,s) `f(0) `s `f(1) `s `f(2){{$}}
+# VH-NEXT: {{^}}`define FOLDSIM_VENGINE_REPEAT1(f,s) {{$}}
+# VH-NOT: MASTER_OF
+# SRCS: foldsim_vport.sv
+# SRCS-NEXT: foldsim_vmem_engine.sv
+# CFG: {{^}}sp=foldsim_afu_0.m_axi_mem_6:MEM{{$}}
+# CFG-NOT: m_axi_mem_7
+# TOP: {{^}}localparam [63:0] VMEM_VP_BYTES = 64'h20000000;
+# TOP-NEXT: {{^}}localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + VMEM_VP_BYTES + 64'h28000;
+# TOP: {{^}}localparam VMEM_MEMS = 1;
+# TOP-NEXT: {{^}}localparam VMEM_VPS = 2;
+# TOP-NEXT: {{^}}localparam VMEM_VES = 3;
+# TOP-NEXT: {{^}}localparam VMEM_CTRLS = VMEM_MEMS + VMEM_VPS + VMEM_VES;
+# TOP: {{^}}localparam [63:0] VE_ALIGN = 64'h10000;
+# TOP: {{^}}ve_part <= (vmem_base + VMEM_MEM_BYTES + VMEM_VP_BYTES + VE_ALIGN - 64'd1) & ~(VE_ALIGN - 64'd1);
+# TOP-NEXT: {{^}}ve_on_q <= reset ? 2'b00 : {ve_on_q[0], vmem_on};
+# TOP: {{^}}wire ve_on = ve_on_q[1] & vmem_on;
+# TOP: {{^}}wire ve0_ready_ahead = ve_on & ve0_ahead;
+# TOP: {{^}}ve0_base <= ve_part + 64'h18000;
+# TOP-NEXT: {{^}}assign vmc_awid[(VMEM_MEMS + VMEM_VPS + 0)] = '0;
+# TOP-NEXT: {{^}}assign vmc_arid[(VMEM_MEMS + VMEM_VPS + 0)] = '0;
+# TOP-NEXT: {{^}}assign vmem_moving[(VMEM_MEMS + VMEM_VPS + 0)] = ~ve0_idle;
+# TOP: {{^}}.BW (6)
+# TOP-NEXT: {{^}}) vengine0 (
+# TOP: {{^}}.rd_beat (ve0_rd_beat[6-1:0]),
+# TOP: {{^}}.land_data (ve0_land_data), .idle (ve0_idle), .base (ve0_base),
+# TOP-NEXT: {{^}}.m_awvalid (vmc_awvalid[(VMEM_MEMS + VMEM_VPS + 0)]), .m_awready (vmc_awready[(VMEM_MEMS + VMEM_VPS + 0)]),
+# TOP: {{^}}ve1_base <= ve_part + 64'h0;
+# TOP: {{^}}.BW (10)
+# TOP-NEXT: {{^}}) vengine1 (
+# TOP: {{^}}ve2_base <= ve_part + 64'h10000;
+# TOP: {{^}}.m_rdata (vmc_rdata[(VMEM_MEMS + VMEM_VPS + 2)])
+# TOP: {{^}}.ve2_ready_ahead (ve2_ready_ahead), .ve2_land_data (ve2_land_data),
+# TOP-NEXT: {{^}}.ve2_step (ve2_step), .ve2_rd_valid (ve2_rd_valid), .ve2_rd_beat (ve2_rd_beat),
+# TOP: {{^}}.VMEM_BYTES (VMEM_BYTES),
+# TOP: {{^}}.vmem_moving (|vmem_moving),
+# SIMSLR: {{^}}`define FOLDSIM_VENGINE0_SLR 0{{$}}
+# SIMSLR: {{^}}`define FOLDSIM_VENGINE1_SLR 2{{$}}
+# SIMSLR: {{^}}`define FOLDSIM_VENGINE2_SLR 1{{$}}
+# SIMSLR: {{^}}`define FOLDSIM_VENGINE3_SLR -1{{$}}
+# SIMSLR: {{^}}`define FOLDSIM_VENGINE_REGION_BYTES 64'h29000{{$}}
+# (Controllers: memories 0/1 in 0/2, ports 2/3 in 1/0, engines 4..7 in 0, 2, 1, none.)
+# SLR: {{^}}`define FOLDSIM_VMEM_MASTERS 4{{$}}
+# SLR: {{^}}`define FOLDSIM_VMEM_MASTER_OF 0, 2, 1, 0, 0, 2, 1, 3{{$}}
+# SLR-NEXT: {{^}}`define FOLDSIM_VMEM_MASTER_SLR 0, 1, 2, -1{{$}}
+# SLR: {{^}}`define FOLDSIM_VENGINE_REPEAT0(f,s) `f(0) `s `f(1) `s `f(2) `s `f(3){{$}}
+# FP: {{^}}set c [get_cells -quiet -hierarchical -regexp {.*/vengine0$}]{{$}}
+# FP-NEXT: {{^}}if {[llength $c] == 1} { set_property USER_SLR_ASSIGNMENT SLR0 $c }{{$}}
+# FP-NEXT: {{^}}set c [get_cells -quiet -hierarchical -regexp {.*/vengine1$}]{{$}}
+# FP-NEXT: {{^}}if {[llength $c] == 1} { set_property USER_SLR_ASSIGNMENT SLR2 $c }{{$}}
+# FP-NEXT: {{^}}set c [get_cells -quiet -hierarchical -regexp {.*/vengine2$}]{{$}}
+# FP-NEXT: {{^}}if {[llength $c] == 1} { set_property USER_SLR_ASSIGNMENT SLR1 $c }{{$}}
+# FP-NOT: vengine3
+# NOG: {{^}}`define FOLDSIM_VENGINE0_SLR -1{{$}}
+# VHA-NOT: FOLDSIM_VMEM_REPEAT
+# VHA: {{^}}`define FOLDSIM_VMEM_MASTERS 1{{$}}
+# VHA-NEXT: {{^}}`define FOLDSIM_VMEM_MASTER_REPEAT(f,s) `f(1, 0){{$}}
+# VHA: {{^}}`define FOLDSIM_VENGINE_REPEAT0(f,s) `f(0){{$}}
+# TOPA: {{^}}localparam [63:0] VMEM_MEM_BYTES = 64'd0;
+# TOPA: {{^}}localparam [63:0] VMEM_VP_BYTES = 64'd0;
+# TOPA-NEXT: {{^}}localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + VMEM_VP_BYTES + 64'h1000;
+# TOPA-NOT: {{foldsim_vmem |foldsim_vport}}
+# TOPA: {{^}}) vengine0 (
+# VHD: {{^}}`define FOLDSIM_VPORT_DIRECT{{$}}
+# VHD: {{^}}`define FOLDSIM_VMEM_MASTERS 2{{$}}
+# VHD-NEXT: {{^}}`define FOLDSIM_VMEM_MASTER_REPEAT(f,s) `f(1, 0) `s `f(2, 1){{$}}
+# VHD: {{^}}`define FOLDSIM_VENGINE_REPEAT0(f,s) `f(0) `s `f(1){{$}}
+# (Only the kernel's own two warnings.)
+# LINT: %Warning-DECLFILENAME: Filename 'foldsim_token'
+# LINT-NEXT: %Warning-UNUSEDSIGNAL: Signal is not used: 'advance'
+# LINT-NOT: %
+# N2: {{^}}2{{$}}
+# N3: {{^}}3{{$}}
+# N4: {{^}}4{{$}}
+# N6: {{^}}6{{$}}
+# N32: {{^}}32{{$}}

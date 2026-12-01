@@ -1,6 +1,11 @@
 # The shell's unit tests in Verilator: the memory endpoint (rtl/foldsim_mem.sv)
 # against the normative bank model (model/dram_bank_model.h), once per endpoint
-# configuration.
+# configuration; and the kernel's fixed engines (foldsim_afu FOLDSIM_VENGINES,
+# run-vmem_engine): rtl/foldsim_vmem_engine.sv linted at the kernel's parameters
+# (-Wall, warnings fatal), then two of them on one foldsim_vmem_share as the
+# kernel binds them (foldsim_vmem_engine/tb.sv), against a step-ordered
+# reference, a few memory latencies and stalls; and the virtual-memory port's
+# region base (run-vport).
 #
 #   make [VERILATOR=<verilator>] [BUILD_DIR=<dir>] [-j]   build and run them all
 #   make run-<variant>                                     one of them
@@ -57,6 +62,71 @@ $(BUILD_DIR)/%/foldsim_mem: $(TEST_DIR)/main.cpp $(SHELL_DIR)/model/dram_bank_mo
 
 run-%: $(BUILD_DIR)/%/foldsim_mem
 	$<
+
+ENGINE_DIR := $(SHELL_DIR)/test/foldsim_vmem_engine
+ENGINE_LINT := --lint-only -Wall -Wpedantic -Wno-DECLFILENAME -Wno-GENUNNAMED -GD=4096 -GL=1024 \
+               --top-module foldsim_vmem_engine $(RTL_DIR)/foldsim_vmem_engine.sv
+all: run-vmem_engine
+build: $(BUILD_DIR)/vmem_engine/Vtb
+$(BUILD_DIR)/vmem_engine/Vtb: $(ENGINE_DIR)/tb.sv $(RTL_DIR)/foldsim_vmem_engine.sv $(RTL_DIR)/foldsim_vmem_share.sv
+	@mkdir -p $(@D)
+	$(VERILATOR) $(ENGINE_LINT) -GFENCE=0 -GBW=6
+	$(VERILATOR) $(ENGINE_LINT) -GFENCE=3059 -GBW=20
+	MAKEFLAGS= $(VERILATOR) --binary --timing --assert -O2 -Wno-fatal -Wno-lint -Wno-style -DSIMULATION -j $(THREADS) \
+		--top-module tb --Mdir $(@D)/obj_dir -o ../Vtb $(ENGINE_DIR)/tb.sv \
+		$(RTL_DIR)/foldsim_vmem_engine.sv $(RTL_DIR)/foldsim_vmem_share.sv
+
+.PHONY: run-vmem_engine
+run-vmem_engine: $(BUILD_DIR)/vmem_engine/Vtb
+	$< +seed=1
+	$< +seed=2 +lmax=5 +stall=0
+	$< +seed=3 +lmax=900 +stall=40
+
+# The virtual-memory port's region base (rtl/foldsim_vport.sv) as the runtime
+# places it: VMEM_BASE_LO (a move), the host's clear, then VMEM_BASE_HI; and a
+# move with writes queued, drained to the old region (foldsim_vport/tb.sv).
+VPORT_DIR := $(SHELL_DIR)/test/foldsim_vport
+all: run-vport
+build: $(BUILD_DIR)/vport/Vtb
+$(BUILD_DIR)/vport/Vtb: $(VPORT_DIR)/tb.sv $(RTL_DIR)/foldsim_vport.sv
+	@mkdir -p $(@D)
+	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-GENUNNAMED --top-module foldsim_vport $(RTL_DIR)/foldsim_vport.sv
+	MAKEFLAGS= $(VERILATOR) --binary --timing --assert -O1 -Wno-fatal -Wno-lint -Wno-style -DSIMULATION -j $(THREADS) \
+		--top-module tb --Mdir $(@D)/obj_dir -o ../Vtb $(VPORT_DIR)/tb.sv $(RTL_DIR)/foldsim_vport.sv
+
+.PHONY: run-vport
+run-vport: $(BUILD_DIR)/vport/Vtb
+	$<
+
+# The folded memory ports' registered boundary (rtl/foldsim_mem_fold.sv's REQ
+# input register and slots, its RSP pushed to rtl/foldsim_mem_xrsp.sv) against
+# the unfolded reference (rtl/foldsim_mem_par.sv) on the same per-port token
+# traffic from causal simulator models, per-port ready and changing offers
+# (foldsim_mem_xstage/tb.sv): RSP records and bank statistics identical, no
+# error. Needs the endpoint threaded PORTS ways (portfold_gen.sh, a frozen
+# snapshot with these parameters), so it is not part of `all`:
+#   make run-mem_xstage THREADED=<snapshot dir> [PORTS=16 ID_W=8 CH_SHIFT=4]
+XSTAGE_DIR := $(SHELL_DIR)/test/foldsim_mem_xstage
+PORTS ?= 16
+ID_W ?= 8
+CH_SHIFT ?= 4
+XSTAGE_RUNS := "+n=200 +mode=random +late=0" "+n=200 +mode=random +late=1" "+n=200 +mode=one +late=0 +gap=0 +flip=0" \
+               "+n=200 +mode=all +late=0 +gap=0 +flip=2" "+n=200 +mode=rows +late=0" \
+               "+n=200 +mode=random +late=0 +gap=70 +flip=5 +lat=100" "+n=200 +mode=random +late=1 +refresh=pb"
+$(BUILD_DIR)/mem_xstage/Vtb: $(XSTAGE_DIR)/tb.sv $(RTL_SRCS)
+	@test -s "$(THREADED)/foldsim_mem_threaded.sv" || { echo "run-mem_xstage: THREADED=<portfold_gen.sh snapshot dir>"; exit 1; }
+	@mkdir -p $(@D)
+	$(VERILATOR) --lint-only -Wall -Wno-DECLFILENAME -Wno-GENUNNAMED --top-module foldsim_mem_xrsp $(RTL_DIR)/foldsim_mem_xrsp.sv
+	MAKEFLAGS= $(VERILATOR) --binary --timing -O2 -Wno-fatal -Wno-lint -Wno-style -j $(THREADS) -I$(RTL_DIR) \
+		+define+TB_PORTS=$(PORTS) +define+TB_ID_W=$(ID_W) +define+TB_CH_SHIFT=$(CH_SHIFT) \
+		--top-module tb --Mdir $(@D)/obj_dir -o ../Vtb $(RTL_DIR)/foldsim_token.sv $(RTL_DIR)/foldsim_mem_bmap.sv \
+		$(RTL_DIR)/foldsim_mem_bank.sv $(RTL_DIR)/foldsim_mem.sv $(RTL_DIR)/foldsim_mem_par.sv \
+		$(RTL_DIR)/foldsim_mem_fold.sv $(RTL_DIR)/foldsim_mem_xrsp.sv $(THREADED)/foldsim_mem_threaded.sv $(XSTAGE_DIR)/tb.sv
+
+.PHONY: run-mem_xstage
+run-mem_xstage: $(BUILD_DIR)/mem_xstage/Vtb
+	@for a in $(XSTAGE_RUNS); do r=$$($< +verilator+rand+reset+2 $$a | grep -E 'PASS|FAIL|MISMATCH|TIMEOUT|ERROR'); \
+		echo "[$$a] $$r"; echo "$$r" | grep -q '^PASS' || exit 1; done
 
 clean:
 	rm -rf $(BUILD_DIR)

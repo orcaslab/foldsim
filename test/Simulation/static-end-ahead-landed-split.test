@@ -1,0 +1,48 @@
+# REQUIRES: verilator
+# --end-ahead: the lookahead registers' frame end (the position at ii - 1 or
+# ii) from a register of its own, its next a select by the decision of two
+# constants and a lookahead register; --ring-landed-split: a ring class
+# control group's readiness a term per ring (each ring's landed bit at the
+# entry), not one term of the rings' landed bits ANDed. The same MATCH in the
+# same host cycles as without them, each alone and both
+# (Driver/Inputs/vmem_multi: eight rings, one class control, bubbles, two SLR
+# groups, tb_vmem_multi with RNG_STREAMS).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/base --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs Leaf > %t/base.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/e --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --end-ahead Leaf > %t/e.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --ring-landed-split Leaf > %t/s.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/es --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --vmem-ring-class-control --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ready-ahead-terms --lookahead-step-regs --end-ahead --ring-landed-split Leaf > %t/es.log 2>&1
+# RUN: grep -c "vend_ahead = seq.firreg" %t/e/foldsim_sim.mlir | FileCheck %s --check-prefix=ONE
+# RUN: not grep -q "vend_ahead" %t/s/foldsim_sim.mlir
+# RUN: python3 %S/Inputs/vmem_bind.py %t/base/foldsim_sim.json %t/base
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/base --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/base/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/base/foldsim_sim.sv > %t/base/build.log 2>&1
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/base/r1.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/base/r2.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/base/r3.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/e/foldsim_sim.json %t/e
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/e --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/e/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/e/foldsim_sim.sv > %t/e/build.log 2>&1
+# RUN: %t/e/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/e/r1.txt
+# RUN: %t/e/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/e/r2.txt
+# RUN: %t/e/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/e/r3.txt
+# RUN: diff %t/base/r1.txt %t/e/r1.txt
+# RUN: diff %t/base/r2.txt %t/e/r2.txt
+# RUN: diff %t/base/r3.txt %t/e/r3.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/s/foldsim_sim.json %t/s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/s --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/s/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/s/foldsim_sim.sv > %t/s/build.log 2>&1
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/s/r1.txt
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/s/r2.txt
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/s/r3.txt
+# RUN: diff %t/base/r1.txt %t/s/r1.txt
+# RUN: diff %t/base/r2.txt %t/s/r2.txt
+# RUN: diff %t/base/r3.txt %t/s/r3.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/es/foldsim_sim.json %t/es
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/es --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/es/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/es/foldsim_sim.sv > %t/es/build.log 2>&1
+# RUN: %t/es/obj/Vtb +verilator+rand+reset+0 +rng=7 +lo=1 | grep MATCH > %t/es/r1.txt
+# RUN: %t/es/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/es/r2.txt
+# RUN: %t/es/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/es/r3.txt
+# RUN: diff %t/base/r1.txt %t/es/r1.txt
+# RUN: diff %t/base/r2.txt %t/es/r2.txt
+# RUN: diff %t/base/r3.txt %t/es/r3.txt
+# RUN: FileCheck %s < %t/es/r3.txt
+# ONE: {{^}}1
+# CHECK: {{^}}MATCH 196 cycles in

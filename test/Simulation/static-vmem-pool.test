@@ -1,0 +1,56 @@
+# REQUIRES: verilator
+# --vmem-group slr: one controller per SLR group (and read-during-write order) for the virtual memories of every class in
+# it, foldsim_vmem_pool (a request queue and per-member row descriptors). Inputs/vmem_multi's two leaves (4 memories
+# each with --vmem-merge-lanes: rows of 40, 8, 16 and 26 bits, 8 to 32 rows), both in SLR group 0: one pool of the 8
+# memories of two classes,
+# each member's block (2^(instance bits + row bits) rows) placed largest first. The simulator is the one --vmem-group
+# copy builds (its ports unchanged): exact on the pool's contract (vmem_bind.py: a FIFO a member, one entry and one
+# answer a host cycle for the pool) at latencies 1 to 60, with stalls and the FIFOs held full. The leaves in two groups:
+# a pool each.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/pool --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group slr --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:0,Top_model:1 Leaf 2> %t/pool.log > /dev/null
+# RUN: FileCheck %s --check-prefix=LOG < %t/pool.log
+# RUN: FileCheck %s --check-prefix=VH < %t/pool/foldsim_sim.vh
+# RUN: python3 -c "import json; j = json.load(open('%t/pool/foldsim_sim.json')); g = j['vmem_groups'][0]; v = j['vmem']; print('pool', g['size'], g['classes'], g['rows'], g['row_width'], g['data_width'], g['slr_group']); print('blocks', sorted((x['pool_base'], 1 << (x['inst_width'] + x['row_width'])) for x in v))" | FileCheck %s --check-prefix=JSON
+# LOG: foldsim: --vmem-group slr: g0 8 memories of 2 classes
+# VH: `define FOLDSIM_VMEM_POOLS
+# VH: `define FOLDSIM_VMEM_0_PBASE 128
+# VH-NEXT: `define FOLDSIM_VMEM_0_PTW 0
+# VH: `define FOLDSIM_VMEM_2_PBASE 0
+# VH: `define FOLDSIM_VMEM_GROUPS 1
+# VH-NEXT: `define FOLDSIM_VMEM_G0_N 8
+# VH-NEXT: `define FOLDSIM_VMEM_G0_IW 1
+# VH-NEXT: `define FOLDSIM_VMEM_G0_AW 9
+# VH-NEXT: `define FOLDSIM_VMEM_G0_DW 40
+# VH-NEXT: `define FOLDSIM_VMEM_G0_MW 5
+# VH-NEXT: `define FOLDSIM_VMEM_G0_INSTANCES 1
+# VH-NEXT: `define FOLDSIM_VMEM_G0_RDWRF 0
+# VH-NEXT: `define FOLDSIM_VMEM_G0_POOL 1
+# VH: `define FOLDSIM_VMEM_G0_SLR 0
+# JSON: pool 8 ['Leaf', 'Leaf_copy1'] 288 9 40 0
+# JSON: blocks [(0, 64), (64, 64), (128, 32), (160, 32), (192, 32), (224, 32), (256, 16), (272, 16)]
+# RUN: python3 %S/Inputs/vmem_bind.py %t/pool/foldsim_sim.json %t/pool
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -I%t/pool --top-module tb -Mdir %t/pool/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/pool/foldsim_sim.sv > %t/pool/build.log 2>&1
+# RUN: %t/pool/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | FileCheck %s
+# RUN: %t/pool/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +stall=20 | FileCheck %s
+# RUN: %t/pool/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | FileCheck %s
+# RUN: %t/pool/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=60 +full=50 | FileCheck %s
+# CHECK: {{^}}MATCH 196 cycles
+# Two groups: a pool each, in its group.
+# RUN: foldsim --srcs top.f --top Top --out %t/two --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group slr --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:1 Leaf 2> %t/two.log > /dev/null
+# RUN: FileCheck %s --check-prefix=TWO < %t/two.log
+# RUN: FileCheck %s --check-prefix=TWOVH < %t/two/foldsim_sim.vh
+# TWO: foldsim: --vmem-group slr: g0 4 memories of 1 classes, g1 4 memories of 1 classes
+# TWOVH: `define FOLDSIM_VMEM_G0_SLR 0
+# TWOVH-NEXT: `define FOLDSIM_VMEM_G1_SLR 1
+# Without SLR groups: an error.
+# RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group slr --copies Leaf:2 Leaf 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: --vmem-group slr needs --slr-groups
+# slr:K: at most K pools per group and order, the memories given out largest load first (entries a frame x weight) to the
+# least loaded (entries a frame: vmem_entries): slr:2 splits the 8 memories of group 0 into two pools of 4.
+# RUN: foldsim --srcs top.f --top Top --out %t/k2 --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group slr:2 --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:0,Top_model:1 Leaf 2> %t/k2.log > /dev/null
+# RUN: FileCheck %s --check-prefix=K2 < %t/k2.log
+# K2: foldsim: --vmem-group slr: g0 4 memories of 2 classes, g1 4 memories of 2 classes
+# RUN: python3 %S/Inputs/vmem_bind.py %t/k2/foldsim_sim.json %t/k2
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -I%t/k2 --top-module tb -Mdir %t/k2/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/k2/foldsim_sim.sv > %t/k2/build.log 2>&1
+# RUN: %t/k2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=5 +hi=60 +full=30 | FileCheck %s

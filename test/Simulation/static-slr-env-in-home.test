@@ -1,0 +1,32 @@
+# REQUIRES: verilator
+# --slr-env-in-home (with --slr-group-env and --slr-group-own): an environment
+# input's first stage register whose every reader is one group's (the second
+# stages slr-group-own replicated into that group) is that group's, not the
+# level's: the port loads that group's SLR alone, and a channel from a kernel
+# end beside it (the folded memory endpoint, --mem-endpoint-slr) does not
+# detour through the level's SLR. The same registers: the same MATCH in the
+# same host cycles as without.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/ports
+# RUN: foldsim --srcs top.f --top Top --out %t/base --static --nest --modulo --fold-ports 'mp_([0-9]+)_(.*)' --fold-ports-reset rst --copies Unit:2 --slr-groups --slr-region v80 --slr-assign Unit:0,Unit_copy1:0,Top_model:1 --slr-group-control --slr-group-reset --slr-level 1 --slr-group-ports --slr-group-env --slr-group-own 1000 Unit > %t/base.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/home --static --nest --modulo --fold-ports 'mp_([0-9]+)_(.*)' --fold-ports-reset rst --copies Unit:2 --slr-groups --slr-region v80 --slr-assign Unit:0,Unit_copy1:0,Top_model:1 --slr-group-control --slr-group-reset --slr-level 1 --slr-group-ports --slr-group-env --slr-group-own 1000 --slr-env-in-home Unit > %t/home.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/home.log
+# LOG: slr-env-in-home: 1 input first stages in the one group reading them, 13 kept in the level
+# Both Unit copies in group 0, Top_model (the level beside it) in group 1: the folded response record (rsp_bits),
+# which only the Units read, has its first stage in the level without, in group 0 with; the channel's valid and
+# ready, read by both groups' sequencers, stay in the level.
+# RUN: sed -n '/^module foldsim_sim(/,/^endmodule/p' %t/base/foldsim_sim.sv | FileCheck %s --check-prefix=BASE
+# BASE: rsp_bits_env1
+# RUN: sed -n '/^module foldsim_sim_slr0(/,/^endmodule/p' %t/home/foldsim_sim.sv | FileCheck %s --check-prefix=HOME
+# HOME: rsp_bits_env1
+# RUN: sed -n '/^module foldsim_sim(/,/^endmodule/p' %t/home/foldsim_sim.sv | FileCheck %s --check-prefix=NOTLEVEL
+# NOTLEVEL-NOT: reg {{.*}}rsp_bits_env1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/base -Mdir %t/base/obj %S/Inputs/tb_ports.sv top.sv %t/base/foldsim_sim.sv > %t/base/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/home -Mdir %t/home/obj %S/Inputs/tb_ports.sv top.sv %t/home/foldsim_sim.sv > %t/home/build.log 2>&1
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +lo=1 +hi=60 +stall=30 | grep MATCH > %t/base/r1.txt
+# RUN: %t/home/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +lo=1 +hi=60 +stall=30 | grep MATCH > %t/home/r1.txt
+# RUN: %t/base/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +lo=100 +hi=400 +stall=20 | grep MATCH > %t/base/r2.txt
+# RUN: %t/home/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +lo=100 +hi=400 +stall=20 | grep MATCH > %t/home/r2.txt
+# RUN: FileCheck %s < %t/home/r1.txt
+# RUN: diff %t/base/r1.txt %t/home/r1.txt
+# RUN: diff %t/base/r2.txt %t/home/r2.txt
+# CHECK: {{^}}MATCH

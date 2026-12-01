@@ -404,6 +404,8 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "off-chip">,
     Option<"virtualMemories", "virtual-memories", "std::string", "\"\"",
            "A regex of target memory names (searched in the name and in "
+           "<model>:<name>, as below; `auto`: none by name, every eligible "
+           "memory by size, as vmem-auto-bits 1) -- "
            "<model>:<name>, the class's model, as the storage rules name "
            "it): each such registered-read memory "
            "of a folded class is kept outside the simulator (in HBM, behind "
@@ -477,6 +479,25 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "a member whose writes precede its reads by at least (c + 1) x 2^FS "
            "positions reads in fence class c (at most 15); 0 waits for every "
            "earlier write's B">,
+    Option<"vmemReadyReads", "vmem-ready-reads", "bool", "false",
+           "A virtual memory that no ready pass reads (its read data outside "
+           "the cone of every output written at a ready pass, as the paged "
+           "classes' readyRegisters find it) is waited for by the state pass "
+           "alone, and its answer is needed by the next state pass, not the "
+           "next ready pass: a class whose ready passes run early in the frame "
+           "(late outputs) may keep such a memory in HBM within the round "
+           "trip. A ready pass then reads that memory's stale read buffer, "
+           "which reaches none of its outputs. The same values: no host cycle "
+           "or target cycle moves where a read was answered anyway">,
+    Option<"vmemMembersOut", "vmem-members-out", "std::string", "\"\"",
+           "Report only: write every HBM member (each class virtual memory: a "
+           "target memory, a state-row column, a page column or a folded store; "
+           "each HBM link stream) as a member record (kind, class, copy, SLR "
+           "group, widths, depth, instances, address form, state slots, "
+           "landing and write slots, beats, lead, the copy's port indices, "
+           "bits a frame, its engine today) to this JSON file: the input of a "
+           "device-constant engine placement. Nothing in the netlist changes; "
+           "empty: none">,
     Option<"portPlanOut", "port-plan-out", "std::string", "\"\"",
            "Report only: write every HBM member's request positions (each page "
            "engine member's reads and writes as placed; each class virtual "
@@ -634,6 +655,66 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "(g16i1p1e: the 1,334 bits between SLR0 and SLR2 were 9-18 % of the "
            "wirelength over SLR1's congested windows); the assignment search "
            "prunes it">,
+    Option<"slrGroupVmem", "slr-group-vmem", "bool", "false",
+           "With slr-groups and virtual memories: each virtual memory's ring "
+           "(its read buffer, the answers' landing and their control) built in "
+           "its class's SLR group, as slr-link-rams for links; the memory's "
+           "ports cross to that group">,
+    Option<"linkReaderRamReport", "link-reader-ram-report", "bool", "false",
+           "Report the links as reader-indexed RAMs would take them (an entry "
+           "per reader instance, written at each producer's write slot): the "
+           "pieces, those with two writes or more in one host cycle, and those "
+           "whose writes, taken one a host cycle in slot order, would land "
+           "after their reads (the II would grow, or the RAM be banked). "
+           "Report only">,
+    Option<"slrSearchNodes", "slr-search-nodes", "uint64_t", "20000000",
+           "With slr-groups: the branch and bound's node limit">,
+    Option<"slrRepair", "slr-repair", "bool", "true",
+           "With slr-groups: before the branch and bound, a greedy assignment "
+           "(each class, largest first, to the group it leaves least full) "
+           "repaired by moving one class or swapping two between groups while "
+           "that lowers the overflow of the groups' caps and the boundaries' "
+           "budgets; kept if it fits them all (the search then looks for "
+           "better ones). Without it, groups full to within a few sites can "
+           "outlast the search's node limit">,
+    Option<"slrVmemPortsLocal", "slr-vmem-ports-local", "bool", "false",
+           "With slr-groups: the virtual memories' kernel controllers sit in "
+           "their memories' SLR groups (foldsim --vmem-engines local, "
+           "--vmem-group slr: the flow pins them there), so a vm<k>_ port's net "
+           "is its group's, not the level's (the built boundaries, "
+           "slr-sll-export)">,
+    Option<"slrChargeLinks", "slr-charge-links", "bool", "false",
+           "With slr-groups: each class also carries into its group the "
+           "on-chip storage of the links it reads (built in the reader's "
+           "group: width x producer entries, in the RAM link-ultra-depth / "
+           "link-block-depth give its depth, else distributed RAM in LUTs, "
+           "also LUT sites) and its resident state RAMs (state-in-ram), in "
+           "the slr-resources kinds, so a group is judged with all of it">,
+    Option<"slrResources", "slr-resources", "std::string", "\"uram10,bram10\"",
+           "With slr-groups: the kinds of the further resources of "
+           "slr-capacities and slr-sites, in order: uram10 / bram10 (tenths "
+           "of a URAM288 / RAMB36), lutram (LUTs of distributed RAM); others "
+           "are carried but not charged">,
+    Option<"slrSitesPerLut", "slr-sites-per-lut", "unsigned", "1455",
+           "With slr-charge-links: LUT sites a LUT, in thousandths (the "
+           "region's sites_per_lut)">,
+    Option<"slrLevelReserve", "slr-level-reserve", "std::string", "\"\"",
+           "With slr-groups and slr-level-group: the level's own logic and "
+           "RAM (sites[/<resource>...]), taken from that group's capacity "
+           "before an assignment is chosen">,
+    Option<"slrGlueMeasured", "slr-glue-measured", "std::string", "\"\"",
+           "With slr-groups: a JSON file of an earlier build's SLR group "
+           "modules' own logic per class (foldsim_slr_glue.py: link selects, "
+           "serializers, sequencers, crossing registers, rings; placed LUTs "
+           "and LUTRAM), each class charged its own in its group (LUT sites, "
+           "and distributed RAM with slr-resources' lutram); a class it does "
+           "not name is charged nothing">,
+    Option<"slrVmemCharge", "slr-vmem-charge", "std::string", "\"\"",
+           "With slr-groups: what each virtual memory takes in its class's "
+           "group (its ring or read buffer and request glue with "
+           "slr-group-vmem; sites[/<resource>...]), per memory the fold will "
+           "make virtual (virtual-memories, vmem-auto-bits), counted before "
+           "the virtual memories are built">,
     Option<"slrLevelGroup", "slr-level-group", "int", "-1",
            "With slr-groups: the group the simulator level and the "
            "environment sit with (the driver's --slr-level): the SLL model's "
@@ -814,6 +895,22 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "chosen; the first whose frame is the modulo search's lower bound "
            "is chosen at once (none can beat it). Each is a whole schedule: at "
            "32 SMs tens of seconds">,
+    Option<"slrCrossSelectNoDeeper", "slr-cross-select-no-deeper", "bool", "false",
+           "With slr-cross-select: a select is registered a host cycle ahead "
+           "only where its lead (its logic over its registers' next values) "
+           "is no deeper than the select itself (logic levels estimated: an "
+           "adder or order compare two, a table read by its index bits, "
+           "wiring none); else it stays as it is (a sequencer's next value "
+           "puts the position's increment before the select's decoder: "
+           "12-14 levels on a 16-SM fold where the select has 10-11)">,
+    Option<"slrSerialReceive", "slr-serial-receive", "bool", "false",
+           "With slr-serialize: the reader's side of a serialized link "
+           "takes each chunk into a register in the reader's group before "
+           "its shift registers and the reader's logic read it, so the "
+           "chunk register's route across the SLRs ends at one load, not at "
+           "every reader of the link's bits (a socket's response link: "
+           "1,076 loads in another SLR); the link one host cycle longer "
+           "(its cross latency k + hops + 1), every chunk alike">,
     Option<"slrHopRegisters", "slr-hop-registers", "bool", "false",
            "With SLR groups in die order (as --slr-region lists the SLRs): a "
            "link between groups k > 1 apart is registered once per SLR "
@@ -848,6 +945,17 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "registers without reset or preset, undefined until written): the "
            "crossing data meets the register through the select's LUT alone. "
            "The same value in every host cycle after the first">,
+    Option<"portsRoomAhead", "ports-room-ahead", "bool", "false",
+           "Each output's room term of the frame's start (go) a register of "
+           "the host cycle before: R(t) = [S(t-1) + 1 < capacity] with S the "
+           "queue's count plus its frames decided and not pushed (count alone "
+           "without modulo frames); S grows by at most one a host cycle and "
+           "the room the start needs is at most S, so R implies it: the same "
+           "tokens in the same target cycles, a frame waiting a host cycle "
+           "longer only while a queue is within one entry of full. The term "
+           "(and its go partial, go-partials) then reads registers, not the "
+           "host cycle's push and pop logic (a folded port's lowest-sendable "
+           "record select: 13 levels at 16 SMs)">,
     Option<"slrGroupOutputs", "slr-group-outputs", "bool", "false",
            "With SLR groups: an output of the simulator (not a folded port) "
            "whose pieces one group's classes produce is built in that group, "
@@ -921,6 +1029,22 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "elastic buffer (credit in, present-and-confirm out), and the "
            "reset through one level register: no input port loads more than "
            "one SLR. The same tokens in the same order; host cycles move">,
+    Option<"slrEnvInHome", "slr-env-in-home", "bool", "false",
+           "With slr-group-env and slr-group-own: an environment input's "
+           "first stage register whose every reader is one group's (the "
+           "second stages slr-group-own replicated into it) is that group's "
+           "too, not the level's: the port loads that group's SLR alone (one "
+           "SLR, as before), and a channel from a kernel end beside that SLR "
+           "(the folded memory endpoint, --mem-endpoint-slr) no longer "
+           "detours through the level's SLR. The same registers, the same "
+           "values in every host cycle">,
+    Option<"slrEnvValidReg", "slr-env-valid-reg", "bool", "false",
+           "With slr-group-env: an output channel's presented valid is a "
+           "register of its own (its next the buffer's valid function a "
+           "host cycle ahead, the reset taken a host cycle earlier), not a "
+           "LUT over the buffer's registers: the channel leaves its group "
+           "(slr-env-home) from registers alone. The same valid in every "
+           "host cycle but a reset's first">,
     Option<"slrEnvHome", "slr-env-home", "bool", "false",
            "With slr-group-env: an output channel whose valid and data one "
            "group computes (a folded port record built in its producers' "
@@ -940,6 +1064,15 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "two bits, or three where the cofactors fold (a held register's) "
            "-- not through the AND and the muxes after it. The same function: "
            "no value or host cycle moves. 0: off">,
+    Option<"slrCrossCofactorOutputs", "slr-cross-cofactor-outputs", "bool", "false",
+           "With slr-cross-cofactor: the frame decision's partials (advance-"
+           "and go-partials) also take as late bits the one-bit outputs of "
+           "the instances in their partition (the copies' virtual-memory "
+           "issues, say: their logic runs inside the copy before the "
+           "partial's AND and selects), the deepest first by the logic "
+           "depth of the instance's module, as many as the bound leaves "
+           "after the bits another partition drives. The same function: no "
+           "value or host cycle moves">,
     Option<"physicalDomains", "physical-domains", "bool", "false",
            "Physical domains: the simulator emitted as a tree of modules "
            "that mirrors the class tree. Class c's domain `<sim>_dom_<c>` "
@@ -1084,6 +1217,53 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "most the lead's ceiling) with one pending bit a slot, the links "
            "entries of the engine's schedule (tables of the position); whole "
            "rows (no beats). Needs page-engines">,
+    Option<"vmemFixed", "vmem-fixed", "bool", "false",
+           "The fixed virtual-memory shell (VMEM): every HBM engine, ring and "
+           "window is sized by the device and the class list, never by the "
+           "instance count or the schedule's positions, so that the same "
+           "netlist structure serves every N. Engines are structural (no "
+           "first fit across kinds): a link engine a (reader class, producer "
+           "class) pair, a target-memory engine of its own; landing rings at "
+           "the lead's ceiling; state windows at the class's dense-spacing "
+           "ceiling; the frame at least vmem-min-frame host cycles. Needs "
+           "page-engines and link-engines">,
+    Option<"vmemSirEngine", "vmem-sir-engine", "bool", "false",
+           "A PP class's packed stores (the registers its rows leave out, a "
+           "row an instance on chip) as a member of a fixed engine "
+           "(foldsim_vmem_engine, ports ve<k>_*): the row lands at the "
+           "instance's read pass and is written a host cycle after its "
+           "state pass, forwarded through the engine's ring when the next "
+           "read is within the ring (a frame of at most D = 4096 steps), "
+           "else written to HBM and read back L = 1024 steps ahead (a frame "
+           "of at least D + 5). No storage indexed by the instance">,
+    Option<"vmemLinkEngine", "vmem-link-engine", "bool", "false",
+           "A late link's reads (one reader input's bits from one producer "
+           "output, read in the frame they are written) as the member of a "
+           "fixed engine (foldsim_vmem_engine, ports ve<k>_* after the "
+           "vmem-sir-engine ones) in place of a memory an entry a producer "
+           "instance: each read lands two positions before its reader's "
+           "pass in a read register; its row, written a host cycle after "
+           "the producer's pass, is forwarded through the engine's ring "
+           "where the read is at most D = 4096 steps on, else written to "
+           "HBM at the pass's rank and read back L = 1024 steps ahead (at "
+           "least D + 13 steps on). A link a read nearer its write, or "
+           "neither fits, stays on chip (reported)">,
+    Option<"vmemLinkEngines", "vmem-link-engines", "unsigned", "4",
+           "With vmem-link-engine: the link engines, a device constant (the "
+           "same for any design and N): each holds the members whose "
+           "landings, reads and writes leave each other's positions free">,
+    Option<"linkEngineSpan", "link-engine-span", "unsigned", "0",
+           "With link-engines: the most landings a pass one link engine "
+           "makes (0: no limit): a reader class's streams, in their order, "
+           "go on as many engines as keep each engine's landings of a pass "
+           "within it, the engines landing side by side, so that a pass "
+           "holds the reader's link port that many positions and two more, "
+           "not the landings of all its streams (a reader of many streams "
+           "and instances otherwise bounds the frame by their product)">,
+    Option<"vmemMinFrame", "vmem-min-frame", "unsigned", "0",
+           "With vmem-fixed: the shortest frame (host cycles; 0: twice the "
+           "stream lead plus 64), so that every prefetch leads by a round "
+           "trip at every N: the same streams at every instance count">,
     Option<"linkHbmRowBits", "link-hbm-row-bits", "unsigned", "512",
            "HBM link streams: the most bits of a stream's row (its "
            "controller's data width, 8 to 4096): a wider word is cut into "
@@ -1381,6 +1561,90 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "With advance-partials: at most this many terms a partial (a "
            "group's terms spread over as many partials as that takes; 0: one "
            "partial a group)">,
+    Option<"roomAheadAndGroups", "room-ahead-and-groups", "bool", "false",
+           "With room-ahead-and and SLR groups: one room register a group "
+           "(`vroom_and_s<g>`), the AND of the registered room compares of "
+           "the controllers whose answers that group reads (the controllers "
+           "placed with it), built in that group; the rest in the level's "
+           "`vroom_and`. A controller's `free` then loads its own SLR's "
+           "logic and what crosses into the decision is a register. The "
+           "same values">,
+    Option<"ringCandsHome", "ring-cands-home", "bool", "false",
+           "With vmem-rings sharing an image and SLR groups: each grant "
+           "candidate register of the image's pick in the group of the "
+           "ring logic it takes (its ring's), not the image's: the pick "
+           "reads registers across an SLR. The same values">,
+    Option<"lookaheadStepRegs", "lookahead-step-regs", "bool", "false",
+           "With lookahead-tables: each lookahead register's step within the "
+           "frame (the table at the position after its next) read from a "
+           "lookahead register of its own, as ready-ahead does for the pending "
+           "select's index, not from a table of the position in front of its "
+           "select: a register's next is then a select of registers, and a "
+           "readiness term's lead (ready-ahead-terms) no longer starts at the "
+           "position's compares. The same values: no schedule or host cycle "
+           "moves">,
+    Option<"lastAhead", "last-ahead", "bool", "false",
+           "With lookahead-tables and vmem-rings: the frame's last position "
+           "a ring's skip term reads (the position at ii - 1) from a register "
+           "of its own, its next a select by the decision of two constants "
+           "and a lookahead register (the compare at the position after), "
+           "not the position's compare: a readiness term's lead "
+           "(ready-ahead-terms) no longer starts at the position's increment "
+           "and compare. The same values: no schedule or host cycle moves">,
+    Option<"linkLiveLast", "link-live-last", "bool", "false",
+           "A link read of several sources one of which is this host "
+           "cycle's (its logic reads an instance's output): the choice an "
+           "AND-OR by a register a source (its compare of the select's next "
+           "value), not the select's tree, so a source passes two levels. "
+           "The same values">,
+    Option<"linkLiveDefer", "link-live-defer", "bool", "false",
+           "With one-cycle-links: a link read of several sources (a bit "
+           "range whose source differs by instance) schedules each source's "
+           "write a host cycle further ahead of the read than forwarding "
+           "needs, within its SLR group: no source is forwarded from its "
+           "producer's instance output into the select, whose levels then "
+           "follow a register. The schedule may move (II reported); the "
+           "same target values">,
+    Option<"endAhead", "end-ahead", "bool", "false",
+           "With lookahead-tables: the frame's end (the position at ii - 1 "
+           "or ii) that each lookahead register's next selects by, from a "
+           "register of its own (its next a select by the decision of two "
+           "constants and a lookahead register), not the position's "
+           "compares. The same values">,
+    Option<"ringLandedSplit", "ring-landed-split", "bool", "false",
+           "With vmem-ring-class-control and virtual readiness: a group's "
+           "readiness a term per ring (each ring's landed bit at the entry), "
+           "not one term of the rings' landed bits ANDed: each term's lead "
+           "reads one ring's landing. The same values">,
+    Option<"ppWriteReg", "pp-write-reg", "bool", "false",
+           "state-in-ram-pp: each on-chip column's write (data, lane enables, "
+           "enable, address) registered a host cycle, off the state pass's "
+           "next-state logic. Every row is passed once a frame, so a row's "
+           "next read comes at least II host cycles after its write: the "
+           "write lands before it when II >= 4 (refused below). The same "
+           "values: no schedule or host cycle moves">,
+    Option<"readyAheadTerms", "ready-ahead-terms", "bool", "false",
+           "With virtual memories: each term of the frame decision's "
+           "readiness whose logic reads only registers (a vmem ring use's "
+           "landed bit at its next entry, a pending term) computed a host "
+           "cycle ahead (advance-partials' leads: its logic over the "
+           "registers' next values, a select by advance and go of its "
+           "cofactors) into a register in the SLR group the term is built in "
+           "(ready-ahead-terms-per terms a register), replicated for each "
+           "group reading it as advance-partials-at says: what crosses an "
+           "SLR into the decision is a register. The same values: no "
+           "schedule or host cycle moves">,
+    Option<"readyAheadSplit", "ready-ahead-split", "bool", "false",
+           "With ready-ahead-terms: each term register split by the "
+           "decision's late values (advance, go) into a register a "
+           "cofactor (its next with them constant), the decision reading "
+           "the same select of them by the late values registered "
+           "(advance_q, go_q): no term register's next reads the advance "
+           "(the AND of every group's terms, crossings included) or go. "
+           "The same values: no schedule or host cycle moves">,
+    Option<"readyAheadTermsPer", "ready-ahead-terms-per", "unsigned", "1",
+           "With ready-ahead-terms: at most this many terms of one group a "
+           "register (ANDed)">,
     Option<"goPartials", "go-partials", "bool", "false",
            "The frame's start (go: every input's token and every output's "
            "room) retimed as advance-partials retimes the advance (before it, "
@@ -1403,7 +1667,19 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "two entries more (that host cycle's decision's read and write): "
            "the kernel's `free` stays off the decision's path. Exact (a "
            "position may only wait longer); host cycles move only while a "
-           "controller is within two entries of full, and once after reset">,
+           "controller is within two entries of full, and once after reset. "
+           "Likewise each virtual-memory ring's room terms (reads in flight, "
+           "its prefetch queue, its answers out): the compare registered from "
+           "the count a host cycle early with one entry more, so neither the "
+           "decision's AND nor an advance partial composes a count's "
+           "next-value logic with its compare">,
+    Option<"roomAheadAnd", "room-ahead-and", "bool", "false",
+           "With room-ahead: the controllers' room terms (each `free` at "
+           "least its room and two entries more) ANDed first and registered "
+           "once (`vroom_and`), instead of a register each: the same value in "
+           "every host cycle (a register of the AND of the compares is the "
+           "AND of their registers, all reset to 0), so the decision reads "
+           "one register past the compares and their AND">,
     Option<"roomRegions", "room-regions", "bool", "false",
            "With room-ahead: each controller's `free` crosses into the SLR "
            "regions as an environment input does under slr-group-env: a "
@@ -2258,7 +2534,8 @@ def TableRoms : Pass<"foldsim-table-roms", "::circt::hw::HWModuleOp"> {
     LUT select per table and replica. Exact by construction. Applies to
     modules whose name starts with `prefix` (the simulator level and its SLR
     group modules), tables of at least `min-depth` entries, ROMs of at least
-    `min-bits` bits.
+    `min-bits` bits; a merge past `max-bits` (Vivado's 1,000,000-bit
+    variable limit) is several ROMs of whole tables, each at most that size.
   }];
   let options = [
     Option<"prefix", "prefix", "std::string", "\"foldsim_sim\"",
@@ -2267,6 +2544,15 @@ def TableRoms : Pass<"foldsim-table-roms", "::circt::hw::HWModuleOp"> {
            "The fewest entries a table merged into a ROM has">,
     Option<"minBits", "min-bits", "uint64_t", "18432",
            "The fewest bits a ROM holds (a RAMB18)">,
+    Option<"maxBits", "max-bits", "uint64_t", "1000000",
+           "The most bits one ROM declaration holds (Vivado's variable limit, "
+           "Synth 8-4556): a larger merge is cut into ROMs of whole tables, each "
+           "read at the same index and registered">,
+    Option<"selects", "selects", "bool", "true",
+           "Also reads at a select of the index register and a constant "
+           "index (a position held at its idle value in a bubble): the ROM "
+           "read at the register's next value, the constant's entry selected "
+           "after it">,
     Option<"verbose", "verbose", "bool", "true",
            "Report each module's ROMs on stderr">,
   ];

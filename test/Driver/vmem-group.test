@@ -100,7 +100,7 @@
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group 0 Leaf 2>&1 | FileCheck %s --check-prefix=BAD
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group all Leaf 2>&1 | FileCheck %s --check-prefix=BAD
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group auto:0 Leaf 2>&1 | FileCheck %s --check-prefix=BAD
-# BAD: --vmem-group: copy, the memories per controller (at least 1), or auto[:M]
+# BAD: --vmem-group: copy, slr[:K], the memories per controller (at least 1), or auto[:M]
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-row-bytes-min 3 Leaf 2>&1 | FileCheck %s --check-prefix=BADRB
 # BADRB: --vmem-row-bytes-min: a power of two
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-known-zero-bits 8 Leaf 2>&1 | FileCheck %s --check-prefix=BADKZ

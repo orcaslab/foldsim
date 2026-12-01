@@ -187,6 +187,13 @@ def netlist_resources(sim, copies, region, synthesis=None):
             acc['io_bits'] = mods[f'{c}_static'].ins + mods[f'{c}_static'].outs
         own[c] = acc
     rest = new_acc()
+    # An SLR group module's own logic, memories and registers (foldsim_sim_slr<g>: its links' selects, sequencers,
+    # crossing registers, rings; the floorplan pins it with its group, foldsim_slr<g>): that group's, not the level's.
+    glue = {}
+
+    def rest_of(lv):
+        g = re.fullmatch(r'foldsim_sim_slr(\d+)', lv)
+        return glue.setdefault(int(g.group(1)), new_acc()) if g else rest
     # The simulator's level: @foldsim_sim and the SLR group modules under it.
     level = [m for m in ['foldsim_sim'] + [ch for ch, _ in mods['foldsim_sim'].insts
                                             if ch in mods and ch not in statics]] if 'foldsim_sim' in mods else []
@@ -211,19 +218,20 @@ def netlist_resources(sim, copies, region, synthesis=None):
         if os.environ.get('FOLDSIM_COST_LEVEL_ARRAY_READS', '1') != '0' else {}
     for lv in level:
         m = mods[lv]
-        rest['lut'] += float(os.environ.get('FOLDSIM_COST_LEVEL_SCALE', foldsim_cost.LEVEL_LOGIC_SYNTH)) * \
+        here = rest_of(lv)
+        here['lut'] += float(os.environ.get('FOLDSIM_COST_LEVEL_SCALE', foldsim_cost.LEVEL_LOGIC_SYNTH)) * \
             sum(v for k, v in m.lut.items() if k != 'array_get') + reads.get(lv, (0.0, {}))[0]
         # (foldsim-table-roms' block ROMs: their RAMB36.)
-        rest['bram'] += reads.get(lv, (0.0, {}))[1].get('rom_bram', 0.0)
+        here['bram'] += reads.get(lv, (0.0, {}))[1].get('rom_bram', 0.0)
         for rec in m.mems:
             o = owner(rec[0])
-            add_memory(link[o] if o else rest, rec)
+            add_memory(link[o] if o else here, rec)
         for child, _ in m.insts:
             if child not in statics and child not in level and child in mods:
-                subtree(mods, child, statics, rest)
-    for _, reg, w in level_registers(sim, set(level)):
+                subtree(mods, child, statics, here)
+    for lv, reg, w in level_registers(sim, set(level)):
         o = owner(reg)
-        (link[o] if o else rest)['ff'] += w
+        (link[o] if o else rest_of(lv))['ff'] += w
     ls, fs = region.get('netlist_lut_scale', 1.0), region.get('netlist_ff_scale', 1.0)
     lr = region.get('netlist_lutram_scale', ls)
     pl = region.get('placed_per_synthesized', {})
@@ -255,6 +263,8 @@ def netlist_resources(sim, copies, region, synthesis=None):
         out[c]['io_bits'] = own[c].get('io_bits', 0)
         out[c]['port_bits'] = own[c].get('port_bits', 0) + link[c].get('port_bits', 0)
     scale(rest, part='level')
+    for x in glue.values():
+        scale(x, part='level')
     # The kernel beside the simulator (its memory endpoints, virtual memory
     # controllers, host interface): not in the netlist, placed with it.
     kr = kernel_resources(os.path.dirname(os.path.abspath(sim)), region)
@@ -265,16 +275,23 @@ def netlist_resources(sim, copies, region, synthesis=None):
         for r in ('lut', 'lutram', 'bram'):
             tgt[r] = tgt.get(r, 0.0) + x[r] * (pl.get(r, 1.0) if r != 'bram' else 1.0)
     placed = {r: 0.0 for r in RESOURCES}
-    for r in ('lut', 'lutram', 'ff', 'bram'):
-        placed[r] = kr[r] * (pl.get(r, 1.0) if r in ('lut', 'lutram', 'ff') else 1.0)
-        rest[r] += placed[r]
+    for r in ('lut', 'lutram', 'ff', 'bram', 'uram'):
+        placed[r] = kr.get(r, 0.0) * (pl.get(r, 1.0) if r in ('lut', 'lutram', 'ff') else 1.0)
+        rest[r] = rest.get(r, 0.0) + placed[r]
     KERNEL['last'] = kr
     KERNEL['placed'] = placed
+    ep = kr.get('endpoint')
+    KERNEL['endpoint'] = dict({r: 0.0 for r in RESOURCES}, lut=ep['lut'] * pl.get('lut', 1.0), bram=ep['bram']) \
+        if ep else None
     out['__top__'] = rest
+    GLUE.clear()
+    GLUE.update(glue)
     return out
 
 
 KERNEL = {}
+# The last netlist_resources' SLR group modules' own parts, {group: resources} (placed with their groups).
+GLUE = {}
 
 
 def ctl_scaled(path, k):
@@ -291,6 +308,8 @@ def ctl_scaled(path, k):
     if j.get('s28'):
         # (S28's units are priced as measured placed (foldsim_degree.S28_*): no synthesized scale.)
         return [dict(c) for c in built]
+    # (Fixed engines, after the static ports: their own measured synthesized cost, no scale.)
+    out += [dict(c) for c in built[len(sizes):] if c['kind'] == 'vengine']
     for c, n in zip(built, sizes):
         key = c['kind'] if c['kind'] in ('engine', 'vport') else ('vmem_group' if n > 1 else 'vmem')
         if key == 'vport' and isinstance(sc, dict) and 'vport' not in sc:
@@ -342,9 +361,14 @@ def kernel_resources(gdir, region):
     cl = sum(c['logic'] for c in ctl)
     cr = sum(c['lutram'] for c in ctl)
     cb = sum(c['bram'] for c in ctl)
-    return dict(lut=k['base_lut'] + mem + cl + cr, lutram=cr, ff=k.get('ff', 0.0), bram=cb + fold_bram, s28=s28,
+    # The fixed engines' own flops and URAM (measured; the other controllers' flops are in the fit's flat `ff`).
+    cf = sum(c.get('ff', 0.0) for c in ctl if c['kind'] == 'vengine')
+    cu = sum(c.get('uram', 0.0) for c in ctl if c['kind'] == 'vengine')
+    return dict(lut=k['base_lut'] + mem + cl + cr, lutram=cr, ff=k.get('ff', 0.0) + cf, bram=cb + fold_bram, uram=cu,
+                s28=s28, endpoint=dict(lut=mem, bram=fold_bram) if j.get('port_bundles') else None,
                 parts=dict({'base': k['base_lut'], mem_what: mem, f'{len(ctl)} controllers': cl + cr,
                             'controller RAMB36': cb}, **({'endpoint RAMB36': fold_bram} if fold_bram else {}),
+                           **({'engine URAM': cu} if cu else {}),
                            **({f'S28 group {g} (with {x["root"]})': x['lut'] for g, x in s28.items()})))
 
 
@@ -451,6 +475,41 @@ def spread(top, full, level_slr=None, kernel=None):
     lev = {r: max(0.0, (top or {}).get(r, 0.0) - k.get(r, 0.0)) for r in RESOURCES}
     return [{r: k.get(r, 0.0) * c[r] / tot[r] + (lev[r] if c['name'] == level_slr else 0.0) if tot[r] else 0.0
              for r in RESOURCES} for c in full]
+
+
+def spread_pinned(top, full, level_slr=None, kernel=None, pin_slr=None, pin=None):
+    """spread(), with `pin` (a part of the kernel, e.g. the folded memory endpoint, in `top` and `kernel`) whole in
+    SLR `pin_slr` instead of spread."""
+    if not pin or pin_slr is None or top is None:
+        return spread(top, full, level_slr, kernel)
+    top = {r: top.get(r, 0.0) - pin.get(r, 0.0) for r in RESOURCES}
+    kernel = {r: (kernel or {}).get(r, 0.0) - pin.get(r, 0.0) for r in RESOURCES}
+    out = spread(top, full, level_slr, kernel)
+    i = [c['name'] for c in full].index(pin_slr)
+    out[i] = {r: v + pin.get(r, 0.0) for r, v in out[i].items()}
+    return out
+
+
+def endpoint_slr(gdir, names):
+    """The SLR the generation pins its folded memory endpoint to (foldsim --mem-endpoint-slr: FOLDSIM_MEM_ENDPOINT_SLR
+    in foldsim_sim.vh; the flow pins the kernel's mem_fold_ep, its PC demux and their masters there), or None."""
+    try:
+        m = re.search(r'^`define FOLDSIM_MEM_ENDPOINT_SLR "SLR(\d+)"', open(os.path.join(gdir, 'foldsim_sim.vh')).read(), re.M)
+    except OSError:
+        return None
+    return f'SLR{m.group(1)}' if m and f'SLR{m.group(1)}' in names else None
+
+
+def endpoint_bits(gdir):
+    """The folded memory port bundle's wires between the simulator and its endpoint (FOLDSIM_PORTS_REQ_W +
+    FOLDSIM_PORTS_RSP_W), and the class that drives them (the top's model), or (0, None)."""
+    try:
+        vh = open(os.path.join(gdir, 'foldsim_sim.vh')).read()
+        top = json.load(open(os.path.join(gdir, 'foldsim_sim.json'))).get('top')
+    except (OSError, ValueError):
+        return 0, None
+    w = [int(x) for x in re.findall(r'^`define FOLDSIM_PORTS_(?:REQ|RSP)_W (\d+)', vh, re.M)]
+    return sum(w), (f'{top}_model' if top else None)
 
 
 def floorplan_level(path):
@@ -693,11 +752,23 @@ def vmem_controllers(gdir, stext=''):
     # read_built number them), its bits 2 DW + OW (flow/v80/vmem_ports.py port_bits).
     ports = [dict(name=f'P{p}', cls=f'__pages{p}', members=members(f'__pages{p}'), port_bits=2 * v['DW'] + v['OW'])
              for p, v in enumerate(j.get('vports') or [])]
+    # Fixed engines (vengines, after the static ports): engine k is wired to its SLR group's module (GROUP: the
+    # fold's group g, foldsim_sim_slr<g>, whose classes the schedule's `slr groups:` section lists; -1 or no such
+    # section: the simulator level's spread). Its port bits: write data, strobes, forward data and the landing
+    # (3 x 512 + 64), the read and write beats (2 x BW), the forward gap and the step / valid / ready flags.
+    gcls = {}
+    sec = stext[stext.index('  slr groups:'):] if stext and '  slr groups:' in stext else ''
+    for g, cl in re.findall(r'^    slr(\d+) \(\d+ sites\):(.*)$', sec, re.M):
+        gcls[int(g)] = {c: 1.0 for c in cl.split()}
+    engines_ = [dict(name=f'E{k}', cls=f'__vengine{k}', members=gcls.get(e.get('GROUP', -1)) or {f'__vengine{k}': 1.0},
+                     port_bits=3 * 512 + 64 + 2 * e.get('BW', 26) + (e.get('D', 4096) - 1).bit_length() + 8)
+                for k, e in enumerate(j.get('vengines') or [])]
     if j.get('vmem_groups'):
         return [dict(name=f'G{g}', cls=x['class'], members=members(x['class']),
-                     port_bits=sum(bits(vm[k]) for k in x['members'])) for g, x in enumerate(j['vmem_groups'])] + ports
+                     port_bits=sum(bits(vm[k]) for k in x['members'])) for g, x in enumerate(j['vmem_groups'])] + \
+            ports + engines_
     return [dict(name=str(k), cls=v['class'], members=members(v['class']), port_bits=bits(v))
-            for k, v in enumerate(vm)] + ports
+            for k, v in enumerate(vm)] + ports + engines_
 
 
 S28_UNIT = re.compile(r'\)\s+(s28_(?:ad_vm(\d+)_\w+|lsw_\w+|csw_r(\d+)_(\d+)))\s*\(')
@@ -811,7 +882,7 @@ def floorplan_vmem(path):
     ctrls, masters = {}, []
     for pat, where in re.findall(r'-regexp \{([^}]*)\}\]\s*\n[^\n]*USER_SLR_ASSIGNMENT (\S+) \$c', text[at:]):
         for rx, name in ((r'\.\*/g_vg(\d+)\[\./\]', 'G{}'), (r'\.\*/\(vmem\|vport\)_(\d+)\$', '{}'),
-                         (r'\.\*/vport(\d+)\$', 'P{}')):
+                         (r'\.\*/vport(\d+)\$', 'P{}'), (r'\.\*/vengine(\d+)\$', 'E{}')):
             mm = re.match(rx, pat)
             if mm:
                 ctrls[name.format(mm.group(1))] = where
@@ -895,7 +966,7 @@ def master_ports(noc):
     return [p for p in noc.get('ports', []) if 'HBM' in p.get('targets', ()) and (not tags or p.get('tag') in tags)]
 
 
-def vmem_slls(ctrls, shares, top_spread, names, noc, mode, masters=0, pinned=None):
+def vmem_slls(ctrls, shares, top_spread, names, noc, mode, masters=0, pinned=None, taken=()):
     """Each boundary's SLLs of the virtual-memory wiring with the controllers
     placed by `mode` (--vmem-engines), and each controller's placement.
 
@@ -915,7 +986,9 @@ def vmem_slls(ctrls, shares, top_spread, names, noc, mode, masters=0, pinned=Non
     per boundary], [{name, cls, slr, slls}])."""
     n = len(names)
     at = {nm: i for i, nm in enumerate(names)}
-    hbm = sorted({at[p['slr']] for p in master_ports(noc) if p.get('slr') in at})
+    # (`taken`: SLRs whose HBM ports the folded endpoint owns, --mem-endpoint-slr through its PC demux: the
+    # controllers' masters bind to the nearest other SLR's, as vmem_ports.py --sp binds them.)
+    hbm = sorted({at[p['slr']] for p in master_ports(noc) if p.get('slr') in at and p['slr'] not in taken})
     if not hbm:
         raise SystemExit('foldsim_sll_check.py: the region\'s noc section names no NMU reaching HBM')
     near = lambda i: min(hbm, key=lambda j: (abs(i - j), j))
@@ -1164,15 +1237,28 @@ def main():
     # --floorplan, as an image appends it): slr mode by default, those pins as given (y64c2, 11-12: the fit gate placed
     # every static port in SLR2 by the placer default, 29,540 SLLs, where the image pins them in their groups: 16,004).
     vpins = floorplan_vmem(fpath)
+    # Else the controllers' placement the generation built (foldsim --vmem-engines local / auto: each controller
+    # pinned with its class copy in the floorplan, the mode in foldsim_sim.json): judged as built, never a default
+    # (S64 11-21: the fit gate priced m64v3's 37 controllers by the placer default, all in SLR2, where the
+    # generation pins each with its copies).
+    built_mode = None
+    try:
+        built_mode = (json.load(open(os.path.join(gdir, 'foldsim_sim.json'))).get('vmem_engines') or {}).get('mode')
+    except (OSError, ValueError):
+        pass
     if a.vmem_engines is None:
-        a.vmem_engines = 'slr' if vpins is not None else 'placer'
+        a.vmem_engines = 'slr' if vpins is not None else (built_mode if built_mode in VMEM_ENGINES else 'placer')
+        if vpins is None and built_mode in VMEM_ENGINES:
+            print(f'{name}: virtual-memory controllers as the generation built them (foldsim_sim.json): '
+                  f'--vmem-engines {built_mode}')
     ii, classes, _ = foldsim_degree.parse_schedule(stext)
     info = foldsim_degree.parse_classes(stext)
 
-    top_share = None
+    top_share, glue = None, {}
     if mode == 'netlist':
         res = netlist_resources(sim, list(classes), region, a.synthesis)
         top_share = res.pop('__top__')
+        glue = dict(GLUE)
     else:
         cal = json.load(open(os.path.join(HERE, 'foldsim_v80.json')))
         entries = a.register_state_entries
@@ -1189,7 +1275,27 @@ def main():
     # The simulator level's own logic and unowned memories spread over the region (each SLR keeps its share free);
     # the placer fills an SLR up to its `fill` of each resource (the region's placement model).
     level_slr = floorplan_level(fpath)
-    top_spread = spread(top_share, full, level_slr, KERNEL.get('placed') if mode == 'netlist' else None)
+    # Each SLR group module's own part (glue) in the SLR the floorplan pins its group to (foldsim_slr<g>); a group
+    # the floorplan pins to no named SLR, or without the floorplan's groups, the level's, as before.
+    glue_at = {g: names.index(w) for g, _, w in (fpg or []) if w in names}
+    glue_slr = [new_acc() for _ in full]
+    for g, x in glue.items():
+        if g in glue_at:
+            for r in RESOURCES:
+                glue_slr[glue_at[g]][r] += x.get(r, 0.0)
+        elif top_share is not None:
+            for r in RESOURCES:
+                top_share[r] += x.get(r, 0.0)
+    # The folded memory endpoint the generation pins to an SLR (--mem-endpoint-slr: the flow pins mem_fold_ep, its PC
+    # demux and their masters there) is that SLR's whole, not spread with the rest of the kernel (S64 11-23: v16e was
+    # judged with its 101,780-LUT endpoint spread by capacity where the image pins it in SLR0).
+    ep_slr = endpoint_slr(gdir, names) if mode == 'netlist' else None
+    ep_res = KERNEL.get('endpoint') if ep_slr else None
+    top_spread = spread_pinned(top_share, full, level_slr, KERNEL.get('placed') if mode == 'netlist' else None,
+                               ep_slr if top_share is not None else None, ep_res)
+    top_spread = [{r: t[r] + gl[r] for r in RESOURCES} for t, gl in zip(top_spread, glue_slr)]
+    # (The level's whole, for the region's sums: the level, the kernel and the groups' own parts.)
+    level_all = {r: (top_share or {}).get(r, 0.0) + sum(gl[r] for gl in glue_slr) for r in RESOURCES}
     fill_of = {r: fills.get(r, region.get('margin', 1.0) if r in LOGIC else 1.0) for r in RESOURCES}
     room0 = [{r: fill_of[r] * c[r] - t[r] for r in RESOURCES} for c, t in zip(full, top_spread)]
     # Copies split over SLRs (foldsim-slr-split): each part placed in its SLR (the floorplan's), not assigned; the
@@ -1217,6 +1323,10 @@ def main():
     if top_share:
         lines.append(('  simulator level (in ' + level_slr + ', the kernel spread): ' if level_slr else
                       '  simulator level (spread): ') + ', '.join(f'{r} {fmt(r, top_share[r])}' for r in RESOURCES))
+    for g, i in sorted(glue_at.items()):
+        if g in glue:
+            lines.append(f'  SLR group slr{g}\'s own part (foldsim_sim_slr{g}: link selects, sequencers, crossing registers, '
+                         f'rings; in {names[i]} with its group): ' + ', '.join(f'{r} {fmt(r, glue[g][r])}' for r in RESOURCES))
     # 1. Each copy whole within an SLR: any of them, or the one named.
     if a.copy_cap == 'none':
         allowed = [dict(c, **{r: math.inf for r in RESOURCES}) for c in caps]
@@ -1395,7 +1505,7 @@ def main():
     # The other copies within the SLRs' balanced share (the placer balances the SLRs' fill: each SLR at most the
     # region's fill of the whole design plus model['balance_slack']), the cut copies filling the room left.
     tot_full = {r: sum(c[r] for c in full) for r in RESOURCES}
-    u = {r: (sum(x[r] for x in res.values()) + (top_share or {}).get(r, 0.0)) / tot_full[r] if tot_full[r] else 0.0
+    u = {r: (sum(x[r] for x in res.values()) + level_all[r]) / tot_full[r] if tot_full[r] else 0.0
          for r in RESOURCES}
     balanced = [{r: min(room0[g][r], (u[r] + model.get('balance_slack', 0.05)) * full[g][r] - top_spread[g][r])
                  for r in RESOURCES} for g in range(len(full))]
@@ -1421,7 +1531,7 @@ def main():
     # Memories go apart (a copy's primitives where there is room): within the region's, at the fill.
     mem_over = [r for r in ('uram', 'bram') if sum(x[r] for x in res.values()) > sum(x[r] for x in room_whole) + 1e-9]
     # The whole design against the region at the placer's fill (the placed builds: 66-74 % of its LUTs).
-    region_fill = {r: (sum(x[r] for x in res.values()) + (top_share or {}).get(r, 0.0)) / sum(c[r] for c in full)
+    region_fill = {r: (sum(x[r] for x in res.values()) + level_all[r]) / sum(c[r] for c in full)
                    for r in LOGIC if sum(c[r] for c in full)}
     # The placer fills an SLR's room to `fill` with whole copies, the region as a whole to `region_fill` (placed
     # builds 66-74 % of its LUTs; r16c failed partitioning at 84 %).
@@ -1466,7 +1576,8 @@ def main():
                 if a.vmem_engines != 'flat' and 'noc' in region:
                     vm, vmem_rows = vmem_slls(vmem_controllers(gdir, stext), shares, top_spread, names,
                                               region['noc'], a.vmem_engines, a.vmem_masters,
-                                              vpins if a.vmem_engines == 'slr' else None)
+                                              vpins if a.vmem_engines == 'slr' else None,
+                                              (ep_slr,) if ep_res else ())
                     vmem_cross = (sum(1 for r in vmem_rows if r['cls'] and sum(r['slls']) > 0.5),
                                   [r for r in vmem_rows if r['cls']])
                     mrow = [r for r in vmem_rows if r['name'] == 'masters' and not r['cls']]
@@ -1514,6 +1625,20 @@ def main():
                                 for b, (lk, ct, sm) in enumerate(slls)]
                         lines.append('    (links: the group ports as built, fold-static\'s count; the virtual '
                                      'memories\' ports in it)')
+                if ep_res:
+                    # The pinned endpoint's port bundle: its wires from the class that drives them (the top's model,
+                    # where the assignment puts it) to the endpoint's SLR, a port wire's SLLs at each boundary between.
+                    ebits, owner = endpoint_bits(gdir)
+                    kp = (region.get('noc') or {}).get('sll_per_port_bit', (region.get('noc') or {}).get('sll_per_bit', 1.0))
+                    tl = sum(t['lut'] for t in top_spread) or 1.0
+                    dist = shares[owner]['lut'] if owner in shares else [t['lut'] / tl for t in top_spread]
+                    e = names.index(ep_slr)
+                    ecross = [ebits * kp * sum(d for i, d in enumerate(dist) if (i <= b) != (e <= b)) for b in range(len(slls))]
+                    slls = [(lk, ct, sm + ecross[b]) for b, (lk, ct, sm) in enumerate(slls)]
+                    lines.append(f'  folded memory endpoint pinned in {ep_slr} (FOLDSIM_MEM_ENDPOINT_SLR): '
+                                 f'{fmt("lut", ep_res["lut"])} LUT, {ep_res["bram"]:,.1f} RAMB36 there; its port bundle '
+                                 f'{ebits:,} wires from {owner or "the level"}: '
+                                 + ', '.join(f'{names[b]}-{names[b + 1]} {x:,.0f} SLLs' for b, x in enumerate(ecross)))
                 for b, (lk, ct, sm) in enumerate(slls):
                     lines.append(f'    boundary {names[b]}-{names[b + 1]}: {lk + ct + sm:,.0f} SLLs projected '
                                  f'(links {lk:,.0f}, cut copies {ct:,.0f}{" and split crossings" if splits else ""}, '
@@ -1541,7 +1666,7 @@ def main():
                             f'if {{[llength $c] == 1}} {{ set_property USER_SLR_ASSIGNMENT {names[h]} $c'
                             + (f'; fs_slr_pblock $c {names[h]}' if k is not None else '') + ' }\n')
     if a.json:
-        json.dump(dict(name=name, ii=ii, mode=mode, copies=res, top=top_share, top_kernel=KERNEL.get('placed'), level_slr=level_slr, wires=[[x, y, w] for (x, y), w in
+        json.dump(dict(name=name, ii=ii, mode=mode, copies=res, top=top_share, glue={str(g): x for g, x in glue.items()}, top_kernel=KERNEL.get('placed'), level_slr=level_slr, wires=[[x, y, w] for (x, y), w in
                                                                                      wires.items()],
                        assignment=groups, cuts=cuts, shares=shares,
                        slls=slls, over=[c for c, _, _ in over], caps=caps, margin=region.get('margin', 1.0)),

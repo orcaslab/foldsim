@@ -1,0 +1,47 @@
+# REQUIRES: verilator
+# --room-ahead-and-groups: the registered room compares ANDed a group, of the
+# controllers whose answers the group reads (vroom_and_s<g>, built there), not
+# one level register that every group's decision reads (whose replicas load
+# every controller's `free` from every SLR). --ring-cands-home: a shared ring
+# image's grant candidate registers in their rings' group. The same values:
+# the same MATCH in the same host cycles as without the options.
+# (1) Driver/Inputs/vmem: two copies in two SLR groups, room-ahead-and.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/vmem
+# RUN: foldsim --srcs top.f --top Top --out %t/a0 --static --virtual-memories ram --ready-ahead --room-ahead --room-ahead-and --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --slr-group-vmem Leaf > /dev/null 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a1 --static --virtual-memories ram --ready-ahead --room-ahead --room-ahead-and --room-ahead-and-groups --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1 --slr-group-control --slr-group-reset --slr-group-local 1000 --slr-group-own 1000 --slr-group-home --slr-group-vmem Leaf > %t/a1.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/a1.log
+# LOG: room-ahead-and-groups: 2 compares in 2 group registers, 0 in the level's
+# RUN: FileCheck %s --check-prefix=IR < %t/a1/foldsim_sim.mlir
+# IR-LABEL: hw.module private @foldsim_sim_slr0(
+# IR: %vroom_and_s0 = seq.firreg
+# IR-LABEL: hw.module private @foldsim_sim_slr1(
+# IR: %vroom_and_s1 = seq.firreg
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/a0/obj %S/Inputs/tb_vmem.sv top.sv %t/a0/foldsim_sim.sv > %t/a0/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DRNG_STREAMS -DCOPIES2 -DIW=1 -Mdir %t/a1/obj %S/Inputs/tb_vmem.sv top.sv %t/a1/foldsim_sim.sv > %t/a1/build.log 2>&1
+# RUN: %t/a0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | grep MATCH > %t/a0/r1.txt
+# RUN: %t/a1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=40 +stall=30 +full=10 | grep MATCH > %t/a1/r1.txt
+# RUN: %t/a0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/a0/r2.txt
+# RUN: %t/a1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | grep MATCH > %t/a1/r2.txt
+# RUN: FileCheck %s < %t/a1/r1.txt
+# RUN: diff %t/a0/r1.txt %t/a1/r1.txt
+# RUN: diff %t/a0/r2.txt %t/a1/r2.txt
+# (2) Driver/Inputs/vmem_multi: eight rings sharing images, in group 1.
+# RUN: cd %S/../Driver/Inputs/vmem_multi
+# RUN: foldsim --srcs top.f --top Top --out %t/c0 --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem Leaf > /dev/null 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/c1 --static --modulo --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 4 --bubbles --ready-ahead --room-ahead --slr-groups --slr-count 2 --slr-assign Leaf:1,Top_model:0 --slr-group-vmem --ring-cands-home --ready-ahead-terms Leaf > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=CIR < %t/c1/foldsim_sim.mlir
+# CIR-LABEL: hw.module private @foldsim_sim_slr1(
+# CIR: _rd_cand0 = seq.firreg
+# CIR-LABEL: hw.module @foldsim_sim(
+# RUN: python3 %S/Inputs/vmem_bind.py %t/c0/foldsim_sim.json %t/c0
+# RUN: python3 %S/Inputs/vmem_bind.py %t/c1/foldsim_sim.json %t/c1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/c0 --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/c0/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/c0/foldsim_sim.sv > %t/c0/build.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/c1 --top-module tb -DBUBBLES -DRNG_STREAMS -Mdir %t/c1/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/c1/foldsim_sim.sv > %t/c1/build.log 2>&1
+# RUN: %t/c0/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/c0/r2.txt
+# RUN: %t/c1/obj/Vtb +verilator+rand+reset+0 +rng=8 +lo=5 +hi=60 +full=30 +stall=20 +bubble=30 | grep MATCH > %t/c1/r2.txt
+# RUN: %t/c0/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/c0/r3.txt
+# RUN: %t/c1/obj/Vtb +verilator+rand+reset+0 +rng=9 +lo=40 +hi=600 +full=50 +bubble=60 | grep MATCH > %t/c1/r3.txt
+# RUN: FileCheck %s < %t/c1/r3.txt
+# RUN: diff %t/c0/r2.txt %t/c1/r2.txt
+# RUN: diff %t/c0/r3.txt %t/c1/r3.txt
+# CHECK: {{^}}MATCH

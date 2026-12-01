@@ -60,6 +60,30 @@ module tb;
 
     reg stop = 0;
     integer hi = 40, stall = 0, errors = 0, reads = 0, answered = 0, writes = 0, pairs = 0, hazards = 0, resets = 0;
+    // +zmix=P: a read every cycle the room allows (a write with 5% of them,
+    // to the low half of the rows only), of the high half (never written: known
+    // zero, answered on chip) P% of the time, else of the low half (memory).
+    // With many instances, multi-beat rows and a fast memory, the port's
+    // answers stream back to back while the zero answers wait for a gap.
+    integer zmix = 0;
+    // +alias=G: a directed sequence instead of the random traffic. Instance
+    // 0's row 1 is written once (the cold row), then instance 1's row 2 is
+    // written G times (the hot row; default 65535), then instance 0 reads row
+    // 1 with a write of row 1 in the same host cycle (a same-row pair). With
+    // G = 2^16 - 1 the pair's write is the 2^16-th write after the cold row's:
+    // its number modulo 2^16 equals the cold write's, which a 16-bit
+    // write-number table still holds for row 1 (no write of it since). The read
+    // depends on the cold write alone (long answered); it must not wait for a
+    // write taken after it (the read-first pair's write waits for the read:
+    // waiting for it would never end). +alias_hot=R spreads the hot writes over
+    // R rows of instance 1 (rows 2.. of the image), +alias_wf=1 makes the hot
+    // writes pairs too (a read of each), as a read-first RAM's every cycle.
+    // +arhold=N: from the 100th hot write on, AR held back for N host cycles,
+    // while instances 2.. read rows 8.. of their own (one each, every 64th hot
+    // write): reads wait in the port's queue while the writes go on -- past
+    // 2^14 of them the port takes no more writes until the reads leave.
+    integer alias_n = 0, alias_hot = 1, alias_wf = 0, al_state = 0, al_cnt = 0, arhold = 0;
+    longint ar_from = -1;
     // The reference RAM, and each instance's pending read's expected row.
     reg [DB-1:0] ram [INST][ROWS];
     reg [DB-1:0] expect_row [INST];
@@ -91,7 +115,7 @@ module tb;
     always @(posedge clk) begin
         m_awready <= ($urandom % 100) >= stall;
         m_wready  <= ($urandom % 100) >= stall;
-        m_arready <= ($urandom % 100) >= stall;
+        m_arready <= ($urandom % 100) >= stall && !(ar_from >= 0 && now >= ar_from && now < ar_from + arhold);
         if (m_awvalid & m_awready) aw_q.push_back('{longint'(m_awaddr), int'(m_awlen) + 1});
         if (m_wvalid & m_wready) begin
             wbuf.push_back(m_wdata);
@@ -178,8 +202,46 @@ module tb;
             pending[rsp_inst] = 0;
         end
         rd_valid <= 0; wr_valid <= 0;
+        // (An instance issues nothing while its read is pending: with
+        // +alias_wf the hot writes wait for their reads.)
+        if (alias_n > 0 && !reset && !stop && free >= 4 && al_state < 3
+            && !(al_state == 1 && alias_wf != 0 && pending[1])) begin
+            reg [DB-1:0] d;
+            reg [MW-1:0] m;
+            reg [IW-1:0] i;
+            reg [AW-1:0] r;
+            m = '1;
+            for (int k = 0; k < DB; k += 32) d[k +: 32] = $urandom;
+            d = DB'(d[DW-1:0]);
+            i = (al_state == 1) ? IW'(1) : IW'(0);
+            r = (al_state == 1) ? AW'(2 + al_cnt % alias_hot) : AW'(1);
+            if (al_state == 1 && arhold > 0 && al_cnt % 64 == 0 && INST > 2) begin
+                // (A read of its own row by one of instances 2..: no pair.)
+                reg [IW-1:0] j;
+                j = IW'(2 + (al_cnt / 64) % (INST - 2));
+                if (!pending[j]) begin
+                    rd_valid <= 1; rd_inst <= j; rd_row <= AW'(8 + (al_cnt / 64) % 4);
+                    pending[j] = 1; reads <= reads + 1;
+                    expect_row[j] = ram[j][AW'(8 + (al_cnt / 64) % 4)];
+                end
+            end else if (al_state == 2 || (al_state == 1 && alias_wf != 0)) begin
+                rd_valid <= 1; rd_inst <= i; rd_row <= r;
+                pending[i] = 1; reads <= reads + 1;
+                expect_row[i] = RDW_READ_FIRST ? ram[i][r] : merge(ram[i][r], d, m);
+                pairs <= pairs + 1;
+            end
+            wr_valid <= 1; wr_inst <= i; wr_row <= r; wr_data <= d[DW-1:0]; wr_mask <= m;
+            ram[i][r] = merge(ram[i][r], d, m);
+            writes <= writes + 1;
+            if (al_state == 0) al_state = 1;
+            else if (al_state == 1) begin
+                al_cnt = al_cnt + 1;
+                if (arhold > 0 && al_cnt == 100) ar_from = now;
+                if (al_cnt == alias_n) al_state = 2;
+            end else al_state = 3;
+        end
         // (free does not yet count the last cycle's requests: room for both.)
-        if (!reset && !stop && free >= 4 && ($urandom % 100) < 70) begin
+        if (alias_n == 0 && !reset && !stop && free >= 4 && ($urandom % 100) < ((zmix > 0) ? 100 : 70)) begin
             reg [IW-1:0] i;
             reg [AW-1:0] r, w;
             reg dr, dw;
@@ -191,6 +253,12 @@ module tb;
             dw = 1'($urandom % 2);
             if ($urandom % 4 == 0) begin r = AW'($urandom); w = AW'($urandom); end
             if ($urandom % 3 == 0) w = r;
+            if (zmix > 0) begin
+                r = (($urandom % 100) < zmix) ? AW'(ROWS / 2 + $urandom % (ROWS / 2)) : AW'($urandom % (ROWS / 2));
+                w = AW'($urandom % (ROWS / 2));
+                dr = 1'b1;
+                dw = ($urandom % 100) < 5;
+            end
             if (!pending[i] && (dr || dw)) begin
                 reg [DB-1:0] d;
                 reg [MW-1:0] m;
@@ -216,6 +284,14 @@ module tb;
         void'($value$plusargs("hi=%d", hi));
         void'($value$plusargs("stall=%d", stall));
         void'($value$plusargs("resets=%d", resets));
+        void'($value$plusargs("zmix=%d", zmix));
+        if ($test$plusargs("alias")) begin
+            alias_n = 65535;
+            void'($value$plusargs("alias=%d", alias_n));
+            void'($value$plusargs("alias_hot=%d", alias_hot));
+            void'($value$plusargs("alias_wf=%d", alias_wf));
+            void'($value$plusargs("arhold=%d", arhold));
+        end
         for (int i = 0; i < INST; ++i) begin
             pending[i] = 0;
             for (int r = 0; r < ROWS; ++r) ram[i][r] = '0;
@@ -245,7 +321,8 @@ module tb;
             wait (free == FW'(QUEUE));
             stop = 0;
         end
-        repeat (CYCLES / (resets + 1)) @(posedge clk);
+        if (alias_n > 0) wait (al_state == 3);
+        else repeat (CYCLES / (resets + 1)) @(posedge clk);
         stop = 1;
         repeat (20 * hi + 2000) @(posedge clk);
         for (int i = 0; i < INST; ++i)
@@ -253,9 +330,13 @@ module tb;
                 $display("FAIL: instance %0d's read never answered", i);
                 errors = errors + 1;
             end
+        // (The controller's telemetry: reads, writes, on-chip answers, host
+        // cycles the head read / head write waited, without room, a read on AXI.)
+        $display("tel: %0d %0d %0d %0d %0d %0d %0d at host cycle %0d", tel[0 +: 48], tel[48 +: 48], tel[96 +: 48],
+                 tel[144 +: 48], tel[192 +: 48], tel[240 +: 48], tel[288 +: 48], now);
         $display("%0d reads (%0d answered), %0d writes, %0d same-row pairs, hi %0d, stall %0d", reads, answered, writes,
                  pairs, hi, stall);
-        if (errors == 0 && reads > 100) $display("PASS");
+        if (errors == 0 && (reads > 100 || alias_n > 0)) $display("PASS");
         else $display("FAILED: %0d", errors);
         $finish;
     end

@@ -496,10 +496,40 @@ def frame_options(a):
             fold += f' advance-partials-terms={a.advance_partials_terms}'
     if getattr(a, 'go_partials', False):
         fold += ' go-partials'
+    if getattr(a, 'room_ahead_and_groups', False):
+        fold += ' room-ahead-and-groups'
+    if getattr(a, 'ring_cands_home', False):
+        fold += ' ring-cands-home'
+    if getattr(a, 'lookahead_step_regs', False):
+        fold += ' lookahead-step-regs'
+    if getattr(a, 'pp_write_reg', False):
+        fold += ' pp-write-reg'
+    if getattr(a, 'last_ahead', False):
+        fold += ' last-ahead'
+    if getattr(a, 'link_live_last', False):
+        fold += ' link-live-last'
+    if getattr(a, 'link_live_defer', False):
+        fold += ' link-live-defer'
+    if getattr(a, 'ready_ahead_split', False):
+        fold += ' ready-ahead-split'
+    if getattr(a, 'end_ahead', False):
+        fold += ' end-ahead'
+    if getattr(a, 'ring_landed_split', False):
+        fold += ' ring-landed-split'
+    if getattr(a, 'ready_ahead_terms', False):
+        fold += ' ready-ahead-terms'
+        if getattr(a, 'ready_ahead_terms_per', 1) != 1:
+            fold += f' ready-ahead-terms-per={a.ready_ahead_terms_per}'
     if getattr(a, 'room_ahead', False):
         fold += ' room-ahead'
         if getattr(a, 'room_regions', False):
             fold += ' room-regions'
+        if getattr(a, 'room_ahead_and', False):
+            if getattr(a, 'room_regions', False):
+                sys.exit('foldsim: --room-ahead-and is not with --room-regions')
+            fold += ' room-ahead-and'
+    elif getattr(a, 'room_ahead_and', False):
+        sys.exit('foldsim: --room-ahead-and needs --room-ahead (fold-static room-ahead-and)')
     elif getattr(a, 'room_regions', False):
         sys.exit('foldsim: --room-regions needs --room-ahead (fold-static room-regions)')
     if getattr(a, 'virtual_memories', None):
@@ -605,6 +635,10 @@ def frame_options(a):
         fold += ' vmem-slr-groups=' + ','.join(f'{c}:{g}' for c, g in vmem_slr_map(a.vmem_slr_groups))
     if getattr(a, 'port_plan_out', None):
         fold += f' port-plan-out={os.path.abspath(a.port_plan_out)}'
+    if getattr(a, 'vmem_ready_reads', False):
+        fold += ' vmem-ready-reads'
+    if getattr(a, 'vmem_members_out', None):
+        fold += f' vmem-members-out={os.path.abspath(a.vmem_members_out)}'
     if getattr(a, 'pp_beat_bits', 0):
         fold += f' pp-beat-bits={a.pp_beat_bits}'
     for opt in ('stream_masters', 'stream_master_bits', 'stream_move_bits', 'pp_chunk_min_columns', 'stream_stripe',
@@ -621,6 +655,18 @@ def frame_options(a):
         fold += ' link-pending-counts'
     if getattr(a, 'link_engines', False):
         fold += ' link-engines'
+    if getattr(a, 'vmem_fixed', False):
+        fold += ' vmem-fixed'
+    if getattr(a, 'vmem_min_frame', 0):
+        fold += f' vmem-min-frame={a.vmem_min_frame}'
+    if getattr(a, 'vmem_sir_engine', False):
+        fold += ' vmem-sir-engine'
+    if getattr(a, 'vmem_link_engine', False):
+        fold += ' vmem-link-engine'
+    if getattr(a, 'vmem_link_engines', 0):
+        fold += f' vmem-link-engines={a.vmem_link_engines}'
+    if getattr(a, 'link_engine_span', 0):
+        fold += f' link-engine-span={a.link_engine_span}'
     if getattr(a, 'link_hbm_beat_rows', False):
         fold += ' link-hbm-beat-rows'
     if getattr(a, 'link_landing_block', 0):
@@ -680,18 +726,38 @@ def frame_options(a):
         fold += f' slr-kept={a.slr_kept}'
     if getattr(a, 'slr_link_rams', False):
         fold += ' slr-link-rams'
+    if getattr(a, 'slr_group_vmem', False):
+        fold += ' slr-group-vmem'
+    if getattr(a, 'link_reader_ram_report', False):
+        fold += ' link-reader-ram-report'
+    if getattr(a, 'slr_groups', False) and (getattr(a, 'vmem_engines', '') in ('local', 'auto')
+                                            or (getattr(a, 'vmem_group', None) or '').startswith('slr')):
+        # (The flow pins each virtual memory's controller in its memory's group: its ports' nets are the group's.)
+        fold += ' slr-vmem-ports-local'
     if getattr(a, 'slr_group_ports', False):
         fold += ' slr-group-ports'
     if getattr(a, 'slr_env_home', False):
         fold += ' slr-env-home'
+    if getattr(a, 'slr_env_valid_reg', False):
+        fold += ' slr-env-valid-reg'
+    if getattr(a, 'slr_env_in_home', False):
+        fold += ' slr-env-in-home'
     if getattr(a, 'slr_group_outputs', False):
         fold += ' slr-group-outputs'
+    if getattr(a, 'ports_room_ahead', False):
+        fold += ' ports-room-ahead'
     if getattr(a, 'slr_cross_select', False):
         fold += ' slr-cross-select'
+    if getattr(a, 'slr_cross_select_no_deeper', False):
+        fold += ' slr-cross-select-no-deeper'
     if getattr(a, 'slr_cross_cofactor', None):
         fold += f' slr-cross-cofactor={a.slr_cross_cofactor}'
+    if getattr(a, 'slr_cross_cofactor_outputs', False):
+        fold += ' slr-cross-cofactor-outputs'
     if getattr(a, 'slr_hop_registers', False):
         fold += ' slr-hop-registers'
+    if getattr(a, 'slr_serial_receive', False):
+        fold += ' slr-serial-receive'
     if getattr(a, 'slr_group_control', False):
         fold += ' slr-group-control'
     if getattr(a, 'slr_group_reset', False):
@@ -970,7 +1036,8 @@ def choose_pages(a, foldsim_opt, flat, passes, out, fold):
     names = sorted({re.sub(r'_copy\d+$', '', c) for c in classes})
     est = foldsim_degree.class_estimates(models, names)
     m = re.search(r'virtual-memories=(\S+)', fold)
-    est = foldsim_degree.split_virtual(est, m.group(1) if m else '')
+    # (`auto` names no memory: the fold picks by size.)
+    est = foldsim_degree.split_virtual(est, m.group(1) if m and m.group(1) != 'auto' else '')
     entries = a.register_state_entries if a.register_state_entries is not None else 2
     spec, frame, res = foldsim_degree.choose_pages(
         cal, est, classes, foldsim_degree.parse_classes(text), ii,
@@ -1049,6 +1116,7 @@ def state_policy(a, out):
     cap = foldsim_degree.state_policy(calp, budget, region, rf, ram)
     if a.state_home == 'onchip':
         foldsim_degree.storage.ONCHIP_ONLY = True
+    foldsim_degree.storage.POLISH_TIE = a.state_tie
     if a.state_home == 'hybrid':
         foldsim_degree.HYBRID_ROW_BITS = a.hybrid_row_bits
     # The HBM the card measured: --hbm-calibration, else the one the region
@@ -1217,7 +1285,7 @@ def choose_state(a, foldsim_opt, flat, passes, out, fold):
     cal = json.load(open(path)) if path != 'none' and os.path.exists(path) else None
     names = sorted({re.sub(r'_copy\d+$', '', c) for c in classes})
     m = re.search(r' virtual-memories=(\S+)', fold)
-    pattern = m.group(1) if m else ''
+    pattern = m.group(1) if m and m.group(1) != 'auto' else ''   # (`auto` names no memory: the fold picks by size)
     est = foldsim_degree.split_virtual(foldsim_degree.class_estimates(models, names), pattern)
     entries = a.register_state_entries if a.register_state_entries is not None else 2
     weights = json.load(open(a.vmem_weights)) if a.vmem_weights else None
@@ -1482,7 +1550,8 @@ def slr_options(a, foldsim_opt, models, fold, out):
             level_rams = (round(10 * max(0.0, top.get('uram', 0) - kernel.get('uram', 0))),
                           round(10 * max(0.0, top.get('bram', 0) - kernel.get('bram', 0))))
             measured = measured['copies']
-            rams = {c: (round(10 * m.get('uram', 0)), round(10 * m.get('bram', 0))) for c, m in measured.items()}
+            rams = {c: (round(10 * m.get('uram', 0)), round(10 * m.get('bram', 0)), round(m.get('lutram', 0)))
+                    for c, m in measured.items()}
             # (--vmem-controller s28: the site file's kernel holds its recipe's own virtual-memory controllers; the
             # kernel here is that recipe's rest (host control, memory endpoints: foldsim_sll_check.kernel_resources on
             # the site file's netlist) and the region controllers, one an SLR in that SLR (s28_regions below).)
@@ -1493,6 +1562,17 @@ def slr_options(a, foldsim_opt, models, fold, out):
                 sites[c] = round(measured[c]['lut'] * spl)
         print(f'foldsim: copy sites measured from {a.slr_sites} ({sum(c in measured for c in sites)} of {len(sites)})',
               file=sys.stderr)
+        if rams:
+            # An SLL check's copies hold the links read into them and their resident state RAMs (its netlist
+            # resources charge a link to its reader), and its level and kernel are reserved below: fold-static's own
+            # charge of them (slr-charge-links, slr-level-reserve) would count them twice.
+            if getattr(a, 'slr_charge_links', False):
+                a.slr_charge_links = False
+                print(f'foldsim: --slr-charge-links left out: the links and resident state are in {a.slr_sites}\'s '
+                      'copies', file=sys.stderr)
+            if getattr(a, 'slr_level_reserve', ''):
+                sys.exit(f'foldsim: --slr-level-reserve with --slr-sites {a.slr_sites}: the level and the kernel are '
+                         "that SLL check's (measured)")
     if a.slr_region:
         # Unequal SLRs: group g is the region's g-th SLR, each with its own
         # capacity (its LUTs, with margin, in LUT sites); the floorplan names it.
@@ -1539,30 +1619,68 @@ def slr_options(a, foldsim_opt, models, fold, out):
                   + ', '.join(f'{caps[g][0]} {lut_:.0f} LUTs / {b:.1f} RAMB36' for g, (lut_, b) in enumerate(s28r)),
                   file=sys.stderr)
         caps_more = None
+        # --slr-charge-links / --slr-level-reserve / --slr-vmem-charge: every group judged in every resource (LUT sites,
+        # URAM288 and RAMB36 in tenths, LUTs of distributed RAM), its SLR's at the region's margins, with what the
+        # group holds besides its copies charged by fold-static (slr-charge-links: the links its classes read and
+        # their resident state RAMs; the level's reserve off the level's group; each virtual memory's controller).
+        charge = getattr(a, 'slr_charge_links', False) or getattr(a, 'slr_level_reserve', '') \
+            or getattr(a, 'slr_vmem_charge', '') or getattr(a, 'slr_glue_measured', '')
+        if charge and not (a.slr_sites and rams):
+            rj2 = a.slr_region if a.slr_region != 'v80' else os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'foldsim_v80_slr.json')
+            r2 = json.load(open(rj2))
+            rf = a.slr_ram_fill or r2['margin']
+            caps_more = [[round(10 * rf * slr['uram']), round(10 * rf * slr['ramb36']),
+                          round(slr.get('margin', r2['margin']) * slr['lutram_luts'])] for slr in r2['slrs']]
+            rams = {}
         if a.slr_sites and rams:
             rj2 = a.slr_region if a.slr_region != 'v80' else rj
             r2 = json.load(open(rj2))
             rf = a.slr_ram_fill or r2['margin']
             caps_more = [[round(10 * rf * slr['uram']), round(10 * rf * slr['ramb36'])]
+                         + ([round(slr.get('margin', r2['margin']) * slr['lutram_luts'])] if charge else [])
                          for slr in r2['slrs']]
             if level is not None:
-                caps_more[level] = [max(0, x - y) for x, y in zip(caps_more[level], level_rams)]
+                caps_more[level] = [max(0, x - y) for x, y in zip(caps_more[level], level_rams + (0,))]
             if kernel:
                 for g, slr in enumerate(r2['slrs'][:len(caps_more)]):
-                    for j, (key, tkey) in enumerate((('uram', 'uram'), ('bram', 'ramb36'))):
+                    for j, (key, tkey) in enumerate((('uram', 'uram'), ('bram', 'ramb36'), ('lutram', 'lutram_luts'))
+                                                    [:len(caps_more[g])]):
                         tot = sum(x[tkey] for x in r2['slrs']) or 1
-                        caps_more[g][j] = max(0, caps_more[g][j] - round(10 * kernel.get(key, 0) * slr[tkey] / tot))
+                        caps_more[g][j] = max(0, caps_more[g][j] - round((1 if j == 2 else 10) * kernel.get(key, 0)
+                                                                         * slr[tkey] / tot))
             for g, (_, b) in enumerate(s28r[:len(caps_more)]):
                 caps_more[g][1] = max(0, caps_more[g][1] - round(10 * b))
-            print('foldsim: SLR groups\' URAM288 / RAMB36 (tenths) at most '
-                  + ', '.join(f'{n} {u}/{b}' for (n, _), (u, b) in zip(caps, caps_more)), file=sys.stderr)
+        if caps_more:
+            print('foldsim: SLR groups\' URAM288 / RAMB36 (tenths) ' + ('/ LUTs of distributed RAM ' if charge else '')
+                  + 'at most ' + ', '.join(f'{n} ' + '/'.join(str(x) for x in m) for (n, _), m in zip(caps, caps_more)),
+                  file=sys.stderr)
         print(f'foldsim: {len(caps)} SLR groups of at most '
               + ', '.join(f'{n} {c}' for n, c in caps) + ' LUT sites; copies: '
               + ', '.join(f'{c} {s}' for c, s in sites.items()), file=sys.stderr)
         if caps_more:
+            kinds = len(caps_more[0])
             opts = (f' slr-groups={len(caps)} slr-capacities='
-                    + ','.join(f'{c}/{u}/{b}' for (_, c), (u, b) in zip(caps, caps_more)) + ' slr-sites='
-                    + ','.join(f'{c}:{s}/{rams.get(c, (0, 0))[0]}/{rams.get(c, (0, 0))[1]}' for c, s in sites.items()))
+                    + ','.join(f'{c}/' + '/'.join(str(x) for x in m) for (_, c), m in zip(caps, caps_more)) + ' slr-sites='
+                    + ','.join(f'{c}:{s}/' + '/'.join(str(x) for x in rams.get(c, (0, 0, 0))[:kinds])
+                               for c, s in sites.items())
+                    + (' slr-resources=uram10,bram10,lutram' if kinds == 3 else ''))
+            spl_ = json.load(open(a.slr_region if a.slr_region not in ('', 'v80') else os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'foldsim_v80_slr.json')))['sites_per_lut']
+            def vec(spec):
+                # lut:N,lutram:N,bram:N,uram:N (LUTs, RAMB36, URAM288) -> sites/uram10/bram10/lutram
+                d = dict(kv.split(':') for kv in spec.split(',') if kv)
+                f = lambda k: float(d.get(k, 0))
+                return f'{round(f("lut") * spl_)}/{round(10 * f("uram"))}/{round(10 * f("bram"))}/{round(f("lutram"))}'
+            if getattr(a, 'slr_charge_links', False):
+                opts += f' slr-charge-links slr-sites-per-lut={round(1000 * spl_)}'
+            if getattr(a, 'slr_level_reserve', ''):
+                opts += f' slr-level-reserve={vec(a.slr_level_reserve)}'
+            if getattr(a, 'slr_vmem_charge', ''):
+                opts += f' slr-vmem-charge={vec(a.slr_vmem_charge)}'
+            if getattr(a, 'slr_glue_measured', ''):
+                opts += f' slr-glue-measured={os.path.abspath(a.slr_glue_measured)}' + (
+                    '' if getattr(a, 'slr_charge_links', False) else f' slr-sites-per-lut={round(1000 * spl_)}')
         else:
             opts = (f' slr-groups={len(caps)} slr-capacities={",".join(str(c) for _, c in caps)} slr-sites='
                     + ','.join(f'{c}:{s}' for c, s in sites.items()))
@@ -2377,6 +2495,78 @@ def vmem_slr_map(spec):
     return out
 
 
+# `vmem-sir-engine` / `vmem-link-engine`: the simulator's fixed engines
+# (foldsim_vmem_engine, its ve<k>_* ports), foldsim.vengines entries
+# D:L:FENCE:BW:ROWS[:GROUP] in ve<k>_ order. GROUP: the engine's SLR group (the
+# compiler's, the index of the region's `slrs` and of --vmem-slr-groups'
+# groups); absent or -1 without SLR groups.
+VENGINE_FIELDS = ('D', 'L', 'FENCE', 'BW', 'ROWS', 'GROUP')
+
+
+def vengines_of(sim_text):
+    """[{D, L, FENCE, BW, ROWS, GROUP}] of the simulator's foldsim.vengines (GROUP -1 where absent)."""
+    ves = re.search(r'foldsim\.vengines = \[(.*?)\]', sim_text)
+    out = []
+    for entry in re.findall(r'"([^"]*)"', ves.group(1)) if ves else []:
+        xs = [int(x) for x in entry.split(':')]
+        if len(xs) not in (5, 6):
+            sys.exit(f'foldsim: foldsim.vengines entry {entry!r} is not D:L:FENCE:BW:ROWS[:GROUP]')
+        out.append(dict(zip(VENGINE_FIELDS, xs + [-1] * (6 - len(xs)))))
+    return out
+
+
+def vengine_layout(engines, grouped):
+    """Each engine's region in the kernel's vmem space, after the virtual
+    memories' and the static ports' (where those are on the vmem masters):
+    ROWS beats of 64 bytes, a power of two of at least 4 KiB (ABW: the
+    engine's beat address bits, log2 of the region's beats), aligned to its
+    size (the engine puts its beat under base's upper bits: no adder). The
+    engines' part starts at the first ALIGN boundary (the largest region) at
+    or after the parts before it, the kernel rounding up (VMEM_BASE is 4 KiB
+    aligned): the part reserves ALIGN - 4 KiB for that, then the regions,
+    largest first, so each is aligned once the part is. Sets ABW, BASE (the
+    region's offset in the part) and SLR (GROUP under --vmem-slr-groups,
+    `grouped`, else -1) of each; returns (ALIGN, the part's bytes)."""
+    for e in engines:
+        e['ABW'] = max(6, (max(1, e['ROWS']) - 1).bit_length())
+        if e['ABW'] > e['BW']:
+            sys.exit(f'foldsim: a fixed engine of {e["ROWS"]} rows passes its {e["BW"]}-bit beat port')
+        e['SLR'] = e['GROUP'] if grouped and e['GROUP'] >= 0 else -1
+    if not engines:
+        return 0, 0
+    align = max(1 << (e['ABW'] + 6) for e in engines)
+    off = 0
+    for e in sorted(engines, key=lambda e: -e['ABW']):
+        e['BASE'] = off
+        off += 1 << (e['ABW'] + 6)
+    return align, align - 4096 + off
+
+
+def write_vengines_vh(f, engines, align, region):
+    """foldsim_sim.vh's fixed engines: FOLDSIM_VENGINES, each engine's
+    FOLDSIM_VENGINE<k>_{D,L,FENCE,BW,ROWS,ABW,BASE,SLR} and the part's
+    FOLDSIM_VENGINE_ALIGN and FOLDSIM_VENGINE_REGION_BYTES (vengine_layout)."""
+    if not engines:
+        return
+    f.write(f'`define FOLDSIM_VENGINES {len(engines)}\n')
+    for k, e in enumerate(engines):
+        for key in ('D', 'L', 'FENCE', 'BW', 'ROWS', 'ABW'):
+            f.write(f'`define FOLDSIM_VENGINE{k}_{key} {e[key]}\n')
+        f.write(f"`define FOLDSIM_VENGINE{k}_BASE 64'h{e['BASE']:x}\n")
+        f.write(f'`define FOLDSIM_VENGINE{k}_SLR {e["SLR"]}\n')
+    f.write(f"`define FOLDSIM_VENGINE_ALIGN 64'h{align:x}\n")
+    f.write(f"`define FOLDSIM_VENGINE_REGION_BYTES 64'h{region:x}\n")
+
+
+def schedule_slr_pairs(sched):
+    """[(class, group)] of the fold's own SLR groups, from its schedule report's `  slr<g> (<n> sites): <classes>`
+    lines (none without --slr-groups)."""
+    out = []
+    for m in re.finditer(r'^\s+slr(\d+) \(\d+ sites\): (.*)$', sched, re.M):
+        out += [(c, int(m.group(1))) for c in m.group(2).split()]
+    return out
+
+
 def page_engine_slr(sched, pairs):
     """{`__pages<k>`: SLR group} of the schedule's page engines under --vmem-slr-groups (`pairs`): the group most of
     its members name (see vmem_slr_of); a static port vp<k> of vport-engines is page engine k."""
@@ -2449,7 +2639,8 @@ def vmem_slr_of(info, sched, pairs):
     of = dict(pairs)
     engines = page_engine_slr(sched, pairs)
     ctrls = info.get('vmem_groups') or info.get('vmem') or []
-    return [engines.get(c['class'], of.get(c['class'], -1)) for c in ctrls]
+    # (A pool, --vmem-group slr: the group it was made for.)
+    return [c['slr_group'] if c.get('pool') else engines.get(c['class'], of.get(c['class'], -1)) for c in ctrls]
 
 
 def vmem_groups(vmems, choice, weights=None, kz_bits=0):
@@ -2499,6 +2690,86 @@ def vmem_groups(vmems, choice, weights=None, kz_bits=0):
         for j, k in enumerate(ks):
             vmems[k].update(group=len(groups), group_member=j,
                             base=offset + vmems[k]['group_row'] * first['instances'] * first['row_bytes'])
+        groups.append(g)
+        offset += -(-g['bytes'] // 4096) * 4096
+    return groups
+
+
+def vmem_entries(vmems, sched):
+    """Each virtual memory's entries a frame to its controller, from the schedule report: a class's memory its class's
+    instances (a state pass a frame each, its read and write one entry); a tagged one (a vmem-rings image) twice its
+    class's (the answers' writes and the prefetches); a page engine (`__pages<k>`) the larger of its reads and writes a
+    frame (`page engine traffic`: a read and a write of a host cycle are one entry)."""
+    inst = {m.group(1): int(m.group(2)) for m in re.finditer(r'^  (\S+) x(\d+)\b', sched, re.M)}
+    traffic = {f'__pages{m.group(1)}': max(int(m.group(2)), int(m.group(3)))
+               for m in re.finditer(r'page engine traffic (\d+): reads (\d+) writes (\d+)', sched)}
+    out = []
+    for v in vmems:
+        n = inst.get(v['class'], v.get('instances', 1))
+        out.append(traffic[v['class']] if v['class'] in traffic else (2 * n if v.get('tag_width') else n))
+    return out
+
+
+def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None, entries=None):
+    """--vmem-group slr: the kernel's controllers, one per SLR group and read-during-write order
+    (foldsim_vmem_pool: a request queue and per-member row descriptors in front of one controller), its members the
+    virtual memories of every class in that group (`slrs`: each memory's group, -1 where none), whatever their
+    instances, rows, data and mask widths, tags (a vmem-rings image's) and pages (an off-chip page column, whose read
+    and write of a host cycle are two instances'). Member m's row r of instance i is the controller's row
+    pool_base_m | (i << row_width_m) | r: a block of 2^(instance bits - tag bits + row bits) rows, the blocks placed
+    largest first (so aligned); the controller's rows are the widest member's bytes. A pool of one memory is that
+    memory's own controller. `per` (slr:K): at most K pools per SLR group and order, the memories given out largest
+    load first to the least loaded (LPT; a memory's load its entries a frame, `entries` (vmem_entries), else its
+    instances, times its weight, `weights` by port or memory name, else 1): a pool issues one entry a host cycle, so K pools take K times its members' traffic. Regions 4 KiB
+    aligned; each memory's `base` is its block's offset in the vmem space. Updates `vmems` in place."""
+    keys = {}
+    for k, v in enumerate(vmems):
+        keys.setdefault((slrs[k], v['read_first']), []).append(k)
+    weights = weights or {}
+    load = lambda k: (entries[k] if entries else vmems[k]['instances']) * float(
+        weights.get(vmems[k]['port'], weights.get(vmems[k]['memory'], 1.0)))
+    parts = {}
+    for key, ks in keys.items():
+        bins = [[0.0, []] for _ in range(min(per, len(ks)))]
+        for k in sorted(ks, key=lambda k: (-load(k), k)):
+            b = min(bins, key=lambda b: b[0])
+            b[0] += load(k)
+            b[1].append(k)
+        for i, (_, b) in enumerate(bins):
+            parts[key + (i,)] = sorted(b)
+    groups, offset = [], 0
+    for (slr, rf, _), ks in sorted(parts.items(), key=lambda kv: kv[1][0]):
+        if len(ks) == 1:
+            v = vmems[ks[0]]
+            dw = -(-v['data_width'] // 8) * 8
+            g = {'members': ks, 'size': 1, 'class': v['class'], 'inst_width': v['inst_width'],
+                 'instances': v['instances'], 'rows': 1 << v['row_width'], 'row_width': v['row_width'],
+                 'data_width': dw, 'mask_width': dw // 8 if v['mask_width'] > 1 else 1, 'read_first': rf,
+                 'row_bytes': v['row_bytes'], 'base': offset,
+                 'bytes': (1 << v['row_width']) * v['instances'] * v['row_bytes'],
+                 'known_zero': v['known_zero'], 'kz_shift': v['kz_shift']}
+            if v.get('tag_width'):
+                g['tag_width'] = v['tag_width']
+            v.update(group=len(groups), group_member=0, group_row=0, base=offset)
+        else:
+            block = {k: vmems[k]['inst_width'] - vmems[k].get('tag_width', 0) + vmems[k]['row_width'] for k in ks}
+            pbase, at = {}, 0
+            for k in sorted(ks, key=lambda k: (-block[k], k)):
+                pbase[k] = at
+                at += 1 << block[k]
+            rows = at
+            dw = -(-max(vmems[k]['data_width'] for k in ks) // 8) * 8
+            rb = max(vmems[k]['row_bytes'] for k in ks)
+            g = {'members': ks, 'size': len(ks), 'class': 'pool', 'pool': True, 'slr_group': slr,
+                 'classes': sorted({vmems[k]['class'] for k in ks}),
+                 'inst_width': max(vmems[k]['inst_width'] for k in ks), 'instances': 1, 'rows': rows,
+                 'row_width': max(1, (rows - 1).bit_length()), 'data_width': dw,
+                 'mask_width': dw // 8 if any(vmems[k]['mask_width'] > 1 for k in ks) else 1, 'read_first': rf,
+                 'row_bytes': rb, 'base': offset, 'bytes': rows * rb}
+            g['known_zero'], g['kz_shift'] = vmem_known_zero(rows, kz_bits)
+            for j, k in enumerate(ks):
+                vmems[k].update(group=len(groups), group_member=j, group_row=0, pool_base=pbase[k],
+                                base=offset + pbase[k] * rb)
         groups.append(g)
         offset += -(-g['bytes'] // 4096) * 4096
     return groups
@@ -2731,6 +3002,50 @@ def build_parser():
                     help='with --static and virtual memories: the pending-read bits the frame decision waits '
                          'on read a host cycle ahead into registers (the decision an AND of registers), each '
                          'class\'s bubble register kept apart; the same values (fold-static ready-ahead)')
+    ap.add_argument('--room-ahead-and-groups', action='store_true',
+                    help='with --room-ahead-and and SLR groups: a room register a group (vroom_and_s<g>) of the '
+                         'controllers whose answers it reads, built there; the same values '
+                         '(fold-static room-ahead-and-groups)')
+    ap.add_argument('--ring-cands-home', action='store_true',
+                    help='with shared vmem ring images and SLR groups: each image grant candidate register in its '
+                         'ring\'s group; the same values (fold-static ring-cands-home)')
+    ap.add_argument('--lookahead-step-regs', action='store_true',
+                    help='each lookahead register\'s step within the frame from a lookahead register of its own, not '
+                         'a table of the position: a readiness term\'s lead starts at registers (fold-static '
+                         'lookahead-step-regs)')
+    ap.add_argument('--last-ahead', action='store_true',
+                    help='with vmem rings and lookahead tables: a ring skip term\'s frame-last compare from a register '
+                         '(its next a select of constants and a lookahead register): a readiness term\'s lead no '
+                         'longer starts at the position\'s increment; the same values (fold-static last-ahead)')
+    ap.add_argument('--link-live-last', action='store_true',
+                    help='a link read of several sources, one read this host cycle (from an instance output): the '
+                         'choice an AND-OR by registered compares, not the select tree; the same values (fold-static '
+                         'link-live-last)')
+    ap.add_argument('--link-live-defer', action='store_true',
+                    help='a link read of several sources: each source\'s write scheduled a host cycle further ahead '
+                         'of the read than forwarding needs (same SLR group), so none is forwarded from an instance '
+                         'output into the select; the schedule may move, the same values (fold-static '
+                         'link-live-defer)')
+    ap.add_argument('--end-ahead', action='store_true',
+                    help='the lookahead registers\' frame end from a register of its own, not the position\'s '
+                         'compares; the same values (fold-static end-ahead)')
+    ap.add_argument('--ring-landed-split', action='store_true',
+                    help='with vmem ring class control: a readiness term per ring (its landed bit at the entry), '
+                         'not the rings\' landed bits ANDed; the same values (fold-static ring-landed-split)')
+    ap.add_argument('--pp-write-reg', action='store_true',
+                    help='state-in-ram-pp: on-chip column writes registered a host cycle (needs II >= 4; fold-static '
+                         'pp-write-reg)')
+    ap.add_argument('--ready-ahead-terms', action='store_true',
+                    help='with --static and virtual memories: each readiness term of the frame decision whose '
+                         'logic reads only registers (a vmem ring use\'s landed bit, a pending term) computed a '
+                         'host cycle ahead into a register in the SLR group it is built in, so what crosses into '
+                         'other groups\' decision is a register; the same values (fold-static ready-ahead-terms)')
+    ap.add_argument('--ready-ahead-split', action='store_true',
+                    help='with --ready-ahead-terms: each term register split by the decision\'s late values (advance, go) '
+                         'into a register a cofactor, read as a select by the late values registered: no term '
+                         'register\'s next reads them; the same values (fold-static ready-ahead-split)')
+    ap.add_argument('--ready-ahead-terms-per', type=int, default=1,
+                    help='with --ready-ahead-terms: at most this many terms of one group a register (ANDed)')
     ap.add_argument('--go-partials', action='store_true',
                     help='the frame\'s start (go: every input token and output room), with or without virtual memories, '
                          'retimed into partials alike, a register a source group (foldsim-fold-static '
@@ -2755,6 +3070,10 @@ def build_parser():
                     help='with --static and virtual memories: each controller\'s room term of the frame decision '
                          'registered (free a host cycle before, two entries more); exact, may add host cycles '
                          'near a full controller (fold-static room-ahead)')
+    ap.add_argument('--room-ahead-and', action='store_true',
+                    help='with --room-ahead: the controllers\' room compares ANDed and registered once (vroom_and), '
+                         'not a register each: the same values, the decision one register past them '
+                         '(fold-static room-ahead-and)')
     ap.add_argument('--room-regions', action='store_true',
                     help='with --room-ahead: each controller\'s free count through two register stages, as an '
                          'environment input under --slr-group-env (the first in the level, kept whole; the second '
@@ -2845,11 +3164,15 @@ def build_parser():
                          "amount's low ceil(log2 width) bits and an OR of the rest (out of range), so a pass "
                          'split carries those bits, not the whole amount (foldsim-narrow-shift-amounts; exact; '
                          '0: none)')
-    ap.add_argument('--vmem-group', metavar='copy|N|auto[:M]',
+    ap.add_argument('--vmem-group', metavar='copy|slr[:K]|N|auto[:M]',
                     help="with --virtual-memories: one kernel controller (foldsim_vmem_group) for a "
                          "class copy's virtual memories of the same row size and read-during-write "
                          "order (copy), or for at most N of them, or (auto) M controllers in all "
                          "(default 32) spread by expected accesses (--vmem-weights, else instances); "
+                         "or (slr[:K], with --slr-groups) one controller (K, the memories balanced by expected "
+                         "accesses) per SLR group and read-during-write order for the memories of every class "
+                         "in it (foldsim_vmem_pool: a request queue and per-member row descriptors, any "
+                         "instances, rows, widths, tags and pages); "
                          "each memory keeps its own region within the controller's, and the "
                          "simulator's ports are unchanged. Absent: a controller per memory")
     ap.add_argument('--vmem-weights', metavar='JSON',
@@ -2928,6 +3251,26 @@ def build_parser():
                     help='the HBM link streams of a reader class share one fixed stream engine (one page engine, '
                          'one request sequencer, one landing ring sized by the round trip and its rate); needs '
                          '--page-engines (foldsim-fold-static link-engines)')
+    ap.add_argument('--vmem-fixed', action='store_true',
+                    help='the fixed virtual-memory shell: engines, rings and windows sized by the device and the class '
+                         'list, never by N (foldsim-fold-static vmem-fixed); with --page-engines and --link-engines')
+    ap.add_argument('--vmem-sir-engine', action='store_true',
+                    help="a PP class's packed stores (a row an instance) as a member of a fixed engine "
+                         '(foldsim_vmem_engine, ports ve<k>_*): forwarded through its ring or streamed from HBM, '
+                         'no storage indexed by the instance (foldsim-fold-static vmem-sir-engine)')
+    ap.add_argument('--vmem-link-engine', action='store_true',
+                    help="a late link's reads (read in the frame they are written) as the member of a fixed engine "
+                         '(foldsim_vmem_engine, ports ve<k>_*): forwarded through its ring or streamed from HBM, '
+                         'no memory an entry a producer instance (foldsim-fold-static vmem-link-engine)')
+    ap.add_argument('--vmem-link-engines', type=int, default=0, metavar='E',
+                    help='with --vmem-link-engine: the link engines, a device constant (0: the pass default, 4)')
+    ap.add_argument('--link-engine-span', type=int, default=0, metavar='S',
+                    help='with --link-engines: the most landings a pass one link engine makes (0: no limit): a '
+                         "reader's streams split over engines landing side by side, so a pass holds the reader's "
+                         'link port S + 2 positions, not all its streams\' landings (foldsim-fold-static '
+                         'link-engine-span)')
+    ap.add_argument('--vmem-min-frame', type=int, default=0, metavar='HC',
+                    help='with --vmem-fixed: the shortest frame (0: twice the stream lead + 64)')
     ap.add_argument('--link-pending-counts', action='store_true',
                     help='with --link-hbm-beat-bits: a pending bit a landing slot, its beats counted in distributed '
                          'RAM, not a pending bit a beat in flops (foldsim-fold-static link-pending-counts)')
@@ -2962,6 +3305,10 @@ def build_parser():
     ap.add_argument('--vport-copy', action='store_true',
                     help='with --vport-engines and --vmem-rings: ring answers copied into their images by the port '
                          '(foldsim-fold-static vport-copy)')
+    ap.add_argument('--vport-copy-queue', type=int, default=32, metavar='Q',
+                    help='the queue of a static port that copies images (--vport-copy): Q entries (a power of two, '
+                         '32 or more; default 32, the other ports\' and the compiler\'s rooms). Its image writes hold '
+                         'a queue entry a round trip: a deeper queue streams them faster (FOLDSIM_VPORT<p>_QUEUE)')
     ap.add_argument('--vmem-fold-on-engines', action='store_true',
                     help='with --vmem-on-engines and --fold-store-stream: streamed folded stores on page engines '
                          '(their issues\' positions) instead of controllers of their own (foldsim-fold-static '
@@ -2985,6 +3332,13 @@ def build_parser():
     ap.add_argument('--vport-fence-shift', type=int, default=4, metavar='FS',
                     help='with --vport-engines: the ports\' fence sample interval\'s log2 (0: every read waits for '
                          'every earlier write)')
+    ap.add_argument('--vmem-ready-reads', action='store_true',
+                    help='a virtual memory no ready pass reads is waited for by the state pass alone and needs its '
+                         'answer by the next state pass (foldsim-fold-static vmem-ready-reads; exact): a32-X16 11-20')
+    ap.add_argument('--vmem-members-out', metavar='JSON',
+                    help='report only: every HBM member (class virtual memories, state-row columns, page columns, '
+                         'folded stores, link streams) as a member record, the input of a device-constant engine '
+                         'placement (foldsim-fold-static vmem-members-out; VMEM/SPLIT.md): a32-X16 11-20')
     ap.add_argument('--port-plan-out', metavar='JSON',
                     help='report only: every HBM member\'s request positions (page engine members as placed, class '
                          'virtual memories\' state passes and issues) in this JSON file, a static-port placement '
@@ -3105,6 +3459,13 @@ def build_parser():
                     help='with --slr-groups: the assignments (fewest link bits between groups) scheduled to choose '
                          'the shortest frame, stopping at one at the modulo lower bound (foldsim-fold-static '
                          'slr-kept; default 8)')
+    ap.add_argument('--slr-cross-select-no-deeper', action='store_true',
+                    help='with --slr-cross-select: a select registered a host cycle ahead only where its lead is no '
+                         'deeper than the select (foldsim-fold-static slr-cross-select-no-deeper)')
+    ap.add_argument('--slr-serial-receive', action='store_true',
+                    help='with --slr-serialize: each chunk of a serialized link taken into a register in the reader\'s '
+                         'group first, so the crossing route ends at one load; the link one host cycle longer '
+                         '(foldsim-fold-static slr-serial-receive)')
     ap.add_argument('--slr-hop-registers', action='store_true',
                     help='with --slr-groups: a link between groups k > 1 SLRs apart is registered once per SLR '
                          'boundary, k host cycles (foldsim-fold-static slr-hop-registers); else one register whose '
@@ -3123,15 +3484,36 @@ def build_parser():
                     help='with --slr-groups: a select of crossing data (a link read forwarding the crossing write) '
                          'registered a host cycle ahead (foldsim-fold-static slr-cross-select): a32-X16 11-19, the '
                          'forwarding compare put the crossing chunk 2 LUT levels before the read register')
+    ap.add_argument('--slr-cross-cofactor-outputs', action='store_true',
+                    help='with --slr-cross-cofactor: the frame decision partials expanded over their partition '
+                         'instances\' one-bit outputs too, the deepest first (foldsim-fold-static '
+                         'slr-cross-cofactor-outputs; the same function): a32-X16 11-20, vpart 12 levels')
+    ap.add_argument('--ports-room-ahead', action='store_true',
+                    help='each output\'s room term of the frame start registered from the host cycle before '
+                         '(foldsim-fold-static ports-room-ahead; exact, host cycles move only near a full queue): '
+                         'a32-X16 11-20, the folded ports\' room leads put go\'s partials at 13-15 levels')
     ap.add_argument('--slr-group-outputs', action='store_true',
                     help='with --slr-groups: an unfolded output one group produces built in that group (its link '
                          'reads, queue and dues; foldsim-fold-static slr-group-outputs; the same logic): a32-X16 11-19, '
                          'the env-sink outputs busy / dcr_rsp met the target model\'s outputs in the level across SLR1|SLR2')
+    ap.add_argument('--slr-env-in-home', action='store_true',
+                    help='with --slr-group-env and --slr-group-own: an input channel\'s first stage register read by '
+                         'one SLR group alone is in that group, not the level (foldsim-fold-static slr-env-in-home): '
+                         'S64 11-23, v16k\'s folded memory response (endpoint in SLR0, reader in SLR1) went through '
+                         'the level\'s first stage in SLR2')
+    ap.add_argument('--slr-env-valid-reg', action='store_true',
+                    help='with --slr-group-env: an output channel\'s presented valid a register (its next the valid a '
+                         'host cycle ahead): the channel leaves its group from registers alone (fold-static '
+                         'slr-env-valid-reg)')
     ap.add_argument('--slr-env-home', action='store_true',
                     help='with --slr-group-env: an output channel one SLR group computes (a folded record, with '
                          '--slr-group-ports) gets its elastic buffer in that group (foldsim-fold-static slr-env-home; '
                          'the same netlist): a32-X16 11-19, v16kjGsPA\'s request record reached the level\'s buffer '
                          'through 9 LUT levels across SLR1|SLR2')
+    ap.add_argument('--slr-group-vmem', action='store_true',
+                    help='with --slr-groups and virtual memories: each virtual memory\'s ring (its read buffer, the '
+                         'answers\' landing and their control) built in its class\'s SLR group, as --slr-link-rams '
+                         'for links (foldsim-fold-static slr-group-vmem); its ports cross to that group')
     ap.add_argument('--slr-link-rams', action='store_true',
                     help='with --slr-groups: links may be block or ultra RAM too, in their reader\'s group '
                          '(foldsim-fold-static slr-link-rams); else every link of a grouped fold is distributed '
@@ -3203,6 +3585,9 @@ def build_parser():
     ap.add_argument('--slr-group-reset', action='store_true',
                     help='with --slr-groups: the simulator\'s reset registered in each group and in the level '
                          '(foldsim-fold-static slr-group-reset); one host cycle more after reset, no value moves')
+    ap.add_argument('--link-reader-ram-report', action='store_true',
+                    help='report the links as reader-indexed RAMs would take them (foldsim-fold-static '
+                         'link-reader-ram-report): write collisions and writes late for their reads')
     ap.add_argument('--link-kinds', default='', metavar='P:R:KIND,...',
                     help='with --static: the RAM (distributed, block or ultra) of the links from model P '
                          'to model R that --link-block-depth\'s rules let block or ultra RAM hold, '
@@ -3408,6 +3793,11 @@ def build_parser():
                          'by default), its block and ultra RAM within the region\'s margin of it; a copy over '
                          'moves stores to block or ultra RAM first (registered reads), then to HBM; default '
                          '0.75, 0: none')
+    ap.add_argument('--state-tie', type=float, default=0.0, metavar='F',
+                    help='with --state auto: the polished storage choices whose peak pool use is within F '
+                         '(a fraction, e.g. 0.005) of the best are ties, broken by the least summed use on chip, '
+                         'so that a cost change far below the calibration error never flips the plan '
+                         '(default 0: off, the least peak alone; 0.005 recommended): a32-X16 11-20')
     ap.add_argument('--state-home', choices=('any', 'onchip', 'hybrid'), default='any',
                     help="with --state auto: onchip: the policy never moves state off chip (no virtual memories or "
                          "pages in HBM chosen; the HBM tier's relief is not admissible), e.g. the rule that up to 16 "
@@ -3560,6 +3950,23 @@ def build_parser():
     ap.add_argument('--slr-fill', type=float, default=0, metavar='FRAC',
                     help="with --slr-groups and --slr-region: the fraction of each SLR's LUTs a group may fill "
                          "(default the region's margin), e.g. a fit rule's per-SLR LUT limit")
+    ap.add_argument('--slr-charge-links', action='store_true',
+                    help='with --slr-groups and --slr-region: each SLR group judged in every resource (LUT sites, '
+                         'URAM288, RAMB36, distributed RAM) with what it holds besides its class copies: the on-chip '
+                         'storage of the links its classes read and their resident state RAMs (fold-static '
+                         'slr-charge-links), --slr-level-reserve and --slr-vmem-charge')
+    ap.add_argument('--slr-level-reserve', default='', metavar='lut:N,lutram:N,bram:N,uram:N',
+                    help="with --slr-groups, --slr-region and --slr-level: the level's own logic and RAM (beyond the "
+                         "links and controllers charged to the classes), taken from its group's SLR first")
+    ap.add_argument('--slr-vmem-charge', default='', metavar='lut:N,lutram:N,bram:N,uram:N',
+                    help='with --slr-groups and --slr-region: what each virtual memory takes in its class\'s group '
+                         '(its ring or read buffer and request glue with --slr-group-vmem), per memory the fold makes '
+                         'virtual')
+    ap.add_argument('--slr-glue-measured', default='', metavar='JSON',
+                    help='with --slr-groups and --slr-region: an earlier build\'s SLR group modules\' own logic per '
+                         'class (foldsim_slr_glue.py <gen> --region R -o JSON: link selects, serializers, sequencers, '
+                         'crossing registers, rings), each class charged its own in its group (fold-static '
+                         'slr-glue-measured)')
     ap.add_argument('--slr-ram-fill', type=float, default=0, metavar='FRAC',
                     help="with --slr-groups and an sll.json as --slr-sites: the fraction of each SLR's URAM288 and "
                          "RAMB36 a group may fill (default the region's margin)")
@@ -3669,6 +4076,12 @@ def build_parser():
 def main():
     ap = build_parser()
     a = foldsim_manifest.parse_args(ap)
+    if a.vport_copy_queue < 32 or a.vport_copy_queue & (a.vport_copy_queue - 1):
+        ap.error(f'--vport-copy-queue {a.vport_copy_queue}: a power of two, 32 or more')
+    # (An SLR's name, as the floorplan and the flow take it: a bare number reached the floorplan as
+    # USER_SLR_ASSIGNMENT 0 and the flow's binding, which reads SLR<n>, ignored it -- S64 11-23.)
+    if getattr(a, 'mem_endpoint_slr', '') and not re.fullmatch(r'SLR\d+', a.mem_endpoint_slr):
+        ap.error(f'--mem-endpoint-slr {a.mem_endpoint_slr}: an SLR name (SLR0, SLR1, ...)')
     if a.degree_estimator != 'foldsim_cost.py':
         sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
         import foldsim_degree
@@ -3933,9 +4346,13 @@ def main():
         if not a.virtual_memories and a.state != 'auto' and not getattr(a, 'vmem_auto_bits', 0) and not getattr(a, 'vmem_auto_instance_bits', 0):
             sys.exit('--vmem-group needs --virtual-memories (or --state auto, --vmem-auto-bits)')
         if not (a.vmem_group == 'copy' or (a.vmem_group.isdigit() and int(a.vmem_group) >= 1)
-                or re.fullmatch(r'auto(:[1-9][0-9]*)?', a.vmem_group)):
-            sys.exit('--vmem-group: copy, the memories per controller (at least 1), or auto[:M]')
-    if a.vmem_weights and not (a.vmem_group or '').startswith('auto'):
+                or re.fullmatch(r'(auto|slr)(:[1-9][0-9]*)?', a.vmem_group)):
+            sys.exit('--vmem-group: copy, slr[:K], the memories per controller (at least 1), or auto[:M]')
+        if a.vmem_group.startswith('slr') and not a.slr_groups:
+            sys.exit('--vmem-group slr needs --slr-groups')
+        if a.vmem_group.startswith('slr') and a.vmem_cache_rows not in (None, '0'):
+            sys.exit('--vmem-group slr: no host cache (--vmem-cache-rows)')
+    if a.vmem_weights and not (a.vmem_group or '').startswith(('auto', 'slr')):
         sys.exit('--vmem-weights needs --vmem-group auto')
     m = a.vmem_row_bytes_min
     if m < 1 or m & (m - 1):
@@ -4119,6 +4536,14 @@ def main():
     for entry in re.findall(r'"([^"]*)"', vps.group(1)) if vps else []:
         info['vports'].append(dict(zip(('DW', 'MW', 'TW', 'OW', 'LMAX', 'COPY', 'NEED_IN', 'HZ', 'BYTES', 'ZERO', 'FS', 'KS'),
                                        (int(x) for x in entry.split(':')))))
+        # (--vport-copy-queue: a port with images (COPY) gets a queue of that many entries, a device constant;
+        # the others the kernel's 32. The compiler's rooms assume 32: a deeper queue only adds room.)
+        q_ = info['vports'][-1]
+        q_['QUEUE'] = getattr(a, 'vport_copy_queue', 32) if q_.get('COPY') else 32
+    # `vmem-sir-engine` / `vmem-link-engine`: the fixed engines (foldsim_vmem_engine), in
+    # the simulator's ve<k>_ order: D, L, FENCE, BW, the rows (beats) and the SLR group
+    # of each; their regions after the ports' (vengine_layout, below).
+    info['vengines'] = vengines_of(sim_text)
     # Each port's region where the kernel binds the ports to its device-memory
     # masters (no direct HBM channels): after the virtual memories' regions in
     # the kernel's vmem space, at FOLDSIM_VPORT<p>_BASE of the ports' part,
@@ -4176,7 +4601,21 @@ def main():
             f'{r["bytes"]} bytes' for r in info['s28']['regions']), file=sys.stderr)
     if a.vmem_group is not None and info['vmem']:
         weights = json.load(open(a.vmem_weights)) if a.vmem_weights else None
-        info['vmem_groups'] = vmem_groups(info['vmem'], a.vmem_group, weights, a.vmem_known_zero_bits)
+        if a.vmem_group.split(':')[0] == 'slr':
+            # Each memory's SLR group, as the controllers' (vmem_slr_of): the fold's own groups, or
+            # --vmem-slr-groups'.
+            sched_p = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
+            pairs_p = (vmem_slr_map(a.vmem_slr_groups) if getattr(a, 'vmem_slr_groups', '')
+                       else schedule_slr_pairs(sched_p))
+            info['vmem_groups'] = vmem_pools(info['vmem'], vmem_slr_of({'vmem': info['vmem']}, sched_p, pairs_p),
+                                             a.vmem_known_zero_bits,
+                                             int(a.vmem_group.split(':')[1]) if ':' in a.vmem_group else 1, weights,
+                                             vmem_entries(info['vmem'], sched_p))
+            print('foldsim: --vmem-group slr: ' + ', '.join(
+                f'g{i} {g["size"]} memories' + (f' of {len(g["classes"])} classes' if g.get('pool') else '')
+                for i, g in enumerate(info['vmem_groups'])), file=sys.stderr)
+        else:
+            info['vmem_groups'] = vmem_groups(info['vmem'], a.vmem_group, weights, a.vmem_known_zero_bits)
         info['vmem_bytes'] = sum(-(-g['bytes'] // 4096) * 4096 for g in info['vmem_groups'])
         if a.vmem_cache_rows is not None:
             pseudo = [{'instances': g['instances'] * g['rows'], 'row_width': 0, 'class': g['class'],
@@ -4239,14 +4678,24 @@ def main():
         info['vmem_engines'] = {'mode': a.vmem_engines, 'local': [c for c, _ in placed]}
         print(f'foldsim: --vmem-engines {a.vmem_engines}: {len(placed)} controllers with their copies '
               f'in foldsim_floorplan.tcl', file=sys.stderr)
-    if getattr(a, 'vmem_slr_groups', '') and (info.get('vmem') or info.get('vports')):
+    # The fixed engines' regions and SLR groups (FOLDSIM_VENGINE<k>_SLR: the
+    # engine's GROUP under --vmem-slr-groups, the numbering of the memories'
+    # and ports' groups and of FOLDSIM_VMEM_SLR_NAMES; else -1).
+    # (Without --vmem-slr-groups, under --slr-groups: the fold's own groups, as the schedule report lists
+    # them, which the fold's page engines already follow -- X64 11-20.)
+    sched_text = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
+    slr_pairs = (vmem_slr_map(a.vmem_slr_groups) if getattr(a, 'vmem_slr_groups', '')
+                 else schedule_slr_pairs(sched_text))
+    info['vengine_align'], info['vengine_region_bytes'] = vengine_layout(
+        info['vengines'], bool(slr_pairs))
+    if slr_pairs and (info.get('vmem') or info.get('vports') or info['vengines']):
         # Each controller's SLR group (foldsim_sim.vh FOLDSIM_VMEM_[G]<k>_SLR), the
         # kernel's masters by SLR and its floorplan (flow/v80/vmem_ports.py); a
         # static port's (FOLDSIM_VPORT<p>_SLR) its page engine's.
-        sched = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
-        for c, g in zip(info.get('vmem_groups') or info.get('vmem') or [], vmem_slr_of(info, sched, vmem_slr_map(a.vmem_slr_groups))):
+        sched = sched_text
+        for c, g in zip(info.get('vmem_groups') or info.get('vmem') or [], vmem_slr_of(info, sched, slr_pairs)):
             c['slr_group'] = g
-        engines = page_engine_slr(sched, vmem_slr_map(a.vmem_slr_groups))
+        engines = page_engine_slr(sched, slr_pairs)
         info['vport_slr'] = [engines.get(f'__pages{p_}', -1) for p_ in range(len(info.get('vports') or []))]
         if region:
             info['vmem_slr_names'] = [s_['name'] for s_ in json.load(open(region)).get('slrs', [])]
@@ -4288,6 +4737,10 @@ def main():
                 f.write(f'`define FOLDSIM_VPORT{p_}_SLR {g}\n')
             if info.get('vport_slr') and info.get('vmem_slr_names') and not info['vmem']:
                 f.write(f'`define FOLDSIM_VMEM_SLR_NAMES "{" ".join(info["vmem_slr_names"])}"\n')
+        write_vengines_vh(f, info['vengines'], info['vengine_align'], info['vengine_region_bytes'])
+        if (info['vengines'] and info.get('vmem_slr_names') and not info['vmem']
+                and not (info.get('vports') and info.get('vport_slr'))):
+            f.write(f'`define FOLDSIM_VMEM_SLR_NAMES "{" ".join(info["vmem_slr_names"])}"\n')
         if getattr(a, 'mem_endpoint_slr', ''):
             f.write(f'`define FOLDSIM_MEM_ENDPOINT_SLR "{a.mem_endpoint_slr}"\n')
         if info.get('s28'):
@@ -4301,6 +4754,9 @@ def main():
             tags = any(v.get('tag_width') for v in info['vmem'])
             if tags:
                 f.write('`define FOLDSIM_VMEM_TAGS\n')
+            pools = any(g.get('pool') for g in info.get('vmem_groups') or [])
+            if pools:
+                f.write('`define FOLDSIM_VMEM_POOLS\n')
             for k, v in enumerate(info['vmem']):
                 for key, d in (('IW', 'inst_width'), ('AW', 'row_width'), ('DW', 'data_width'),
                                ('MW', 'mask_width'), ('INSTANCES', 'instances')):
@@ -4318,6 +4774,10 @@ def main():
                 if 'group' in v:
                     f.write(f'`define FOLDSIM_VMEM_{k}_GROUP {v["group"]}\n')
                     f.write(f'`define FOLDSIM_VMEM_{k}_GROW {v["group_row"]}\n')
+                if pools:
+                    # (--vmem-group slr: the member's block in its pool's rows and its own tag bits.)
+                    f.write(f'`define FOLDSIM_VMEM_{k}_PBASE {v.get("pool_base", 0)}\n')
+                    f.write(f'`define FOLDSIM_VMEM_{k}_PTW {v.get("tag_width", 0)}\n')
             if 'vmem_groups' in info:
                 f.write(f'`define FOLDSIM_VMEM_GROUPS {len(info["vmem_groups"])}\n')
                 for g, v in enumerate(info['vmem_groups']):
@@ -4326,6 +4786,8 @@ def main():
                                    ('INSTANCES', 'instances')):
                         f.write(f'`define FOLDSIM_VMEM_G{g}_{key} {v[d]}\n')
                     f.write(f'`define FOLDSIM_VMEM_G{g}_RDWRF {int(v["read_first"])}\n')
+                    if pools:
+                        f.write(f'`define FOLDSIM_VMEM_G{g}_POOL {int(bool(v.get("pool")))}\n')
                     if tags:
                         f.write(f'`define FOLDSIM_VMEM_G{g}_TAGW {v.get("tag_width", 0)}\n')
                     f.write(f'`define FOLDSIM_VMEM_G{g}_BASE 64\'h{v["base"]:x}\n')

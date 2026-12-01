@@ -1,0 +1,11 @@
+# --state-tie (foldsim_storage.pick_round): with no tolerance the polished
+# round of least peak use is kept, so a 1.1e-5 move of the peak flips the
+# plan between two far apart (r0: less RAM; r2: 62k LUTs fewer); with 0.005
+# (--state-tie 0.005) both inputs keep r0, the least summed use on chip.
+# RUN: python3 %S/Inputs/storage/tie.py foldsim | FileCheck %s
+# CHECK: before tie 0.0: r2
+# CHECK: before tie 0.005: r0
+# CHECK: after tie 0.0: r0
+# CHECK: after tie 0.005: r0
+# CHECK: placing: ok
+# CHECK: default tie 0.0

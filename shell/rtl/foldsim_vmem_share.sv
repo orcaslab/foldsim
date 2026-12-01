@@ -30,6 +30,11 @@
 // W is offered as soon as its AW is on the master (not after AWREADY), as
 // AXI asks.
 //
+// Id 0 may take a deeper route FIFO of its own (RDEPTH0): the static ports
+// (foldsim_vport) issue every read on id 0 and keep many in flight, where the
+// controllers spread theirs over the ids (one in flight an id) -- at RDEPTH
+// for every id, id 0 would hold a port to RDEPTH reads.
+//
 // Nothing here is reset: as the controllers do, it carries every transaction
 // on the master through a kernel reset to its end, from a power-up state of 0.
 module foldsim_vmem_share #(
@@ -39,6 +44,8 @@ module foldsim_vmem_share #(
     parameter ID_W   = 4,
     // Reads of one id in flight across the controllers.
     parameter RDEPTH = N,
+    // Reads of id 0 in flight (its own FIFO where above RDEPTH; 0: RDEPTH).
+    parameter RDEPTH0 = 0,
     // Writes in flight (AW out, B not back), in all and of one id.
     parameter WDEPTH = 32 * N
 ) (
@@ -95,6 +102,10 @@ module foldsim_vmem_share #(
     localparam SW  = (N > 1) ? $clog2(N) : 1;
     localparam NID = 1 << ID_W;
     localparam RPW = (RDEPTH > 1) ? $clog2(RDEPTH) : 1;
+    localparam D0  = (RDEPTH0 > RDEPTH) ? 1 : 0;
+    localparam R0D = (D0 != 0) ? RDEPTH0 : 2;
+    localparam R0P = $clog2(R0D);
+    localparam R0C = $clog2(R0D + 1);
     localparam RCW = $clog2(RDEPTH + 1);
     localparam WPW = (WDEPTH > 1) ? $clog2(WDEPTH) : 1;
     localparam WCW = $clog2(WDEPTH + 1);
@@ -117,13 +128,20 @@ module foldsim_vmem_share #(
     endfunction
 
     // ---- Where R bursts go: per id, the controllers whose ARs went out ----
-    reg [SW-1:0]  rf_mem  [NID][RDEPTH];
+    // Each id's FIFO is a memory of its own (g_rf below: written at its tail,
+    // read at its head, one write and one asynchronous read port: distributed
+    // RAM); the response's id picks among their heads.
+    wire [SW-1:0] rf_out  [NID];
     reg [RPW-1:0] rf_head [NID];
     reg [RPW-1:0] rf_tail [NID];
     reg [RCW-1:0] rf_cnt  [NID];
+    // (D0: id 0's, deeper.)
+    reg [SW-1:0]  r0_mem  [R0D];
+    reg [R0P-1:0] r0_head, r0_tail;
+    reg [R0C-1:0] r0_cnt;
 
     // ---- Where B's go, per id; and W's sources, in AW's order ----
-    reg [SW-1:0]  bf_mem  [NID][WDEPTH];
+    wire [SW-1:0] bf_out  [NID];
     reg [WPW-1:0] bf_head [NID];
     reg [WPW-1:0] bf_tail [NID];
     reg [WCW-1:0] bf_cnt  [NID];
@@ -160,6 +178,9 @@ module foldsim_vmem_share #(
             bf_tail[i] = '0;
             bf_cnt[i]  = '0;
         end
+        r0_head   = '0;
+        r0_tail   = '0;
+        r0_cnt    = '0;
         wo_head   = '0;
         wo_tail   = '0;
         wo_cnt    = '0;
@@ -186,7 +207,8 @@ module foldsim_vmem_share #(
     // ---- AR ----
     wire [N-1:0] ar_want;
     for (genvar i = 0; i < N; ++i) begin : g_ar_want
-        assign ar_want[i] = s_arvalid[i] & (rf_cnt[s_arid[i]] != RCW'(RDEPTH));
+        assign ar_want[i] = s_arvalid[i] & ((D0 != 0 && s_arid[i] == '0) ? (r0_cnt != R0C'(R0D))
+                                                                         : (rf_cnt[s_arid[i]] != RCW'(RDEPTH)));
     end
     wire          ar_load = ~m_arvalid | m_arready;
     wire [N-1:0]  ar_hit  = ar_goh & ar_want;
@@ -314,27 +336,46 @@ module foldsim_vmem_share #(
     wire b_in  = m_bvalid & m_bready;
     always @(posedge clk) begin
         for (integer i = 0; i < NID; ++i) begin
-            if (ar_take && ar_id_g == ID_W'(i)) begin
-                rf_mem[i][rf_tail[i]] <= ar_g;
+            if (ar_take && ar_id_g == ID_W'(i))
                 rf_tail[i] <= (32'(rf_tail[i]) == RDEPTH - 1) ? '0 : rf_tail[i] + 1'b1;
-            end
             if (r_pop && m_rid == ID_W'(i))
                 rf_head[i] <= (32'(rf_head[i]) == RDEPTH - 1) ? '0 : rf_head[i] + 1'b1;
             rf_cnt[i] <= rf_cnt[i] + RCW'(ar_take && ar_id_g == ID_W'(i))
                                    - RCW'(r_pop && m_rid == ID_W'(i));
-            if (aw_take && aw_id_g == ID_W'(i)) begin
-                bf_mem[i][bf_tail[i]] <= aw_g;
+            if (aw_take && aw_id_g == ID_W'(i))
                 bf_tail[i] <= (32'(bf_tail[i]) == WDEPTH - 1) ? '0 : bf_tail[i] + 1'b1;
-            end
             if (b_in && m_bid == ID_W'(i))
                 bf_head[i] <= (32'(bf_head[i]) == WDEPTH - 1) ? '0 : bf_head[i] + 1'b1;
             bf_cnt[i] <= bf_cnt[i] + WCW'(aw_take && aw_id_g == ID_W'(i))
                                    - WCW'(b_in && m_bid == ID_W'(i));
         end
+        if (D0 != 0) begin
+            if (ar_take && ar_id_g == '0) begin
+                r0_mem[r0_tail] <= ar_g;
+                r0_tail <= (32'(r0_tail) == R0D - 1) ? '0 : r0_tail + 1'b1;
+            end
+            if (r_pop && m_rid == '0)
+                r0_head <= (32'(r0_head) == R0D - 1) ? '0 : r0_head + 1'b1;
+            r0_cnt <= r0_cnt + R0C'(ar_take && ar_id_g == '0) - R0C'(r_pop && m_rid == '0);
+        end
+    end
+
+    // The route FIFOs' storage, a memory an id.
+    for (genvar i = 0; i < NID; ++i) begin : g_rf
+        reg [SW-1:0] rmem [RDEPTH];
+        reg [SW-1:0] bmem [WDEPTH];
+        always @(posedge clk) begin
+            if (ar_take && ar_id_g == ID_W'(i))
+                rmem[rf_tail[i]] <= ar_g;
+            if (aw_take && aw_id_g == ID_W'(i))
+                bmem[bf_tail[i]] <= aw_g;
+        end
+        assign rf_out[i] = rmem[rf_head[i]];
+        assign bf_out[i] = bmem[bf_head[i]];
     end
 
     // ---- R: into the buffer with its controller, out to that controller ----
-    wire [SW-1:0] r_dst  = rf_mem[m_rid][rf_head[m_rid]];
+    wire [SW-1:0] r_dst  = (D0 != 0 && m_rid == '0) ? r0_mem[r0_head] : rf_out[m_rid];
     wire [SW-1:0] rq_to  = rq_dst[rq_h];
     wire          rq_any = (rq_cnt != 0);
     wire          r_out  = rq_any & s_rready[rq_to];
@@ -359,7 +400,7 @@ module foldsim_vmem_share #(
     end
 
     // ---- B: likewise ----
-    wire [SW-1:0] b_dst  = bf_mem[m_bid][bf_head[m_bid]];
+    wire [SW-1:0] b_dst  = bf_out[m_bid];
     wire [SW-1:0] bq_to  = bq_dst[bq_h];
     wire          bq_any = (bq_cnt != 0);
     wire          b_out  = bq_any & s_bready[bq_to];
@@ -381,7 +422,7 @@ module foldsim_vmem_share #(
 
 `ifdef SIMULATION
     always @(posedge clk) begin
-        if (r_in && rf_cnt[m_rid] == 0)
+        if (r_in && ((D0 != 0 && m_rid == '0) ? r0_cnt == 0 : rf_cnt[m_rid] == 0))
             $error("foldsim_vmem_share: R for id %0d, which has no read", m_rid);
         if (b_in && bf_cnt[m_bid] == 0)
             $error("foldsim_vmem_share: B for id %0d, which has no write", m_bid);

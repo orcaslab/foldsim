@@ -25,6 +25,11 @@
 # RUN: %t/cache/Vtb +verilator+seed+6 +hi=600 +stall=20 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GFORWARD=1 -GRDW_READ_FIRST=0 -Mdir %t/fwd %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vmem.sv > %t/fwd.log 2>&1
 # RUN: %t/fwd/Vtb +verilator+seed+7 +hi=200 +stall=20 | FileCheck %s
+# A row read again 2^16 writes after its last write, with its read-first pair's
+# write (the static port's 16-bit write numbers wrapped there, vport-ctl.test).
+# RUN: %t/wide/Vtb +verilator+seed+15 +alias=131071 +alias_wf=1 +alias_hot=12 +hi=600 +stall=30 | FileCheck %s --check-prefix=ALIAS
+# ALIAS-NOT: FAIL
+# ALIAS: PASS
 # CHECK-NOT: FAIL
 # CHECK-NOT: %Error
 # CHECK: {{[0-9]+}} reads ({{[0-9]+}} answered), {{[0-9]+}} writes

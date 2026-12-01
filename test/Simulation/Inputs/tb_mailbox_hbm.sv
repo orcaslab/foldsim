@@ -12,9 +12,47 @@
 // outstanding, a write of a tag whose read is outstanding (the controller's
 // guarantees hold per tag and instance), or a write of a row whose read is
 // outstanding (the controller orders no write after an earlier read).
-// VM1 .. VM7: more virtual memories. The tag bits (foldsim_vmem TAGW) are the
-// instance port's top FOLDSIM_VMEM_<k>_TAGW bits.
+// VM1 .. VM7: more virtual memories (on by themselves for those the design
+// has). The tag bits (foldsim_vmem TAGW) are the instance port's top
+// FOLDSIM_VMEM_<k>_TAGW bits.
 `include "foldsim_sim.vh"
+// Every virtual memory the design has (foldsim_sim.vh) is served, whether or
+// not its VM<k> is given: a port left undriven would only hang the run.
+`ifdef FOLDSIM_VMEM_1_IW
+`ifndef VM1
+`define VM1
+`endif
+`endif
+`ifdef FOLDSIM_VMEM_2_IW
+`ifndef VM2
+`define VM2
+`endif
+`endif
+`ifdef FOLDSIM_VMEM_3_IW
+`ifndef VM3
+`define VM3
+`endif
+`endif
+`ifdef FOLDSIM_VMEM_4_IW
+`ifndef VM4
+`define VM4
+`endif
+`endif
+`ifdef FOLDSIM_VMEM_5_IW
+`ifndef VM5
+`define VM5
+`endif
+`endif
+`ifdef FOLDSIM_VMEM_6_IW
+`ifndef VM6
+`define VM6
+`endif
+`endif
+`ifdef FOLDSIM_VMEM_7_IW
+`ifndef VM7
+`define VM7
+`endif
+`endif
 
 module vmem_bytes_model #(parameter IW = 2, AW = 1, DW = 8, MW = 1, INSTANCES = 1 << IW) (
     input logic clk, rst,
@@ -345,9 +383,14 @@ module tb;
   end
   initial begin
     automatic bit ok = 1;
-    do @(posedge clk); while (iy < T && cyc < 400000);
+    // (The host cycles allowed: +cmax=, default 400,000; past them the run is a
+    // TIMEOUT and nothing else is printed: $finish does not stop this block
+    // at once under --timing.)
+    automatic int cmax = 400000;
+    void'($value$plusargs("cmax=%d", cmax));
+    do @(posedge clk); while (iy < T && cyc < cmax);
     wait (ref_done);
-    if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; end
+    if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; forever #1; end
     for (int t = W; t < T; t++)
       if (ok && sim_y[t] !== ref_y[t]) begin
         $display("MISMATCH cycle %0d: %h, target %h", t, sim_y[t], ref_y[t]); ok = 0;
@@ -377,4 +420,7 @@ module tb;
     if (ok) $display("MATCH %0d cycles in %0d host cycles, H %0.2f", T - W, cyc, real'(cyc) / T);
     $finish;
   end
+`ifdef FOLDSIM_VMEM_8_IW
+  initial $fatal(1, "tb: the design has more than 8 virtual memories");
+`endif
 endmodule

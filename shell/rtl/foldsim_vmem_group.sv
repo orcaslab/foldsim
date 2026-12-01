@@ -104,6 +104,12 @@ module foldsim_vmem_group #(
 ) (
     input  wire                        clk,
     input  wire                        reset,
+    // With reset, the kernel's drain-then-reset (foldsim_afu_reset): the
+    // FIFOs' requests are dropped and the controller is reset at once, without
+    // first draining them into it, so a controller that takes nothing (stuck)
+    // is reset too. What the controller then issues on its way through the
+    // reset is answered by the gates in front of the kernel's masters.
+    input  wire                        hard,
 
     input  wire                        rd_valid [N],
     input  wire [IW-1:0]               rd_inst  [N],
@@ -244,9 +250,13 @@ module foldsim_vmem_group #(
                             wr_data[m][D-1:0], wr_mask[m][K-1:0]};
                 wp <= wp + 1'b1;
             end
-            if (grant_pop[m])
+            // (A hard reset drops every entry, this cycle's included; the
+            // RAM's write stays the push alone.)
+            if (hard)
+                rp <= wp + PW'(push[m]);
+            else if (grant_pop[m])
                 rp <= rp + 1'b1;
-            cnt <= cnt_next[m];
+            cnt <= hard ? '0 : cnt_next[m];
         end
         assign cnt_next[m] = cnt + CW'(push[m]) - CW'(grant_pop[m]);
         assign nonempty[m] = (cnt != '0);
@@ -323,7 +333,7 @@ module foldsim_vmem_group #(
     end
 `endif
     always @(posedge clk) begin
-        grant <= pick;
+        grant <= hard ? '0 : pick;
         if (|want)
             after_q <= next;
     end
@@ -369,8 +379,8 @@ module foldsim_vmem_group #(
     // ---- Reset: drain the FIFOs' writes, then reset the controller ----
     wire drained_next = (left == '0);
     always @(posedge clk) begin
-        c_reset  <= (reset | rst_pend) & drained_next;
-        rst_pend <= reset | (rst_pend & ~c_reset);
+        c_reset  <= hard | ((reset | rst_pend) & drained_next);
+        rst_pend <= ~hard & (reset | (rst_pend & ~c_reset));
         if (c_reset)
             c_drain <= 1'b1;
         else if (c_free == FW'(QUEUE))
