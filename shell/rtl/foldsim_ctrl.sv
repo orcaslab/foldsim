@@ -151,6 +151,13 @@ module foldsim_ctrl #(
     reg [31:0]           reset_count;
     reg                  start_pending;
     reg [15:0]           start_wait;
+    // The target cycle a start ran in, and the count of target cycles whose
+    // outputs the endpoint has taken: a folded target may take the control
+    // tokens of later cycles before it gives a cycle's outputs, so the outputs
+    // that arrive after a start can still be those of the cycles before it.
+    // Both count modulo 2^16: an output lags its cycle by far fewer cycles.
+    reg [15:0]           start_cycle;
+    reg [15:0]           out_cycles;
     reg                  target_busy;
     reg                  rsp_valid;
     reg [DCR_DATA_W-1:0] rsp_data;
@@ -305,6 +312,7 @@ module foldsim_ctrl #(
             reset_count       <= RESET_CYCLES;
             cur_op            <= `FOLDSIM_CMD_NONE;
             start_pending     <= 1'b0;
+            out_cycles        <= 0;
             target_busy       <= 1'b0;
             rsp_valid         <= 1'b0;
             target_cycles     <= 0;
@@ -358,12 +366,17 @@ module foldsim_ctrl #(
                 end
                 target_busy <= busy;
             end
+            if (finish_in)
+                out_cycles <= out_cycles + 16'd1;
             // A start counts as busy until the target says it is, or plainly
-            // never will.
+            // never will, in the outputs of the start's cycle or a later one:
+            // an earlier cycle's busy (a DCR request's, a cycle or two before
+            // the start) does not answer it.
             if (finish & do_start) begin
                 start_pending <= 1'b1;
                 start_wait    <= 16'hffff;
-            end else if (finish_in & start_pending) begin
+                start_cycle   <= target_cycles[15:0];
+            end else if (finish_in & start_pending & ($signed(out_cycles - start_cycle) >= 0)) begin
                 if (busy || start_wait == 0)
                     start_pending <= 1'b0;
                 start_wait <= start_wait - 16'd1;

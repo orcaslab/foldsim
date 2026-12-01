@@ -1,0 +1,13 @@
+# REQUIRES: verilator
+# foldsim_ctrl's STATUS.BUSY across a start, against a model target whose outputs lag its inputs by 0 to 4 cycles
+# (Inputs/ctrl_start/main.cpp): a folded target may take the control tokens of later cycles before it gives a cycle's
+# outputs, and a target busy in a DCR request's cycle gives a busy output before the start's. Only the outputs of the
+# start's cycle or a later one answer the start; the host never reads idle while the started kernel runs. (Before the
+# endpoint counted its output cycles, 5 of the 30 cases read idle mid-kernel at lag >= 3: on the V80 the runtime
+# retired the launch at once and copied the results while the kernel ran.)
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %verilator --cc --exe --build -Wno-fatal -Wno-lint -DSIMULATION --top-module foldsim_ctrl -GMEM_PORTS=1 -GNUM_CLASSES=1 -GBUBBLES=0 "-GVMEM_BYTES=64'd0" -GVMEM_TEL_N=0 -I%S/../../shell/rtl -CFLAGS -I%S/../../shell/include -Mdir %t/obj %S/Inputs/ctrl_start/main.cpp %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_ctrl.sv > %t/build.log 2>&1
+# RUN: %t/obj/Vfoldsim_ctrl | FileCheck %s --implicit-check-not=IDLE
+# CHECK: lag 0 gap 1
+# CHECK: lag 4 gap 6
+# CHECK: PASSED!
