@@ -1507,7 +1507,24 @@ module foldsim_mem_bank #(
             r_colr  <= bt_fresh[op_bank] ? -16'sd1 : rel(bt_colr_op, e);
             r_prer  <= bt_fresh[op_bank] ? -16'sd1 : rel(bt_prer_op, e);
             kind    <= hit ? K_C0 : (open ? K_PRE : K_ACT);
-            state   <= S_SETUP;
+            // A row hit has one search, its first column's, from the later
+            // of the channel's floor and the bank's column time (lower_'s
+            // K_C0 with op_hit, of r_floor and what r_colr takes now): its
+            // bound is set here and the search starts in the next host
+            // cycle, one sooner than through S_SETUP. (On the ring, e plus a
+            // time relative to e is that time.)
+            begin : hit_bound_
+                reg signed [15:0] colr;
+                reg               fl, neg;
+                colr = bt_fresh[op_bank] ? -16'sd1 : rel(bt_colr_op, e);
+                fl   = (r_floor > colr);
+                neg  = fl ? (r_floor <= 0) : (colr <= 0);
+                if (hit) begin
+                    s_lbr <= neg ? 16'sd0 : (fl ? r_floor : colr);
+                    s_lpr <= neg ? base : (fl ? base + HLOG2'(r_floor) : HLOG2'(bt_colr_op));
+                end
+            end
+            state   <= hit ? S_START : S_SETUP;
         end
         S_SETUP: begin
             s_lbr <= s_lb;
