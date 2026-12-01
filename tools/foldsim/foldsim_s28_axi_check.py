@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""foldsim_s28_axi_check.py <emulator AXI trace> <foldsim_kernel.vh> (a32-S28C; check_axi.py of B10 for S28 regions): every AR / AW
+"""foldsim_s28_axi_check.py <emulator AXI trace> <foldsim_kernel.vh> (check_axi.py of B10 for S28 regions): every AR / AW
 request of the S28 region controllers' masters checked against the port it is bound to. The trace
 (FOLDSIM_EMUL_AXI_TRACE): '<cycle> [<k>:]AR|AW <addr hex>', k the kernel's device-memory master. The S28 masters:
 FOLDSIM_S28_MASTER_REPEAT `f(port, r, m)`. A region with PC_LOG > 0 (FOLDSIM_S28_R<r>_PC_LOG / _PC_FIRST, 4 masters on

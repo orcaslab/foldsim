@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --slr-adjacent (S26X W1, a32-S26X-PH): no link between SLR groups more than
+# --slr-adjacent: no link between SLR groups more than
 # one SLR apart; with --slr-level the level's group is a fixed end of the
 # classes' port bits (slr-level-group). g16i1p1e (11-15) routed SLR0<->SLR2
 # links over all of SLR1 (9-18 % of the wirelength over SLR1's congested

@@ -1,6 +1,6 @@
 # REQUIRES: verilator
 # Fixes for an FSD 1,024-node fold whose controls, token channels and resets
-# crossed the device (a32-F4, 11-12).
+# crossed the device.
 # --slr-group-control: each class's controls (its sequencer, from its own next
 # position of its parent's; its bubble register; its slot tables and their
 # register chains) built in its class's SLR group, not in the simulator level.
@@ -80,8 +80,8 @@
 # RUN: %t/loc/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=0 +bubble=0 | grep MATCH > %t/loc/r2.txt
 # RUN: diff %t/base/r1.txt %t/loc/r1.txt
 # RUN: diff %t/base/r2.txt %t/loc/r2.txt
-# --slr-group-own: each group owns the level's control it reads (S26 concept
-# A, a32-S26X 11-14): the level registers a group reads (the sequencer's
+# --slr-group-own: each group owns the level's control it reads
+# (11-14): the level registers a group reads (the sequencer's
 # positions, the token counters, a link's held bit) replicated into the group
 # with their next-value cones. foldsim_locality.py: without it the level's
 # pos0 / token counters fan out over the SLRs through logic (L3 REFUSE); with

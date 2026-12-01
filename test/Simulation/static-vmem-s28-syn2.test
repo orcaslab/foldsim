@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# syn2 (a32-S28C): every vmem feature S28 stage A folds, at once (Driver/Inputs/s28syn2/syn2.sv): a 3-deep class tree
+# syn2: every vmem feature the s28 region controllers fold, at once (Driver/Inputs/s28syn2/syn2.sv): a 3-deep class tree
 # with 9 virtual memories in three SLR groups (each a region: SLR2 the L2's 576-bit data+tag lanes and a 26-bit
 # narrow RAM, MW 1; SLR1 a core's GPR banks: two 1,024-bit lanes merged into one 2,048-bit memory (4 beats) and two
 # 1,024-bit banks of their own addresses, byte masks, held reads, read-first; SLR0 a second copy of the core and the

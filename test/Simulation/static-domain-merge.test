@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --domain-merge-lut N (with --physical-domains, a32-S26X-PH): a class whose
+# --domain-merge-lut N (with --physical-domains): a class whose
 # copy is priced below N LUTs gets no domain of its own. Its copy, controls,
 # incoming links and memories are emitted in its nearest domain ancestor's
 # module (or its group's own logic); its child classes' domains nest there.

@@ -1,7 +1,7 @@
 # slr-vmem-ports-local: where the flow pins each virtual memory's kernel controller in its memory's SLR group
 # (foldsim --vmem-engines local, --vmem-group slr), a vm<k>_ port's net runs from that group to its controller there,
 # not to the level: the built boundaries (and slr-sll-export, which the fit check and slr-sll-measured read) leave it
-# out. (S64 11-22: m64v9's SLR2-SLR1 boundary built 38,678 bits, 20,640 of them vm-port nets to controllers pinned in
+# out. (11-22: m64v9's SLR2-SLR1 boundary built 38,678 bits, 20,640 of them vm-port nets to controllers pinned in
 # their memories' SLR.) Inputs/vmem_multi's two leaves in group 0, the level with group 1: their eight memories' ports
 # cross 0-1 as built with a controller per copy left to the placer, and only the links do under --vmem-group slr.
 # RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/vmem_multi

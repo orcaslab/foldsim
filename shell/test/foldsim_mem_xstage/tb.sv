@@ -51,7 +51,7 @@ module axi_mem #(parameter DATA_W = 512) (
 endmodule
 
 module tb;
-  // The threaded snapshot's parameters (krtl_min16d: 16 ways, ID_W 8, DATA_W 512, CH_SHIFT 4, SPEC 2).
+  // The threaded snapshot's parameters (the 16-SM image's endpoint: 16 ways, ID_W 8, DATA_W 512, CH_SHIFT 4, SPEC 2).
   localparam PORTS = `TB_PORTS, ID_W = `TB_ID_W, CHS = `TB_CH_SHIFT, ADDR_W = 64, DATA_W = 512, SPEC = 2, NC = 4,
              NW = 4, CW = $clog2(PORTS);
   localparam REQ_W = 6 + 2 * ADDR_W + 2 * ID_W + 16 + DATA_W + DATA_W / 8;

@@ -1,4 +1,4 @@
-// A small hierarchical synthetic target (S30 synth gen.py --hier 2,2,16 --state 256 --field-max 32 --mem 0
+// A small hierarchical synthetic target (synthetic generator gen.py --hier 2,2,16 --state 256 --field-max 32 --mem 0
 // --link 16 --zlink --ports 0 --lvl-state 64,128 --depth 2 --work 2), its Top's ports made tb_late's (x in,
 // y out). Its zero-latency links (zout -> zin, rout -> rin, through the ready copies of csf-ready-copies) are
 // read in the frame they are written, many of them far from their writes: vmem-link-engine's members.

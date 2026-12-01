@@ -321,7 +321,7 @@ def ctl_scaled(path, k):
 
 def kernel_resources(gdir, region):
     """The kernel beside a netlist's simulator, synthesized: {lut, lutram, ff, bram, parts}. With the region's
-    `kernel` fit (11-11, a32-G0: `ctl_lut_scale` present): a fixed residue (host control, `base_lut`), the memory
+    `kernel` fit (11-11: `ctl_lut_scale` present): a fixed residue (host control, `base_lut`), the memory
     endpoints (one folded endpoint, `mem_fold_lut`, where the netlist folds its memory port bundles, else
     `mem_port_lut` a m_axi_mem_<k> port) and the netlist's own virtual-memory controllers
     (foldsim_degree.read_built -> foldsim_storage.ctl_cost, LUT x `ctl_lut_scale`, RAMB36 x `ctl_bram_scale`). Without
@@ -333,7 +333,7 @@ def kernel_resources(gdir, region):
     j = json.load(open(path)) if os.path.exists(path) else {}
     fold_bram = 0.0
     if j.get('port_bundles'):
-        # A per-way fit (11-14, a32-S26X-F26 B8 / G B6: e4b, e8h, g16i1p1 at 4 / 8 / 16 ways): base + a way each.
+        # A per-way fit (11-14: e4b, e8h, g16i1p1 at 4 / 8 / 16 ways): base + a way each.
         ways = (j['port_bundles'] or {}).get('count', 0) if isinstance(j['port_bundles'], dict) else 0
         if 'mem_fold_lut_per_way' in k and ways:
             mem = k['mem_fold_lut_base'] + k['mem_fold_lut_per_way'] * ways
@@ -961,7 +961,7 @@ def master_ports(noc):
     """The NoC ports a device-memory master of the kernel can be bound to: those reaching HBM, and of them, when
     the region's noc section names `masters_to` (linker tags), only those tags' (the asl9 shell's per-SLR ports reach
     a quarter of the HBM pseudo-channels each, which the kernel's memory map cannot use yet: its masters bind to MEM
-    in SLR2, a32-S26X G 11-14)."""
+    in SLR2, 11-14)."""
     tags = noc.get('masters_to')
     return [p for p in noc.get('ports', []) if 'HBM' in p.get('targets', ()) and (not tags or p.get('tag') in tags)]
 
@@ -1239,7 +1239,7 @@ def main():
     vpins = floorplan_vmem(fpath)
     # Else the controllers' placement the generation built (foldsim --vmem-engines local / auto: each controller
     # pinned with its class copy in the floorplan, the mode in foldsim_sim.json): judged as built, never a default
-    # (S64 11-21: the fit gate priced m64v3's 37 controllers by the placer default, all in SLR2, where the
+    # (11-21: the fit gate priced m64v3's 37 controllers by the placer default, all in SLR2, where the
     # generation pins each with its copies).
     built_mode = None
     try:
@@ -1287,7 +1287,7 @@ def main():
             for r in RESOURCES:
                 top_share[r] += x.get(r, 0.0)
     # The folded memory endpoint the generation pins to an SLR (--mem-endpoint-slr: the flow pins mem_fold_ep, its PC
-    # demux and their masters there) is that SLR's whole, not spread with the rest of the kernel (S64 11-23: v16e was
+    # demux and their masters there) is that SLR's whole, not spread with the rest of the kernel (11-23: v16e was
     # judged with its 101,780-LUT endpoint spread by capacity where the image pins it in SLR0).
     ep_slr = endpoint_slr(gdir, names) if mode == 'netlist' else None
     ep_res = KERNEL.get('endpoint') if ep_slr else None

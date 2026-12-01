@@ -283,7 +283,7 @@ def class_auto(text, top, classes, min_count, min_ops, deep=False, fused=()):
     holding a member of a fused class (`A+B`, the pair one parent must
     instantiate) is never taken: nesting it would part the pair. Returns
     the specs ([(tag, glob)]) and one line a group for the report.
-    With `deep` (S29 F3: the arbiters sized by ports and banks), a group with
+    With `deep` (the arbiters sized by ports and banks), a group with
     classes below it is taken too, as a `nest:` class holding them: what the
     level keeps of an arbiter whose slices are classes (a cache's per-bank
     request crossbar: N banks x N inputs) folds to one copy as well."""
@@ -1077,7 +1077,7 @@ def state_measured(path, cal):
     counted = foldsim_degree.count_copies(os.path.join(path, 'foldsim_sim.mlir'))
     k = (cal or {}).get('count_to_synth', 1.0)
     kl = kr = k
-    # (a32-S26X-F26 B12b) With the SLR check's by-part scales (its region's netlist_scales and placed per synthesized),
+    # With the SLR check's by-part scales (its region's netlist_scales and placed per synthesized),
     # the copies as the check counts them, so that the closed loop agrees with the check that judges the image.
     region = REGION_SCALES.get('copy')
     if region:
@@ -1123,7 +1123,7 @@ def state_policy(a, out):
     # names (its `hbm_calibration`, a file of calibrations/: the asl9 shell's
     # region names its card run). Only a region without a measurement keeps
     # the policy's assumed 640 B a host cycle and 64-cycle round trip -- about
-    # 3x the measured every-SLR-busy rate (a32-S26X-C3 11-15: the planner
+    # 3x the measured every-SLR-busy rate (11-15: the planner
     # priced HBM traffic at 128 GB/s against 42.9 measured), and says so.
     hcal = a.hbm_calibration
     if not hcal and region not in ('', 'v80') and os.path.isfile(region):
@@ -1157,8 +1157,8 @@ def state_policy(a, out):
             sys.exit('--state-measured needs a --state-calibration')
         foldsim_degree.STATE_CAL['classes'] = state_measured(a.state_measured, foldsim_degree.STATE_CAL)
         # The simulator level as that generation's SLR check counted it (its sll.json: the level and the kernel beside
-        # it, less the kernel): the level's own logic (S26: the groups' replicated control, the environment's stages,
-        # the folded bundles' tokens) the class estimates cannot see (a32-S26X-F26 B12b).
+        # it, less the kernel): the level's own logic (the groups' replicated control, the environment's stages,
+        # the folded bundles' tokens) the class estimates cannot see.
         sj = os.path.join(a.state_measured, 'sll', 'sll.json')
         if os.path.exists(sj):
             j = json.load(open(sj))
@@ -1294,7 +1294,7 @@ def choose_state(a, foldsim_opt, flat, passes, out, fold):
     # Paged link kinds (`<kind>:<p>`) only where foldsim-fold-static builds a
     # paged link: with SLR groups or --short-lead it pages none (linkPaged),
     # so a page would price RAM it never saves and space the models' passes
-    # (a32-V48 11-17: the 4-SM l2fs_1 -> l2req block:8 +8 host cycles a
+    # (11-17: the 4-SM l2fs_1 -> l2req block:8 +8 host cycles a
     # frame, e8h's recipe's pages +52).
     link_pages = not (getattr(a, 'slr_groups', False) or getattr(a, 'short_lead', False))
     if not link_pages:
@@ -1358,7 +1358,7 @@ def choose_state(a, foldsim_opt, flat, passes, out, fold):
           f"{len(res['pages_offchip'])} models' pages to HBM ({h['hbm_bytes']} bytes a frame); "
           f"{res['res']['luts']} LUTs, {res['res']['bram']} RAMB36, "
           f"{round(res['res'].get('uram', 0))} URAM288; see {out('state.txt')}", file=sys.stderr)
-    # The recipe is authoritative (a32-V48 11-17, S29 C2): the policy fills only what the recipe leaves
+    # The recipe is authoritative (11-17): the policy fills only what the recipe leaves
     # open (page, page-rows, link-kinds, virtual-memories, storage), and every change it makes is reported.
     changes = []
     if res['page']:
@@ -3049,7 +3049,7 @@ def build_parser():
     ap.add_argument('--go-partials', action='store_true',
                     help='the frame\'s start (go: every input token and output room), with or without virtual memories, '
                          'retimed into partials alike, a register a source group (foldsim-fold-static '
-                         'go-partials; the same values): a32-X16 11-19, the folded outputs\' room terms of '
+                         'go-partials; the same values): 11-19, the folded outputs\' room terms of '
                          'v16kjGsPA crossed SLR1 into every group\'s go through 4 + 6-8 LUT levels')
     ap.add_argument('--advance-partials', action='store_true',
                     help='with --static: the frame decision\'s AND retimed over its terms\' registers: the '
@@ -3190,7 +3190,7 @@ def build_parser():
                          "(default), or vport: a static port in its place (shell foldsim_vport_ctl: one AXI id, "
                          "in-order, counter fences instead of hazard tables and write buffers, a zero fill of "
                          "the image after a reset instead of known-zero bits; FOLDSIM_VMEM_VPORT and each "
-                         "image's bytes in foldsim_sim.vh), or s28 (S28 stage A): the controller side built "
+                         "image's bytes in foldsim_sim.vh), or s28 (the s28 region controllers): the controller side built "
                          "into the simulator per SLR group (fold-static vmem-s28: a type adapter per memory, a "
                          "local switch per class, a central switch per domain root) and one region controller "
                          "per group in the kernel, pinned to the group's SLR, on that SLR's own HBM ports "
@@ -3334,11 +3334,11 @@ def build_parser():
                          'every earlier write)')
     ap.add_argument('--vmem-ready-reads', action='store_true',
                     help='a virtual memory no ready pass reads is waited for by the state pass alone and needs its '
-                         'answer by the next state pass (foldsim-fold-static vmem-ready-reads; exact): a32-X16 11-20')
+                         'answer by the next state pass (foldsim-fold-static vmem-ready-reads; exact): 11-20')
     ap.add_argument('--vmem-members-out', metavar='JSON',
                     help='report only: every HBM member (class virtual memories, state-row columns, page columns, '
                          'folded stores, link streams) as a member record, the input of a device-constant engine '
-                         'placement (foldsim-fold-static vmem-members-out; VMEM/SPLIT.md): a32-X16 11-20')
+                         'placement (foldsim-fold-static vmem-members-out; VMEM/SPLIT.md): 11-20')
     ap.add_argument('--port-plan-out', metavar='JSON',
                     help='report only: every HBM member\'s request positions (page engine members as placed, class '
                          'virtual memories\' state passes and issues) in this JSON file, a static-port placement '
@@ -3478,28 +3478,28 @@ def build_parser():
     ap.add_argument('--slr-cross-cofactor', type=int, metavar='K',
                     help='with --slr-groups: a register input reading at most K one-bit values of another SLR '
                          'partition through logic is expanded over them (a select by those bits of the cofactors; '
-                         'foldsim-fold-static slr-cross-cofactor; the same function): a32-X16 11-19, the decision '
+                         'foldsim-fold-static slr-cross-cofactor; the same function): 11-19, the decision '
                          'partials\' replicas reached the level\'s and the groups\' controls through 4 LUT levels')
     ap.add_argument('--slr-cross-select', action='store_true',
                     help='with --slr-groups: a select of crossing data (a link read forwarding the crossing write) '
-                         'registered a host cycle ahead (foldsim-fold-static slr-cross-select): a32-X16 11-19, the '
+                         'registered a host cycle ahead (foldsim-fold-static slr-cross-select): 11-19, the '
                          'forwarding compare put the crossing chunk 2 LUT levels before the read register')
     ap.add_argument('--slr-cross-cofactor-outputs', action='store_true',
                     help='with --slr-cross-cofactor: the frame decision partials expanded over their partition '
                          'instances\' one-bit outputs too, the deepest first (foldsim-fold-static '
-                         'slr-cross-cofactor-outputs; the same function): a32-X16 11-20, vpart 12 levels')
+                         'slr-cross-cofactor-outputs; the same function): 11-20, vpart 12 levels')
     ap.add_argument('--ports-room-ahead', action='store_true',
                     help='each output\'s room term of the frame start registered from the host cycle before '
                          '(foldsim-fold-static ports-room-ahead; exact, host cycles move only near a full queue): '
-                         'a32-X16 11-20, the folded ports\' room leads put go\'s partials at 13-15 levels')
+                         '11-20, the folded ports\' room leads put go\'s partials at 13-15 levels')
     ap.add_argument('--slr-group-outputs', action='store_true',
                     help='with --slr-groups: an unfolded output one group produces built in that group (its link '
-                         'reads, queue and dues; foldsim-fold-static slr-group-outputs; the same logic): a32-X16 11-19, '
+                         'reads, queue and dues; foldsim-fold-static slr-group-outputs; the same logic): 11-19, '
                          'the env-sink outputs busy / dcr_rsp met the target model\'s outputs in the level across SLR1|SLR2')
     ap.add_argument('--slr-env-in-home', action='store_true',
                     help='with --slr-group-env and --slr-group-own: an input channel\'s first stage register read by '
                          'one SLR group alone is in that group, not the level (foldsim-fold-static slr-env-in-home): '
-                         'S64 11-23, v16k\'s folded memory response (endpoint in SLR0, reader in SLR1) went through '
+                         '11-23, v16k\'s folded memory response (endpoint in SLR0, reader in SLR1) went through '
                          'the level\'s first stage in SLR2')
     ap.add_argument('--slr-env-valid-reg', action='store_true',
                     help='with --slr-group-env: an output channel\'s presented valid a register (its next the valid a '
@@ -3508,7 +3508,7 @@ def build_parser():
     ap.add_argument('--slr-env-home', action='store_true',
                     help='with --slr-group-env: an output channel one SLR group computes (a folded record, with '
                          '--slr-group-ports) gets its elastic buffer in that group (foldsim-fold-static slr-env-home; '
-                         'the same netlist): a32-X16 11-19, v16kjGsPA\'s request record reached the level\'s buffer '
+                         'the same netlist): 11-19, v16kjGsPA\'s request record reached the level\'s buffer '
                          'through 9 LUT levels across SLR1|SLR2')
     ap.add_argument('--slr-group-vmem', action='store_true',
                     help='with --slr-groups and virtual memories: each virtual memory\'s ring (its read buffer, the '
@@ -3797,12 +3797,12 @@ def build_parser():
                     help='with --state auto: the polished storage choices whose peak pool use is within F '
                          '(a fraction, e.g. 0.005) of the best are ties, broken by the least summed use on chip, '
                          'so that a cost change far below the calibration error never flips the plan '
-                         '(default 0: off, the least peak alone; 0.005 recommended): a32-X16 11-20')
+                         '(default 0: off, the least peak alone; 0.005 recommended): 11-20')
     ap.add_argument('--state-home', choices=('any', 'onchip', 'hybrid'), default='any',
                     help="with --state auto: onchip: the policy never moves state off chip (no virtual memories or "
                          "pages in HBM chosen; the HBM tier's relief is not admissible), e.g. the rule that up to 16 "
                          "SMs the state lives in block / ultra RAM; any (default): on chip first, then HBM; "
-                         "hybrid (the S26 hybrid, R26's engine): records on chip -- every register store in ultra RAM where "
+                         "hybrid: records on chip -- every register store in ultra RAM where "
                          'it can (read in instance order), pages and memories below --hybrid-row-bits on chip -- and '
                          'every memory of at least --hybrid-row-bits an instance that HBM can hold (a registered read) '
                          'as a virtual memory, its rows read from HBM on demand')
@@ -4079,7 +4079,7 @@ def main():
     if a.vport_copy_queue < 32 or a.vport_copy_queue & (a.vport_copy_queue - 1):
         ap.error(f'--vport-copy-queue {a.vport_copy_queue}: a power of two, 32 or more')
     # (An SLR's name, as the floorplan and the flow take it: a bare number reached the floorplan as
-    # USER_SLR_ASSIGNMENT 0 and the flow's binding, which reads SLR<n>, ignored it -- S64 11-23.)
+    # USER_SLR_ASSIGNMENT 0 and the flow's binding, which reads SLR<n>, ignored it -- 11-23.)
     if getattr(a, 'mem_endpoint_slr', '') and not re.fullmatch(r'SLR\d+', a.mem_endpoint_slr):
         ap.error(f'--mem-endpoint-slr {a.mem_endpoint_slr}: an SLR name (SLR0, SLR1, ...)')
     if a.degree_estimator != 'foldsim_cost.py':
@@ -4358,7 +4358,7 @@ def main():
     if m < 1 or m & (m - 1):
         sys.exit('--vmem-row-bytes-min: a power of two')
     if a.vmem_controller == 's28':
-        # S28 stage A: class memories alone; the region controllers replace the controller groups,
+        # the s28 region controllers: class memories alone; the region controllers replace the controller groups,
         # their host caches and their placement (s28 pins each region to its group's SLR itself).
         if not a.virtual_memories:
             sys.exit('--vmem-controller s28 needs --virtual-memories')

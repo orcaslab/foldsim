@@ -3,7 +3,7 @@
 
 The fit gate's per-SLR totals (foldsim_sll_check.py) can pass while a memory cannot be placed: a cascade is vertical in
 one RAM column, in consecutive sites the region owns, and on the V80 it does not cross a clock-region boundary. Two
-failures: a32-S26X g16i1p1 (11-14 20:33, Place 30-8312: a 64-high URAM cascade in SLR0, whose pblock columns are 24 high)
+failures: g16i1p1 (11-14 20:33, Place 30-8312: a 64-high URAM cascade in SLR0, whose pblock columns are 24 high)
 and g16i1p1d (11-15 01:30, Place 30-8361: four 16-high URAM cascades in SLR0, whose 24 pblock rows are two 12-row clock
 region halves, rows 60-71 and 72-83: no 16 consecutive sites inside one clock region). The check packs every cascade of
 an SLR into that SLR's runs the way the legalizer must.
@@ -35,7 +35,7 @@ import argparse, collections, json, os, re, sys
 
 ASPECTS = [(32768, 1), (16384, 2), (8192, 4), (4096, 9), (2048, 18), (1024, 36), (512, 72)]
 KIND = {'ultra': 'URAM288', 'block': 'RAMB36'}
-# xcv80 (Vivado 2025.2, a32-S26X-F26 b7x/sites.txt): URAM288 / RAMB36 rows per SLR 0-83, 84-155, 156-227; clock regions
+# xcv80 (Vivado 2025.2 get_sites, 11-15): URAM288 / RAMB36 rows per SLR 0-83, 84-155, 156-227; clock regions
 # begin at these rows in every RAM column (SLR0's top clock region, rows 72-83, is half height).
 V80_SLR_ROWS = '84,156'
 V80_CR_ROWS = '24,48,72,84,108,132,156,180,204'

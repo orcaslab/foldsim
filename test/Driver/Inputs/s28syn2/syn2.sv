@@ -1,5 +1,5 @@
 /* verilator lint_off DECLFILENAME */
-// syn2 (a32-S28C): a small synthetic target whose memories exercise every vmem feature S28 stage A folds, at once.
+// syn2: a small synthetic target whose memories exercise every vmem feature the s28 region controllers fold, at once.
 // Interface: clk, rst (a target input, high for the first cycles and on demand), x[7:0] in, y[7:0] out: tb_s28.sv's
 // (RST_IN). Every memory has a registered read (a virtual-memory candidate) and no initializer; a row reads as its
 // default until a valid bit (reset) says it was written, so the outputs are deterministic.

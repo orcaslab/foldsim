@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --virtual-memories auto (a32-X16 11-20, VMEM/SPLIT.md): every eligible
+# --virtual-memories auto (11-20, VMEM/SPLIT.md): every eligible
 # target memory by size (as vmem-auto-bits 1), none by name: here the leaves'
 # RAM, the same fold as naming it (the same MATCH in the same host cycles).
 # --vmem-members-out: each class virtual memory as a member record (report

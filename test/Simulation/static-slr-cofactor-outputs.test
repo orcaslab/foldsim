@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --slr-cross-cofactor-outputs (a32-X16 11-20): a frame-decision partial
+# --slr-cross-cofactor-outputs (11-20): a frame-decision partial
 # (advance- and go-partials) is expanded over its partition's instances'
 # one-bit outputs too, the deepest first, in the room the other partitions'
 # bits leave: here each copy's virtual-memory issue (the leaf's read enable,

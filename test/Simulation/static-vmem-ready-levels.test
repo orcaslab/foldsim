@@ -2,7 +2,7 @@
 # A virtual memory read by a late output of a class's second ready level
 # (Driver/Inputs/vmem_rr/top_m.sv: q2 = rd + d2, late at ready2) is waited for
 # at every pass that evaluates the instance: its state pass and its ready pass
-# of every level (a32-X16 11-20: the wait rows took the first ready level
+# of every level (11-20: the wait rows took the first ready level
 # alone, so the second read an unanswered row under answer latency and
 # MISMATCHed). The mutant (FOLDSIM_READY_LEVELS_MUTANT=1: the first ready
 # level alone, as before) MISMATCHes.

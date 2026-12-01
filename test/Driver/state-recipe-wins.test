@@ -1,4 +1,4 @@
-# --state auto fills only what the recipe leaves open, and reports each change (S29 C2, a32-V48 11-17):
+# --state auto fills only what the recipe leaves open, and reports each change (11-17):
 # a pair the recipe's --link-kinds names keeps its kind; the policy's kinds for the other pairs, its storage rules
 # and pages are printed ("state auto: changed: ...") and listed in state.txt. With --short-lead (as with SLR groups)
 # the compiler pages no link, so the policy offers no paged link kind.

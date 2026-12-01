@@ -403,7 +403,7 @@ def main():
             # that SLR's MEM_<SLR>_k.)
             out.append(owned[i] if owned else level[i % len(level)])
         # The controllers' masters never share a port the endpoint owns (two masters on one MEM_<SLR>_k tag is unproven
-        # on the V80 shell: S64 11-23): a group whose SLR's ports the endpoint owns takes the nearest SLR's free
+        # on the V80 shell: 11-23): a group whose SLR's ports the endpoint owns takes the nearest SLR's free
         # ports, after that SLR's own masters (one count per port list).
         lists = {g: [t for t in tl if t not in owned] for g, tl in tags.items()}
         lists[-1] = [t for t in level if t not in owned] or level

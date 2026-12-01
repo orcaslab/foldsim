@@ -1,6 +1,6 @@
 # The SLL check places each SLR group module's own part (foldsim_sim_slr<g>: its links' selects and serializers,
 # sequencers, crossing registers, rings) in the SLR the floorplan pins its group to (foldsim_slr<g>), not with the
-# simulator level. (S64 11-21: m64v7's three group modules held 255k of the 696k LUTs the check put in the level's
+# simulator level. (11-21: m64v7's three group modules held 255k of the 696k LUTs the check put in the level's
 # SLR2; the floorplan pins them with their groups: SLR2 56 %, SLR1 135 % as built, not 90 % / 104 %.) A group the
 # floorplan pins to no named SLR (fs_slr<g>, the placer's choice) keeps its part in the level, as before. Three leaves,
 # the first apart, the link between the groups serialized over 4 host cycles (its serializer: the groups' own parts).

@@ -55,7 +55,7 @@
 # RUN: %t/gp/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +lo=100 +hi=400 +stall=20 | FileCheck %s --check-prefix=GP3
 # GP2: {{^}}MATCH 196 cycles in 11789 host cycles
 # GP3: {{^}}MATCH 196 cycles in 69393 host cycles
-# --slr-env-home (a32-X16 11-19: v16kjGsPA's record reached the level's
+# --slr-env-home (11-19: v16kjGsPA's record reached the level's
 # buffer through 9 LUT levels across SLR1|SLR2): with --slr-group-env the
 # request channel, which group 2 computes (--slr-group-ports), gets its elastic
 # buffer in group 2 too, so it leaves the group from registers: the same MATCH
@@ -124,7 +124,7 @@
 # ES2: {{^}}MATCH 196 cycles in 15133 host cycles
 # ES3: {{^}}MATCH 196 cycles in 72451 host cycles
 # ESM: {{^}}MISMATCH
-# --go-partials without virtual memories (a32-X16 11-19, R48's 4-SM rebuild:
+# --go-partials without virtual memories (11-19, R48's 4-SM rebuild:
 # with no advance to retime, the go AND stayed logic, and the folded outputs'
 # room terms -- compares of group 0's position -- crossed into the level's
 # and every group's go through 4 + 4-5 LUT levels): the room terms of the

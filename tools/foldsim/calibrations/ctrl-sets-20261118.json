@@ -1,5 +1,5 @@
 {
- "about": "foldsim_ctrl_check --calibration: the design total of predicted LUT-RAM write-enable control sets per family, from its built images (a32-V48 11-18, M's decision: FSD keeps the hard 10,000 refusal; 4/8 SMs WARN past their routed points, the per-SLR fraction stays the physical gate).",
+ "about": "foldsim_ctrl_check --calibration: the design total of predicted LUT-RAM write-enable control sets per family, from its built images (11-18, M's decision: FSD keeps the hard 10,000 refusal; 4/8 SMs WARN past their routed points, the per-SLR fraction stays the physical gate).",
  "families": {
   "fsd": {
    "max_total": 10000,
@@ -50,7 +50,7 @@
   "vortex-a32-16sm": {
    "max_total": 33527,
    "past": "WARN",
-   "basis": "16-SM A100-32: T1gx (S28C ra2, 11-16) predicted 33,527, placed 27,768 control sets (6,270 < 4 BELs) and routed to the SLL assignment, which failed on SLR cut 1-2 demand (Route 35-4670), with 0-1 node overlaps: no CNODE / control-pin failure at that count (a32-T1 11-18)",
+   "basis": "16-SM A100-32: T1gx (11-16) predicted 33,527, placed 27,768 control sets (6,270 < 4 BELs) and routed to the SLL assignment, which failed on SLR cut 1-2 demand (Route 35-4670), with 0-1 node overlaps: no CNODE / control-pin failure at that count (11-18)",
    "points": [
     {
      "design": "T1gx (ra2)",

@@ -1,7 +1,7 @@
 # slr-groups charges each class its share of its SLR group module's own logic (the links' selects and serializers,
 # sequencers, crossing registers, rings), as an earlier build measured it: foldsim_slr_glue.py attributes each group
 # module's logic to the classes whose sinks its cones reach, the module's total as the fit count prices it (the SLL
-# check's "own part"); fold-static slr-glue-measured charges each class named its own (LUT sites). (S64 11-21: the
+# check's "own part"); fold-static slr-glue-measured charges each class named its own (LUT sites). (11-21: the
 # chooser charged none of m64v7's 251k LUTs of group glue; SLR1 135 % in the check.)
 # RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/three
 # A build to measure: three leaves, the first apart, the link between the groups serialized (its serializer is glue).

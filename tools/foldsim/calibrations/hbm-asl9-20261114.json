@@ -1,6 +1,6 @@
 {
   "name": "hbm-asl9-20261114",
-  "source": "a32-BW card run 2026-11-14 14:58 (s26_1113/bwtest/RESULTS.md): asl9 shell, 512-bit masters at 200 MHz, OUT 64, 1 KB bursts, each master over its port's 8 PCs (MEM: 32), 16 rotating AXI ids [measured on the V80]",
+  "source": "card run 2026-11-14 14:58 (s26_1113/bwtest/RESULTS.md): asl9 shell, 512-bit masters at 200 MHz, OUT 64, 1 KB bursts, each master over its port's 8 PCs (MEM: 32), 16 rotating AXI ids [measured on the V80]",
   "clock_hz": 200000000,
   "slrs": {
     "SLR0": {"ports": ["MEM_SLR0_0", "MEM_SLR0_1", "MEM_SLR0_2", "MEM_SLR0_3"],

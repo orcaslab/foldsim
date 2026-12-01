@@ -1,7 +1,7 @@
 # REQUIRES: verilator
 # A link between SLR groups that carries an aggregate output (a packed
 # struct): the producer's bits are read through a bitcast, which must be the
-# producer group's (S30c, 11-19: at 16 SMs the bitcast of a 4 x 673-bit
+# producer group's (at 16 SMs the bitcast of a 4 x 673-bit
 # request landed in the reader's group, and the whole output crossed SLR1 ->
 # SLR0 and back, 24 x 2,692 bits at the group ports). Two copies of Leaf in
 # two groups, its output a struct: each copy's bitcast is in its own group's

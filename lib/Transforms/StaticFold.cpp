@@ -1236,7 +1236,7 @@ public:
   /// `room-regions` (with room-ahead): the controllers' `free` registered as
   /// it enters, the compare after it (four entries more).
   bool roomRegions = false;
-  /// `vmem-s28` (S28 stage A): each class virtual memory's controller side
+  /// `vmem-s28` (the s28 region controllers): each class virtual memory's controller side
   /// is built into the simulator as a tree that stays in its SLR group: a
   /// type adapter per memory (foldsim_vmem_adapter) and a local switch per
   /// class (foldsim_vmem_lsw) in the class's domain, a central switch per
@@ -5141,7 +5141,7 @@ LogicalResult StaticFolder::parseLinkKinds() {
     // short-lead every link is built unpaged): the rule's kind, unpaged. Its
     // page would only space both models' passes apart, which moves the frame's
     // passes (and the environment's outputs after them) later for nothing
-    // (a32-V48 11-17: e8h's recipe +52 host cycles a frame, 4 SMs +8).
+    // (11-17: e8h's recipe +52 host cycles a frame, 4 SMs +8).
     if (page && (slrGroups || shortLead)) {
       llvm::errs() << "foldsim-fold-static: link-kinds: '" << rule.trim()
                    << "' built unpaged (" << (slrGroups ? "slr-groups" : "short-lead")
@@ -9218,7 +9218,7 @@ unsigned StaticFolder::placeModulo(
   // Per-kind holds (33f10a4) only where the uniform hold would bound the
   // frame: elsewhere every pass keeps the class's most, which spreads a
   // stream producer's page writes, and so its readers' landings, over the
-  // frame (a32-S30: packed by kind they bunched, and a mailbox stream's
+  // frame (packed by kind they bunched, and a mailbox stream's
   // landing slots grew from 16 to 128 at 1,024 SMs, the slots fitSlots
   // finds for the landings within a lead).
   for (auto [c, cls] : llvm::enumerate(classes))
@@ -16632,7 +16632,7 @@ LogicalResult StaticFolder::stagePP(Class &cls, Block *body,
       read.getData().replaceAllUsesWith(data);
       // (Every map keyed by the read's data forgets it before the read is
       // erased: a later op allocated at its address would else find this
-      // value's capture or pipe -- another width, at random: a32-X16 11-20.)
+      // value's capture or pipe -- another width, at random: 11-20.)
       stageOfValue.erase(read.getData());
       captured.erase(read.getData());
       for (unsigned j = 0; j <= P + 1; ++j)
@@ -24641,7 +24641,7 @@ LogicalResult StaticFolder::buildSim() {
         // (An image never spans classes: its rings' answers come back on one
         // response bus, which each member class decodes, so an image of two
         // classes in different SLR groups made one read the other's bus across
-        // the SLRs -- S64 11-23, v16k: VX_core's rings, in SLR0, decoding
+        // the SLRs -- 11-23, v16k: VX_core's rings, in SLR0, decoding
         // vm108's, an icache image in SLR2.)
         if (!members.empty() &&
             (vmemRingImageEach || members.back().first != unsigned(c) || members.size() + 1 > perLead ||
@@ -33430,7 +33430,7 @@ LogicalResult StaticFolder::buildSim() {
   return success();
 }
 
-/// `vmem-s28` (S28 stage A, VMEM S28 page sections 7.1-7.3): the class
+/// `vmem-s28` (the s28 region controllers): the class
 /// virtual memories' controller side inside the simulator, as a tree per SLR
 /// group (region): memory k's type adapter and its class's local switch in
 /// the class's domain, the central switch of each domain root in the root's,
@@ -33542,7 +33542,7 @@ LogicalResult StaticFolder::buildS28() {
   }
   // The words' memory, instance and row fields: the most memories a class
   // has (at least the 4 bits of the units' MEM_W default, which kernels
-  // without a MEM_W parameter (S28 v2) are built with), the widest memory's
+  // without a MEM_W parameter (the s28 controllers' second word layout) are built with), the widest memory's
   // instance and row (each at least a bit).
   unsigned memW = 4, instW = 1, rowW = 1;
   for (auto &list : memsOfCls)
@@ -34706,7 +34706,7 @@ LogicalResult StaticFolder::extractGroups() {
                                                 operand, running));
     }
   }
-  // `slr-group-cut` (S26X, a32-S26X-C3): a value V a group reads whose
+  // `slr-group-cut`: a value V a group reads whose
   // closure is past slr-group-own's limit. Its lead L2(V) -- V two host
   // cycles ahead -- is built in the level by the next-value rule applied
   // twice: Lk(register r) = mux(L(k-1)(reset), L(k-1)(reset value),

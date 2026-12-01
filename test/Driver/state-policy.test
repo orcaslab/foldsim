@@ -1,5 +1,5 @@
 # The state-home policy of --state auto (foldsim_degree.state_policy): each
-# (The policy mechanics on the y8b calibration, pinned: the default became state-v80-s26b-20261115.json on 11-15, a32-S26X-F26 B12b.)
+# (The policy mechanics on the y8b calibration, pinned: the default became state-v80-s26b-20261115.json on 11-15.)
 # class copy's LUTs (its logic, its stores' LUTs and LUTRAM, calibrated to
 # synthesized LUTs) at most a share of the smallest SLR it may sit in
 # (--state-copy-budget, 0.75 by default); a copy past it moves stores into

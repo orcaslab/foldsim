@@ -12,7 +12,7 @@
 # - without: a choice of the frame's registers at the index, with no copy of
 #   every bundle's response for the class (mp_<k>_rdata_frame_Arb).
 # Spec groups (the AXI recipes' --axi-spec), SLR groups with own/env (the
-# S26 recipe), bubbles, and a late-ready variant (top_late: the arbiters' ready
+# SLR-group recipe), bubbles, and a late-ready variant (top_late: the arbiters' ready
 # from the units' late acks and the other arbiter, so each arbiter has a ready
 # pass and a state pass a frame). Every run MATCHes in the host cycles of the
 # build without the option (Inputs/tb_ports.sv; ports_xbar has the same ports).

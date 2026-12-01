@@ -383,7 +383,7 @@ STATE_CAL = None
 # Such a store is priced in its kind and never moved; the choice emits no
 # rule for it (the given one stays the only one).
 GIVEN = None
-# --state-home hybrid (the S26 hybrid): records on chip, rows in HBM, by rule.
+# --state-home hybrid (the hybrid state home): records on chip, rows in HBM, by rule.
 # HYBRID_ROW_BITS: a memory of at least these bits an instance (and that a
 # virtual memory can hold: a registered read) leaves the chip, its rows read
 # on demand; every register store, page and smaller memory stays on chip.
@@ -400,7 +400,7 @@ STATE_II = None
 
 def level_frame_factor():
     """STATE_CAL's level growth with the frame: `level_per_doubling` past `logic_ref_frame` where the calibration
-    measures the level apart from the copies (11-16, a32-S26X-P32: the copies' synthesized logic per priced is flat
+    measures the level apart from the copies (11-16: the copies' synthesized logic per priced is flat
     with the frame, 0.87 / 0.95 / 0.91 at 128 / 256 / 580, the level's grows, 1.77 / 2.42 / 2.92); else frame_factor."""
     if not STATE_CAL or 'level_per_doubling' not in STATE_CAL:
         return frame_factor()
@@ -414,7 +414,7 @@ def frame_factor():
     """STATE_CAL's logic growth with the frame (`logic_per_doubling` past `logic_ref_frame`): the synthesized
     logic of the copies and the level per counted grows with the instances a copy serves (its state's read
     selects, slot tables and link word selects scale with the frame, the class estimate does not): 1.04 / 1.16 /
-    1.31 of the y8b fit at frames 128 / 256 / 512 (a32-S26X-F26 B8: e4b, e8h, g16i1p1 post-synthesis)."""
+    1.31 of the y8b fit at frames 128 / 256 / 512 (e4b, e8h, g16i1p1 post-synthesis)."""
     if not STATE_CAL or not STATE_CAL.get('logic_per_doubling') or not STATE_FRAME:
         return 1.0
     ref = STATE_CAL.get('logic_ref_frame') or STATE_FRAME
@@ -438,7 +438,7 @@ def state_factors(c):
 def state_kernel():
     """STATE_CAL's kernel and shell glue beside the simulator: (logic, LUTRAM, RAMB36). With a folded memory
     endpoint and the fold's way count (`fold_ways`, set by the driver) and a per-way fit (`kernel_fold_logic`,
-    `kernel_fold_logic_per_way`, ...: a32-S26X-F26 B8 on e4b / e8h / g16i1p1, 4 / 8 / 16 ways), that fit; else
+    `kernel_fold_logic_per_way`, ...: fit on e4b / e8h / g16i1p1, 4 / 8 / 16 ways), that fit; else
     the fit point's kernel (`kernel_logic`, `kernel_lutram`) and its memory ports past it (state_kernel_ports)."""
     if not STATE_CAL:
         return 0.0, 0.0, 0.0
@@ -539,8 +539,8 @@ def on_chip_share(c):
 
 
 def hybrid_units(units):
-    """HYBRID_ROW_BITS: each unit's home by the hybrid's rule (the S26
-    hybrid: R26's engine keeps flip-flop records and RAMs below a few kbit in
+    """HYBRID_ROW_BITS: each unit's home by the hybrid's rule (the hybrid
+    state home: its engine keeps flip-flop records and RAMs below a few kbit in
     the record, on chip, and fetches larger RAMs' rows from HBM): a memory of
     at least HYBRID_ROW_BITS an instance that HBM can hold is fixed there
     unless its controller costs more of the chip than the memory itself in its
@@ -650,20 +650,19 @@ def copy_cap_pools(units, caps, base, copy_logic=None, region_luts=0.0):
 VPORT_DROPIN_SCALE = 192.9 / 269.8
 
 # A fixed engine (shell/rtl/foldsim_vmem_engine.sv, D 4,096, L 1,024, 512-bit lane), measured: Vivado OOC synthesis,
-# xcv80 -2MHP at 3.333 ns (WNS +2.239), a32-VMEM4 ooc/v5/eng.util: 808 LUT as logic, 684 LUTRAM, 1,040 FF, 11 block
+# xcv80 -2MHP at 3.333 ns (WNS +2.239), OOC: 808 LUT as logic, 684 LUTRAM, 1,040 FF, 11 block
 # RAM tiles (10 RAMB36 + 2 RAMB18), 8 URAM. The same for every engine and every N (its program is in the simulator).
 VENGINE_COST = dict(logic=808.0, lutram=684.0, ff=1040.0, bram=11.0, uram=8.0)
 
 
-# S28 units (--vmem-controller s28), measured: Vivado 2025.2 OOC, placed, RTL fsd-S28 8c0d7761d (a32-S28B
-# ooc/unit_costs.txt, 11-16). The region controller: NM 1 5,577 LUT (4,606 logic / 943 LUTRAM), NM 4 10,028 (7,574 /
-# 2,418): per master 989 logic + 492 LUTRAM over a base; its response ring now one a region (fsd-S28 3c352770f):
+# S28 units (--vmem-controller s28), measured: Vivado 2025.2 OOC, placed, RTL 8c0d7761d (11-16). The region controller: NM 1 5,577 LUT (4,606 logic / 943 LUTRAM), NM 4 10,028 (7,574 /
+# 2,418): per master 989 logic + 492 LUTRAM over a base; its response ring now one a region (3c352770f):
 # 7.5 RAMB36 (NM 1's, 512 x 512 b; RSP_DEPTH 256 halves it, pending a re-measure). A local switch bank (FIFO 16 of
 # 2 + 2 IW + 2 MAW + MDW + MMW bits an entry): LUTRAM ~0.30 and logic ~0.40 of a bank's entry bits (N 4), 39 logic at
 # N 1. A central switch: ~230 LUT an input. The adapter: registers only (~0 LUT).
 S28_REGION = dict(logic_base=3617.0, logic_master=989.0, lutram_base=451.0, lutram_master=492.0, bram=7.5)
 S28_LSW = dict(lutram_per_bit=0.30, logic_per_bit=0.40, logic_min=39.0)
-# The fit driver's region controller (11-16, S28B's OOC of v2/v3 at 3.333 ns: 6.7k / 11.5k / 17.8k LUT at 1 / 4 / 8
+# The fit driver's region controller (11-16, OOC of v2/v3 at 3.333 ns: 6.7k / 11.5k / 17.8k LUT at 1 / 4 / 8
 # masters, a line of 5,114 + 1,586 a master within 1 %; its response ring 7.5 RAMB36 (or 8 URAM288), A3's known-zero
 # epochs and write-data forward up to 3 RAMB36 more): one a region, in its SLR.
 S28_REGION_FIT = dict(lut_base=5114.0, lut_master=1586.0, bram=7.5 + 3.0)
@@ -730,7 +729,7 @@ def read_built(path):
     ctls = j.get('vmem_groups') or j.get('vmem') or []
     # The drop-in static port (--vmem-controller vport, FOLDSIM_VMEM_VPORT: foldsim_vport_ctl in each controller's
     # place, in order, one AXI id, counter fences, no host cache or write buffer): its controllers at
-    # VPORT_DROPIN_SCALE of the dynamic controller's logic and LUTRAM (a32-VA 11-11, yosys of all 86 controllers of
+    # VPORT_DROPIN_SCALE of the dynamic controller's logic and LUTRAM (11-11, yosys of all 86 controllers of
     # y64d1/y128d1 with row-bucket fences and known-zero answers: 269.8k -> 192.9k LUT), no host-cache RAM.
     dropin = 'FOLDSIM_VMEM_VPORT' in vh
     save = storage.CTL_FORWARD
@@ -924,7 +923,7 @@ def area(cal, est, classes, degree, rest, sched=None, ii=0, entries=2, store='fi
             # The host caches of the memories it moved off chip: priced again
             # with them in the base (their lines are block RAM). The caches are
             # a speed-up, not state: where they make the choice miss the region
-            # or the router (32 SMs, a32-S26X 11-14: 120 RAMB36 of caches turned
+            # or the router (32 SMs, 11-14: 120 RAMB36 of caches turned
             # the one choice that routes into one that does not, so every frame
             # was refused), their budget halves, down to none -- the choice
             # without caches, which the first pricing already found.
@@ -1203,7 +1202,7 @@ def storage_area(cal, est, classes, degree, rest, sched, ii, entries, route, ura
     if STATE_CAL and STATE_CAL.get('level_measured'):
         # (--state-measured: the level as the same recipe's SLR check counted it, in place of the estimate.)
         logic = STATE_CAL['level_measured']
-    # `level_logic_per_frame` (11-16, a32-S26X-P32): the level's own logic -- slot tables, sequencers, link word
+    # `level_logic_per_frame` (11-16): the level's own logic -- slot tables, sequencers, link word
     # selects, SLR crossings, which the class estimate never priced -- per host cycle of the frame, at least
     # `level_logic_min` (measured: 61.8k / 77.9k / 190.8k / 175.9k at frames 128 / 256 / 580 / 580).
     elif STATE_CAL and 'level_logic_per_frame' in STATE_CAL:
@@ -2398,7 +2397,7 @@ def copy_sites(cal, est, name, threads, entries=2, info=None, ii=0, sir=False):
         # State in RAM (state-in-ram, PP too): the registers are rows of
         # block / ultra RAM read in place (the RAM's port is the select), not
         # a distributed RAM of an entry per instance; its small memories stay
-        # stores of an entry per instance (a32-S30: these were priced as
+        # stores of an entry per instance (these were priced as
         # per-instance LUTRAM, a copy's sites growing with the instance count
         # while the built copies stay flat).
         lr, _ = state_lutram(est, threads, 'one')

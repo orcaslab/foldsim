@@ -82,7 +82,7 @@
 # AFU4-NEXT: master 2 sharer 0: controller 2 of 1
 # AFU4-NEXT: master 3 sharer 0: controller 3 of 1
 #
-# --sp (the S26 hybrid's binding): each master's HBM port from foldsim_sp.txt,
+# --sp (the hybrid state home's binding): each master's HBM port from foldsim_sp.txt,
 # the memory port's master the level's, each group's controller masters its
 # own SLR's ports in turn (group 0's two on MEM, group 1's on MEM_SLR1_0,
 # group 2's on MEM_SLR0_0), the unnamed group's the level's; one master a

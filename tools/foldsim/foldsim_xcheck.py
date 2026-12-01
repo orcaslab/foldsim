@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""foldsim_xcheck.py <foldsim_sim.mlir> [--top foldsim_sim] [--list N] (a32-F4, 11-12): the cross-group edges of a folded
+"""foldsim_xcheck.py <foldsim_sim.mlir> [--top foldsim_sim] [--list N]: the cross-group edges of a folded
 simulator with SLR groups (foldsim --slr-groups: the level module `foldsim_sim` and its group instances foldsim_slr<g>),
 each judged REGISTERED or not. An edge is a value that leaves a group's module or the level and is read in another
 part: a group's input (from the level, or from another group through the level) or a group's output read by the level.
@@ -7,7 +7,7 @@ It is registered when its value, through wiring alone (extract, concat, bitcast,
 constant index), comes from registers (seq.firreg / seq.compreg), memory read data, constants or the simulator's own
 ports (the kernel side, judged there). Anything else (a comb op on the way) is LOGIC: a cross-SLR path with logic
 before the crossing. Prints a summary (edges and bits, registered / logic) and the logic edges by source part and name
-pattern; exit 0 when every edge is registered, 1 otherwise. Shared with a32-HX (fit_gate's locality check)."""
+pattern; exit 0 when every edge is registered, 1 otherwise. The fit gate's locality check uses it too."""
 import re, sys, argparse, collections as C
 
 WIRING = ('comb.extract', 'comb.concat', 'hw.bitcast', 'comb.replicate', 'hw.wire', 'hw.array_create',

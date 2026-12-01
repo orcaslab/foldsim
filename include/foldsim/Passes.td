@@ -1691,7 +1691,7 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "read and write). Exact; host cycles move only while a controller "
            "is within six entries of full, and twice more after reset">,
     Option<"vmemS28", "vmem-s28", "bool", "false",
-           "With virtual memories (S28 stage A): each class memory's "
+           "With virtual memories (the s28 region controllers): each class memory's "
            "controller side built into the simulator, in its SLR group: a "
            "type adapter per memory (foldsim_vmem_adapter) and a local "
            "switch per class (foldsim_vmem_lsw) in the class's domain, a "

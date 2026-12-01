@@ -5,7 +5,7 @@
 # keep their last write, which is the value the skipped write would write. Driver/Inputs/idle: eight nodes in a chain
 # behind a pulse source go idle between pulses. Node 0 reads the source (no clean bits), so 7 of 8 decide.
 # Exact against the target at latencies 1-90, with stalls, full controllers and bubbles: on its own controllers,
-# with P = 4 on page engines under nest/modulo, with the node links as HBM link streams, and with the S30 recipe's
+# with P = 4 on page engines under nest/modulo, with the node links as HBM link streams, and with the link-stream recipe's
 # HBM mailboxes. FOLDSIM_SKIP_TRACE prints a line a skip: skips happen. Two mutants mismatch:
 # FOLDSIM_IDLE_SKIP_MUTANT=1 ignores the producers' clean bits, =2 reads the clean bits of the wrong frame.
 # RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/idle
@@ -39,7 +39,7 @@
 # RUN: %t/h/obj/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=1 +hi=80 +bubble=50 +stall=30 +full=30 > %t/h/r.log
 # RUN: FileCheck %s < %t/h/r.log
 # RUN: grep -c "idle-skip: Node" %t/h/r.log | FileCheck %s --check-prefix=SKIPS
-# The S30 recipe's links (HBM mailboxes, single banks, compact and staged links, rings, round trip 100).
+# The link-stream recipe's links (HBM mailboxes, single banks, compact and staged links, rings, round trip 100).
 # RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top_rst.f --top Top --out %t/m --static --nest --modulo --zero-latency-links --bubbles --compact-links --share-links --staged-links --csf-single-bank --csf-mailbox-builder --csf-mailbox-hbm --csf-mailbox-hbm-chains --csf-mailbox-hbm-split --csf-mailbox-hbm-share --link-rings 64 --lane-scan --link-hbm-beat-bits 512 --page-engines auto --page-engines-pp --hbm-round-trip 100 --min-ii 300 --slot-segments 64 --state-scratch-fixed --state-in-ram Node::2 --state-in-ram-pp --state-scratch-bits 0 --pp-dirty-writeback --pp-idle-skip Node Src Sink > %t/m.log 2>&1
 # RUN: FileCheck %s --check-prefix=LOG < %t/m.log
 # RUN: FileCheck %s --check-prefix=MBOX < %t/m.log

@@ -1,4 +1,4 @@
-// The S26 hybrid (foldsim --state auto --state-home hybrid): a class whose
+// The hybrid state home (foldsim --state auto --state-home hybrid): a class whose
 // state is flip-flops (a counter and a delay line), a small RAM (8 x 8 bits)
 // and a large one (65,536 x 8 bits, read through a register), both inside a
 // RAM module (so the memories have names the rules carry). Four leaves in a

@@ -1,4 +1,4 @@
-# The fit gate's residual synthesized-per-counted scales by part (foldsim_v80_slr.json `netlist_scales`, a32-UR
+# The fit gate's residual synthesized-per-counted scales by part (foldsim_v80_slr.json `netlist_scales`,
 # 11-12): a class copy's own logic, LUTRAM and flops by `copy`, the simulator level and its links by `level`; without
 # them the flat netlist_*_scale. Copy A of the fit-bound netlist: 51 logic LUTs (its 1,024 x 7 store's read select
 # and write enables) x 0.5 + 128 LUTRAM = 153.5, 8 flops x 0.5; copy B 16 flops x 0.5 and its link register's 8 x 2.

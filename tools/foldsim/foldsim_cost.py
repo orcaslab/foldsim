@@ -25,7 +25,7 @@ CONSTS = {'hw.constant', 'hw.aggregate_constant'}
 REGS = {'seq.firreg', 'seq.compreg', 'seq.compreg.ce'}
 # Xilinx floating-point cores (black boxes in the IR): LUTs, FFs, DSPs per instance. xil_fma / xil_fdiv / xil_fsqrt
 # synthesized (Vivado 2025.2, xcv80, OOC, the cores as hw/scripts/xilinx_ip_gen.tcl configures them: fma latency 16
-# Medium_Usage, fdiv / fsqrt latency 28; a32-V1 11-11, uh_VX_{fma,fdiv,fsqrt}_unit_static.rpt: 966 / 1,476 / 897 LUTs,
+# Medium_Usage, fdiv / fsqrt latency 28; 11-11, uh_VX_{fma,fdiv,fsqrt}_unit_static.rpt: 966 / 1,476 / 897 LUTs,
 # 1,084 / 1,389 / 841 FFs, 2 / 0 / 0 DSPs; were 850 / 800 / 500 defaults); xil_fmul / xil_fadd V80 defaults.
 BLACKBOX = {'xil_fma': (966, 1084, 2), 'xil_fdiv': (1476, 1389, 0), 'xil_fsqrt': (897, 841, 0),
             'xil_fmul': (90, 260, 2), 'xil_fadd': (260, 500, 0)}
@@ -330,7 +330,7 @@ def track_prov(mod, op, rhs, operands, w, ws):
 def mux_tree(n):
     """LUT6s a bit of an n:1 select built as a tree of 4:1 LUT6 muxes (Versal's CLB has no MUXF7 / MUXF8: a 2:1
     select of two LUT outputs is a LUT of its own): n = 2..4 one, 8 three, 64 twenty-one ((n - 1) / 3 at powers of
-    4, more between them: a32-UR 11-12, l2fs_4's 128-deep distributed RAMs: one LUT3 a bit for the two 64-row
+    4, more between them: 11-12, l2fs_4's 128-deep distributed RAMs: one LUT3 a bit for the two 64-row
     blocks' select, priced a third)."""
     t = 0
     while n > 1:
@@ -347,7 +347,7 @@ ROM_ARRAYS = os.environ.get('FOLDSIM_COST_ROM_ARRAYS', '1') != '0'
 # post-pass refunds; None: not collected.
 OP_COSTS = None
 # The fit count's per-slice holds (SLICED_HOLDS): on unless FOLDSIM_COST_SLICED_HOLDS=0 (kit/e1terms counted with
-# them, the fit gate without: 21.6k LUTs apart on y64g34, a32-D1 11-11).
+# them, the fit gate without: 21.6k LUTs apart on y64g34, 11-11).
 COUNT_SLICED_HOLDS = os.environ.get('FOLDSIM_COST_SLICED_HOLDS', '1') != '0'
 
 
@@ -474,7 +474,7 @@ def lut_cost(op, rhs, mod, operands):
         if mod.count and len(operands) == 2:
             # The fit count: a product of its operands' live widths (their high bits known zero dropped: a
             # zero-extended or SIMD-packed operand), DSP58s of 27 x 24 signed (26 x 23 unsigned) each, at the
-            # cheaper orientation (a32-UR 11-12, VX_tcu_fedp_tfr: 56 i17 / i22 / i26 products of 13 x 13, 11 x 11 and
+            # cheaper orientation (11-12, VX_tcu_fedp_tfr: 56 i17 / i22 / i26 products of 13 x 13, 11 x 11 and
             # 9 x 8 live bits, each one DSP58 in Vivado (40 for the 56: some merged), counted 176 by result width).
             a, b = live_width(mod, operands[0], w), live_width(mod, operands[1], w)
             if max(a, b) <= 8:
@@ -510,7 +510,7 @@ def lut_cost(op, rhs, mod, operands):
         n = reachable(mod, idx[0] if idx else None, n, rhs)
         if operands and operands[0] in mod.roms:
             # A read of a constant array is a ROM (array_read_cost's 'const'), not a select of its entries
-            # (a32-UR 11-12: VX_mufu_pe's 512 x 72 table counted 12.3k LUTs, synthesized under 1k); a registered
+            # (11-12: VX_mufu_pe's 512 x 72 table counted 12.3k LUTs, synthesized under 1k); a registered
             # read of a rom_style "block" one a block RAM (block_roms).
             c = array_read_cost(n, w, 'const', varying=min(w, mod.roms[operands[0]]))
             if operands[0] in mod.block_roms and mod.cur_res:
@@ -751,7 +751,7 @@ def refund_enables(mod):
             pos += w
 
 
-# Synthesized per counted, by the kind of array a level read selects from (11-11, a32-G0 OOC of the shell-sized
+# Synthesized per counted, by the kind of array a level read selects from (11-11, OOC of the shell-sized
 # profile at 64 SMs, each read in a module of its own, -flatten_hierarchy none): array_create selects 34,275 LUTs
 # against 104,272 counted on their live entries (50 reads; 0.21-1.02 each: a link stream's page select of a held
 # word whose pages are mostly constant registers costs ~1 LUT a bit, a select of live words its full mux), the
@@ -761,7 +761,7 @@ ARRAY_READ_SYNTH = {'const': 1.0, 'create': 0.33, 'other': 1.0}
 # priced on its contents (FOLDSIM_COST_TABLE_BLOCKS=0: one LUT6 per 64 entries of every varying bit, as before 11-13).
 # Each distinct output bit (bit columns of the same contents are one function) is built of 64-entry blocks, one LUT6
 # each, of which identical blocks are one and constant blocks none; the blocks are chosen by the index's upper bits:
-# a decoder per run of equal blocks and a select of the distinct ones. Measured 11-13 (a32-F4): FSD 1,024 nodes (E3,
+# a decoder per run of equal blocks and a select of the distinct ones. Measured 11-13: FSD 1,024 nodes (E3,
 # II 5,118), 2,953 table reads in the simulator level and its SLR group modules, counted 397k LUTs as before; placed
 # (Vivado 2025.2, F4/pnr/Q2util/hier_afu.rpt) the level they were in holds 640 LUTs (and 54 RAMB36 ROMs).
 TABLE_BLOCKS = os.environ.get('FOLDSIM_COST_TABLE_BLOCKS', '1') != '0'
@@ -815,8 +815,8 @@ def array_reads(path, modules, per_read=None):
     non-constant index in `modules` of an MLIR file, priced by
     array_read_cost on what each array is built of (kinds: const, create,
     other); `per_read`, a dict, takes each read's (kind, LUTs) by (module,
-    result). foldsim_fitdb.count adds them to the simulator level (11-11,
-    a32-G0: they had been left out, the r16c rule, while the level's link
+    result). foldsim_fitdb.count adds them to the simulator level (11-11:
+    they had been left out, the r16c rule, while the level's link
     stream word selects and tables are such reads)."""
     modules = set(modules)
     out = {}
@@ -841,7 +841,7 @@ def array_reads(path, modules, per_read=None):
             mm = re.search(r'!hw\.array<(\d+)xi(\d+)>\s*$', rhs)
             if mm:
                 # (An i1 array prints its elements bare, `[false, true, ...]`: no ` : i1` after each. Read as typed only,
-                # every 1-bit table was taken as varying in every bit and priced as a full ROM: a32-F4 11-13, FSD 1,024's
+                # every 1-bit table was taken as varying in every bit and priced as a full ROM: 11-13, FSD 1,024's
                 # 2,049 one-run 1-bit tables of 1,024-8,192 entries, ~171 LUTs counted each.)
                 vals = re.findall(r'(-?\d+|true|false)(?:\s*:\s*i\d+)?', rhs.split('[', 1)[1].rsplit('] :', 1)[0]) \
                     if '[' in rhs else []
@@ -899,7 +899,7 @@ def array_reads(path, modules, per_read=None):
 
 
 # A distributed RAM written with a byte (or wider-lane) mask: Vivado builds it of dual-port single-bit primitives
-# (RAM32X1D / RAM64X1D, 2 LUTs a bit and read port), not RAM32M16's 14 bits in 8 LUTs: measured 11-11 (a32-G0 OOC,
+# (RAM32X1D / RAM64X1D, 2 LUTs a bit and read port), not RAM32M16's 14 bits in 8 LUTs: measured 11-11 (OOC,
 # -flatten_hierarchy none, the shell-sized profile at 64 SMs) on 23 masked landings of 8-32 entries, 50,512 bits:
 # 100,394 LUTs, 1.99 a bit, against 0.57 counted.
 MASKED_LUTRAM_PER_BIT = 2.0
@@ -916,7 +916,7 @@ def lutram_cost(depth, w, rports, mask=1):
     Versal: per read port and 64-row block (32 rows: RAM32M16) the cheaper of RAM64M8 (8 LUTs for 7 bits; RAM32M16 8
     for 14) and RAM64X1D (2 LUTs a bit; RAM32X1D), a byte-masked one of single-bit dual-port primitives
     (MASKED_LUTRAM_PER_BIT); deeper than 64 rows, the blocks' read select (mux_tree, a LUT a bit for two blocks) and a
-    write enable a block (a32-UR 11-12, V1's OOC of y64g34: VX_fma_unit's 4,096 x 1 slot RAMs 128 RAM + 89 logic LUTs
+    write enable a block (11-12, V1's OOC of y64g34: VX_fma_unit's 4,096 x 1 slot RAMs 128 RAM + 89 logic LUTs
     each, l2fs_4's 128 x 24 landing buffers a LUT3 a bit for the select)."""
     rports = max(rports, 1)
     if depth <= 32:
@@ -942,7 +942,7 @@ BRAM_ASPECT = os.environ.get('FOLDSIM_COST_BRAM_ASPECT', '1') != '0'
 
 def bram_blocks(depth, w):
     """RAMB36 (a RAMB18 half) of one depth x w block RAM at its cheapest aspect ratio: Vivado builds a 1,024 x 36
-    memory in one RAMB36, not two 512 x 72 (a32-UR 11-12: V1's OOC of y64g34, block RAM 1,261 synthesized against
+    memory in one RAMB36, not two 512 x 72 (11-12: V1's OOC of y64g34, block RAM 1,261 synthesized against
     1,358 counted, the counted VX_mufu_pe's 1,024 x 36 state in two)."""
     if not BRAM_ASPECT:
         return 0.5 if w <= 36 and depth <= 512 else math.ceil(w / 72) * math.ceil(depth / 512)
@@ -952,7 +952,7 @@ def bram_blocks(depth, w):
 
 
 # URAM288 Vivado 2025.2 builds a ram_style ultra memory of 72 bits and h x 4,096 rows of without a cascade_height
-# (its default "cascade height of 1"), by h (a32-UR 11-12, OOC on the V80, 1R1W, byte-masked / unmasked): 8K 3 / 2,
+# (its default "cascade height of 1"), by h (11-12, OOC on the V80, 1R1W, byte-masked / unmasked): 8K 3 / 2,
 # 12K 5, 16K 5, 24K 9 / 8; past these h + ceil(h / 2) / h + h // 3 (the measured points' trend).
 URAM_NO_CASCADE = {True: {1: 1, 2: 3, 3: 5, 4: 5, 6: 9}, False: {1: 1, 2: 2, 6: 8}}
 

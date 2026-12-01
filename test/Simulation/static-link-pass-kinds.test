@@ -2,7 +2,7 @@
 # An HBM link stream's pages hold the producer's link port only after the pass
 # that writes them: a class with a ready pass and a state pass that writes its
 # stream at one of them spaces that kind of pass by the pages, the other by the
-# landings it reads (a32-HX 11-12: splitting VX_tcu_core out of the compute
+# landings it reads (11-12: splitting VX_tcu_core out of the compute
 # slice put a 32-page stream to its fedp children on a class with a ready pass,
 # and every pass, both kinds, was spaced 32: the 4-SM fixed shell's II went
 # 640 -> 1,024; with the pages on the writing pass only, 640 again). Here four

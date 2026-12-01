@@ -1,4 +1,4 @@
-# foldsim_site_check.py packs every cascade of an SLR into that SLR's runs of free RAM sites (a32-S26X-F26 B7, after
+# foldsim_site_check.py packs every cascade of an SLR into that SLR's runs of free RAM sites (after
 # g16i1p1d's Place 30-8361 of 11-15 01:30: two 16-high URAM cascades in SLR0, whose 24 pblock rows are two clock-region
 # halves of 12, rows 60-71 and 72-83; the column check passed it). A toy part (Inputs/site-pack/device.json): clock
 # regions of 12 rows, SLR1 from row 24, URAM column X2 has no sites in SLR0. The region: X0 rows 2-23 (runs 10 + 12),

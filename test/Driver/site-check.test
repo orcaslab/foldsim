@@ -1,4 +1,4 @@
-# foldsim_site_check.py: a memory's cascade against the tallest RAM run of its SLR (a32-S26X-F26 B7, after the
+# foldsim_site_check.py: a memory's cascade against the tallest RAM run of its SLR (after the
 # g16i1p1 Place 30-8312 of 11-14: a 262,144 x 32 URAM local memory = a 32-high cascade in SLR0, whose URAM columns are 24
 # high). A toy region (--device none: every listed site exists; --cr-cross any: only SLRs cut a column), rows split at
 # 20 (SLR0 below): URAM columns SLR0 10 (X0Y0-9; X1Y2-5 is 4), SLR1 20; RAMB36 SLR0 20, SLR1 40.

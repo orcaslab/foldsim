@@ -1,6 +1,6 @@
 # REQUIRES: verilator
 # foldsim-localize-read-addresses across more than one class boundary, both
-# ways (Driver/Inputs/localize2; a32-S26X 11-14: execute_slice split into
+# ways (Driver/Inputs/localize2; 11-14: execute_slice split into
 # alu/lsu/fpu/sfu block classes, the frontend's ipdom RAM read at an address
 # from execute_slice's output, itself an output of the nested sfu_block):
 # - Leaf.ram's address comes from Mid's output, Inner's register through Mid:

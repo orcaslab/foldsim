@@ -1,5 +1,5 @@
 /* verilator lint_off DECLFILENAME */
-// a32-S26X-PH synthetic nested target ("tiny GPU"): a class tree with links and memories, for physical domains.
+// synthetic nested target ("tiny GPU"): a class tree with links and memories, for physical domains.
 //   Top: NSM x Sm, NB x L2 bank, a request/response exchange between them (every SM reaches every bank).
 //   Sm:  Core + Lsu + L1 (links Core<->Lsu<->L1, L1<->Top's banks).
 //   Core: Alu + Rf (register file memory) + a pc/accumulator; Lsu: an address queue (memory).

@@ -1,4 +1,4 @@
-# foldsim_hybrid_h.py: the S26 hybrid's projected H per SLR region from the
+# foldsim_hybrid_h.py: the hybrid state home's projected H per SLR region from the
 # card's measured HBM bandwidth (calibrations/hbm-asl9-20261114.json). Inputs:
 # Big (two memories, 64 instances, rows of 64 and 4 bytes: 128 beats of 64 B
 # read and written a frame) in group 1 = SLR1, Small_copy1 (16 instances of

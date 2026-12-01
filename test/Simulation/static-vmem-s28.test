@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --vmem-controller s28 (fold-static vmem-s28, S28 stage A): the class memories' controller side built into the
+# --vmem-controller s28 (fold-static vmem-s28, the s28 region controllers): the class memories' controller side built into the
 # simulator per SLR group. Memory k's type adapter (foldsim_vmem_adapter) keeps its native vm<k> port inside the
 # simulator; its class's local switch (foldsim_vmem_lsw) and its domain root's central switch (foldsim_vmem_csw)
 # follow, each instantiated in the class's (the root's) domain and group; the vm<k> ports give way to each root's
@@ -165,7 +165,7 @@
 # RUN: cd %S/../Driver/Inputs/vmem && not foldsim --srcs top.f --top Top --out %t/bad2 --static --vmem-controller s28 Leaf > %t/bad2.txt 2>&1
 # RUN: FileCheck %s --check-prefix=BAD2 < %t/bad2.txt
 # BAD2: --vmem-controller s28 needs --virtual-memories
-# Page columns (state paged to HBM, --storage <class>:pages=hbm; S28 A2): a column's read and write of one host cycle
+# Page columns (state paged to HBM, --storage <class>:pages=hbm; s28 page columns): a column's read and write of one host cycle
 # may be of two instances (the adapter carries both); K instances share an HBM row, lane = inst mod K (K the most
 # whole-byte lanes in a 512-bit beat, at most the instances), each write masked to its lane. Driver/Inputs/paged:
 # 128-bit page words (K 4), 64-bit columns (K 4, three columns on one local switch with the RAM), 32-bit columns with

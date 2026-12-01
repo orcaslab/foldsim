@@ -1,6 +1,6 @@
 {
  "name": "state-v80-s26c-20261116",
- "source": "a32-S26X-P32 (M 11-16): state-fit (foldsim_degree state-fit, uncalibrated as-built pricing of each frozen generation vs its post-synthesis report_utilization -hierarchical) on e4b / e8h / g16i1p1e / ph_g16db (frames 128 / 256 / 580 / 580): S26X/p32/cal/fit_<t>.json",
+ "source": "11-16: state-fit (foldsim_degree state-fit, uncalibrated as-built pricing of each frozen generation vs its post-synthesis report_utilization -hierarchical) on e4b / e8h / g16i1p1e / ph_g16db (frames 128 / 256 / 580 / 580)",
  "copy_logic": 0.913,
  "copy_lutram": 1.043,
  "level": 2.332,

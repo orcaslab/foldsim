@@ -1,7 +1,7 @@
 # slr-groups' search keeps an assignment within every cap even where its branch and bound stops short (its node limit,
 # slr-search-nodes): a greedy assignment, each class (largest first) to the group it leaves least full, repaired by
 # moving or swapping classes while the groups' and boundaries' overflow drops, is kept when it fits them all
-# (slr-repair, on by default); the branch and bound then looks for better ones. (S64 11-22: m64v10 and m64rr stopped
+# (slr-repair, on by default); the branch and bound then looks for better ones. (11-22: m64v10 and m64rr stopped
 # at 20,000,000 nodes with every group within a few sites of its caps.) Three 300-site leaves on groups of 600 and
 # 700 sites: with a node limit of 1 the search alone finds nothing; with the repair it fits; without a limit the
 # search's own best stays the choice.

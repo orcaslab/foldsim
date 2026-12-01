@@ -1335,8 +1335,8 @@ def pick_round(rounds, best, limit, pools, offchip, tie):
     that place like it with a peak within `tie` of its are one choice to the
     cost model, whose calibration errs by more: of those, the least summed
     use of the pools on chip (then the least peak). A cost change far below
-    the model's error so never flips the plan between two far apart (a32-X16
-    11-20: VX_mem_req_pending's 140 LUTs moved 289 RAMB36 and 350 URAM288
+    the model's error so never flips the plan between two far apart (11-20:
+    VX_mem_req_pending's 140 LUTs moved 289 RAMB36 and 350 URAM288
     of the 16-SM A100-32 recipe at a 1.1e-5 peak difference)."""
     if tie <= 0 or best[0][0]:
         return best

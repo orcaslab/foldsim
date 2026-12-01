@@ -1,5 +1,5 @@
 # The fit count prices a netlist as Vivado builds it on Versal (foldsim_cost.parse(..., count=True),
-# foldsim_fitdb.memory, foldsim_cost.mem_parts / uram_count; a32-UR 11-12, from V1's OOC synthesis of the A100-32
+# foldsim_fitdb.memory, foldsim_cost.mem_parts / uram_count; 11-12, from V1's OOC synthesis of the A100-32
 # fold at 64 SMs); the compiler's own choices keep parse's default (`plain`).
 # - a read of a 128 x 8 constant table is a ROM: 8 varying bits x (2 LUT6 blocks + their select) = 24 LUTs, not a
 #   select of 128 entries (338.7); a rom_style "block" 64 x 16 table read into a register a block RAM (half a RAMB36,

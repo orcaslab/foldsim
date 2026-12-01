@@ -1,6 +1,6 @@
 {
  "name": "state-v80-s26-20261114",
- "source": "a32-S26X-F26 B8: the y8b fit (state-v80-y8b-20261113.json) refit on three post-synthesis builds of 11-14 (fitdb/fit.jsonl a32s26x_e4b / _e8h / _g16i1p1, report_utilization -hierarchical of the asl9 images, S26X/G/img/img_<t>_200_A/.../impl_1/hier_utilization.rpt) against the policy priced on their own generations (S26X/f26/b8/pol_<t>.json = foldsim_degree area at the schedule frame)",
+ "source": "the y8b fit (state-v80-y8b-20261113.json) refit on three post-synthesis builds of 11-14 (e4b / e8h / g16i1p1, report_utilization -hierarchical of the asl9 images) against the policy priced on their own generations (foldsim_degree area at the schedule frame)",
  "copy_logic": 1.5,
  "copy_lutram": 0.907,
  "level": 1.465,

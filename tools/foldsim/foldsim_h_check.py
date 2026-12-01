@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""foldsim_h_check.py <gen dir> <gate H> [--tol 0.01] (a32-R4 11-17): the gate's measured H against what the generation promised.
+"""foldsim_h_check.py <gen dir> <gate H> [--tol 0.01] (11-17): the gate's measured H against what the generation promised.
 
 The fold's II (schedule.txt) and the --state auto projection ("H at most N" in the gen log) bound the host cycles a target
 cycle when no memory is in HBM; a gate H above max(II, projection) * (1 + tol) is a per-frame cost nobody priced (F-C1: the

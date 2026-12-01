@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# The S26 hybrid as a state-home policy (foldsim --state auto --state-home
+# The hybrid state home as a state-home policy (foldsim --state auto --state-home
 # hybrid, Driver/Inputs/hybrid): a class's flip-flops and its small RAM (8 x 8
 # = 64 bits) stay on chip (their kinds the policy's), its large RAM (65,536 x 8
 # = 512 kbit, at least --hybrid-row-bits) leaves

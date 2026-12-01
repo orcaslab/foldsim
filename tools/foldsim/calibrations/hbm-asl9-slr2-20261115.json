@@ -1,7 +1,7 @@
 {
   "name": "hbm-asl9-slr2-20261115",
   "addendum_to": "hbm-asl9-20261114",
-  "source": "a32-BW3 card run 2026-11-16 00:17 (s26_1113/bwtest/RESULTS_slr2.md, image slr2/runs/img16): asl9 shell, 512-bit masters at 200 MHz, OUT 64, 1 KB bursts, 16 rotating AXI ids, N masters on MEM spread by the linker over vNoC units 1..N (unit 0 shared with m_axi_mem_0 via SmartConnect) [measured on the V80]",
+  "source": "card run 2026-11-16 00:17 (s26_1113/bwtest/RESULTS_slr2.md, image slr2/runs/img16): asl9 shell, 512-bit masters at 200 MHz, OUT 64, 1 KB bursts, 16 rotating AXI ids, N masters on MEM spread by the linker over vNoC units 1..N (unit 0 shared with m_axi_mem_0 via SmartConnect) [measured on the V80]",
   "clock_hz": 200000000,
   "SLR2_by_masters": {
     "1": {"ports": ["MEM(u1)"], "alone": {"read_gbs": 12.22, "write_gbs": 12.80, "mixed_read_gbs": 11.92, "mixed_write_gbs": 12.80},

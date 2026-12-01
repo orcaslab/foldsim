@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --slr-group-env with --bubbles (a32-F28, FSD 1,024): the bubble input `advance` reaches every group's sequencer.
+# --slr-group-env with --bubbles (FSD 1,024): the bubble input `advance` reaches every group's sequencer.
 # Unstaged, the simulator's port fans out over the SLR groups through logic (the locality rule refuses it: FSD
 # S9b8/S10s8 "env/token advance over SLR0/SLR1/SLR2: 54 sinks, through logic"). slr-group-env stages it as it stages
 # a channel's valid: `advance_env1` in the level, `advance_env2` that slr-group-own replicates into each reading group.

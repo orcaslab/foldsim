@@ -1,6 +1,6 @@
 """--state-tie (foldsim_storage.pick_round): argv[1] is the foldsim driver,
 beside the modules. Two polished rounds of the 16-SM A100-32 recipe, far
-apart and 1.1e-5 apart in peak use, as the inputs moved them a32-X16 11-20."""
+apart and 1.1e-5 apart in peak use, as the inputs moved them 11-20."""
 import os
 import sys
 

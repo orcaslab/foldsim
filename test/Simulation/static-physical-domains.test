@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --physical-domains (S26X W1, a32-S26X-PH): the simulator as a tree of modules
+# --physical-domains: the simulator as a tree of modules
 # mirroring the class tree. A small GPU-like target (Driver/Inputs/domains:
 # Top > Sm > Core > Alu, Sm > Lsu, Sm > L1, Top > L2; register files, queues
 # and caches as memories, links between all of them). Each class's domain
@@ -61,7 +61,7 @@
 # RUN: FileCheck %s --check-prefix=GLOG < %t/gdom.log
 # foldsim_locality.py reads the domains inlined into their group (the same netlist): the grouped netlist with and
 # without --physical-domains gets the same findings (a domain module read as a black box made every input of it
-# reach every output: false fan-outs over the SLRs, the 4-SM b10m of a32-S26X-F26).
+# reach every output: false fan-outs over the SLRs, the 4-SM b10m).
 # RUN: python3 %foldsim_tools/foldsim_locality.py %t/gflat --floorplan %t/gflat/foldsim_floorplan.tcl --out %t/locflat --json %t/locflat.json --warn-only > /dev/null
 # RUN: python3 %foldsim_tools/foldsim_locality.py %t/gdom --floorplan %t/gdom/foldsim_floorplan.tcl --out %t/locdom --json %t/locdom.json --warn-only > /dev/null
 # RUN: python3 -c "import json, sys; f = [json.load(open(x)) for x in sys.argv[1:]]; k = lambda d: (d['verdict'], sorted((e['signal'], e['verdict']) for e in d['global_fanout']), sorted((e['src'], e['dst'], e['kind'], e['bits']) for e in d['crossings'])); print('LOCALITY', 'SAME' if k(f[0]) == k(f[1]) else 'DIFFERENT', f[1]['verdict'])" %t/locflat.json %t/locdom.json | FileCheck %s --check-prefix=LOC

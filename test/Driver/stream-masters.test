@@ -1,5 +1,5 @@
 # The HBM state stream's bandwidth model over K device-memory masters (foldsim --stream-masters, --stream-master-bits,
-# --stream-move-bits, --pp-chunk-min-columns; a32-S30: 8 vNoC MEM masters by default, up to 64 direct HBM ports).
+# --stream-move-bits, --pp-chunk-min-columns: 8 vNoC MEM masters by default, up to 64 direct HBM ports).
 # The model prices each master's share (II_bw), a row transfer at least a master's beat; with K, each controller gets
 # a master, the heaviest first on the least loaded (foldsim_sim.json `master`, FOLDSIM_VMEM_[G]<k>_MASTER), which the
 # kernel's binding (flow/v80/vmem_ports.py) follows.

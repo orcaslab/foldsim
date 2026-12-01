@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""foldsim_hybrid_h.py: the S26 hybrid's projected H per SLR region, from what the card measured.
+"""foldsim_hybrid_h.py: the hybrid state home's projected H per SLR region, from what the card measured.
 
 A generation's virtual memories (foldsim_sim.json `vmem`: each memory's class, instances, row bytes and, with
 --vmem-slr-groups, its SLR group) are its rows in HBM, fetched on demand. Each region (an SLR group: the

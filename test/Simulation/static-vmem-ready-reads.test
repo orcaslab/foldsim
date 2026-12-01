@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --vmem-ready-reads (a32-X16 11-20): a virtual memory no ready pass reads
+# --vmem-ready-reads (11-20): a virtual memory no ready pass reads
 # (its read register outside the cone of every output a ready pass writes;
 # Driver/Inputs/vmem_rr: two leaves whose crossed late outputs give the class
 # two ready passes, the RAM feeding a register alone) is waited for by the

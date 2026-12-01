@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# foldsim-table-roms (a32-S26X-C3): the constant tables of one depth read at one register index or at its replicas
+# foldsim-table-roms: the constant tables of one depth read at one register index or at its replicas
 # become one registered block ROM read at the index's next value (reset applied); each old read a slice of its
 # register. The tables at idx and its replica (t1 twice, t2) -> one ROM of 512 x 13 bits; t3 (256 entries) stays;
 # t4 at another register -> a ROM of its own. Verilator: the module before and after, side by side, the same outputs
@@ -33,7 +33,7 @@
 # RUN: firtool --format=mlir %t/smut2.mlir -o %t/smut.sv
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/sobj %S/Inputs/tb_table_roms.sv %t/in.sv %t/smut.sv > %t/sbuild.log 2>&1
 # RUN: %t/sobj/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=MUT
-# max-bits (Vivado's 1,000,000-bit variable limit, Synth 8-4556; S64 11-21: a 64-SM sequencer merge of 8,192 x 372 bits
+# max-bits (Vivado's 1,000,000-bit variable limit, Synth 8-4556; 11-21: a 64-SM sequencer merge of 8,192 x 372 bits
 # failed the tool-limit gate): at max-bits=4096 idx's merge (t1 8 bits + t2 5 bits, 512 entries = 6,656 bits) is two
 # ROMs of whole tables (512 x 8, 512 x 5), each read at the index's next value and registered; the same bits in all,
 # no ROM past 4,096 bits, and the same outputs in every cycle.

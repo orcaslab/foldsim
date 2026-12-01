@@ -1,5 +1,5 @@
 # REQUIRES: verilator
-# --slr-group-cut (S26X, a32-S26X-C3): a value a group reads whose closure is
+# --slr-group-cut: a value a group reads whose closure is
 # past --slr-group-own's limit (at 32 SMs the frame sequencer's: it reads
 # every memory port's tokens, so it grows with N) is not left in the level to
 # fan out over the SLRs unregistered: the level computes it two host cycles

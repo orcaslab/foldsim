@@ -1,7 +1,7 @@
 # --slr-sites with an SLL check's sll.json: each copy's measured LUTs and RAMs already hold the links read into it and
 # its resident state (the check charges a link to its reader), and the check's level and kernel are reserved from it;
 # so the driver leaves fold-static's own link charge out (--slr-charge-links) and refuses a level reserve beside it
-# (--slr-level-reserve): either would count them twice. (S64 11-22: V7-V10b's chooser took estimates instead, 2.1x
+# (--slr-level-reserve): either would count them twice. (11-22: V7-V10b's chooser took estimates instead, 2.1x
 # below the check's copies.)
 # RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/three
 # RUN: foldsim --srcs top.f --top Top --out %t/g --static --copies Leaf:3 --slr-groups --slr-region v80 Leaf > %t/g.log 2>&1

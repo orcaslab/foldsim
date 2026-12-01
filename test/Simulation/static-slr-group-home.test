@@ -2,7 +2,7 @@
 # --slr-group-home (with --slr-group-own): a level register whose next value
 # reads, through the level's logic, more outputs of one group's instances than
 # of all the others' together is moved into that group, not replicated into
-# every group that reads it. The FSD 1,024-node fold (a32-S26X-F26, 11-14):
+# every group that reads it. The FSD 1,024-node fold:
 # each virtual memory's pending bit read ahead (--ready-ahead) reads its copy's
 # issue, row and pending outputs; replicated into every group (the decision
 # reads them all) each replica read another SLR's copy outputs through logic

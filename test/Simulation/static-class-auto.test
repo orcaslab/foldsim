@@ -17,7 +17,7 @@
 # NONE-NOT: class-auto:
 # BAD: --class-auto 1: not N[:OPS[:deep]] (N >= 2)
 # CHECK: {{^}}MATCH 196 cycles
-# :deep (S29 F3): a group holding classes is taken as a nest: class -- four per-bank arbiters, each with two slices
+# :deep: a group holding classes is taken as a nest: class -- four per-bank arbiters, each with two slices
 # of the class Slice, become one class of four instances holding the slices; exact, the frame unchanged. Without
 # :deep that group holds classes and is not taken.
 # RUN: cd %S/../Driver/Inputs/class-auto-deep

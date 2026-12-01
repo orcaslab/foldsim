@@ -1,6 +1,6 @@
 // An ultra RAM deeper than one URAM288 (4,096 rows) states its cascade
 // height, a URAM288 per 4,096 rows: Vivado's default (cascade height 1)
-// builds such a memory of ~1.5x the primitives (a32-UR, 11-12). Four leaves
+// builds such a memory of ~1.5x the primitives. Four leaves
 // on one copy: the memory of 2,048 words threaded over them is 8,192 deep
 // (cascade 2), of 1,024 words 4,096 deep (one URAM288: no cascade), and a
 // block RAM states none.
