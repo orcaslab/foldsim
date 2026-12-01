@@ -926,6 +926,13 @@ module foldsim_mem_bank #(
     // The DRAM clocks' credit less one clock's, and less two.
     reg  signed [33:0] cr1, cr2;
     wire               f_clock = ~cr1[33] & cr2[33] & ~a_wait_lag & ~f_wait_room;
+    // The cycle's one DRAM clock held by the reservations' lag alone: the
+    // fast path waits for them where it is, the cycle's requests still
+    // staged, and runs the clock once they are close enough behind (or
+    // leaves it to the clocks' walk if room then holds it). The slow path
+    // costs four host cycles more than the wait; a short frame has none to
+    // spare (a frame of 2: two reads close together reach the lag's bound).
+    wire               f_hold  = ~cr1[33] & cr2[33] & a_wait_lag;
     // The clock's departing read, and the reads ready by the next target
     // cycle: the ready queue's first unwalked entries, then that departure
     // (ready with it when the latency is none).
@@ -1147,9 +1154,9 @@ module foldsim_mem_bank #(
         took = f_clock & f_move & ~fv_q;
         pop  = (fast_mv & fv_q) | tick_mv;
         h    = iq_head + IQW'(pop);
-        if ((a_state == A_FAST) & p0v & (iq_tail == h))
+        if ((a_state == A_FAST) & ~f_hold & p0v & (iq_tail == h))
             ih_w <= ~(took & p1v) & st_w_valid;
-        else if ((a_state == A_FAST) & p1v & (IQW'(iq_tail + 1'b1) == h))
+        else if ((a_state == A_FAST) & ~f_hold & p1v & (IQW'(iq_tail + 1'b1) == h))
             ih_w <= 1'b0;
         else if ((a_state == A_PUSH) & p0v & (iq_tail == h))
             ih_w <= st_w_valid;
@@ -1251,7 +1258,7 @@ module foldsim_mem_bank #(
                 a_state <= A_FAST;
             end
         end
-        A_FAST: begin
+        A_FAST: if (~f_hold) begin
             begin : fast_
                 // The staged requests in order, the write first; with the
                 // clock, a head taken from them is not appended.
