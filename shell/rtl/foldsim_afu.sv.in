@@ -466,6 +466,7 @@ module foldsim_afu #(
     // Each endpoint's announcement of its next tokens (foldsim_mem `soon`).
     /* verilator lint_off UNUSEDSIGNAL */
     wire [PORTS-1:0] mem_soon;
+    wire             ctl_soon;
     /* verilator lint_on UNUSEDSIGNAL */
 
     `FOLDSIM_MCH(awready, NW)
@@ -2428,10 +2429,14 @@ module foldsim_afu #(
         // only turns them on.)
         .VMEM_BYTES  (64'd4096),
 `endif
+`ifdef FOLDSIM_ANNOUNCED
+        .ANNOUNCED   (1),
+`endif
         .BUBBLES     (BUBBLES)
     ) ctrl (
         .clk               (ap_clk),
         .reset             (reset),
+        .soon              (ctl_soon),
         .s_awvalid         (c_awvalid),
         .s_awready         (c_awready),
         .s_awaddr          (c_awaddr),

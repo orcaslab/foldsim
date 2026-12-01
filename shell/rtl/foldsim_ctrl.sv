@@ -44,7 +44,10 @@ module foldsim_ctrl #(
     // The virtual memories' controllers with telemetry counters (foldsim_vmem
     // `tel`): FOLDSIM_REG_VMEM_TEL_SEL picks one, FOLDSIM_REG_VMEM_TEL reads
     // its counters (0: none, both read zero).
-    parameter VMEM_TEL_N   = 0
+    parameter VMEM_TEL_N   = 0,
+    // foldsim --announced-env: `soon` announces the endpoint's next tokens to
+    // the simulator. 0: never (always allowed).
+    parameter ANNOUNCED    = 0
 ) (
     input  wire                  clk,
     input  wire                  reset,
@@ -118,6 +121,11 @@ module foldsim_ctrl #(
     output wire                  dcr_req_addr_valid,  input wire dcr_req_addr_ready,  output wire [DCR_ADDR_W-1:0] dcr_req_addr_bits,
     output wire                  dcr_req_data_valid,  input wire dcr_req_data_ready,  output wire [DCR_DATA_W-1:0] dcr_req_data_bits,
     output wire                  start_valid,         input wire start_ready,         output wire                  start_bits,
+    // foldsim --announced-env (every `<channel>_soon` of the channels above):
+    // high in the host cycle the endpoint finishes a target cycle when it
+    // offers the next cycle's tokens in the host cycle after. From the
+    // endpoint's registers.
+    output wire                  soon,
 
     // Target outputs: the endpoint's inputs.
     input  wire                  dcr_rsp_valid_valid, output wire dcr_rsp_valid_ready, input wire                  dcr_rsp_valid_bits,
@@ -194,14 +202,18 @@ module foldsim_ctrl #(
     wire finish_in;
     wire [6+MEM_PORTS-1:0] done;
     wire [2:0] have;
-    foldsim_token_out #(1) o_reset   (clk, reset, reset_valid,         reset_ready,         run, finish, done[0]);
-    foldsim_token_out #(1) o_dvalid  (clk, reset, dcr_req_valid_valid, dcr_req_valid_ready, run, finish, done[1]);
-    foldsim_token_out #(1) o_drw     (clk, reset, dcr_req_rw_valid,    dcr_req_rw_ready,    run, finish, done[2]);
-    foldsim_token_out #(1) o_daddr   (clk, reset, dcr_req_addr_valid,  dcr_req_addr_ready,  run, finish, done[3]);
-    foldsim_token_out #(1) o_ddata   (clk, reset, dcr_req_data_valid,  dcr_req_data_ready,  run, finish, done[4]);
-    foldsim_token_out #(1) o_start   (clk, reset, start_valid,         start_ready,         run, finish, done[5]);
+    // (announced-env: tokens announced are offered, also when the host stops
+    // the endpoint in between: the stop takes hold a target cycle later.)
+    reg  owed;
+    wire tok_ok = run | owed;
+    foldsim_token_out #(1) o_reset   (clk, reset, reset_valid,         reset_ready,         tok_ok, finish, done[0]);
+    foldsim_token_out #(1) o_dvalid  (clk, reset, dcr_req_valid_valid, dcr_req_valid_ready, tok_ok, finish, done[1]);
+    foldsim_token_out #(1) o_drw     (clk, reset, dcr_req_rw_valid,    dcr_req_rw_ready,    tok_ok, finish, done[2]);
+    foldsim_token_out #(1) o_daddr   (clk, reset, dcr_req_addr_valid,  dcr_req_addr_ready,  tok_ok, finish, done[3]);
+    foldsim_token_out #(1) o_ddata   (clk, reset, dcr_req_data_valid,  dcr_req_data_ready,  tok_ok, finish, done[4]);
+    foldsim_token_out #(1) o_start   (clk, reset, start_valid,         start_ready,         tok_ok, finish, done[5]);
     for (genvar p = 0; p < MEM_PORTS; ++p) begin : g_mreset
-        foldsim_token_out #(1) o_mreset (clk, reset, mem_reset_valid[p], mem_reset_ready[p], run, finish, done[6+p]);
+        foldsim_token_out #(1) o_mreset (clk, reset, mem_reset_valid[p], mem_reset_ready[p], tok_ok, finish, done[6+p]);
         assign mem_reset_bits[p] = in_reset;
     end
     assign reset_bits         = in_reset;
@@ -222,7 +234,25 @@ module foldsim_ctrl #(
     // none of its outputs, so the cycle finishes on its own tokens alone; its
     // outputs (a DCR response, busy) are taken as they come, in cycle order,
     // and only tell the host.
-    assign finish = run & (&done);
+    assign finish = tok_ok & (&done);
+    assign soon   = (ANNOUNCED != 0) & finish & run;
+    always @(posedge clk)
+        if (reset)
+            owed <= 1'b0;
+        else if (finish)
+            owed <= soon;
+`ifndef SYNTHESIS
+    // What was announced is offered: every channel's valid, the host cycle
+    // after.
+    reg soon_q;
+    always @(posedge clk) begin
+        soon_q <= soon & ~reset;
+        if (soon_q & ~reset
+            & ~&{reset_valid, dcr_req_valid_valid, dcr_req_rw_valid, dcr_req_addr_valid, dcr_req_data_valid,
+                 start_valid, mem_reset_valid})
+            $error("foldsim_ctrl: tokens announced (soon) are not offered");
+    end
+`endif
     assign finish_in = &have;
 
     // ---- The host's registers ----
