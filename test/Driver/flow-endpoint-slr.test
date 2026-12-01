@@ -4,7 +4,8 @@
 # master k the target memory's PC k), bound to that SLR's MEM_SLR0_0..3; the kernel's sources list
 # foldsim_mem_pcdemux.sv; its top instantiates the endpoint as mem_fold_ep and the demux as mem_pcdemux (the cells the
 # generation's floorplan pins), NPM 4, and its RSP stage as mem_fold_rsp (foldsim_mem_xrsp.sv), which the kernel flow's
-# floorplan pins in the simulator level's SLR (floorplan: the generation's, + that pin once; none without a level).
+# floorplan pins in the simulator level's SLR (floorplan: the generation's, + that pin once; none without a level), and
+# the 4 masters' drain gates (drain_m0..3), which it pins beside the demux (once).
 # Without the pin: one master on MEM, the demux a pass-through (NPM 1).
 # RUN: rm -rf %t && mkdir -p %t/ep %t/plain %t/thr
 # A stand-in simulator (Inputs/flow/vport_stub.py: the control endpoint's ports, no static port) with folded ports.
@@ -44,9 +45,16 @@
 # FP: get_cells -quiet -hierarchical mem_fold_ep]
 # FP: get_cells -quiet -hierarchical mem_fold_rsp]
 # FP-NEXT: if {[llength $c] == 1} { set_property USER_SLR_ASSIGNMENT SLR2 $c }
+# The PC demux's 4 masters' drain gates (foldsim_axi_drain.sv in the shell) beside the demux, in SLR0.
+# FP: get_cells -quiet -hierarchical drain_m0]
+# FP-NEXT: if {[llength $c] == 1} { set_property USER_SLR_ASSIGNMENT SLR0 $c }
+# FP: get_cells -quiet -hierarchical drain_m3]
+# FP-NEXT: if {[llength $c] == 1} { set_property USER_SLR_ASSIGNMENT SLR0 $c }
+# FP-NOT: drain_m4
 # RUN: cp %t/ep/fp.tcl %t/ep/foldsim_floorplan.tcl
 # RUN: python3 %foldsim_tools/foldsim_flow.py floorplan --manifest %t/m.toml --gen %t/ep --rtl-dir %S/../../shell/rtl | grep -c 'hierarchical mem_fold_rsp' | FileCheck %s --check-prefix=ONCE
 # ONCE: {{^1$}}
+# RUN: python3 %foldsim_tools/foldsim_flow.py floorplan --manifest %t/m.toml --gen %t/ep --rtl-dir %S/../../shell/rtl | grep -c 'hierarchical drain_m0' | FileCheck %s --check-prefix=ONCE
 # RUN: grep -v 'foldsim_slr\*' %S/Inputs/flow/level_floorplan.tcl > %t/ep/foldsim_floorplan.tcl
 # RUN: python3 %foldsim_tools/foldsim_flow.py floorplan --manifest %t/m.toml --gen %t/ep --rtl-dir %S/../../shell/rtl | FileCheck %s --check-prefix=NOLEVEL
 # NOLEVEL: hierarchical mem_fold_ep]

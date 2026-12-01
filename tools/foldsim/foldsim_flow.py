@@ -326,13 +326,19 @@ def kernel_srcs(a):
     return '\n'.join([f'+incdir+{d}', f'+incdir+{gen}', os.path.join(gen, 'foldsim_sim.sv')] + files) + '\n'
 
 
-def floorplan(a):
+def floorplan(a, m):
     """The generation's floorplan (<gen>/foldsim_floorplan.tcl) with the kernel shell's own pins: the folded
     endpoint's RSP stage (the AFU's mem_fold_rsp, a shell with foldsim_mem_xrsp.sv) in the simulator level's SLR,
     where the generation pins the level (foldsim --slr-level): the RSP stream's one SLR crossing is then the
     endpoint's registers to the stage's, flop to flop, wherever the endpoint sits (--mem-endpoint-slr). Unchanged
     when the generation pins no level, folds no memory ports or the shell has no stage; the stage's pin is written
-    once."""
+    once.
+
+    In a shell with the drain-then-reset (foldsim_axi_drain.sv), the drain gates of the PC demux's masters (drain_m<k>,
+    k below the memory ports' master count) beside the demux, where the generation pins it: a gate passes its master's
+    AXI channels through (valid/ready gating, the burst counters), so it sits with their producer, and the master's one
+    SLR crossing stays the shell port's (an unpinned gate put its logic between the pinned endpoint's registers and the
+    port, a combinational SLR crossing)."""
     fp = os.path.join(a.gen, 'foldsim_floorplan.tcl')
     if not os.path.exists(fp):
         sys.exit(f'floorplan: no {fp}')
@@ -345,6 +351,15 @@ def floorplan(a):
         text += ('# The folded endpoint\'s RSP stage beside the simulator level (kernel shell, foldsim_flow.py floorplan).\n'
                  'set c [get_cells -quiet -hierarchical mem_fold_rsp]\n'
                  f'if {{[llength $c] == 1}} {{ set_property USER_SLR_ASSIGNMENT {level.group(1)} $c }}\n')
+    demux = re.search(r'get_cells -quiet -hierarchical mem_pcdemux\]\s*\n\s*if \{\[llength \$c\] == 1\} '
+                      r'\{ set_property USER_SLR_ASSIGNMENT (\S+) \$c \}', text)
+    gates = os.path.exists(os.path.join(rtl_dir(a), 'foldsim_axi_drain.sv'))
+    if folded and demux and gates and 'get_cells -quiet -hierarchical drain_m' not in text:
+        npm = int(vmem_ports(a, mem_ports(m), '--port-masters').strip())
+        text += "# The PC demux's masters' drain gates beside it (kernel shell, foldsim_flow.py floorplan).\n"
+        for k in range(npm):
+            text += (f'set c [get_cells -quiet -hierarchical drain_m{k}]\n'
+                     f'if {{[llength $c] == 1}} {{ set_property USER_SLR_ASSIGNMENT {demux.group(1)} $c }}\n')
     return text
 
 
@@ -415,7 +430,7 @@ def main():
     if a.what in ('kernel-vh', 'afu', 'kernel-srcs', 'cfg', 'floorplan') and not a.gen:
         ap.error(f'{a.what} needs --gen')
     text = {'kernel-vh': lambda: kernel_vh(a, m), 'afu': lambda: afu(a, m), 'kernel-srcs': lambda: kernel_srcs(a),
-            'cfg': lambda: cfg(a, m), 'floorplan': lambda: floorplan(a),
+            'cfg': lambda: cfg(a, m), 'floorplan': lambda: floorplan(a, m),
             'ooc-xdc': lambda: 'create_clock -name ap_clk -period %s [get_ports ap_clk]\n'
                                % round(1000 / freq(a, m), 3)}[a.what]()
     if a.output == '-':
