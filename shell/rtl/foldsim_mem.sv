@@ -519,7 +519,7 @@ module foldsim_mem #(
     reg  [63:0]   ar_held_addr;
     always @(posedge clk)
         if (finish)
-            ar_held_addr <= base + 64'(araddr);
+            ar_held_addr <= 64'(araddr);
     always @(posedge clk)
         if (finish)
             ar_held_bkt <= bucket(64'(araddr));
@@ -582,14 +582,16 @@ module foldsim_mem #(
     end
 
     assign m_arvalid = (arq_count != 0) & (ar_shown | ~ar_hit);
-    assign m_araddr  = arh_addr;
+    // The queues hold target addresses; base is added at the master (base is
+    // DATA_W/8-aligned, so the [63:LB] block compares above are unchanged).
+    assign m_araddr  = base + arh_addr;
     assign m_arlen   = 8'd0;
     assign m_rready  = 1'b1;
     // A write's test is the one of the host cycle before, unless its head
     // has changed since: acknowledgements only clear a hit.
     reg aw_hit_q, aw_fresh;
     assign m_awvalid = (aw_formed != 0) & (aw_shown | (aw_fresh & ~aw_hit_q));
-    assign m_awaddr  = awh_addr;
+    assign m_awaddr  = base + awh_addr;
     assign m_awlen   = 8'd0;
     assign m_wvalid  = (w_formed != 0);
     assign m_wdata   = wm_data[wm_head];
@@ -605,13 +607,13 @@ module foldsim_mem #(
 
     always @(posedge clk) begin
         if (arq_push) begin
-            arq_addr[arq_tail] <= finish ? base + 64'(araddr) : ar_held_addr;
+            arq_addr[arq_tail] <= finish ? 64'(araddr) : ar_held_addr;
             arq_wf[arq_tail]   <= wf_now;
             arq_bkt[arq_tail]  <= arq_in_bkt;
             arq_slot[arq_tail] <= arq_new_slot;
         end
         if (awm_push) begin
-            awm_addr[awm_tail] <= base + 64'(awaddr);
+            awm_addr[awm_tail] <= 64'(awaddr);
             awm_bkt[awm_tail]  <= aw_bkt;
         end
         rdq_bkt <= arq_bkt[rs_head];
@@ -621,11 +623,11 @@ module foldsim_mem #(
             ah = arq_head + HPW'(arq_pop);
             wh = awm_head + PW'(awm_pop);
             if (arq_push & (arq_tail == ah))
-                arh_addr <= finish ? base + 64'(araddr) : ar_held_addr;
+                arh_addr <= finish ? 64'(araddr) : ar_held_addr;
             else
                 arh_addr <= arq_pop ? arq_next : arq_addr[arq_head];
             if (awm_push & (awm_tail == wh))
-                awh_addr <= base + 64'(awaddr);
+                awh_addr <= 64'(awaddr);
             else
                 awh_addr <= awm_pop ? awm_next : awm_addr[awm_head];
         end

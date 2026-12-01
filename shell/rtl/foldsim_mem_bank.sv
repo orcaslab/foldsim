@@ -317,6 +317,10 @@ module foldsim_mem_bank #(
     reg [AQW:0]      new_acks;
     // The last cycle's reads taken by AR and by R, for the latency sum.
     reg              lat_ar, lat_r;
+    // The latency sum's change of the last cycle, added one cycle later (a
+    // statistic: the add no longer follows the select and the subtract).
+    reg              lat_dv;
+    reg signed [32:0] lat_d;
     reg [31:0]       lat_t, lat_tr;
 
     assign room       = (cfg_queue == 16'd0) | (inflight < cfg_queue);
@@ -487,9 +491,10 @@ module foldsim_mem_bank #(
     wire [WW-1:0]    end_word = WW'(base >> 6);
     wire [WW-1:0]    end_word1 = end_word + WW'(1);
     reg  [15:0]      ea;                             // da + 1
+    reg  [HLOG2-1:0] ea_p1;                          // HLOG2'(ea + 1), kept beside ea
     wire [HLOG2-1:0] base_a  = HLOG2'(ea);
     wire [WW-1:0]    end_word_a = WW'(base_a >> 6);
-    wire [HLOG2-1:0] base_a1 = base_a + 1'b1;
+    wire [HLOG2-1:0] base_a1 = ea_p1;
     wire [WW-1:0]    end_word_a1 = WW'(base_a1 >> 6);
     reg              bm_clear;
     reg  [WW-1:0]    bm_clear_word;
@@ -614,6 +619,11 @@ module foldsim_mem_bank #(
     reg              op_hit, op_conf;
     reg signed [15:0] r_actrc, r_colr, r_prer, r_floor;   // r_actrc: the ACT time + tRC
     reg signed [15:0] c_pre, c_act, c_col0, c_col1, c_ref;
+    // c_act + tRC, kept beside c_act (k_rc is the configuration's, fixed
+    // while the target runs): the commit's activate-to-activate check adds one
+    // term fewer after the operation's decision.
+    reg signed [15:0] c_act_rc;
+    reg signed [15:0] c_pre_rp;   // c_pre + tRP, beside c_pre (as c_act_rc)
     reg [2:0]        kind;
 
     // The search: the word it reads, the clocks of the word before its first
@@ -681,6 +691,7 @@ module foldsim_mem_bank #(
     reg signed [15:0] r_abf;          // rel(ab_floor, e)
     reg signed [15:0] t_act, t_c0;    // smax(r_actrc, r_abf), smax(0, r_floor)
     reg signed [15:0] t_act_m, t_ref_m, t_c0_m;
+    reg signed [15:0] t_c0_m1;   // t_c0_m - 1, a register beside it (the chain search's bound)
     wire signed [15:0] k_rcd = op_w ? k_rcdwr : k_rcdrd;
     always @(posedge clk) begin : bounds_
         r_abf   <= rel(ab_floor, e);
@@ -689,6 +700,7 @@ module foldsim_mem_bank #(
         t_act_m <= smax(r_actrc, r_abf) - k_rp;
         t_ref_m <= r_actrc - k_rp;
         t_c0_m  <= t_c0 - k_rcd;
+        t_c0_m1 <= t_c0 - k_rcd - 16'sd1;
     end
     // The search's lower bound for a command, as the greatest of up to three
     // terms (0 among them, or not), and its place on the ring.
@@ -702,11 +714,11 @@ module foldsim_mem_bank #(
         K_PRE: begin a = r_prer;  b = r_prer; end
         K_ACT: begin
             if (~op_conf) begin a = r_actrc; b = r_abf; end
-            else begin a = c_pre + k_rp; b = t_act; z = 1'b0; end
+            else begin a = c_pre_rp; b = t_act; z = 1'b0; end
         end
         K_REF: begin
             if (~op_conf) begin a = r_actrc; b = r_actrc; end
-            else begin a = c_pre + k_rp; b = r_actrc; z = 1'b0; end
+            else begin a = c_pre_rp; b = r_actrc; z = 1'b0; end
         end
         K_C0: begin
             if (op_hit) begin a = r_floor; b = r_colr; end
@@ -745,7 +757,7 @@ module foldsim_mem_bank #(
         reg signed [15:0] x, k, t, tm;
         k  = (kind == K_PRE) ? k_rp : k_rcd;
         t  = (kind == K_PRE) ? (op_ref ? r_actrc : t_act) : t_c0;
-        tm = (kind == K_PRE) ? (op_ref ? t_ref_m : t_act_m) : t_c0_m - 16'sd1;
+        tm = (kind == K_PRE) ? (op_ref ? t_ref_m : t_act_m) : t_c0_m1;
         if (state == S_START) begin
             x      = tm - s_lbr + 16'(s_lpr[5:0]);
             ch_x   <= x;
@@ -883,7 +895,10 @@ module foldsim_mem_bank #(
     wire               none_w = (wb_after > lim_w);
     // da - ingress_ready: the head enters no earlier than ingress_ready.
     reg  [15:0]        ig;
-    wire               ih_time = ($signed(ig) >= 0);
+    // ih_time = (ig >= 0) as a register of its own, set wherever ig is (a
+    // 16-bit compare at the root of the ingress decisions, fanout ~600).
+    reg                ig_nn;
+    wire               ih_time = ig_nn;
     wire               ih_room = (ih_w ? room_w : room_r);
     wire               move    = (iq_count != 0) & ih_time & ih_room;
     wire               a_wait_room = (iq_count != 0) & ih_time & ~ih_room & ~caught & ~(ih_w ? none_w : none_r);
@@ -965,6 +980,16 @@ module foldsim_mem_bank #(
     reg  [BQW-1:0]   rb_reach, wb_reach;
     reg              tk_rb, tk_wb;
     reg  [8:0]       tk_rn0, tk_wn0;
+    // n + (add ? NB : 0) - (dec ? 1 : 0) as a select of four sums of the
+    // register alone: add and dec (deep decisions) only select.
+    function automatic [8:0] nb_step(input [8:0] n, input add, input dec);
+        case ({add, dec})
+        2'b10:   nb_step = n + 9'(NB);
+        2'b01:   nb_step = n - 9'd1;
+        2'b11:   nb_step = n + 9'(NB) - 9'd1;
+        default: nb_step = n;
+        endcase
+    endfunction
     reg  [BQW:0]     rb_unr, wb_unr;
     // The column bits of clock e, kept likewise.
     reg              ek_r, ek_w;
@@ -1028,9 +1053,11 @@ module foldsim_mem_bank #(
         rfp_valid <= ed_depv; \
         rfp_slot  <= ed_slot; \
         rfp_cyc   <= f_dcyc; \
-        ig        <= ($signed(ig) >= 0) ? 16'd0 : ig + 16'd1; \
+        ig        <= ig_nn ? 16'd0 : ig + 16'd1; \
+        ig_nn     <= ig_nn | (ig == 16'hFFFF); \
         da        <= da + 16'd1; \
-        ea        <= ea + 16'd1;
+        ea        <= ea + 16'd1; \
+        ea_p1     <= ea_p1 + 1'b1;
 
     // A clock ends in either engine, and the columns of the reservations'.
     wire             da_inc = ((a_state == A_FAST) & f_clock) | (a_state == A_END);
@@ -1159,8 +1186,8 @@ module foldsim_mem_bank #(
             tk_wb  <= ~eng_clr & (wb_add_w | ((wb_unr - (BQW+1)'(wtk)) != 0)) & sw;
             // A reservation moves bursts from its buffer to the controller's
             // count: only the reach and clocks' columns change these.
-            tk_rn0 <= eng_clr ? 9'd0 : tk_rn0 + (rtk ? 9'(NB) : 9'd0) - ((d_inc & end_kr) ? 9'd1 : 9'd0);
-            tk_wn0 <= eng_clr ? 9'd0 : tk_wn0 + (wtk ? 9'(NB) : 9'd0) - ((d_inc & end_kw) ? 9'd1 : 9'd0);
+            tk_rn0 <= eng_clr ? 9'd0 : nb_step(tk_rn0, rtk, d_inc & end_kr);
+            tk_wn0 <= eng_clr ? 9'd0 : nb_step(tk_wn0, wtk, d_inc & end_kw);
         end
         dv0     <= eng_clr ? 1'b0 : (t_next ? sc_due1[0] : (rf_adv ? sc_aft[1] : sc_aft[0]));
         dv1     <= eng_clr ? 1'b0 : (t_next ? sc_due1[1] : (rf_adv ? sc_aft[2] : sc_aft[1]));
@@ -1188,8 +1215,10 @@ module foldsim_mem_bank #(
         end
         lat_ar <= 1'b0;
         lat_r  <= 1'b0;
-        if (lat_ar | lat_r)
-            stat_latency <= stat_latency + (lat_r ? 64'(lat_tr) : 64'd0) - (lat_ar ? 64'(lat_t) : 64'd0);
+        lat_dv <= lat_ar | lat_r;
+        lat_d  <= $signed({1'b0, lat_r ? lat_tr : 32'd0}) - $signed({1'b0, lat_ar ? lat_t : 32'd0});
+        if (lat_dv)
+            stat_latency <= stat_latency + 64'(lat_d);
 
         // The engine runs while the target evaluates its cycle; the cycle
         // finishes only once the engine is idle.
@@ -1261,7 +1290,8 @@ module foldsim_mem_bank #(
                             iq_head <= iq_head + 1'b1;
                             n = n - 1'b1;
                         end
-                        ig <= 16'd1 - 16'(NB);
+                        ig    <= 16'd1 - 16'(NB);
+                        ig_nn <= ($signed(16'd1 - 16'(NB)) >= 0);
                         if (fh_w) begin
                             wb_tag[wb_tail]   <= fh_tag;
                             wb_bank[wb_tail]  <= fh_bank;
@@ -1282,7 +1312,8 @@ module foldsim_mem_bank #(
                             rb_add             = 1'b1;
                         end
                     end else begin
-                        ig <= ($signed(ig) >= 0) ? 16'd0 : ig + 16'd1;
+                        ig    <= ig_nn ? 16'd0 : ig + 16'd1;
+                        ig_nn <= ig_nn | (ig == 16'hFFFF);
                     end
                     // The clock ends: its departing read joins the ready
                     // queue, and the walk takes what is ready next cycle.
@@ -1294,6 +1325,7 @@ module foldsim_mem_bank #(
                     end
                     da <= da + 16'd1;
                     ea <= ea + 16'd1;
+                    ea_p1 <= ea_p1 + 1'b1;
                     if (f_w1) begin
                         rf_ready  <= rf_ready + 1'b1;
                         rf_scan   <= rf_scan + 1'b1;
@@ -1341,6 +1373,7 @@ module foldsim_mem_bank #(
                         iq_head  <= iq_head + 1'b1;
                         iq_count <= iq_count - 1'b1;
                         ig       <= 16'd0 - 16'(NB);
+                        ig_nn    <= ($signed(16'd0 - 16'(NB)) >= 0);
                         if (ih_w) begin
                             wb_tag[wb_tail]   <= iq_tag[iq_head];
                             wb_bank[wb_tail]  <= iq_bank[iq_head];
@@ -1481,6 +1514,7 @@ module foldsim_mem_bank #(
                 case (kind)
                 K_PRE: begin
                     c_pre <= s_rel;
+                    c_pre_rp <= s_rel + k_rp;
                     kind  <= op_ref ? K_REF : K_ACT;
                     s_lbr <= ch_lb;
                     s_lpr <= ch_lp;
@@ -1489,6 +1523,7 @@ module foldsim_mem_bank #(
                 K_REF: begin c_ref <= s_rel; state <= S_CHECK2; end
                 K_ACT: begin
                     c_act <= s_rel;
+                    c_act_rc <= s_rel + k_rc;
                     kind  <= K_C0;
                     s_lbr <= ch_lb;
                     s_lpr <= ch_lp;
@@ -1567,8 +1602,8 @@ module foldsim_mem_bank #(
                 ab_open <= 1'b1;
                 if ($signed(cw_prer - ab_prer) > 0)
                     ab_prer <= cw_prer;
-                if (~op_hit && $signed(e + c_act + k_rc - ab_actrc) > 0)
-                    ab_actrc <= e + c_act + k_rc;
+                if (~op_hit && $signed(e + c_act_rc - ab_actrc) > 0)
+                    ab_actrc <= e + c_act_rc;
                 if (op_w) begin
                     wq_cnt     <= wq_cnt + 8'(NB);
                     wb_head    <= wb_head + 1'b1;
@@ -1633,8 +1668,8 @@ module foldsim_mem_bank #(
         wb_count <= wb_count + (BQW+1)'(wb_add) - (BQW+1)'(wb_sub);
         // A reservation's bursts move from its buffer to the controller's
         // count: only entries and clocks' columns change the bursts held.
-        rb_after <= rb_after + (rb_add ? 9'(NB) : 9'd0) - ((d_inc & end_kr) ? 9'd1 : 9'd0);
-        wb_after <= wb_after + (wb_add ? 9'(NB) : 9'd0) - ((d_inc & end_kw) ? 9'd1 : 9'd0);
+        rb_after <= nb_step(rb_after, rb_add, d_inc & end_kr);
+        wb_after <= nb_step(wb_after, wb_add, d_inc & end_kw);
 
         if (reset || finish) begin
             // ---- The target cycle ends: the port's state for the next ----
@@ -1687,7 +1722,9 @@ module foldsim_mem_bank #(
                 da          <= '0;
                 e           <= 16'd1;
                 ea          <= 16'd1;
+                ea_p1       <= HLOG2'(2);
                 ig          <= '0;
+                ig_nn       <= 1'b1;
                 rb_after    <= 9'(NB);
                 wb_after    <= 9'(NB);
                 rb_vis      <= '0;
@@ -1890,6 +1927,7 @@ module foldsim_mem_bank #(
             stat_full      <= '0;
             lat_ar         <= 1'b0;
             lat_r          <= 1'b0;
+            lat_dv         <= 1'b0;
             rfp_valid      <= 1'b0;
             sc_pend        <= 1'b0;
         end

@@ -627,6 +627,9 @@ module foldsim_mem_fold #(
         assign s_rec[rsp_off(f) +: `FMR_RSP_W(f)] = s_mem[sp];
     end
 
+    function automatic [QW:0] cnt_next(input [QW:0] n, input inc, input dec);
+        cnt_next = (inc == dec) ? n : (inc ? n + 1'b1 : n - 1'b1);
+    endfunction
     // The REQ input register, the current thread's head, the RSP output
     // register and the status.
     always @(posedge clk) begin
@@ -689,11 +692,14 @@ module foldsim_mem_fold #(
             if (m_wvalid && m_wready)   w_h  <= w_h + 1'b1;
             if (r_in) rt_h <= rt_h + 1'b1;
             if (b_in) bt_h <= bt_h + 1'b1;
-            ar_n <= ar_n + (QW+1)'(ar_take) - (QW+1)'(m_arvalid && m_arready);
-            aw_n <= aw_n + (QW+1)'(aw_take) - (QW+1)'(m_awvalid && m_awready);
-            w_n  <= w_n  + (QW+1)'(aw_take) - (QW+1)'(m_wvalid && m_wready);
-            rt_n <= rt_n + (QW+1)'(ar_take) - (QW+1)'(r_in);
-            bt_n <= bt_n + (QW+1)'(aw_take) - (QW+1)'(b_in);
+            // n + inc - dec as a select of n - 1, n, n + 1 (computed from the
+            // registers alone): the takes, deep in the threaded endpoint's
+            // logic, only select, they no longer feed a carry chain.
+            ar_n <= cnt_next(ar_n, ar_take, m_arvalid && m_arready);
+            aw_n <= cnt_next(aw_n, aw_take, m_awvalid && m_awready);
+            w_n  <= cnt_next(w_n,  aw_take, m_wvalid && m_wready);
+            rt_n <= cnt_next(rt_n, ar_take, r_in);
+            bt_n <= cnt_next(bt_n, aw_take, b_in);
         end
         if (ar_take) begin
             arq[ar_t]  <= {t, t_araddr, t_arlen};
