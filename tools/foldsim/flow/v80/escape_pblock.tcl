@@ -10,16 +10,7 @@
 # count the fs pblock of every leaf on its signal nets of fan-out <= 64; when at least a third of those neighbours
 # are assigned and >= 2/3 of the assigned ones (at least 2, or the only one of a cell with <= 2 neighbours) are in one
 # fs pblock, the cell joins it. Up to 8 passes, so chains of escaped cells (a compare carry chain) fill in from their
-# assigned ends. Its variables are esc_* (a caller's variables are left alone).
-set esc_root [expr {[info exists ::env(FS_ESCAPE_ROOT)] ? $::env(FS_ESCAPE_ROOT) : "top_i/slash/foldsim_afu_0/inst"}]
-set esc_fspb [get_pblocks -quiet fs_pblock_SLR*]
-if {[llength $esc_fspb] == 0} { puts "ESCAPE: no fs_pblock_SLR* pblocks: nothing done"; return }
-# Hierarchical cells (and leaves) assigned to each fs pblock: a leaf's pblock is that of its nearest assigned ancestor
-# (hash lookup up the hierarchy: O(depth)).
-array unset esc_pb; array set esc_pb {}
-set esc_nas 0
-foreach pb $esc_fspb { foreach c [get_cells -quiet -of_objects $pb] { set esc_pb([get_property NAME $c]) [get_property NAME $pb]; incr esc_nas } }
-puts "ESCAPE: $esc_nas cells assigned to [llength $esc_fspb] fs pblocks"
+# assigned ends. A proc: a caller's variables are left alone.
 proc esc_pb_of {c} {
   global esc_pb
   set parts [split $c /]
@@ -29,41 +20,55 @@ proc esc_pb_of {c} {
   }
   return ""
 }
-set esc_free {}
-foreach c [get_cells -quiet -hierarchical -filter "PRIMITIVE_LEVEL == LEAF && NAME =~ $esc_root/*"] {
-  if {[string match "$esc_root/sim/*" $c] || [string match "$esc_root/g_vg*" $c] || [string match "$esc_root/mem_*" $c]} continue
-  if {[esc_pb_of $c] eq "" && [llength [get_pblocks -quiet -of_objects $c]] <= 1} { lappend esc_free $c }
-}
-puts "ESCAPE: [llength $esc_free] kernel leaves outside the simulator / vmem groups / memory endpoints with no fs pblock"
-set esc_total 0
-for {set pass 1} {$pass <= 8} {incr pass} {
-  array unset add; array set add {}
-  set left {}
-  foreach c $esc_free {
-    array unset v; array set v {}; set n 0
-    foreach net [get_nets -quiet -of_objects [get_pins -quiet -of_objects [get_cells $c]] -filter {TYPE == SIGNAL && FLAT_PIN_COUNT <= 65}] {
-      foreach p [get_pins -quiet -leaf -of_objects $net] {
-        set esc_o [get_cells -of_objects $p]
-        if {$esc_o eq $c} continue
-        incr n
-        set q [esc_pb_of $esc_o]
-        if {$q ne ""} { incr v($q) }
+
+proc fs_escape_pblock {} {
+  set esc_root [expr {[info exists ::env(FS_ESCAPE_ROOT)] ? $::env(FS_ESCAPE_ROOT) : "top_i/slash/foldsim_afu_0/inst"}]
+  set esc_fspb [get_pblocks -quiet fs_pblock_SLR*]
+  if {[llength $esc_fspb] == 0} { puts "ESCAPE: no fs_pblock_SLR* pblocks: nothing done"; return }
+  # Hierarchical cells (and leaves) assigned to each fs pblock: a leaf's pblock is that of its nearest assigned ancestor
+  # (hash lookup up the hierarchy: O(depth)).
+  global esc_pb
+  array unset esc_pb; array set esc_pb {}
+  set esc_nas 0
+  foreach pb $esc_fspb { foreach c [get_cells -quiet -of_objects $pb] { set esc_pb([get_property NAME $c]) [get_property NAME $pb]; incr esc_nas } }
+  puts "ESCAPE: $esc_nas cells assigned to [llength $esc_fspb] fs pblocks"
+  set esc_free {}
+  foreach c [get_cells -quiet -hierarchical -filter "PRIMITIVE_LEVEL == LEAF && NAME =~ $esc_root/*"] {
+    if {[string match "$esc_root/sim/*" $c] || [string match "$esc_root/g_vg*" $c] || [string match "$esc_root/mem_*" $c]} continue
+    if {[esc_pb_of $c] eq "" && [llength [get_pblocks -quiet -of_objects $c]] <= 1} { lappend esc_free $c }
+  }
+  puts "ESCAPE: [llength $esc_free] kernel leaves outside the simulator / vmem groups / memory endpoints with no fs pblock"
+  set esc_total 0
+  for {set pass 1} {$pass <= 8} {incr pass} {
+    array unset add; array set add {}
+    set left {}
+    foreach c $esc_free {
+      array unset v; array set v {}; set n 0
+      foreach net [get_nets -quiet -of_objects [get_pins -quiet -of_objects [get_cells $c]] -filter {TYPE == SIGNAL && FLAT_PIN_COUNT <= 65}] {
+        foreach p [get_pins -quiet -leaf -of_objects $net] {
+          set esc_o [get_cells -of_objects $p]
+          if {$esc_o eq $c} continue
+          incr n
+          set q [esc_pb_of $esc_o]
+          if {$q ne ""} { incr v($q) }
+        }
       }
+      set best ""; set bn 0
+      foreach k [array names v] { if {$v($k) > $bn} { set bn $v($k); set best $k } }
+      set na 0; foreach k [array names v] { incr na $v($k) }
+      if {$best ne "" && 3 * $bn >= 2 * $na && 3 * $na >= $n && ($bn >= 2 || $n <= 2)} { lappend add($best) $c } else { lappend left $c }
     }
-    set best ""; set bn 0
-    foreach k [array names v] { if {$v($k) > $bn} { set bn $v($k); set best $k } }
-    set na 0; foreach k [array names v] { incr na $v($k) }
-    if {$best ne "" && 3 * $bn >= 2 * $na && 3 * $na >= $n && ($bn >= 2 || $n <= 2)} { lappend add($best) $c } else { lappend left $c }
+    set k 0
+    foreach pb [array names add] {
+      add_cells_to_pblock [get_pblocks $pb] [get_cells $add($pb)]
+      foreach c $add($pb) { set esc_pb($c) $pb }
+      puts "ESCAPE: pass $pass: [llength $add($pb)] cells -> $pb (e.g. [lindex $add($pb) 0])"
+      incr k [llength $add($pb)]
+    }
+    incr esc_total $k
+    set esc_free $left
+    if {$k == 0} break
   }
-  set k 0
-  foreach pb [array names add] {
-    add_cells_to_pblock [get_pblocks $pb] [get_cells $add($pb)]
-    foreach c $add($pb) { set esc_pb($c) $pb }
-    puts "ESCAPE: pass $pass: [llength $add($pb)] cells -> $pb (e.g. [lindex $add($pb) 0])"
-    incr k [llength $add($pb)]
-  }
-  incr esc_total $k
-  set esc_free $left
-  if {$k == 0} break
+  puts "ESCAPE: $esc_total escaped cells assigned; [llength $esc_free] stay unassigned (the kernel's own logic: AXI-Lite, endpoints)"
 }
-puts "ESCAPE: $esc_total escaped cells assigned; [llength $esc_free] stay unassigned (the kernel's own logic: AXI-Lite, endpoints)"
+fs_escape_pblock
