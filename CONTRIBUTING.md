@@ -69,7 +69,7 @@ Then, by the area you changed:
 | You changed | Also run | Add a test in |
 |---|---|---|
 | A pass in `lib/Transforms` or its options in `include/foldsim/Passes.td` | The demo gate (below) | `test/Transforms` (`foldsim-opt` and `FileCheck`) and, if the simulator's behaviour changes, `test/Simulation` |
-| The driver `tools/foldsim/foldsim.py` or the manifest reader `foldsim_manifest.py` | The demo gate | `test/Driver` |
+| The driver `tools/foldsim/foldsim.py` or the manifest reader `foldsim_manifest.py` | The demo gate | `test/Driver`; a new or changed option's help text must keep `test/Driver/help.test` passing |
 | The image flow (`tools/foldsim/foldsim_flow.py`, `tools/foldsim/flow/`) | — | `test/Driver` (the `flow-*.test` files) |
 | The kernel shell `shell/rtl` | `check-foldsim-shell`, and the Beacon screen of the kernel (§4) | `shell/test` or `test/Simulation` |
 | The cost or fit model (`foldsim_cost.py`, `foldsim_storage.py`, `foldsim_fit_bound.py`, ...) | — | `test/Driver` (the `cost-*.test` files) |

@@ -14,8 +14,7 @@ platform, and what to do about it today. The verified results are in
 | 5 | The SLASH static shell cannot protect against a hung kernel | platform |
 | 6 | The drain-then-reset has limits of its own | platform |
 | 7 | Kernels built before the drain-then-reset have no RST block | compatibility |
-| 8 | `foldsim --help` fails | tooling bug |
-| 9 | Smaller tooling and repository limits | tooling |
+| 8 | Smaller tooling and repository limits | tooling |
 
 ## 1. The 16-SM simulator is slow while its state lives in HBM
 
@@ -185,18 +184,7 @@ control and watchdog offsets land on read-only registers
 (`shell/include/foldsim_regs.h`). If it is not, the kernel cannot reset
 itself: a hung one needs the card power-cycled.
 
-## 8. `foldsim --help` fails
-
-**What.** At the release commit, `foldsim --help` stops with a Python
-`TypeError`. The help text of `--state-region-budget` in `build_parser()`
-(`tools/foldsim/foldsim.py`) contains a bare `%`, which `argparse` reads as
-a format directive.
-
-**Today.** Read the options in `build_parser()`, or use
-[driver_reference.md](driver_reference.md). Every other option works; only
-the help output fails. The fix is to write `%%` in that help string.
-
-## 9. Smaller tooling and repository limits
+## 8. Smaller tooling and repository limits
 
 - **Platforms.** `tools/foldsim/foldsim_flow.py` builds images only for the
   V80. The other descriptors under `tools/foldsim/flow/platform/platforms/`

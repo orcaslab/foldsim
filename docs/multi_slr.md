@@ -124,9 +124,8 @@ named `foldsim-fold-static` option; all keep the simulator's values exact):
 | `--slr-cross-select`, `--slr-cross-cofactor K` | Remove logic in front of a crossing: a select registered a host cycle ahead; a register input expanded over the few one-bit values it reads from another SLR. |
 | `--advance-partials` | The frame decision's AND retimed into per-group partials. |
 
-The full text of each option is its help string in `build_parser()`
-(`tools/foldsim/foldsim.py`); `foldsim --help` fails at this release
-([limitations.md](limitations.md), [driver_reference.md](driver_reference.md)).
+The full text of each option is in `foldsim --help`
+([driver_reference.md](driver_reference.md)).
 
 ### How groups are chosen
 

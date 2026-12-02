@@ -8,14 +8,15 @@ and writes the simulator as SystemVerilog.
 This page covers the command line, the classes, the copies, the source-list
 format, the [manifest](glossary.md#manifest), the outputs and the exit codes.
 The driver has about 330 options. This page groups the ones a new user needs.
-The rest are documented in their `help=` strings in `build_parser` in
-`tools/foldsim/foldsim.py`, and in the pass options in
-`include/foldsim/Passes.td`.
+For the full list, with each option's help text, run:
 
-> **Note.** At this release, `foldsim --help` stops with a Python
-> `TypeError` while it formats the help text. The help string of
-> `--state-region-budget` contains a bare `%`. Until that is fixed, read the
-> option help in `build_parser` in `tools/foldsim/foldsim.py`.
+```sh
+foldsim --help
+```
+
+(`test/Driver/help.test` runs it.) The options are defined in
+`build_parser` in `tools/foldsim/foldsim.py`; the pass options they map to
+are in `include/foldsim/Passes.td`.
 
 ## Usage
 
@@ -273,7 +274,8 @@ a scratch path and the build's `bin`.)
 
 ## The most-used options
 
-All are in `build_parser` in `tools/foldsim/foldsim.py`. "Pass" names the
+All are in `build_parser` in `tools/foldsim/foldsim.py`, and `foldsim --help`
+prints each one's full help text. "Pass" names the
 pass option the driver passes them to, documented in
 `include/foldsim/Passes.td`.
 
