@@ -2,11 +2,11 @@
 # argparse formats every help string with %, so a bare % in one (a percentage
 # written as "76 % left") is a TypeError that takes down --help for every
 # option. (foldsim_manifest.py prints its own usage; foldsim_lift.py needs
-# pyslang.)
-# RUN: foldsim --help | FileCheck %s
+# pyslang.) COLUMNS keeps each help string on one line whatever the terminal.
+# RUN: env COLUMNS=1000 foldsim --help | FileCheck %s
 # CHECK: usage: foldsim
-# CHECK: --state-region-budget FRAC
-# CHECK: (8 SMs split at 76 % left a copy without an SLR)
+# CHECK: {{^}}  --state-region-budget FRAC{{$}}
+# CHECK-NEXT: (8 SMs split at 76 % left a copy without an SLR)
 # RUN: python3 %foldsim_tools/foldsim_flow.py --help > /dev/null
 # RUN: python3 %foldsim_tools/foldsim_gate.py --help > /dev/null
 # RUN: python3 %foldsim_tools/foldsim_degree.py --help > /dev/null
