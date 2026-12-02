@@ -1,0 +1,27 @@
+# The driver's and its tools' --help exit 0 and print the whole option list:
+# argparse formats every help string with %, so a bare % in one (a percentage
+# written as "76 % left") is a TypeError that takes down --help for every
+# option. (foldsim_manifest.py prints its own usage; foldsim_lift.py needs
+# pyslang.)
+# RUN: foldsim --help | FileCheck %s
+# CHECK: usage: foldsim
+# CHECK: --state-region-budget FRAC
+# CHECK: (8 SMs split at 76 % left a copy without an SLR)
+# RUN: python3 %foldsim_tools/foldsim_flow.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_gate.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_degree.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_storage.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_mc_judge.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_sll_check.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_pin_copies.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_hybrid_h.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_locality.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_xcheck.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_site_check.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_fitdb.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_scratch_built.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_link_kinds.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_slr_glue.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_pp_columns.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_fit_bound.py --help > /dev/null
+# RUN: python3 %foldsim_tools/foldsim_sv_limits.py --help > /dev/null

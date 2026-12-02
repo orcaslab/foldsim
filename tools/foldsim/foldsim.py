@@ -3820,7 +3820,7 @@ def build_parser():
                     help="with --state auto and a copy budget: the whole region's LUTs (copies, level, kernel; "
                          'LUTRAM a LUT each, synthesized) at most FRAC of the region\'s, the state moved into block '
                          'and ultra RAM (then HBM) until it is: headroom under the per-SLR share for whole copies on '
-                         'unequal SLRs (8 SMs split at 76 % left a copy without an SLR); default 0.65, 0: none')
+                         'unequal SLRs (8 SMs split at 76 %% left a copy without an SLR); default 0.65, 0: none')
     ap.add_argument('--state-ram-budget', default='', metavar='FRAC',
                     help="with --state auto and a copy budget: the whole region's block and ultra RAM (stores, "
                          'links, kernel) at most FRAC of the region\'s (default: the region\'s margin), the '
