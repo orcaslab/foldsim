@@ -14,7 +14,8 @@ For the full list, with each option's help text, run:
 foldsim --help
 ```
 
-(`test/Driver/help.test` runs it.) The options are defined in
+(`test/Driver/help.test` runs it as `env COLUMNS=1000 foldsim --help`, so its
+output does not depend on the terminal width.) The options are defined in
 `build_parser` in `tools/foldsim/foldsim.py`; the pass options they map to
 are in `include/foldsim/Passes.td`.
 
