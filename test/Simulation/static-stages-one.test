@@ -1,0 +1,29 @@
+# REQUIRES: verilator
+# Staged evaluation (--stage-levels) of a class of one instance (the top's
+# model, Driver/Inputs/late_staged/top_one.sv: registers whose next values are
+# deep logic over the last leaf's late output). Its registers change only at
+# its state pass, so they cross no stage register; its inputs are right at its
+# read position alone (a link read forwarded from the producer's write is read
+# again, stale, at the positions after it), so an input that a later stage
+# reads is taken into a capture register at the read (`read3`). Against the
+# target, at several stage counts, the cut soonest and latest, with bubbles and
+# stalled channels. (Before the captures, the inputs read at a later stage
+# directly: MISMATCH at cycle 4.)
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/late_staged
+# RUN: foldsim --srcs top_one.f --top Top --out %t/s1 --static --bubbles --stage-levels 1 Leaf > %t/s1.log 2>&1
+# RUN: FileCheck %s --check-prefix=STAGED < %t/s1.log
+# RUN: grep -c stage_capture %t/s1/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -Mdir %t/s1/obj %S/Inputs/tb_late.sv leaf.sv top_one.sv %t/s1/foldsim_sim.sv > %t/s1/build.log 2>&1
+# RUN: %t/s1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +bubble=30 +stall=20 | FileCheck %s
+# RUN: %t/s1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 | FileCheck %s
+# RUN: env FOLDSIM_STAGE_CUT=soonest foldsim --srcs top_one.f --top Top --out %t/s3 --static --bubbles --stage-levels 3 Leaf > %t/s3.log 2>&1
+# RUN: FileCheck %s --check-prefix=SOONEST < %t/s3.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -Mdir %t/s3/obj %S/Inputs/tb_late.sv leaf.sv top_one.sv %t/s3/foldsim_sim.sv > %t/s3/build.log 2>&1
+# RUN: %t/s3/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +bubble=60 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top_one.f --top Top --out %t/s6 --static --stage-levels 6 Leaf > %t/s6.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -Mdir %t/s6/obj %S/Inputs/tb_late.sv leaf.sv top_one.sv %t/s6/foldsim_sim.sv > %t/s6/build.log 2>&1
+# RUN: %t/s6/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +stall=30 | FileCheck %s
+# STAGED: Top_model staged: 2 stages
+# SOONEST: Top_model staged: {{.*}} (soonest)
+# CHECK: {{^}}MATCH
+# CHECK-NOT: MISMATCH

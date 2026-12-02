@@ -196,6 +196,10 @@ struct Class {
   /// Its staged evaluation's levels (stage-levels, or its class's
   /// stage-levels-class), 0: not staged.
   unsigned stageLevels = 0;
+  /// Staged, one instance (stable leaves): its inputs that a stage past the
+  /// first reads are taken into capture registers at each pass's read, which
+  /// the copy's input `read3` gives (stageLogic adds it where needed).
+  bool stageCapture = false;
   /// Multicycle (`multicycle`): host cycles from the capture registers to
   /// the end registers, the stages less one (0: none, or stage registers).
   unsigned multicycle = 0;
@@ -15454,12 +15458,16 @@ LogicalResult StaticFolder::stageLogic(Class &cls, Block *body,
   };
   // A class of one instance whose passes' stage windows do not overlap (one
   // pass a frame, or ready passes well apart from the state pass): its
-  // registers change only at the state pass's last stage and its inputs'
-  // read registers load once before each pass's first, so both hold over a
-  // pass's stages and, like a constant, cross no stage register; only the
-  // values its logic computes do. (A copy of several instances reads another
-  // instance's state and inputs at each slot; overlapping windows would
-  // reload the inputs within one.)
+  // registers change only at the state pass's last stage, so they hold over
+  // a pass's stages and, like a constant, cross no stage register; only the
+  // values its logic computes do. Its inputs hold only at the read: a link
+  // read forwarded from its producer's write is right at the read position
+  // alone (the positions after it read the link again, before the write
+  // lands). So an input that a later stage reads is taken once, into a
+  // capture register loaded at each pass's read (`read3`), and held over the
+  // window: a register a bit, not one a stage. (A copy of several instances
+  // reads another instance's state and inputs at each slot; overlapping
+  // windows would reload the captures within one.)
   bool stableLeaves = cls.threads() == 1;
   if (stableLeaves && cls.hasReady) {
     SmallVector<int> passes(cls.slot[kState].begin(), cls.slot[kState].end());
@@ -15521,6 +15529,48 @@ LogicalResult StaticFolder::stageLogic(Class &cls, Block *body,
   Value one = hw::ConstantOp::create(b, b.getI1Type(), 1);
   Value live;
   unsigned onLive = 0, made = 0;
+  // Stable leaves: an input at a stage past the first, from its capture.
+  // The captures' enable (a pass's read now) a copy per 512 of them, from
+  // the copy's input `read3`, added on the first.
+  DenseMap<Value, Value> captures;
+  Value read0, capture;
+  unsigned onCapture = 0, captureCopies = 0;
+  auto captured = [&](Value input) -> Value {
+    if (Value known = captures.lookup(input))
+      return known;
+    if (!read0) {
+      auto copy = cast<hw::HWModuleOp>(body->getParentOp());
+      Value read3 = copy.appendInput("read3", b.getI1Type()).second;
+      cls.stageCapture = true;
+      read0 = read3;
+      for (unsigned k = 0; k < 3; ++k)
+        read0 = seq::CompRegClockEnabledOp::create(
+            b, read0.getType(), read0, hostClock, one,
+            b.getStringAttr("stage_read" + Twine(2 - k)), Value(), Value(),
+            Value(), hw::InnerSymAttr{});
+    }
+    if (!capture || onCapture == 512) {
+      capture = captureCopies == 0
+                    ? read0
+                    : Value(seq::CompRegClockEnabledOp::create(
+                          b, read0.getType(), read0.getDefiningOp()->getOperand(0),
+                          hostClock, one,
+                          b.getStringAttr("stage_read0_" + Twine(captureCopies)),
+                          Value(), Value(), Value(), hw::InnerSymAttr{}));
+      ++captureCopies;
+      onCapture = 0;
+    }
+    ++onCapture;
+    Value bits = asBits(b, input);
+    Value held = seq::CompRegClockEnabledOp::create(
+        b, bits.getType(), bits, hostClock, capture,
+        b.getStringAttr("stage_capture"), Value(), Value(), Value(),
+        hw::InnerSymAttr{});
+    if (held.getType() != input.getType())
+      held = b.createOrFold<hw::BitcastOp>(input.getType(), held);
+    captures[input] = held;
+    return held;
+  };
   DenseMap<Value, SmallVector<Value>> concatParts;
   for (auto &op : *body)
     if (auto concat = dyn_cast<comb::ConcatOp>(op);
@@ -15531,6 +15581,8 @@ LogicalResult StaticFolder::stageLogic(Class &cls, Block *body,
                                              concat.getOperands().end());
   std::function<Value(Value, unsigned)> delayed = [&](Value value,
                                                       unsigned k) -> Value {
+    if (k > 0 && stableLeaf(value) && isa<BlockArgument>(value))
+      return captured(value);
     int from = stageOf(value);
     if (from < 0 || from >= int(k))
       return value;
@@ -24952,6 +25004,9 @@ LogicalResult StaticFolder::buildSim() {
     /// one, not idle; multicycle, whether it is a read, and (`pre3`) whether
     /// it is the one before a state pass.
     Value live3, pre3;
+    /// Staged, one instance (`stageCapture`): whether the position three
+    /// host cycles ahead is a pass's read.
+    Value read3;
     /// CSF PP (state-in-ram-pp): whether the position three host cycles
     /// ahead is a pass of a state evaluation, its instance and its row.
     Value ppValid3, ppInst3, ppRow3, ppRes3, ppStr3, ppSlot3, ppPrefSlot3;
@@ -25258,6 +25313,13 @@ LogicalResult StaticFolder::buildSim() {
       }
       rctl.at3 = at;
       rctl.live3 = table(b, at, liveRow, 1);
+      if (cls.stageCapture) {
+        SmallVector<uint64_t> readRow(ii + 1, 0);
+        for (unsigned l = 0; l < cls.readyLevels; ++l)
+          readRow[cls.readSlot(kReady, l, 0) % ii] = 1;
+        readRow[(cls.slot[kState][0] - int(cls.stages)) % ii] = 1;
+        rctl.read3 = table(b, at, readRow, 1);
+      }
       if (cls.multicycle)
         rctl.pre3 = table(b, at, preRow, 1);
       if (threads > 1) {
@@ -26143,6 +26205,17 @@ LogicalResult StaticFolder::buildSim() {
     if (cls.sirEngine) {
       sirLandOf[c] = backedges.get(b.getIntegerType(512));
       operands.push_back(*sirLandOf[c]);
+    }
+    // Staged, one instance (`stageCapture`): its inputs' captures at each
+    // pass's read, at the copy's input `read3`, which stageLogic appends
+    // once the copy's body is built (so not always the operands' last).
+    if (cls.stageCapture) {
+      unsigned j = 0, e = cls.copy.getNumInputPorts();
+      while (j < e && cls.copy.getInputName(j) != "read3")
+        ++j;
+      assert(j < e && "a staged class's capture input of the copy");
+      operands.insert(operands.begin() + std::min<size_t>(j, operands.size()),
+                      readControls[c].read3);
     }
     copies[c] = hw::InstanceOp::create(b, cls.copy,
                                        b.getStringAttr(cls.name + "_copy"),
