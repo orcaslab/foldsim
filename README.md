@@ -42,6 +42,7 @@ the GPU foldsim folds.
 | `shell/test` | the memory endpoint against that model, per endpoint configuration (`check-foldsim-shell`) |
 | `examples/picorv32-array` | the quick-start demo: four PicoRV32 tiles folded into one copy, gated cycle-exact against the unfolded RTL |
 | `test` | lit tests (`check-foldsim`): the passes' output, and simulators run with Verilator |
+| `docs` | the documentation: user guides, architecture, tooling, the V80 platform, results and a glossary ([docs/README.md](docs/README.md)) |
 
 ## Quick start: build and run a demo
 
@@ -216,6 +217,16 @@ A target project keeps only its glue: the wrapper, the classes it folds, its
 image flow and its host runtime. Vortex's glue is in
 `hw/rtl/afu/foldsim/target`, `hw/syn/foldsim`, `sim/foldsim` and
 `sw/runtime/foldsim`.
+
+## Documentation
+
+The full documentation is in [`docs/`](docs/README.md). Start with
+[docs/getting_started.md](docs/getting_started.md) and
+[docs/architecture.md](docs/architecture.md); the
+[command-line reference](docs/driver_reference.md), the
+[image flow](docs/flow_guide.md), the [verified results](docs/results.md)
+and the [known limitations](docs/limitations.md) are there too. To make a
+change, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
