@@ -22432,8 +22432,10 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
 
 /// Logic between registers: what a multicycle path may pass through.
 static bool isPathLogic(Operation *op) {
+  // (A wire is a named value of the path: one an SV attribute keeps, unread,
+  // ends nowhere.)
   return isa<comb::CombDialect>(op->getDialect()) ||
-         isa<hw::ConstantOp, hw::AggregateConstantOp, hw::BitcastOp,
+         isa<hw::WireOp, hw::ConstantOp, hw::AggregateConstantOp, hw::BitcastOp,
              hw::ArrayCreateOp, hw::ArrayGetOp, hw::ArraySliceOp,
              hw::ArrayConcatOp, hw::ArrayInjectOp, hw::StructCreateOp,
              hw::StructExtractOp, hw::StructInjectOp, hw::StructExplodeOp>(op);
