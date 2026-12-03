@@ -20465,6 +20465,19 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
         reg.erase();
         continue;
       }
+      // A register no instance writes, with a preset: that value at every
+      // instance, for ever (the design's initial value, which it holds). A
+      // constant, no store: a store would start it at whatever the memory or
+      // register starts with, not the preset. (Without a preset its value is
+      // the design's to choose: the store's, below.)
+      if (write.holds && reg.getPresetAttr()) {
+        APInt preset = reg.getPresetAttr().getValue().zextOrTrunc(width);
+        Value constant = hw::ConstantOp::create(b, preset);
+        reg.getResult().replaceAllUsesWith(
+            b.createOrFold<hw::BitcastOp>(reg.getType(), constant));
+        reg.erase();
+        continue;
+      }
       auto &region = regionFor(width);
       if (ring && !write.holds) {
         // The ring: the head is the evaluated instance's state; its state
