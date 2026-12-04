@@ -1089,6 +1089,9 @@ void LogicAbsorber::run() {
             ib, instance.getLoc(), model, instance.getInstanceNameAttr(),
             operands, instance.getParametersAttr(),
             instance.getInnerSymAttr()));
+        // (FoldScout: the values of an enable an instance is of.)
+        if (auto values = instance->getAttr("foldscout.values"))
+          replacements.back()->setAttr("foldscout.values", values);
       }
       for (auto [instance, replacement] : llvm::zip(instances, replacements))
         instance.replaceAllUsesWith(replacement.getResults());
@@ -1129,10 +1132,11 @@ void ExtractModelsPass::runOnOperation() {
     givenInputs[fields[0]].push_back({hi, lo});
   }
 
-  if (absorbLogic)
-    LogicAbsorber(top, parent, modelNames, absorbLogic, absorbExclusive,
-                  absorbRegisters, absorbRegisterLogic)
-        .run();
+  if (absorbLogic) {
+    LogicAbsorber absorber(top, parent, modelNames, absorbLogic, absorbExclusive,
+                           absorbRegisters, absorbRegisterLogic);
+    absorber.run();
+  }
 
   auto *body = parent.getBodyBlock();
   auto originalPorts = parent.getPortList();
@@ -1140,6 +1144,9 @@ void ExtractModelsPass::runOnOperation() {
   SmallVector<hw::InstanceOp> instances;
   DenseSet<Value> ports(body->args_begin(), body->args_end());
   DenseMap<StringAttr, SmallVector<BitSources>> constantOutputs;
+  llvm::StringSet<> whole;
+  for (auto &name : wholeInputs)
+    whole.insert(name);
   for (auto instance : body->getOps<hw::InstanceOp>()) {
     if (!modelNames.contains(instance.getModuleName()))
       continue;
@@ -1155,6 +1162,17 @@ void ExtractModelsPass::runOnOperation() {
       if (auto model = dyn_cast_or_null<hw::HWModuleOp>(
               SymbolTable::lookupSymbolIn(top, name)))
         constantOutputs[name] = getConstantOutputs(model);
+    // (FoldScout, whole-inputs: an output the parent takes whole, the bits
+    // that are constants in the model with it -- which bits those are
+    // follows a parameter, and a port per run of the others would be other
+    // ports at another value.)
+    if (auto it = constantOutputs.find(name); it != constantOutputs.end() && !whole.empty())
+      for (auto [index, port] : llvm::enumerate(instance.getResultNames()))
+        if (index < it->second.size() &&
+            whole.contains(sanitize(instance.getInstanceName()) + "_" +
+                           cast<StringAttr>(port).getValue().str()))
+          for (auto &bit : it->second[index])
+            bit.kind = BitSource::Logic;
   }
 
   // Each model input the model reads becomes an output of the parent, unless it
@@ -1298,6 +1316,111 @@ void ExtractModelsPass::runOnOperation() {
         direct = !sources.empty() && llvm::none_of(sources, [](auto &source) {
           return source.kind == BitSource::Logic;
         });
+      // relay-broadcasts: one output of a model instance that every instance
+      // of this model reads at this input goes through the parent's model.
+      if (netlist && relayBroadcasts && !sources.empty() &&
+          llvm::none_of(sources, [](auto &source) {
+            return source.kind == BitSource::Logic;
+          })) {
+        Value output = sources[0].port;
+        bool whole = output && !isa<BlockArgument>(output) &&
+                     hw::getBitWidth(output.getType()) == width &&
+                     llvm::all_of(llvm::enumerate(sources), [&](auto bit) {
+                       return bit.value().kind == BitSource::Port &&
+                              bit.value().port == output &&
+                              bit.value().bit == bit.index();
+                     });
+        unsigned peers = 0;
+        bool same = whole;
+        // (Under an enable, an instance of more values than this one reads
+        // a select of their drives by the selected value (foldsim-union-
+        // alternatives): its drive at this one's values is the select's.)
+        auto values = instance->getAttrOfType<ArrayAttr>("foldscout.values");
+        // The drive at one value u: the select's branches taken for u (a
+        // condition of compares of the selected value, the selector class's
+        // output: `selected == k`, of one bit the selector or its inverse,
+        // and ORs, ANDs and inverses of them).
+        std::function<std::optional<bool>(Value, uint64_t, int)> holds =
+            [&](Value c, uint64_t u, int depth) -> std::optional<bool> {
+          if (depth > 16)
+            return std::nullopt;
+          auto selOf = [](Value x) {
+            auto sel = x.getDefiningOp<hw::InstanceOp>();
+            return sel && sel.getModuleName().starts_with("foldscout_sel_");
+          };
+          if (selOf(c) && hw::getBitWidth(c.getType()) == 1)
+            return u == 1;
+          if (auto eq = c.getDefiningOp<comb::ICmpOp>()) {
+            auto k = eq.getRhs().getDefiningOp<hw::ConstantOp>();
+            if (k && selOf(eq.getLhs()) && (eq.getPredicate() == comb::ICmpPredicate::eq ||
+                                             eq.getPredicate() == comb::ICmpPredicate::ne))
+              return (k.getValue().getZExtValue() == u) == (eq.getPredicate() == comb::ICmpPredicate::eq);
+            return std::nullopt;
+          }
+          if (auto x = c.getDefiningOp<comb::XorOp>()) {
+            if (x.getNumOperands() != 2)
+              return std::nullopt;
+            auto one = x.getOperand(1).getDefiningOp<hw::ConstantOp>();
+            if (!one || !one.getValue().isOne())
+              return std::nullopt;
+            auto r = holds(x.getOperand(0), u, depth + 1);
+            return r ? std::optional<bool>(!*r) : std::nullopt;
+          }
+          if (isa_and_nonnull<comb::OrOp, comb::AndOp>(c.getDefiningOp())) {
+            bool isOr = isa<comb::OrOp>(c.getDefiningOp());
+            for (Value o : c.getDefiningOp()->getOperands()) {
+              auto r = holds(o, u, depth + 1);
+              if (!r)
+                return std::nullopt;
+              if (*r == isOr)
+                return isOr;
+            }
+            return !isOr;
+          }
+          return std::nullopt;
+        };
+        auto driveFor = [&](Value v, uint64_t u) {
+          for (int k = 0; k < 64; ++k) {
+            auto mux = v.getDefiningOp<comb::MuxOp>();
+            if (!mux)
+              break;
+            auto r = holds(mux.getCond(), u, 0);
+            if (!r)
+              break;
+            v = *r ? mux.getTrueValue() : mux.getFalseValue();
+          }
+          return v;
+        };
+        // At this instance's values: their drive where it is one.
+        auto driveAt = [&](Value v) {
+          if (!values || values.empty())
+            return v;
+          Value one;
+          for (auto x : values) {
+            auto i = dyn_cast<IntegerAttr>(x);
+            if (!i)
+              return v;
+            Value d = driveFor(v, i.getValue().getZExtValue());
+            if (one && d != one)
+              return v;
+            one = d;
+          }
+          return one;
+        };
+        for (auto other : instances) {
+          if (!same || other.getModuleNameAttr() != instance.getModuleNameAttr())
+            continue;
+          ++peers;
+          auto theirs = tracer.get(driveAt(other.getOperand(index)));
+          same = theirs.size() == sources.size() &&
+                 llvm::all_of(llvm::zip(theirs, sources), [](auto pair) {
+                   auto &[x, y] = pair;
+                   return x.kind == y.kind && x.port == y.port && x.bit == y.bit;
+                 });
+        }
+        if (same && peers > 1)
+          direct = false;
+      }
       auto portName = base + "_" + cast<StringAttr>(name).getValue().str();
       if (direct && netlist) {
         inputPlans[{instanceIndex, index}].bits = sources;
@@ -1486,6 +1609,8 @@ void ExtractModelsPass::runOnOperation() {
                                       instance.getModuleNameAttr().getAttr()),
           instance.getInstanceNameAttr(), instanceOperands,
           instance.getParametersAttr(), instance.getInnerSymAttr());
+      if (auto values = instance->getAttr("foldscout.values"))
+        netInstance->setAttr("foldscout.values", values);
       netInstances.push_back(netInstance);
       for (auto [result, netResult] :
            llvm::zip(instance.getResults(), netInstance.getResults()))

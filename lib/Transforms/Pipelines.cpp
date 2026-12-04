@@ -1263,7 +1263,7 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
     // The copy issues a host cycle late and writes a host cycle late: with
     // the thread's edges two host cycles apart, results are back in time
     // from three slots on.
-    if (depth < 3) {
+    if (depth < minDepth) {
       uint64_t bits = 0;
       for (auto n : comp.nodes)
         bits += nodeBits(n);

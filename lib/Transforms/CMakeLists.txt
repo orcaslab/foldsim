@@ -27,12 +27,14 @@ add_mlir_library(FoldsimTransforms
   CompressAddTrees.cpp
   CsfReadySplit.cpp
   SlotSequencer.cpp
+  PortsLike.cpp
   PosCounters.cpp
   AffineSlots.cpp
   CsfMailboxes.cpp
   Pipelines.cpp
   OutlineScopes.cpp
   RemoveDeadState.cpp
+  RuntimeStarts.cpp
   ShareAlternatives.cpp
   SplitArrayRegisters.cpp
   ReplicateControls.cpp

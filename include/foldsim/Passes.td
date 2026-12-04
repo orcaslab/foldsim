@@ -102,10 +102,23 @@ def ExtractModels : Pass<"foldsim-extract-models", "::mlir::ModuleOp"> {
            "inputs of the parent and constants only (no logic) is wired so in "
            "the netlist, not passed through the parent's model (whose output "
            "is then a constant no one reads)">,
+    Option<"relayBroadcasts", "relay-broadcasts", "bool", "false",
+           "With netlist (FoldScout): an input that every instance of a "
+           "model of several instances wires from the same output of one "
+           "model instance (a chain's end read back by every lane) is passed "
+           "on by the parent's model, an output of it per instance, not "
+           "read from that instance by each: under a run-time count the "
+           "parent then reads the last instance kept, and no instance reads "
+           "one the count leaves out">,
     ListOption<"inputBits", "input-bits", "std::string",
                "The inputs to take for the outputs of the models, as "
                "<instance>_<port>:<hi>:<lo>, to match an existing interface; "
                "the bits of such a port they leave out must be constants">,
+    ListOption<"wholeInputs", "whole-inputs", "std::string",
+               "(FoldScout) <instance>_<port>: these outputs of the models are "
+               "taken whole, the bits that are constants in the model with "
+               "them (which bits are constants follows a parameter: a port "
+               "per run of the others would be other ports at another value)">,
   ];
   let dependentDialects = [
     "circt::hw::HWDialect",
@@ -437,7 +450,17 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "of a frame, idle for an input's token or an output's room, a "
            "bubble, of it the virtual memories' waits and the profile's own "
            "hold), one more source of the stream, sampled at the start of "
-           "each sampled frame">,
+           "each sampled frame and at the first frame of a changed "
+           "configuration (run-time counts, a selected value)">,
+    Option<"profileSchedule", "profile-schedule", "int64_t", "-1",
+           "FOLDSCOUT_MULTISCHED with profile-self (a schedule of several: "
+           "enable-schedule's, schedule-keys' or the every-key schedule beside "
+           "them): this schedule's number in the united simulator "
+           "(-1: one schedule). The self record carries it (a field "
+           "`schedule`, a constant of this schedule's simulator: the united "
+           "one's the selected schedule's), and its `config` and `changes` "
+           "fields whatever the run-time counts, so that every schedule's "
+           "record has one layout">,
     Option<"profileTickBits", "profile-tick-bits", "unsigned", "16",
            "profile-self with no observer in any model: the bits of the "
            "self record's frame count (the observers' target-cycle counter's "
@@ -445,6 +468,21 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
     Option<"profileReport", "profile-report", "std::string", "",
            "profile: a file to write the stream's sources to (JSON: each "
            "copy's instances and its row's fields)">,
+    Option<"profileSpare", "profile-spare", "std::string", "",
+           "FOLDSCOUT_PR spare lanes, with profile: CLASS:BITS,.. -- each "
+           "copy of the class's row ends in BITS zero bits (the JSON's "
+           "`spare`), the room a backend made later has for observers of "
+           "its own beside this static part (profile-layout)">,
+    Option<"profileStaticTick", "profile-static-tick", "std::string", "",
+           "FOLDSCOUT_PR pin cut, with profile: CLASS,.. -- the copy's tap "
+           "gives its row alone (no obs_valid, obs_inst, obs_tick): the "
+           "simulator's top computes them from the copy's state3 and inst3 "
+           "(the tap's delays, checked on the copy) and keeps each "
+           "instance's target cycle in a store of its own (zero at the "
+           "reset's sweep, one more at each state pass), as the copy's tick "
+           "is; the stream is the same. Refused by name for a class whose "
+           "passes are not the slot's (paged, PP, rings, pass split, idle "
+           "skip) or whose tick is not the model's own count of one">,
     Option<"profileRowRead", "profile-row-read", "bool", "false",
            "With profile and bubbles: no queue of a copy's sampled rows. At "
            "each sampled frame's boundary the simulator holds itself "
@@ -459,6 +497,11 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
                "instance of one memory (block RAM unless ultra is given), "
                "written whole at each state pass, instead of a store each. "
                "Needs a state gap of 4 (refused by name otherwise)">,
+    Option<"profileLayout", "profile-layout", "std::string", "",
+           "FOLDSCOUT_PR spare lanes, with profile: an earlier build's "
+           "profile_sources.json; each copy it lists keeps that row: its "
+           "fields at their bits, a field it lacks in its `spare` (refused "
+           "by name beyond it), its width the same">,
     Option<"bubbles", "bubbles", "bool", "false",
            "An input `advance`: a host cycle it is low puts an idle slot (a "
            "bubble) into the frame where its position is decided; the frame "
@@ -466,6 +509,192 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "a bubble and the schedule is the same: its distances only grow. "
            "For a slot that waits on data, such as a target memory kept "
            "off-chip">,
+    ListOption<"runtimeLatencies", "runtime-latencies", "std::string",
+               "Folded pipelines whose latency is a run-time input, as "
+               "<model>:<k>:<min>: pipeline k of <model> (`fold<k>`, in the "
+               "order the pass reports them), built at its latency in the "
+               "netlist (its most), takes the latency l in target cycles, "
+               "from <min> to that many, on an input "
+               "`latency_<model>_fold<k>`, held from before the target's "
+               "reset. A folded pipeline is one copy of its logic on the "
+               "host clock and a store of its results an instance, a slot "
+               "an edge in flight: the latency is the slots the store "
+               "takes in turn, so that a result is read l edges after its "
+               "issue. The copy and the store are the netlist's; the "
+               "simulator matches the design whose pipeline has l stages "
+               "where the stages past its logic are delay alone. The least "
+               "latency is checked against the frame: a result must land "
+               "before its first read. A store of fold-store-ram's size is "
+               "read ahead through a register as any (as far ahead as the "
+               "least latency allows); none is kept in HBM">,
+    ListOption<"runtimeChains", "runtime-chains", "std::string",
+               "Reset shift chains whose depth is a run-time input, as "
+               "<model>:<c>:<min>: chain group c of <model> (a valid bit and "
+               "the tags beside it: register bits each taking the one "
+               "before, keeping itself or taking a constant on the same "
+               "controls, of the same depth; in the order "
+               "foldsim-collapse-pipelines reports them), built at its depth "
+               "in the netlist (its most), takes the depth d, from <min> to "
+               "that many, on an input `latency_<model>_chain<c>`, held from "
+               "before the target's reset. The chain keeps its elements and "
+               "every read of element D - j reads element d - j instead: the "
+               "first d elements of a chain are the chain d deep in every "
+               "cycle, its reset's included. An element read that the least "
+               "depth has not is refused. The valid chain gating a pipeline "
+               "with runtime-latencies follows that one's latency without "
+               "being named (its group: its depth less the pipeline's "
+               "layers stays)">,
+    ListOption<"runtimeInputs", "runtime-inputs", "std::string",
+               "Model inputs fed by an input of the simulator, as "
+               "<model>:<input>[=<port>][@<key>=<value>/...]: input <input> "
+               "of <model>, which the netlist ties to one constant in every "
+               "instance (a bound, a size: checked), is fed in every "
+               "instance by the simulator's input <port> (`<model>_<input>` "
+               "if not given) instead, held from before the target's reset. "
+               "Without a list the port has the input's bits and is its "
+               "value. With one, the port carries a key (a design "
+               "parameter's value; the bits its largest key takes) and the "
+               "input takes the value listed for it (decimal or 0x), from a "
+               "register. A key that is none of the listed values gives "
+               "no design built: while the port holds one, no frame starts, "
+               "no output token leaves (an initial one neither) and the "
+               "simulator's output `<port>_unlisted` is high (one "
+               "a port that carries a key, last of the outputs). Inputs may "
+               "share a port (the same keys, or the same bits). Such an "
+               "input is static as a constant is -- it makes no output "
+               "late, and is wired to the copy around the read registers -- "
+               "but nothing is folded through it: an output that is a "
+               "function of it stays a link, and an early output whose "
+               "initial value is not the same at every listed value (or "
+               "that reads an input of no list) is written late, in its own "
+               "frame. The simulator then matches the design with the "
+               "input tied to the value given. A model may carry its own "
+               "entries (`foldsim.runtime_inputs`, as "
+               "foldsim-generalize-sizes leaves them). Not with slr-groups">,
+    Option<"runtimeEnable", "runtime-enable", "std::string", "",
+           "FoldScout's run-time enable (foldsim-union-alternatives): the "
+           "simulator's input (a runtime-inputs port of keys) that selects a "
+           "value of the united design. Each instance is of the values its "
+           "`foldscout.values` (and its containers') lists; at a value, the "
+           "positions that evaluate only instances of other values are left "
+           "out and those instances have no pass, the frame checked as a "
+           "combination of runtime-counts is">,
+    Option<"enableSchedule", "enable-schedule", "int64_t", "-1",
+           "FOLDSCOUT_MULTISCHED (separate schedules for run-time enables, an "
+           "extension of FoldScout): with runtime-enable, the simulator for "
+           "one value of the enable, the key given, scheduled as that value "
+           "alone needs: the instances of other values taken out (nothing "
+           "the value reads is theirs), and each model's outputs late, and "
+           "on which inputs, as the model with the enable's run-time input "
+           "at that key computes them (the united model's other values' "
+           "logic is still built: the copies stay the united design's). Only "
+           "exact at that key; foldsim-union-schedules unites the values' "
+           "simulators into one">,
+    Option<"enableScheduleForward", "enable-schedule-forward", "bool", "true",
+           "FOLDSCOUT_MULTISCHED, with enable-schedule: an instance's output "
+           "that is one of its inputs at the value (a select between the "
+           "values' drives) is read from that input's drive (false: through "
+           "the instance)">,
+    Option<"enableScheduleFrame", "enable-schedule-frame", "int64_t", "0",
+           "FOLDSCOUT_MULTISCHED: with enable-schedule, the frame of the "
+           "longest value: the position counter is as wide as its, so that "
+           "the values' sequencers are one register in the united simulator "
+           "(0: as wide as this value's frame needs)">,
+    ListOption<"scheduleKeys", "schedule-keys", "std::string",
+               "FOLDSCOUT_MULTISCHED, a schedule a group of a run-time port's "
+               "keys, as <port>=<key>/<key>/...: the simulator for those keys "
+               "of the port alone, scheduled as they need. A model's run-time "
+               "inputs listed on the port that have one value over the keys "
+               "are taken at it where each output's lateness is found (as "
+               "enable-schedule takes the enable's at its key); a count "
+               "listed on the port is at most the keys' counts, and the instances "
+               "past the most of those counts (with what they hold), which "
+               "nothing at those keys evaluates, stay in their copies and "
+               "are laid out of the frame. Only exact at those keys; foldsim-union-schedules "
+               "unites the groups' simulators, the group selected by the "
+               "port's key (its `select`)">,
+    ListOption<"copyStateGaps", "copy-state-gaps", "std::string",
+               "FOLDSCOUT_MULTISCHED, with schedule-keys: <class>:<gap>, the "
+               "least state gap of the class over every group's schedule: "
+               "its copy is built for that gap (and without a ring), the "
+               "same module in every group's simulator">,
+    ListOption<"copyRings", "copy-rings", "std::string",
+               "FOLDSCOUT_MULTISCHED, with copy-state-gaps: the classes whose "
+               "copies keep their registers in a ring: those every group's "
+               "schedule passes in a ring order (a schedule-only fold's "
+               "report lists them, `copy rings:`)">,
+    Option<"copyFrame", "copy-frame", "uint64_t", "0",
+           "FOLDSCOUT_MULTISCHED, with schedule-keys: the shortest frame of "
+           "any group's schedule, which a copy's folded stores are sized by">,
+    ListOption<"runtimeCounts", "runtime-counts", "std::string",
+               "Models whose instance count is a run-time input, as "
+               "<model>:<min>: the simulator is built for the netlist's "
+               "instances of <model> (its most) and takes the count n, from "
+               "<min> to that many, on an input `count_<model>`, held from "
+               "before the target's reset. It then simulates the netlist "
+               "of the first n instances (in the order of their names, a run "
+               "of digits as a number: a generate loop's index, whatever "
+               "copies of the model hold them): an instance at or past n is "
+               "never evaluated (no state, link or token of its moves), a "
+               "reader outside the model of an instance at or past <min> "
+               "reads the one as far from the last active instance (the "
+               "last instance's reader reads instance n - 1, in the copy "
+               "that holds it: a read of each copy's link and the count's "
+               "choice), and the frame leaves out the positions that only "
+               "evaluate instances past n, where every distance the "
+               "schedule needs still holds (checked for every count; the "
+               "report gives each count's frame). The schedule, its slot "
+               "tables and every choice made from them are the full "
+               "netlist's: the count moves the sequencer alone. As "
+               "<model>+<model>...:<min>, models in lock step (a cell and a "
+               "unit a lane: the same number of each): one count input, the "
+               "first one's, and a read between their instances stays at "
+               "its instance -- instance k of one reads instance k of the "
+               "other at every count -- where a reader outside them reads "
+               "the moving end. As "
+               "<model>:<min>=<port>@<key>=<count>/... the count is not an "
+               "input of its own: the simulator's input <port> carries a key "
+               "(a design parameter's value) and the count is the one listed "
+               "for it (the last listed for a key of none); run-time inputs "
+               "listed on the same port (the same keys) follow the same "
+               "value, so a count and the constants that follow it cannot "
+               "disagree. Several "
+               "models, each with its own count input: every combination of "
+               "counts is checked (at most 4096, and at most 64 runs of "
+               "positions left out at one). With `nest`, a model under a "
+               "class of several instances is counted by its parent: the "
+               "count is the children under each parent (the same number "
+               "under all), count n keeps the first n children of every "
+               "parent, and a reader outside the model reads child "
+               "r - most + n of the same parent; a class under a counted "
+               "one is kept with its parent, whether or not counted itself. "
+               "With modulo (overlapped frames), a slot past the frame runs "
+               "at its position of the next frame's, a frame of the count's "
+               "length later, and the distances between frames are checked "
+               "at each count too. With slot-segments, the position's "
+               "counters and the slot-ahead registers step over a run of "
+               "positions left out as the position does, loading the "
+               "values of the position after it. "
+               "Not with SLR groups, folded ports, "
+               "virtual memories, staged-links, link-rings or "
+               "csf-single-bank, nor copies with nested counts; a count's "
+               "wiring that cannot be kept (an instance reading a later "
+               "one, a constant of each instance read at a moving one, "
+               "copies read at a moving instance by several instances of a "
+               "model of several) is "
+               "refused by name">,
+    ListOption<"countReadFirst", "count-read-first", "std::string",
+               "Counted models (runtime-counts, not nested, least count at "
+               "least 2) whose last instance is read first: it is numbered "
+               "second (after the first), so every count keeps it, and at a "
+               "count n it stands for instance n - 1 -- its reads of the "
+               "model's instances at or past the least count are taken from "
+               "the last instance kept, as a reader outside the model takes "
+               "them, and the others are instances 1 to n - 2. A reader of "
+               "the last instance then reads one place at every count and "
+               "the schedule may evaluate it first, as in the design built "
+               "for n alone, with no instance more (the driver chooses the "
+               "models by the design's shape: foldsim count_read_first)">,
     Option<"virtualMemories", "virtual-memories", "std::string", "\"\"",
            "A regex of target memory names (searched in the name and in "
            "<model>:<name>, as below; `auto`: none by name, every eligible "
@@ -1111,7 +1340,12 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "per group (replicated with slr-group-own), behind a one-token "
            "elastic buffer (credit in, present-and-confirm out), and the "
            "reset through one level register: no input port loads more than "
-           "one SLR. The same tokens in the same order; host cycles move">,
+           "one SLR. The same tokens in the same order; host cycles move. "
+           "FoldScout's run-time parameters (a count, a latency, a chain's "
+           "depth, a runtime-input's port) enter through the same two "
+           "stages, of no reset: the input is held from before the "
+           "target's reset, and the simulator's reset four host cycles or "
+           "more">,
     Option<"slrEnvInHome", "slr-env-in-home", "bool", "false",
            "With slr-group-env and slr-group-own: an environment input's "
            "first stage register whose every reader is one group's (the "
@@ -2335,6 +2569,161 @@ def SplitWiredOutputs : Pass<"foldsim-split-wired-outputs", "::mlir::ModuleOp"> 
     Option<"structs", "structs", "std::string", "\"\"",
            "Modules (comma-separated) whose every port of struct type, input "
            "or output, is cut into its leaf fields by name">
+  ];
+}
+
+def PortsLike : Pass<"foldsim-ports-like", "::mlir::ModuleOp"> {
+  let summary = "Every module at the ports it has in another file (FoldScout)";
+  let description = [{
+    FoldScout's check of a rewrite that runs before its per-value checks
+    (PortsLike.cpp): a module whose ports are not those of the module of its
+    name in `like` is given those ports back. A port of `like` that the
+    module has as several integer ports in its place (`<port>_...`, in the
+    ports' order, their bits the port's) is put together of them at every
+    instance and taken apart again inside the module, by the port's type
+    alone (a struct's fields in order, an array's elements from element 0, a
+    word's pieces from its low bit; a word that is an element or a field from
+    its high bit). The two steps are one plan read both ways, so the design
+    is the same; the modules are then compared with `like`'s one by one
+    (foldsim-same-model, foldsim-equiv). Fails where a module's ports cannot
+    be paired so.
+  }];
+  let options = [
+    Option<"like", "like", "std::string", "\"\"",
+           "The file whose modules' ports are given back">
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def StatesLike : Pass<"foldsim-states-like", "::mlir::ModuleOp"> {
+  let summary = "A state held in pieces in another file, in those pieces here (FoldScout)";
+  let description = [{
+    FoldScout's check of the form its per-value checks bring a value's own
+    models to (PortsLike.cpp): a register or a memory that the module of the
+    same name in `like` holds as several -- an element an array register
+    (`<name>[i]`), a field a record (`<name>.<field>`), a piece a word from
+    its low bit (`<name>__w<i>`), at any depth -- is made those here, each
+    piece's next, reset and starting value (a memory's written data) the
+    piece of the whole's and the whole read as the pieces put together: one
+    plan from the state's type and the pieces' names, read both ways, so the
+    module is the same. The two modules' states then pair by name
+    (foldsim-equiv). A state whose pieces `like` has not all of stays whole.
+    `above`: a word that `like` holds with fewer bits is cut there, the bits
+    above a state of their own (`<name>:above`, given its complement) --
+    for a state narrowed to the bits that are read, whose bits above are not
+    zero but read by nothing: foldsim-equiv has them a state of one module
+    alone, on which nothing compared may depend whatever it holds.
+  }];
+  let options = [
+    Option<"like", "like", "std::string", "\"\"",
+           "The file whose modules hold the states in pieces">,
+    ListOption<"above", "above", "std::string",
+               "States (by name) that `like` holds with fewer bits: here those "
+               "bits under the name and the bits above them a state of their "
+               "own, `<name>:above`">
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def PadArrayReads : Pass<"foldsim-pad-array-reads", "::mlir::ModuleOp"> {
+  let summary = "An array read past its length reads zeros (FoldScout)";
+  let description = [{
+    FoldScout's check of a value's models against the form they are compared
+    in (PortsLike.cpp): an array read at an index that can pass its length
+    (a length that is no power of two) is made the next power of two long
+    with zeros. The design leaves such a read undefined; zeros are what the
+    packed form reads there (foldsim-pack-arrays). Warns of each: what is
+    shown then holds while no index passes its array.
+  }];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def MuxFields : Pass<"foldsim-mux-fields", "::mlir::ModuleOp"> {
+  let summary = "A select of words put together of fields: the fields' selects (FoldScout)";
+  let description = [{
+    Part of the normal form two modules are compared in by what they compute
+    (PortsLike.cpp, before foldsim-equiv): a select of which an operand is a
+    concatenation is the concatenation of the selects of its parts, and a
+    part read out of a select, a concatenation or a part is the select of
+    the parts, or the operands it covers; a part of bitwise logic is the
+    logic of the parts, the low bits of a sum, a difference or a product
+    those of its operands' low bits. Bit by bit the same value; a word
+    carried whole in one module and a field at a time in the other then has
+    one form in both.
+  }];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def KeyedStarts : Pass<"foldsim-keyed-starts", "::mlir::ModuleOp"> {
+  let summary = "foldsim-fold-static's first step alone: first values that follow a key (FoldScout)";
+  let description = [{
+    FoldScout's check of a rewrite that runs after its per-value checks
+    (PortsLike.cpp): the step of foldsim-fold-static that rewrites the
+    models before anything is scheduled (RuntimeStarts.cpp: an early output
+    whose first value follows a run-time key is written XOR that value and
+    read XORed back), run alone on the models the fold is given, with the
+    fold's `runtime-inputs`. The design it leaves is then shown the design
+    it was given at every key (foldsim-read-keys, foldsim-equiv); the fold
+    runs the same step on the same models.
+  }];
+  let options = [
+    ListOption<"inputs", "inputs", "std::string",
+               "The fold's runtime-inputs entries">
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect", "circt::sv::SVDialect"];
+}
+
+def ReadKeys : Pass<"foldsim-read-keys", "::mlir::ModuleOp"> {
+  let summary = "Each run-time input listed by a key read from its table, the key an input (FoldScout)";
+  let description = [{
+    FoldScout's check of a rewrite that runs after its per-value checks
+    (PortsLike.cpp). A model's input listed on a port with a table
+    (`<input>[=<port>]@<key>=<value>/...`: the model's own
+    `foldsim.runtime_inputs` and the entries of `inputs`, as
+    foldsim-fold-static reads them) is, in the simulator, the value its
+    table lists for the key the port carries, in every instance. Here the
+    design says so itself: each such input is read from its table by the
+    port's value, and the port is an input of the model and of every module
+    that holds it, up to the top (one input a port, of the bits its largest
+    key takes; a value that is no key reads as the first key listed). Two
+    designs so written that compute the same (foldsim-equiv) are the same
+    design at every combination of keys. Fails where two tables of one
+    port list other keys, or a module has a port of that name already.
+  }];
+  let options = [
+    ListOption<"inputs", "inputs", "std::string",
+               "runtime-inputs entries beside the models' own">
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect", "circt::sv::SVDialect"];
+}
+
+def OpenInstances : Pass<"foldsim-open-instances", "::mlir::ModuleOp"> {
+  let summary = "Every instance taken out, its ports the holder's (FoldScout)";
+  let description = [{
+    FoldScout's check of a design module by module (PortsLike.cpp): every
+    instance is taken out of the module that holds it, its results inputs of
+    that module and its operands outputs, named `<instance>:<module>.<port>`.
+    Two modules that compute the same with their instances open compute the
+    same with any module in the instances' place; the instantiated modules
+    are compared on their own. Fails where two such ports have one name.
+  }];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
   ];
 }
 
