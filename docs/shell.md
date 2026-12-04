@@ -238,11 +238,12 @@ window are answered beside it:
 |---|---|---|---|
 | RST | `0x1000`–`0x101F` | `foldsim_afu_reset` (drain-then-reset) | always |
 | PROF | `0x2000`–`0x205F` | `foldsim_prof` (profile stream; `foldsim_prof_ring` for the ring) | whose simulator was built with `--profile` (`FOLDSIM_PROF_TICK_BITS`) |
+| CFG | `0x3000`–`0x3BFF` | `foldsim_cfg` (FoldScout's run-time inputs) | whose simulator has run-time inputs (`FOLDSIM_CFG_COUNT`) |
 
 `foldsim_afu_reset` answers RST and forwards the rest; `foldsim_axil_split`
-then divides PROF from the control endpoint. A kernel without a block
+then divides PROF and CFG from the control endpoint. A kernel without a block
 aliases its offsets onto the first 4 KiB, so a host checks each block's ID or
-magic word first (`RST_ID`, `PROF_INFO` bits 31:24). The map is
+magic word first (`RST_ID`, `PROF_INFO` bits 31:24, `CFG_INFO`). The map is
 in `shell/rtl/foldsim_regs.vh` and `shell/include/foldsim_regs.h`.
 
 ### Control and counters
@@ -410,8 +411,10 @@ pops so far plus one; `foldsim_prof_drain(read, write, words, max)` in
 | `0x2080` + 4i | `PROF_HIN_WORD(i)` | R/W | Word i (bits 32i up) of the staged value, i < 32 (`prof_hin` is at most 1024 bits). Reads back the staged word. |
 
 Change `PROF_CTRL`, `PROF_MASK`, `PROF_PHASE` and turn the ring on only while
-the target takes no step (stopped), and the ring only with the FIFO empty.
-The kernel's reset resets the block. The ring's master is `m_axi_mem_<i>` after every other master, gated
+the target takes no step (stopped, or held by `CFG_CTRL`), and the ring only
+with the FIFO empty. The kernel's reset resets the block; the simulator side's
+reset (a FoldScout apply) empties the FIFO with the simulator and keeps the
+settings. The ring's master is `m_axi_mem_<i>` after every other master, gated
 by the drain-then-reset like them (its bit `i` of `RST_GATES`/`RST_BUSY`; with
 direct `m_axi_hbm_<p>` ports, which have bits 24 and up, the build refuses a
 ring at `i` ≥ 24).

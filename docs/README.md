@@ -14,7 +14,7 @@ foldsim? Read [getting_started.md](getting_started.md), then
 | [driver_reference.md](driver_reference.md) | The `foldsim` command line: classes and fusion, copies, the source list, the manifest, the outputs and exit codes. |
 | [flow_guide.md](flow_guide.md) | From a simulator to a V80 image: `foldsim_flow.py`, the platform descriptor, the V80 hooks, floorplan and memory ports. |
 | [verification_guide.md](verification_guide.md) | How a simulator is shown exact: the Verilator gate, the H check, stressed memory, and how to read a gate log. |
-| [profiling.md](profiling.md) | Profiling the target out of band (`-DFOLDSIM_PROFILE=ON`, `foldsim --profile`): events and observers, sampling and the stream, traces, triggers, asserts and prints, snapshots and replay, the simulator's self-profile, the host tools, and what it costs. |
+| [design_space.md](design_space.md) | Exploring a FoldScout design space from profiles: pruning (`FOLDSCOUT_DSE_PRUNE`), Bayesian optimisation (`FOLDSCOUT_DSE_BO`), prune then BO, and their comparison. |
 | [porting_a_design.md](porting_a_design.md) | What a design must provide to be folded, the black-box and memory rules, and the common failure messages. |
 
 ## 2. Architecture: how it works
