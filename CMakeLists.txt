@@ -68,6 +68,37 @@ if(FOLDSCOUT_PR)
   add_compile_definitions(FOLDSCOUT_PR=1)
 endif()
 
+# FOLDSCOUT_DSE_PRUNE: profile-guided design-space pruning. FoldScout still
+# sweeps a design space on the card, but a few probe configurations run first
+# from the same image, and their exact counters (FOLDSIM_PROFILE profiles) discard the
+# points that general rules show to be wasteful; the rest is swept
+# exhaustively (foldscout_dse_prune.py, and foldscout_dse_compare.py for its
+# evaluation against Bayesian optimisation). Host tools only. Off unless the
+# user asks for it (never automatic); it needs FoldScout. Without it the tools
+# are neither built nor installed and the other tools are unchanged.
+option(FOLDSCOUT_DSE_PRUNE "Build profile-guided design-space pruning (foldscout_dse_prune.py; needs FOLDSCOUT_ENABLE)" OFF)
+if(FOLDSCOUT_DSE_PRUNE AND NOT FOLDSCOUT_ENABLE)
+  message(FATAL_ERROR "FOLDSCOUT_DSE_PRUNE (profile-guided design-space pruning) is an extension of "
+                      "FoldScout: configure with -DFOLDSCOUT_ENABLE=ON too, or leave FOLDSCOUT_DSE_PRUNE OFF")
+endif()
+
+# FOLDSCOUT_DSE_BO: Bayesian optimisation over the same design space
+# (foldscout_dse_bo.py: single-objective GP / random forest / GP + size,
+# multi-objective ParEGO and EHVI; the next configurations to run from the
+# profiles of those run so far). A switch of its own because it needs numpy,
+# scipy and scikit-learn on the host (refused by name without them), which
+# pruning does not. With FOLDSCOUT_DSE_PRUNE too, the kept set of pruning is a
+# space BO searches (prune, then BO over the kept set) and
+# foldscout_dse_compare.py evaluates the two. Host tools only. Off unless the
+# user asks for it; it needs FoldScout. FOLDSCOUT_DSE_BO_PYTHON: the Python with
+# those packages that the tests run the tool with (default python3).
+option(FOLDSCOUT_DSE_BO "Build Bayesian optimisation over FoldScout design spaces (foldscout_dse_bo.py; needs FOLDSCOUT_ENABLE)" OFF)
+set(FOLDSCOUT_DSE_BO_PYTHON "python3" CACHE STRING "A Python with numpy, scipy and scikit-learn, for the FOLDSCOUT_DSE_BO tests")
+if(FOLDSCOUT_DSE_BO AND NOT FOLDSCOUT_ENABLE)
+  message(FATAL_ERROR "FOLDSCOUT_DSE_BO (Bayesian optimisation over design spaces) is an extension of "
+                      "FoldScout: configure with -DFOLDSCOUT_ENABLE=ON too, or leave FOLDSCOUT_DSE_BO OFF")
+endif()
+
 # FOLDSIM_PROFILE: profiling of the target, out of band (observers: counters
 # and other state the target cannot read, folded with the class they watch;
 # sampled at an exact target cycle and drained on a stream of their own;

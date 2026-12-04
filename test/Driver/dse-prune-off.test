@@ -1,0 +1,8 @@
+# REQUIRES: foldscout
+# UNSUPPORTED: foldscout_dse_prune
+# Without FOLDSCOUT_DSE_PRUNE the pruning tool and the comparison (which needs it) are neither built nor installed;
+# the other profiling host tools, C14's search among them, are unchanged.
+# RUN: not test -e %foldsim_tools/foldscout_dse_prune.py
+# RUN: not test -e %foldsim_tools/foldscout_dse_compare.py
+# RUN: test -e %foldsim_tools/foldsim_profile_search.py
+# RUN: test -e %foldsim_tools/foldsim_profile_sweep.py
