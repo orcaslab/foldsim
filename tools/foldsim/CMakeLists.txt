@@ -1,10 +1,41 @@
 # The driver: elaborates a design with CIRCT and builds its simulator.
 configure_file(foldsim.py ${CMAKE_BINARY_DIR}/bin/foldsim COPYONLY)
 install(PROGRAMS foldsim.py DESTINATION bin RENAME foldsim)
+# FOLDSIM_PROFILE: the events of a tap file (--events).
+if(FOLDSIM_PROFILE)
+  configure_file(foldsim_events.py ${CMAKE_BINARY_DIR}/bin/foldsim_events.py COPYONLY)
+  install(PROGRAMS foldsim_events.py DESTINATION bin)
+else()
+  file(REMOVE ${CMAKE_BINARY_DIR}/bin/foldsim_events.py)
+endif()
+# Profiling's host tools (C8): call stacks and flame graphs from instruction traces, for any ELF program.
+configure_file(foldsim_profile_stacks.py ${CMAKE_BINARY_DIR}/bin/foldsim_profile_stacks.py COPYONLY)
+install(PROGRAMS foldsim_profile_stacks.py DESTINATION bin)
+# FOLDSIM_PROFILE: its compiled core (foldsim_profile_stacks.py --core compiled), beside the script; plain C++17,
+# no LLVM. The script is the reference and runs without it.
+if(FOLDSIM_PROFILE)
+  add_executable(foldsim_profile_stacks_core foldsim_profile_stacks_core.cpp)
+  set_target_properties(foldsim_profile_stacks_core PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+                        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+  install(TARGETS foldsim_profile_stacks_core RUNTIME DESTINATION bin)
+endif()
+# ... and counter samples (profile.csv) as tables by RTL path, per-instance heatmaps and a cycle-accounting view.
+foreach(t foldsim_profile_table.py foldsim_profile_heatmap.py foldsim_profile_topdown.py)
+  configure_file(${t} ${CMAKE_BINARY_DIR}/bin/${t} COPYONLY)
+  install(PROGRAMS ${t} DESTINATION bin)
+endforeach()
 # The fold-degree search (--copies auto): prices each class with foldsim-opt's
 # beacon-estimate-area, the one area model.
 configure_file(foldsim_degree.py ${CMAKE_BINARY_DIR}/bin/foldsim_degree.py COPYONLY)
 configure_file(foldsim_cost.py ${CMAKE_BINARY_DIR}/bin/foldsim_cost.py COPYONLY)
+# FOLDSIM_PROFILE: the profile stream's decoder.
+if(FOLDSIM_PROFILE)
+  configure_file(foldsim_profile.py ${CMAKE_BINARY_DIR}/bin/foldsim_profile.py COPYONLY)
+  install(PROGRAMS foldsim_profile.py DESTINATION bin)
+  # C6: the trace records' decoder and reference generator.
+  configure_file(foldsim_trace.py ${CMAKE_BINARY_DIR}/bin/foldsim_trace.py COPYONLY)
+  install(PROGRAMS foldsim_trace.py DESTINATION bin)
+endif()
 configure_file(foldsim_storage.py ${CMAKE_BINARY_DIR}/bin/foldsim_storage.py COPYONLY)
 # Target manifests: a design's whole recipe in one file (--manifest).
 configure_file(foldsim_manifest.py ${CMAKE_BINARY_DIR}/bin/foldsim_manifest.py COPYONLY)
@@ -36,6 +67,14 @@ foreach(f ${FOLDSIM_KERNEL_RTL})
   configure_file(${PROJECT_SOURCE_DIR}/${f} ${CMAKE_BINARY_DIR}/bin/${f} COPYONLY)
 endforeach()
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/shell/rtl/ DESTINATION bin/rtl/kernel)
+# State snapshot and replay (FOLDSIM_PROFILE): a held simulator's state as the
+# design's, replayed in Verilator (the harness is built per design).
+if(FOLDSIM_PROFILE)
+  configure_file(foldsim_snapshot.py ${CMAKE_BINARY_DIR}/bin/foldsim_snapshot.py COPYONLY)
+  configure_file(foldsim_replay.cpp ${CMAKE_BINARY_DIR}/bin/foldsim_replay.cpp COPYONLY)
+  install(PROGRAMS foldsim_snapshot.py DESTINATION bin)
+  install(FILES foldsim_replay.cpp DESTINATION bin)
+endif()
 # A design's simulator gated against its own RTL in Verilator, by its ports.
 configure_file(foldsim_gate.py ${CMAKE_BINARY_DIR}/bin/foldsim_gate.py COPYONLY)
 install(PROGRAMS foldsim_gate.py DESTINATION bin)

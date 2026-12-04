@@ -39,9 +39,21 @@ def channels(sim_json):
     ins, outs = [], []
     for p in ports:
         n = p['name']
-        if n.endswith('_valid') and n[:-6] + '_ready' in width and n[:-6] + '_bits' in width:
+        # (restore_prime: the hold input of --snapshot-restore, not the target's: 0 in every cycle here.)
+        if n.endswith('_valid') and n[:-6] + '_ready' in width and n[:-6] + '_bits' in width \
+                and n != 'restore_prime_valid':
             (ins if p['dir'] == 'in' else outs).append((n[:-6], width[n[:-6] + '_bits']))
     return ins, outs, 'advance' in width
+
+
+def restore_ports(sim_json):
+    """--snapshot-restore's ports, tied off: the hold input offers 0 in every cycle, no restore."""
+    names = {p['name'] for p in json.load(open(sim_json))['ports']}
+    if 'restore_prime_valid' not in names:
+        return []
+    return ['.restore_prime_valid(1\'b1)', '.restore_prime_bits(1\'b0)', '.restore_prime_ready()',
+            '.restore_start(1\'b0)', '.restore_valid(1\'b0)', '.restore_bits(64\'d0)', '.restore_ready()',
+            '.restore_done()']
 
 
 def bits(ws):
@@ -92,7 +104,7 @@ endmodule
 '''
 
 
-def sim_tb(ins, outs, advance, maxt):
+def sim_tb(ins, outs, advance, maxt, extra=()):
     iw, ow = max(bits(ins), 1), max(bits(outs), 1)
     si, so = slices(ins), slices(outs)
     L = []
@@ -120,6 +132,7 @@ module gate_sim;
     if advance:
         conns.append('.advance(adv)')
     conns.append('.profile_finish()')
+    conns += list(extra)
     L.append('  foldsim_sim dut(' + ',\n    '.join(conns) + ');\n')
     L.append('''  initial begin
     if (!$value$plusargs("cycles=%d", T)) $fatal(1, "+cycles=<T>");
@@ -228,7 +241,8 @@ def main():
     import os
     os.makedirs(a.out, exist_ok=True)
     open(os.path.join(a.out, 'gate_ref.sv'), 'w').write(ref_tb(top, a.clock, ins, outs, a.max_cycles))
-    open(os.path.join(a.out, 'gate_sim.sv'), 'w').write(sim_tb(ins, outs, adv, a.max_cycles))
+    open(os.path.join(a.out, 'gate_sim.sv'), 'w').write(sim_tb(ins, outs, adv, a.max_cycles,
+                                                                   restore_ports(a.sim_json)))
     return 0
 
 
