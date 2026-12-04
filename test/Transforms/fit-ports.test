@@ -1,0 +1,31 @@
+# REQUIRES: foldscout
+# foldsim-fit-ports: a model whose ports are the largest value's (a count's
+# identifier of 3 bits) brought to the ports the design gives it at a smaller
+# value (2 bits), for foldsim-same-model. The inputs first: each read with
+# zeros above the design's bits, and two that the count makes one (the first
+# instance's and the last one's, `ports`) the same input. Then, after the
+# canonicalizer, the outputs: each must be bounded by the design's bits in
+# every cycle (a register of an input ANDed with 3, an XOR of two such), and
+# is cut to them.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim-opt %S/Inputs/fit_wide.mlir --pass-pipeline='builtin.module(foldsim-fit-ports{model=M with=%S/Inputs/fit_narrow.mlir ports=last_s=only_s,first_s=only_s},canonicalize,foldsim-fit-ports{model=M with=%S/Inputs/fit_narrow.mlir ports=last_s=only_s,first_s=only_s outputs},canonicalize,foldsim-narrow-widths{model=M},canonicalize,foldsim-sort,cse)' -o %t/fit.mlir
+# RUN: FileCheck %s --check-prefix=FIT < %t/fit.mlir
+# RUN: foldsim-opt %S/Inputs/fit_narrow.mlir --pass-pipeline='builtin.module(foldsim-narrow-widths{model=M},canonicalize,foldsim-sort,cse)' -o %t/narrow.mlir
+# RUN: foldsim-opt %t/fit.mlir --pass-pipeline='builtin.module(foldsim-same-model{model=M with=%t/narrow.mlir})' -o /dev/null
+# An output whose bits above the design's are not zero (an XOR with 4) is
+# refused by name: nothing is assumed of an output.
+# RUN: not foldsim-opt %S/Inputs/fit_wide.mlir --pass-pipeline='builtin.module(foldsim-fit-ports{model=Flip with=%S/Inputs/fit_narrow.mlir},canonicalize,foldsim-fit-ports{model=Flip with=%S/Inputs/fit_narrow.mlir outputs})' -o /dev/null 2> %t/flip.log
+# RUN: FileCheck %s --check-prefix=FLIP < %t/flip.log
+# A port the other model has not, and one of more bits there.
+# RUN: not foldsim-opt %S/Inputs/fit_wide.mlir --pass-pipeline='builtin.module(foldsim-fit-ports{model=M with=%S/Inputs/fit_narrow.mlir})' -o /dev/null 2> %t/none.log
+# RUN: FileCheck %s --check-prefix=NONE < %t/none.log
+# RUN: not foldsim-opt %S/Inputs/fit_narrow.mlir --pass-pipeline='builtin.module(foldsim-fit-ports{model=Flip with=%S/Inputs/fit_wide.mlir})' -o /dev/null 2> %t/more.log
+# RUN: FileCheck %s --check-prefix=MORE < %t/more.log
+# FIT: hw.module @M(in %clk : !seq.clock, in %a : i2, in %only_s : i2, out o : i2, out p : i2, out s : i4)
+# FIT-NOT: foldsim.netlist
+# FIT-DAG: %r = seq.firreg %a clock %clk : i2
+# FIT-DAG: comb.xor %a, %r : i2
+# FIT-DAG: comb.concat {{%.+}}, %false, %only_s : i1, i1, i2
+# FLIP: foldsim-fit-ports: 'Flip': output 'o' is of 2 bits in the other model, and its bits above them are not shown zero here (bounded by 3 bits)
+# NONE: foldsim-fit-ports: 'M': no port 'last_s' in the other model
+# MORE: foldsim-fit-ports: 'Flip': port 'a' is of another type in the other model, not of fewer bits
