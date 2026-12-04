@@ -107,6 +107,11 @@ constexpr StringLiteral kOutputTypes = "foldscout.output_types";
 constexpr StringLiteral kName = "foldscout.name";
 constexpr StringLiteral kSelector = "foldscout.selector";
 constexpr StringLiteral kNarrow = "foldscout.narrow";
+#ifdef FOLDSCOUT_MULTISCHED
+// (foldsim-union-schedules, one sequencer: the values a register of a united
+// module serves, while the pass shares registers; taken off at its end.)
+constexpr StringLiteral kKeys = "foldscout.schedule_keys";
+#endif
 
 /// A module's text, without locations: two modules of one text are the same.
 std::string textOf(Operation *op) {
@@ -241,6 +246,16 @@ struct Union {
     auto it = mod->second.find(what);
     return it == mod->second.end() || llvm::is_contained(it->second, keys);
   }
+#ifdef FOLDSCOUT_MULTISCHED
+  // FOLDSCOUT_MULTISCHED (foldsim-union-schedules): the top's input that selects the
+  // value (its keys), in place of a selector class; empty otherwise.
+  std::string selectorPort;
+  /// foldsim-union-schedules `select`: the value for each key of the port.
+  SmallVector<std::pair<uint64_t, uint64_t>> selectTable;
+  // One sequencer over (value, position) tables: the form of every union of
+  // schedules (foldsim-union-schedules).
+  bool oneSequencer() const { return !selectorPort.empty(); }
+#endif
 
   bool fail(const Twine &why) {
     error = why.str();
@@ -322,6 +337,280 @@ struct Union {
     return acc;
   }
 
+#ifdef FOLDSCOUT_MULTISCHED
+  /// foldsim-union-schedules, one sequencer: the registers of the values'
+  /// bodies shared, so that the values' sequencers and link control are one
+  /// state whose next value is the selected value's. A register of one value
+  /// and a register of another of one name (and kind, a FIRRTL register or
+  /// a register with an enable) are one, where each value has one of the
+  /// name (several of a name are paired by what they compute, shareAlike);
+  /// the widest kept, a narrower one its low bits. The selects of the next
+  /// values list the values in the order the values' bodies are made (an
+  /// order Beacon maps measurably better than another). They must share a clock and a reset signal: a reset
+  /// signal that is itself a register of the values' (a replica of the
+  /// simulator's reset, which each value's fold names as its fanout needs)
+  /// is shared first, so the sharing runs until nothing more is shared.
+  /// Unlike registers shared by name alone, presets may differ where they
+  /// have a reset: a run starts in reset (hostReset: the shell and the
+  /// benches start every run so, and a switch of value is made so), from
+  /// which each register holds the selected value's reset value; the preset
+  /// (the widest one's) is not what a value reads. Exact: while v is
+  /// selected the register's next value and reset value are v's register's,
+  /// and nothing of another value's is read by v's logic.
+  /// Each register left is marked with the values it serves (kKeys): the
+  /// pass then shares the registers of one function at disjoint values.
+  bool shareRegisters(OpBuilder &b, Location loc, Value sel, const std::string &name, ArrayRef<Operation *> cloned,
+                      DenseMap<Operation *, uint64_t> &keyOf, DenseMap<Value, Value> &sharedAs) {
+    auto *ctx = top.getContext();
+    // (The candidates: by kind, name, type where not an integer, reset kind;
+    // the k-th of each value's of a name, in body order.)
+    std::map<std::tuple<int, std::string, const void *, bool, bool>, std::map<uint64_t, SmallVector<Operation *>>>
+        byName;
+    for (auto *op : cloned) {
+      Type type;
+      std::string regName;
+      int kind = 0;
+      bool reset = false, async = false;
+      if (auto reg = dyn_cast<seq::FirRegOp>(op)) {
+        if (reg.getName().empty() || reg.getInnerSymAttr())
+          continue;
+        type = reg.getType();
+        regName = reg.getName().str();
+        reset = bool(reg.getReset());
+        async = reg.getIsAsync();
+      } else if (auto reg = dyn_cast<seq::CompRegClockEnabledOp>(op)) {
+        if (!reg.getName() || reg.getName()->empty() || reg.getInnerSymAttr() || reg.getInitialValue())
+          continue;
+        kind = 1;
+        type = reg.getType();
+        regName = reg.getName()->str();
+        reset = bool(reg.getReset());
+      } else {
+        continue;
+      }
+      if (hw::getBitWidth(type) <= 0)
+        continue;
+      const void *opaque = isa<IntegerType>(type) && !kind ? nullptr : type.getAsOpaquePointer();
+      byName[{kind, regName, opaque, reset, async}][keyOf[op]].push_back(op);
+    }
+    SmallVector<SmallVector<Operation *>> tuples;
+    for (auto &[what, perKey] : byName) {
+      if (perKey.size() < 2)
+        continue;
+      size_t most = 0;
+      for (auto &[key, list] : perKey)
+        most = std::max(most, list.size());
+      // (A name a value has several of: paired by function, not by order, by
+      // the pass after; see shareAlike.)
+      if (most > 1)
+        continue;
+      for (size_t k = 0; k < most; ++k) {
+        SmallVector<Operation *> tuple;
+        for (auto &[key, list] : perKey)
+          if (k < list.size())
+            tuple.push_back(list[k]);
+        if (tuple.size() >= 2)
+          tuples.push_back(std::move(tuple));
+      }
+    }
+    // (Each tuple in the values' order, the widest first.)
+    DenseMap<Operation *, unsigned> at;
+    for (auto [i, op] : llvm::enumerate(cloned))
+      at[op] = i;
+    auto width = [](Operation *op) { return hw::getBitWidth(op->getResult(0).getType()); };
+    for (auto &tuple : tuples) {
+      llvm::sort(tuple, [&](Operation *x, Operation *y) { return at.lookup(x) < at.lookup(y); });
+      llvm::stable_sort(tuple, [&](Operation *x, Operation *y) { return width(x) > width(y); });
+    }
+    // (The tuples in body order: the selects made in an order that does not
+    // follow where types are in memory.)
+    llvm::stable_sort(tuples, [&](auto &x, auto &y) {
+      auto first = [&](auto &tuple) {
+        unsigned most = ~0u;
+        for (auto *op : tuple)
+          most = std::min(most, at.lookup(op));
+        return most;
+      };
+      return first(x) < first(y);
+    });
+    std::vector<bool> done(tuples.size());
+    for (bool more = true; more;) {
+      more = false;
+      for (auto [t, tuple] : llvm::enumerate(tuples)) {
+        if (done[t])
+          continue;
+        Operation *first = tuple.front();
+        Type wide = first->getResult(0).getType();
+        SmallVector<std::pair<uint64_t, Value>> nexts, resets, enables;
+        if (auto head = dyn_cast<seq::FirRegOp>(first)) {
+          bool same = llvm::all_of(tuple, [&](Operation *op) {
+            auto reg = cast<seq::FirRegOp>(op);
+            return reg.getClk() == head.getClk() && reg.getReset() == head.getReset() &&
+                   ((reg.getPresetAttr() == head.getPresetAttr() && (reg.getType() == wide || !reg.getPresetAttr())) ||
+                    reg.getReset());
+          });
+          if (!same)
+            continue;
+          for (auto *op : tuple) {
+            auto reg = cast<seq::FirRegOp>(op);
+            nexts.push_back({keyOf[op], convert(b, loc, reg.getNext(), wide)});
+            if (reg.getReset())
+              resets.push_back({keyOf[op], convert(b, loc, reg.getResetValue(), wide)});
+          }
+          Value next = selectBy(b, loc, sel, nexts, wide, name + ": register");
+          Value rv = head.getReset() ? selectBy(b, loc, sel, resets, wide, name + ": register") : Value();
+          if (!next || (head.getReset() && !rv))
+            return false;
+          head.getNextMutable().assign(next);
+          if (rv)
+            head.getResetValueMutable().assign(rv);
+        } else {
+          auto ce = cast<seq::CompRegClockEnabledOp>(first);
+          bool same = llvm::all_of(tuple, [&](Operation *op) {
+            auto reg = cast<seq::CompRegClockEnabledOp>(op);
+            return reg.getType() == wide && reg.getClk() == ce.getClk() && reg.getReset() == ce.getReset();
+          });
+          if (!same)
+            continue;
+          for (auto *op : tuple) {
+            auto reg = cast<seq::CompRegClockEnabledOp>(op);
+            nexts.push_back({keyOf[op], reg.getInput()});
+            enables.push_back({keyOf[op], reg.getClockEnable()});
+            if (reg.getReset())
+              resets.push_back({keyOf[op], reg.getResetValue()});
+          }
+          Value next = selectBy(b, loc, sel, nexts, wide, name + ": register");
+          Value enable = selectBy(b, loc, sel, enables, b.getI1Type(), name + ": register");
+          Value rv = ce.getReset() ? selectBy(b, loc, sel, resets, wide, name + ": register") : Value();
+          if (!next || !enable || (ce.getReset() && !rv))
+            return false;
+          ce.getInputMutable().assign(next);
+          ce.getClockEnableMutable().assign(enable);
+          if (rv)
+            ce.getResetValueMutable().assign(rv);
+        }
+        SmallVector<uint64_t> keys;
+        for (auto *op : tuple)
+          keys.push_back(keyOf[op]);
+        llvm::sort(keys);
+        first->setAttr(kKeys, keysAttr(ctx, keys));
+        for (auto *op : llvm::drop_begin(tuple)) {
+          Value as = convert(b, loc, first->getResult(0), op->getResult(0).getType());
+          op->getResult(0).replaceAllUsesWith(as);
+          sharedAs[op->getResult(0)] = as;
+          op->erase();
+        }
+        done[t] = true;
+        more = true;
+      }
+    }
+    // (Every register of one value left: marked with its value.)
+    DenseSet<Operation *> gone;
+    for (auto [t, tuple] : llvm::enumerate(tuples))
+      if (done[t])
+        for (auto *op : llvm::drop_begin(tuple))
+          gone.insert(op);
+    for (auto *op : cloned)
+      if (!gone.count(op) && isa<seq::FirRegOp, seq::CompRegClockEnabledOp>(op) && !op->hasAttr(kKeys))
+        op->setAttr(kKeys, keysAttr(ctx, {keyOf[op]}));
+    return true;
+  }
+
+  /// foldsim-union-schedules, one sequencer: within one value's body, the
+  /// registers of one next value are one register. A value's fold stores a
+  /// link read a host cycle after it is written twice, in the link's
+  /// register and in its reader's read register, both loaded with the same
+  /// value: alone, that value's simulator costs one register, since
+  /// synthesis merges registers of one input. United, the read register's
+  /// next value becomes a select over the values (another value reads the
+  /// link from a memory, or elsewhere), which hides the pair: the simulator
+  /// would then hold the link once a storage form of its values' schedules,
+  /// side by side. So the pair is made one here, before the values' registers
+  /// are shared: the register kept is the one whose name the most values
+  /// have a register of (the first in the body among those), so that the
+  /// values share it. Defined on structure alone: FIRRTL registers of one
+  /// value's body with the same next value, clock and type, no reset, no
+  /// preset, no symbol and no attribute of their own (a replica the fold
+  /// made on purpose is marked `keep`, and stays). Exact: two such registers
+  /// hold the same value from the first clock edge on, and before it each
+  /// holds an initial value nothing sets, so a run with the one register is
+  /// a run of the two with that initial value in both.
+  /// (`maps`: what each value's outputs and instance drives are looked up
+  /// in, which then name the register kept.)
+  void shareTwins(SmallVectorImpl<Operation *> &cloned, MutableArrayRef<llvm::DenseSet<Operation *>> clonedOf,
+                  MutableArrayRef<IRMapping> maps) {
+    auto plain = [](Operation *op) -> seq::FirRegOp {
+      auto reg = dyn_cast<seq::FirRegOp>(op);
+      if (!reg || reg.getName().empty() || reg.getInnerSymAttr() || reg.getReset() || reg.getPresetAttr() ||
+          hw::getBitWidth(reg.getType()) <= 0)
+        return {};
+      for (auto attr : op->getAttrs())
+        if (attr.getName() != "name")
+          return {};
+      return reg;
+    };
+    // The values that have a register of each name.
+    std::map<std::string, unsigned> valuesOf;
+    for (auto &ops : clonedOf) {
+      std::set<std::string> names;
+      for (auto *op : ops)
+        if (auto reg = dyn_cast<seq::FirRegOp>(op))
+          if (!reg.getName().empty())
+            names.insert(reg.getName().str());
+      for (auto &n : names)
+        ++valuesOf[n];
+    }
+    DenseMap<Operation *, unsigned> valueAt;
+    for (auto [v, ops] : llvm::enumerate(clonedOf))
+      for (auto *op : ops)
+        valueAt[op] = v;
+    // (In body order: the value, the next value, the clock and the type.)
+    std::map<std::tuple<unsigned, const void *, const void *, const void *>, SmallVector<seq::FirRegOp>> twins;
+    SmallVector<std::tuple<unsigned, const void *, const void *, const void *>> order;
+    for (auto *op : cloned)
+      if (auto reg = plain(op)) {
+        auto key = std::make_tuple(valueAt.lookup(op), reg.getNext().getAsOpaquePointer(),
+                                   reg.getClk().getAsOpaquePointer(), reg.getType().getAsOpaquePointer());
+        auto &list = twins[key];
+        if (list.empty())
+          order.push_back(key);
+        list.push_back(reg);
+      }
+    DenseSet<Operation *> gone;
+    DenseMap<Value, Value> keptAs;
+    for (auto &key : order) {
+      auto &list = twins[key];
+      if (list.size() < 2)
+        continue;
+      seq::FirRegOp kept = list.front();
+      for (auto reg : list)
+        if (valuesOf[reg.getName().str()] > valuesOf[kept.getName().str()])
+          kept = reg;
+      for (auto reg : list) {
+        if (reg == kept)
+          continue;
+        reg.getResult().replaceAllUsesWith(kept.getResult());
+        keptAs[reg.getResult()] = kept.getResult();
+        gone.insert(reg);
+      }
+    }
+    if (gone.empty())
+      return;
+    for (auto &map : maps) {
+      SmallVector<std::pair<Value, Value>> moved;
+      for (auto &[from, to] : map.getValueMap())
+        if (auto it = keptAs.find(to); it != keptAs.end())
+          moved.push_back({from, it->second});
+      for (auto &[from, to] : moved)
+        map.map(from, to);
+    }
+    llvm::erase_if(cloned, [&](Operation *op) { return gone.count(op); });
+    for (auto *op : gone) {
+      clonedOf[valueAt.lookup(op)].erase(op);
+      op->erase();
+    }
+  }
+#endif
 
   /// The united module `name`, made after the modules its instances name.
   bool unite(const std::string &name) {
@@ -355,6 +644,15 @@ struct Union {
           list.push_back({port.getName().str(), port.type, {}, {}});
         } else if (auto w = widest(list[it->second].type, port.type); w && !isTop) {
           list[it->second].type = w;
+#ifdef FOLDSCOUT_MULTISCHED
+        } else if (auto w = widest(list[it->second].type, port.type);
+                   w && isTop && !selectorPort.empty() && isa<IntegerType>(w)) {
+          // (A simulator's output of other widths at other values: the widest,
+          // the others zero-extended. An input likewise -- a count's or a
+          // size's of a wider range at another value --, a value reading its
+          // own low bits: what the input takes at that value fits them.)
+          list[it->second].type = w;
+#endif
         } else if (list[it->second].type != port.type) {
           return typeError(input ? "input" : "output", port.getName(), list[it->second].type,
                            list[it->second].keys.front(), port.type, alt->key);
@@ -366,6 +664,12 @@ struct Union {
     if (isTop) {
       for (auto &p : ins)
         if (p.keys.size() != alts.size()
+#ifdef FOLDSCOUT_MULTISCHED
+            // (foldsim-union-schedules: a run-time input of some values'
+            // logic only -- a count of a class only they have --, which the
+            // other values do not read.)
+            && selectorPort.empty()
+#endif
         )
           return fail("the design's input '" + p.name + "' is at " + param + "=" +
                       llvm::join(llvm::map_range(p.keys, [](auto k) { return std::to_string(k); }), ",") +
@@ -377,6 +681,12 @@ struct Union {
                       " only (its ports must be the same at every value)");
     }
     std::string selName = "foldscout_" + param;
+#ifdef FOLDSCOUT_MULTISCHED
+    // (foldsim-union-schedules: a copy may read the enable already, a run-time
+    // input of its own: the selected schedule's input another.)
+    if (!selectorPort.empty())
+      selName = "foldscout_schedule_" + param;
+#endif
     if (inAt.count(selName))
       return fail(name + ": an input is named '" + selName + "' already");
     SmallVector<hw::PortInfo> ports;
@@ -402,6 +712,43 @@ struct Union {
     b.setInsertionPoint(output);
     Location loc = unit.getLoc();
     Value sel;
+#ifdef FOLDSCOUT_MULTISCHED
+    if (isTop && !selectorPort.empty()) {
+      // The selected value: the simulator's input, a key (its low bits).
+      auto at = inAt.find(selectorPort);
+      if (at == inAt.end() || !isa<IntegerType>(ins[at->second].type))
+        return fail("the simulator has no input '" + selectorPort + "' of bits");
+      sel = convert(b, loc, body->getArgument(at->second), IntegerType::get(ctx, selBits));
+      // (Schedules a group of keys: the value listed for the port's key; a
+      // key not listed, the first value's.)
+      if (!selectTable.empty()) {
+        Value key = body->getArgument(at->second);
+        auto keyType = cast<IntegerType>(key.getType());
+        sel = hw::ConstantOp::create(b, loc, APInt(selBits, alts.front().key));
+        for (auto &[k, v] : selectTable) {
+          if (keyType.getWidth() < 64 && (k >> keyType.getWidth()))
+            continue;
+          Value is = comb::ICmpOp::create(b, loc, comb::ICmpPredicate::eq, key,
+                                          hw::ConstantOp::create(b, loc, APInt(keyType.getWidth(), k)));
+          sel = comb::MuxOp::create(b, loc, is, hw::ConstantOp::create(b, loc, APInt(selBits, v)), sel);
+        }
+      }
+      // Registered, as the fold registers a run-time input (the port is held
+      // from before the target's reset): the selected value is then one
+      // register of a name of its own, which the flow can hold at a value
+      // to time one schedule alone (flow/v80/key_modes.tcl).
+      Value clock;
+      unsigned clocks = 0;
+      for (auto [i, p] : llvm::enumerate(ins))
+        if (isa<seq::ClockType>(p.type)) {
+          clock = body->getArgument(i);
+          ++clocks;
+        }
+      if (clocks != 1)
+        return fail("the simulator has not one clock input");
+      sel = seq::CompRegOp::create(b, loc, sel, clock, "foldscout_schedule_" + param);
+    } else
+#endif
     if (isTop) {
       // The selector: a class of one instance, its input tied to this value.
       std::string selModule = "foldscout_sel_" + param;
@@ -555,6 +902,12 @@ struct Union {
     // from before a switch is what v's own would hold from v's last run, a
     // memory's contents the reset does not set either way.
     {
+#ifdef FOLDSCOUT_MULTISCHED
+      // (One sequencer: a value's registers of one next value made one
+      // first, as shareTwins says.)
+      if (oneSequencer())
+        shareTwins(cloned, clonedOf, maps);
+#endif
       DenseMap<Value, Value> sharedAs;
       DenseMap<Operation *, uint64_t> keyOf;
       for (auto [v, version] : llvm::enumerate(versions))
@@ -579,6 +932,15 @@ struct Union {
         const void *type = isa<IntegerType>(reg.getType()) ? nullptr : reg.getType().getAsOpaquePointer();
         regsOf[{reg.getName().str(), type, bool(reg.getReset()), reg.getIsAsync()}].push_back({keyOf[op], reg});
       }
+#ifdef FOLDSCOUT_MULTISCHED
+      // (One sequencer: the registers shared as shareRegisters says, in
+      // place of those of one name, reset and preset alone.)
+      if (oneSequencer()) {
+        if (!shareRegisters(b, loc, sel, name, cloned, keyOf, sharedAs))
+          return false;
+        regsOf.clear();
+      }
+#endif
       // (Several of a name at a value -- an array the frontend split in its
       // elements, each a register of the array's name -- are shared element
       // by element where every value that has the name has as many: the k-th
@@ -666,9 +1028,95 @@ struct Union {
         }
       }
       SmallVector<SmallVector<std::pair<uint64_t, seq::FirMemOp>>> memGroups;
+#ifdef FOLDSCOUT_MULTISCHED
+      // (foldsim-union-schedules: a memory of one name at other depths at
+      // other values -- a link that holds more entries in one value's
+      // schedule than in another's -- is one memory too, the deepest kept,
+      // as memories of other names and one shape are below: the groups of a
+      // name and word (width, mask) are joined, the deepest first, where no
+      // value is in both.)
+      if (!selectorPort.empty()) {
+        std::map<std::tuple<std::string, uint64_t, int64_t>, SmallVector<std::pair<std::string, const void *>>> depthsOf;
+        for (auto &[what, mems] : memsOf) {
+          auto type = mems.front().second.getType();
+          depthsOf[{what.first, type.getWidth(), type.getMaskWidth() ? int64_t(*type.getMaskWidth()) : -1}].push_back(
+              what);
+        }
+        for (auto &[word, whats] : depthsOf) {
+          if (whats.size() < 2)
+            continue;
+          llvm::stable_sort(whats, [&](auto &x, auto &y) {
+            return memsOf[x].front().second.getType().getDepth() > memsOf[y].front().second.getType().getDepth();
+          });
+          auto &into = memsOf[whats.front()];
+          for (auto &what : llvm::drop_begin(whats)) {
+            auto &from = memsOf[what];
+            bool apart = llvm::none_of(from, [&](auto &x) {
+              return llvm::any_of(into, [&](auto &y) { return y.first == x.first; });
+            });
+            if (!apart)
+              continue;
+            into.append(from.begin(), from.end());
+            from.clear();
+          }
+        }
+      }
+#endif
       for (auto &[what, mems] : memsOf)
         if (mems.size() >= 2)
           memGroups.push_back(mems);
+#ifdef FOLDSCOUT_MULTISCHED
+      // (foldsim-union-schedules: the values' simulators run one at a time,
+      // and a switch is made in reset, which sets no memory's contents: a
+      // value's memory holds nothing it has not written since. So a memory
+      // of one value and a memory of another of the same shape -- words,
+      // mask, latencies, read- and write-under-write; of any depth, the
+      // deeper one kept -- are one memory, whatever their names, as a
+      // memory of one name is: the deepest of each value first, paired.)
+      if (!selectorPort.empty()) {
+        DenseSet<Operation *> grouped;
+        for (auto &group : memGroups)
+          for (auto &[key, mem] : group)
+            grouped.insert(mem);
+        auto shapeOf = [&](seq::FirMemOp mem) {
+          auto type = mem.getType();
+          std::string shape;
+          llvm::raw_string_ostream os(shape);
+          os << type.getWidth() << "/" << (type.getMaskWidth() ? int64_t(*type.getMaskWidth()) : -1);
+          for (auto attr : mem->getAttrs())
+            if (attr.getName() != "name")
+              os << ";" << attr.getName() << "=" << attr.getValue();
+          return shape;
+        };
+        std::map<std::string, std::map<uint64_t, SmallVector<seq::FirMemOp>>> byShape;
+        for (auto mem : allMems)
+          if (!grouped.count(mem) && !mem.getInnerSymAttr() && !mem.getInitAttr() && keyOf.count(mem))
+            byShape[shapeOf(mem)][keyOf[mem]].push_back(mem);
+        for (auto &[shape, perKey] : byShape) {
+          if (perKey.size() < 2)
+            continue;
+          size_t most = 0;
+          for (auto &[key, list] : perKey) {
+            llvm::stable_sort(list, [](seq::FirMemOp x, seq::FirMemOp y) {
+              return x.getType().getDepth() > y.getType().getDepth();
+            });
+            most = std::max(most, list.size());
+          }
+          for (size_t k = 0; k < most; ++k) {
+            SmallVector<std::pair<uint64_t, seq::FirMemOp>> group;
+            for (auto &[key, list] : perKey)
+              if (k < list.size())
+                group.push_back({key, list[k]});
+            if (group.size() < 2)
+              continue;
+            llvm::stable_sort(group, [](auto x, auto y) {
+              return x.second.getType().getDepth() > y.second.getType().getDepth();
+            });
+            memGroups.push_back(group);
+          }
+        }
+      }
+#endif
       for (auto &mems : memGroups) {
         auto first = mems.front().second;
         // (One a value, the same attributes; ports of write or read alone, on one clock.)
@@ -765,6 +1213,55 @@ struct Union {
         for (auto &[key, list] : writes)
           for (auto w : list)
             w->erase();
+#ifdef FOLDSCOUT_MULTISCHED
+        // (foldsim-union-schedules: the values' simulators read a shared
+        // memory alike, each at its own slots; the k-th read port of each
+        // value one port, its address and enable the selected value's (none
+        // at a value with fewer: disabled there), each value's k-th read its
+        // data. While v is selected the port reads what v's k-th would: one
+        // memory's ports, not one a value, which a block RAM holds no more
+        // of than its own.)
+        if (!selectorPort.empty()) {
+          std::map<uint64_t, SmallVector<seq::FirMemReadOp>> reads;
+          for (auto &[key, mem] : mems)
+            for (auto *user : mem->getUsers())
+              if (auto r = dyn_cast<seq::FirMemReadOp>(user))
+                reads[key].push_back(r);
+          size_t most = 0;
+          for (auto &[key, list] : reads) {
+            llvm::sort(list, [&](auto x, auto y) { return order.lookup(x) < order.lookup(y); });
+            most = std::max(most, list.size());
+          }
+          for (size_t k = 0; k < most; ++k) {
+            SmallVector<std::pair<uint64_t, Value>> addrs, enables;
+            seq::FirMemReadOp port;
+            for (auto &[key, mem] : mems) {
+              auto &list = reads[key];
+              if (k >= list.size()) {
+                enables.push_back({key, one(1, false)});
+                continue;
+              }
+              auto r = list[k];
+              port = port ? port : r;
+              addrs.push_back({key, convert(b, loc, r.getAddress(), addrType)});
+              enables.push_back({key, r.getEnable() ? Value(r.getEnable()) : one(1, true)});
+            }
+            Value addr = selectBy(b, loc, sel, addrs, addrType, name + ": memory read");
+            Value enable = selectBy(b, loc, sel, enables, b.getI1Type(), name + ": memory read");
+            if (!addr || !enable)
+              return false;
+            Value data = seq::FirMemReadOp::create(b, loc, first, addr, port.getClk(), enable).getResult();
+            for (auto &[key, list] : reads)
+              if (k < list.size()) {
+                list[k].getResult().replaceAllUsesWith(data);
+                sharedAs[list[k].getResult()] = data;
+              }
+          }
+          for (auto &[key, list] : reads)
+            for (auto r : list)
+              r->erase();
+        }
+#endif
         for (auto &[key, mem] : llvm::drop_begin(mems)) {
           mem.getResult().replaceAllUsesWith(first.getResult());
           sharedAs[mem.getResult()] = first.getResult();
@@ -813,6 +1310,11 @@ struct Union {
         // output it selects late.
         if (in == selName && united.count(g.module))
           drive = hw::ConstantOp::create(b, loc, APInt(selBits, alts.front().key));
+#ifdef FOLDSCOUT_MULTISCHED
+        // (foldsim-union-schedules: a united copy takes the selected value.)
+        if (in == selName && united.count(g.module) && !selectorPort.empty())
+          drive = sel;
+#endif
         if (!drive) {
           SmallVector<std::pair<uint64_t, Value>> drives;
           for (auto &[alt, inst] : g.at) {
@@ -1631,6 +2133,613 @@ void TieSelectorPass::runOnOperation() {
   selector.erase();
 }
 
+#ifdef FOLDSCOUT_MULTISCHED
+namespace {
+
+/// One sequencer: the registers of a united module (each marked with the
+/// values it serves) that compute the same at disjoint values are one. Two
+/// registers compute the same where they start alike (kind, type, clock,
+/// preset, reset signal and value) and their next values (an enable's
+/// input and enable too) are one function of the module's inputs and of
+/// registers that compute the same: the classes are refined from the start
+/// alike until no class splits (a bisimulation, so loops through registers
+/// are matched too, which names alone do not pair where a value has several
+/// of a name). Functions are compared exactly, operation by operation (kind,
+/// attributes, types, operands), not by a hash. Exact: by induction over
+/// the cycles, registers of one class hold the same value at every cycle,
+/// so either serves both values. (Two registers of one value stay two: a
+/// value's own copies, such as its fold's replicas of a reset, are as its
+/// fold made them.)
+bool shareAlike(hw::HWModuleOp mod) {
+  // (A wire of one name and drive in several values' bodies: one, as an
+  // operation of one function is after cse; it names no state.)
+  bool wires = false;
+  {
+    std::map<std::pair<const void *, const void *>, hw::WireOp> seen;
+    SmallVector<hw::WireOp> all;
+    mod.walk([&](hw::WireOp wire) { all.push_back(wire); });
+    for (auto wire : all) {
+      if (wire.getInnerSymAttr())
+        continue;
+      auto [it, fresh] = seen.try_emplace(
+          {wire.getInput().getAsOpaquePointer(), wire->getAttrDictionary().getAsOpaquePointer()}, wire);
+      if (fresh)
+        continue;
+      wire.getResult().replaceAllUsesWith(it->second.getResult());
+      wire.erase();
+      wires = true;
+    }
+  }
+  auto keysOf = [](Operation *op) {
+    std::set<uint64_t> keys;
+    if (auto list = op->getAttrOfType<ArrayAttr>(kKeys))
+      for (auto k : list.getAsRange<IntegerAttr>())
+        keys.insert(k.getValue().getZExtValue());
+    return keys;
+  };
+  SmallVector<Operation *> regs;
+  DenseMap<Operation *, unsigned> regAt;
+  mod.walk([&](Operation *op) {
+    if (isa<seq::FirRegOp, seq::CompRegClockEnabledOp>(op) && op->hasAttr(kKeys) &&
+        !op->getAttr("inner_sym")) {
+      regAt[op] = regs.size();
+      regs.push_back(op);
+    }
+  });
+  if (regs.size() < 2)
+    return wires;
+  using Key = std::vector<uintptr_t>;
+  auto ptr = [](const void *p) { return reinterpret_cast<uintptr_t>(p); };
+  std::vector<unsigned> cls(regs.size());
+  {
+    std::map<Key, unsigned> start;
+    for (auto [r, op] : llvm::enumerate(regs)) {
+      Key k{ptr(op->getName().getAsOpaquePointer()), ptr(op->getResult(0).getType().getAsOpaquePointer())};
+      if (auto reg = dyn_cast<seq::FirRegOp>(op)) {
+        k.push_back(ptr(reg.getClk().getAsOpaquePointer()));
+        k.push_back(ptr(reg.getPresetAttr() ? reg.getPresetAttr().getAsOpaquePointer() : nullptr));
+        k.push_back(reg.getIsAsync());
+        k.push_back(bool(reg.getReset()));
+      } else {
+        auto ce = cast<seq::CompRegClockEnabledOp>(op);
+        k.push_back(ptr(ce.getClk().getAsOpaquePointer()));
+        k.push_back(bool(ce.getReset()));
+      }
+      cls[r] = start.try_emplace(k, start.size()).first->second;
+    }
+  }
+  size_t classes = 0;
+  for (unsigned round = 0;; ++round) {
+    // (Each value a node: one id for one function, by its operation and
+    // operands' ids; a register of these its class.)
+    std::map<Key, unsigned> unique;
+    DenseMap<Value, unsigned> node;
+    auto nodeOf = [&](Value root) -> unsigned {
+      SmallVector<std::pair<Value, bool>> stack{{root, false}};
+      while (!stack.empty()) {
+        auto [v, ready] = stack.back();
+        if (node.count(v)) {
+          stack.pop_back();
+          continue;
+        }
+        Operation *op = v.getDefiningOp();
+        Key k;
+        if (!op) {
+          k = {0, ptr(v.getAsOpaquePointer())};
+        } else if (auto it = regAt.find(op); it != regAt.end()) {
+          k = {1, cls[it->second]};
+        } else if (op->getNumRegions() ||
+                   (!mlir::isMemoryEffectFree(op) && !(isa<hw::WireOp>(op) && !op->getAttr("inner_sym"))) ||
+                   isa<hw::InstanceOp>(op) ||
+                   !isa<comb::CombDialect, hw::HWDialect>(op->getDialect())) {
+          k = {2, ptr(v.getAsOpaquePointer())};
+        } else if (!ready) {
+          stack.back().second = true;
+          for (auto operand : op->getOperands())
+            if (!node.count(operand))
+              stack.push_back({operand, false});
+          continue;
+        } else {
+          k = {3, ptr(op->getName().getAsOpaquePointer()), ptr(op->getAttrDictionary().getAsOpaquePointer()),
+               cast<OpResult>(v).getResultNumber(), ptr(v.getType().getAsOpaquePointer())};
+          for (auto operand : op->getOperands())
+            k.push_back(node.lookup(operand));
+        }
+        node[v] = unique.try_emplace(k, unique.size()).first->second;
+        stack.pop_back();
+      }
+      return node.lookup(root);
+    };
+    std::map<Key, unsigned> split;
+    std::vector<unsigned> next(regs.size());
+    for (auto [r, op] : llvm::enumerate(regs)) {
+      Key k{cls[r]};
+      for (auto operand : op->getOperands())
+        if (!isa<seq::ClockType>(operand.getType()))
+          k.push_back(nodeOf(operand));
+      next[r] = split.try_emplace(k, split.size()).first->second;
+    }
+    cls = std::move(next);
+    if (split.size() == classes)
+      break;
+    classes = split.size();
+  }
+  // (Within a class, a register and the first before it of values disjoint
+  // from its own: one.)
+  bool changed = wires;
+  std::map<unsigned, SmallVector<Operation *>> reps;
+  for (auto [r, op] : llvm::enumerate(regs)) {
+    auto mine = keysOf(op);
+    Operation *into = nullptr;
+    for (auto *rep : reps[cls[r]]) {
+      auto theirs = keysOf(rep);
+      if (llvm::none_of(mine, [&](uint64_t k) { return theirs.count(k); })) {
+        into = rep;
+        break;
+      }
+    }
+    if (!into) {
+      reps[cls[r]].push_back(op);
+      continue;
+    }
+    auto both = keysOf(into);
+    both.insert(mine.begin(), mine.end());
+    into->setAttr(kKeys, keysAttr(op->getContext(), SmallVector<uint64_t>(both.begin(), both.end())));
+    op->getResult(0).replaceAllUsesWith(into->getResult(0));
+    op->erase();
+    changed = true;
+  }
+  return changed;
+}
+
+/// One sequencer: a select by the value -- a tree of muxes whose
+/// conditions are computed from the module's selected value alone -- among
+/// operations of one kind, attributes and types, each read by the tree
+/// alone, is that operation of the selected operands: a table read at
+/// (value, position) in place of each value's table read at its position
+/// and a select of the reads, an adder of the selected addend in place of
+/// an adder a value. Of and, or and xor, the operands all have in common
+/// are read once, the select among the rest. Where the operands that differ
+/// are not constants, they are no wider than the result together (the
+/// selects do not grow). A table read at the low bits of a position, where
+/// another value reads its table at the whole position, is the table
+/// repeated over the position's range read at the position (the same at
+/// every position). Exact: each is the same function of the same inputs.
+bool factorSelects(hw::HWModuleOp mod, Value sel) {
+  DenseSet<Value> bySel{sel};
+  SmallVector<Value> work{sel};
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    for (auto *user : v.getUsers())
+      if (isa<comb::CombDialect, hw::HWDialect>(user->getDialect()) && !isa<hw::InstanceOp, hw::OutputOp>(user) &&
+          mlir::isMemoryEffectFree(user) && llvm::all_of(user->getOperands(), [&](Value x) {
+            return bySel.count(x) || (x.getDefiningOp() && x.getDefiningOp()->hasTrait<OpTrait::ConstantLike>());
+          }))
+        for (auto result : user->getResults())
+          if (bySel.insert(result).second)
+            work.push_back(result);
+  }
+  auto isConstant = [](Value v) {
+    return v.getDefiningOp() && v.getDefiningOp()->hasTrait<OpTrait::ConstantLike>();
+  };
+  auto isSelect = [&](Operation *op) {
+    auto mux = dyn_cast_or_null<comb::MuxOp>(op);
+    return mux && bySel.count(mux.getCond());
+  };
+  // (The bits a select among `column` costs once it is factored in turn:
+  // none among constants or one value; among operations of one kind, each
+  // read once, what their operands that differ cost; else its width.)
+  std::function<int64_t(ArrayRef<Value>, unsigned)> costOf = [&](ArrayRef<Value> column,
+                                                                 unsigned depth) -> int64_t {
+    if (llvm::all_of(column, [&](Value v) { return v == column.front(); }) ||
+        llvm::all_of(column, [&](Value v) { return isConstant(v); }))
+      return 0;
+    int64_t width = hw::getBitWidth(column.front().getType());
+    Operation *first = column.front().getDefiningOp();
+    if (!depth || !first || first->getNumResults() != 1 || first->getNumRegions() ||
+        !isa<comb::CombDialect>(first->getDialect()) || !mlir::isMemoryEffectFree(first))
+      return width;
+    for (Value v : column) {
+      Operation *op = v.getDefiningOp();
+      if (!op || (!op->hasOneUse() && width > 8) || op->getName() != first->getName() ||
+          op->getNumOperands() != first->getNumOperands() || op->getAttrDictionary() != first->getAttrDictionary() ||
+          op->getResult(0).getType() != first->getResult(0).getType())
+        return width;
+      for (unsigned i = 0; i < op->getNumOperands(); ++i)
+        if (op->getOperand(i).getType() != first->getOperand(i).getType())
+          return width;
+    }
+    int64_t sum = 0;
+    for (unsigned i = 0; i < first->getNumOperands(); ++i) {
+      SmallVector<Value> next;
+      for (Value v : column)
+        next.push_back(v.getDefiningOp()->getOperand(i));
+      sum += costOf(next, depth - 1);
+    }
+    return std::min(sum, width);
+  };
+  SmallVector<comb::MuxOp> muxes;
+  mod.walk([&](comb::MuxOp mux) {
+    if (bySel.count(mux.getCond()))
+      muxes.push_back(mux);
+  });
+  bool changed = false;
+  // (The selects still to try: an operation erased leaves it, so that one
+  // made later at the same address is not mistaken for it.)
+  DenseSet<Operation *> pending;
+  for (auto m : muxes)
+    pending.insert(m);
+  auto erase = [&](Operation *op) {
+    pending.erase(op);
+    op->erase();
+  };
+  while (!muxes.empty()) {
+    auto root = muxes.pop_back_val();
+    if (!pending.erase(root))
+      continue;
+    // (A root: not the arm of a select that is read by nothing else.)
+    if (root->hasOneUse() && isSelect(*root->getUsers().begin())) {
+      auto up = cast<comb::MuxOp>(*root->getUsers().begin());
+      if (up.getTrueValue() == root.getResult() || up.getFalseValue() == root.getResult())
+        continue;
+    }
+    // The tree: selects read by the tree alone; its leaves, each read once.
+    SmallVector<Operation *> inner;
+    SmallVector<Value> leaves;
+    std::function<void(comb::MuxOp)> walk = [&](comb::MuxOp m) {
+      inner.push_back(m);
+      for (Value arm : {m.getTrueValue(), m.getFalseValue()}) {
+        Operation *op = arm.getDefiningOp();
+        if (isSelect(op) && op->hasOneUse())
+          walk(cast<comb::MuxOp>(op));
+        else
+          leaves.push_back(arm);
+      }
+    };
+    walk(root);
+    SmallVector<Operation *> ops;
+    for (Value leaf : leaves)
+      ops.push_back(leaf.getDefiningOp());
+    // (Leaves read elsewhere too stay for those readers: only narrow ones,
+    // control whose other readers are mostly factored alike, cse making the
+    // copies one.)
+    if (llvm::any_of(ops, [](Operation *op) { return !op; }) ||
+        llvm::any_of(ops, [&](Operation *op) { return llvm::count(ops, op) > 1; }) ||
+        (llvm::any_of(ops, [](Operation *op) { return !op->hasOneUse(); }) &&
+         hw::getBitWidth(root.getType()) > 8))
+      continue;
+    Operation *t = ops.front();
+    Type type = root.getType();
+    if (llvm::any_of(ops, [&](Operation *op) {
+          return op->getName() != t->getName() || op->getNumResults() != 1 || op->getNumRegions() ||
+                 op->getAttrDictionary() != t->getAttrDictionary() || !mlir::isMemoryEffectFree(op) ||
+                 op->hasTrait<OpTrait::ConstantLike>() || !isa<comb::CombDialect, hw::HWDialect>(op->getDialect()) ||
+                 isa<hw::InstanceOp>(op);
+        }))
+      continue;
+    OpBuilder b(root);
+    Location loc = root.getLoc();
+    // (Rebuilds the tree with the leaves' values `at`.)
+    std::function<Value(comb::MuxOp, DenseMap<Operation *, Value> &)> rebuild =
+        [&](comb::MuxOp m, DenseMap<Operation *, Value> &at) -> Value {
+      Value arms[2];
+      for (auto [k, arm] : llvm::enumerate(SmallVector<Value>{m.getTrueValue(), m.getFalseValue()})) {
+        Operation *op = arm.getDefiningOp();
+        arms[k] = llvm::is_contained(inner, op) ? rebuild(cast<comb::MuxOp>(op), at) : at.lookup(op);
+      }
+      if (arms[0] == arms[1])
+        return arms[0];
+      return comb::MuxOp::create(b, loc, m.getCond(), arms[0], arms[1], m.getTwoState());
+    };
+    SmallVector<comb::MuxOp> made;
+    auto track = [&](Value v) {
+      if (auto m = v.getDefiningOp<comb::MuxOp>(); m && bySel.count(m.getCond()))
+        made.push_back(m);
+    };
+    Value result;
+    if (auto first = dyn_cast<hw::ArrayGetOp>(t)) {
+      // (Tables at the low bits of the widest index read there at it.)
+      Value whole;
+      for (auto *op : ops) {
+        Value index = cast<hw::ArrayGetOp>(op).getIndex();
+        if (!whole || hw::getBitWidth(index.getType()) > hw::getBitWidth(whole.getType()))
+          whole = index;
+      }
+      for (auto &op : ops) {
+        auto get = cast<hw::ArrayGetOp>(op);
+        if (get.getIndex() == whole)
+          continue;
+        auto ext = get.getIndex().getDefiningOp<comb::ExtractOp>();
+        auto table = get.getInput().getDefiningOp<hw::AggregateConstantOp>();
+        unsigned bits = hw::getBitWidth(whole.getType());
+        auto arrayType = cast<hw::ArrayType>(get.getInput().getType());
+        if (!ext || !table || ext.getLowBit() != 0 || ext.getInput() != whole || bits > 12 ||
+            (uint64_t(1) << bits) % arrayType.getNumElements())
+          break;
+        SmallVector<Attribute> fields;
+        for (uint64_t k = 0; k < (uint64_t(1) << bits) / arrayType.getNumElements(); ++k)
+          llvm::append_range(fields, table.getFields());
+        OpBuilder tb(get);
+        auto wide = hw::AggregateConstantOp::create(
+            tb, get.getLoc(), hw::ArrayType::get(arrayType.getElementType(), fields.size()),
+            ArrayAttr::get(tb.getContext(), fields));
+        auto read = hw::ArrayGetOp::create(tb, get.getLoc(), wide, whole);
+        get.getResult().replaceAllUsesWith(read.getResult());
+        erase(get);
+        op = read;
+      }
+      t = ops.front();
+    }
+    // (The operands every leaf of and, or, xor reads.)
+    SmallVector<Value> common;
+    bool ac = isa<comb::AndOp, comb::OrOp, comb::XorOp>(t);
+    if (ac) {
+      common.assign(t->getOperands().begin(), t->getOperands().end());
+      for (auto *op : llvm::drop_begin(ops)) {
+        SmallVector<Value> rest(op->getOperands()), keep;
+        for (auto v : common)
+          if (auto at = llvm::find(rest, v); at != rest.end()) {
+            keep.push_back(v);
+            rest.erase(at);
+          }
+        common = std::move(keep);
+      }
+      if (common.empty() &&
+          llvm::any_of(ops, [&](Operation *op) { return op->getNumOperands() != t->getNumOperands(); }))
+        continue;
+    }
+    if (ac && !isa<comb::XorOp>(t) && hw::getBitWidth(type) == 1 &&
+        (!common.empty() || llvm::any_of(ops, [&](Operation *op) {
+          return op->getNumOperands() != t->getNumOperands();
+        }))) {
+      // (A bit's and, or: one flat operation of the common operands and of
+      // each other operand gated by whether the selected leaf reads it --
+      // for and, or(not in, x); for or, and(in, x) --, the gate a function
+      // of the selector alone: no deeper than a leaf's own operation, as
+      // the gates fold into the operation's first level.)
+      bool isAnd = isa<comb::AndOp>(t);
+      SmallVector<Value> terms(common), others;
+      DenseMap<Operation *, SmallVector<Value>> restOf;
+      for (auto *op : ops) {
+        SmallVector<Value> rest(op->getOperands());
+        for (auto v : common)
+          rest.erase(llvm::find(rest, v));
+        for (auto v : rest)
+          if (!llvm::is_contained(others, v))
+            others.push_back(v);
+        restOf[op] = std::move(rest);
+      }
+      auto bit = [&](bool v) { return hw::ConstantOp::create(b, loc, APInt(1, v)).getResult(); };
+      for (auto v : others) {
+        DenseMap<Operation *, Value> at;
+        for (auto *op : ops)
+          at[op] = bit(llvm::is_contained(restOf[op], v));
+        Value in = rebuild(root, at);
+        terms.push_back(isAnd ? Value(comb::OrOp::create(b, loc, comb::XorOp::create(b, loc, in, bit(true)), v))
+                              : Value(comb::AndOp::create(b, loc, in, v)));
+      }
+      OperationState state(loc, t->getName(), terms, TypeRange{type}, t->getAttrs());
+      result = b.create(state)->getResult(0);
+    } else if (ac && !common.empty()) {
+      // (Each leaf's rest an operation; the common operands read once.)
+      DenseMap<Operation *, Value> at;
+      for (auto *op : ops) {
+        SmallVector<Value> rest(op->getOperands());
+        for (auto v : common)
+          rest.erase(llvm::find(rest, v));
+        Value one;
+        if (rest.size() == 1) {
+          one = rest.front();
+        } else if (rest.empty()) {
+          one = hw::ConstantOp::create(b, loc, isa<comb::AndOp>(t) ? APInt::getAllOnes(hw::getBitWidth(type))
+                                                                   : APInt::getZero(hw::getBitWidth(type)));
+        } else {
+          OperationState state(loc, t->getName(), rest, TypeRange{type}, t->getAttrs());
+          one = b.create(state)->getResult(0);
+        }
+        at[op] = one;
+      }
+      Value pick = rebuild(root, at);
+      track(pick);
+      common.push_back(pick);
+      OperationState state(loc, t->getName(), common, TypeRange{type}, t->getAttrs());
+      result = b.create(state)->getResult(0);
+    } else {
+      if (llvm::any_of(ops, [&](Operation *op) {
+            if (op->getName() != t->getName() || op->getNumOperands() != t->getNumOperands() ||
+                op->getResult(0).getType() != type)
+              return true;
+            for (unsigned i = 0; i < op->getNumOperands(); ++i)
+              if (op->getOperand(i).getType() != t->getOperand(i).getType())
+                return true;
+            return false;
+          }))
+        continue;
+      int64_t cost = 0;
+      SmallVector<unsigned> differ;
+      for (unsigned i = 0; i < t->getNumOperands(); ++i) {
+        if (llvm::all_of(ops, [&](Operation *op) { return op->getOperand(i) == t->getOperand(i); }))
+          continue;
+        differ.push_back(i);
+        SmallVector<Value> column;
+        for (auto *op : ops)
+          column.push_back(op->getOperand(i));
+        cost += costOf(column, 3);
+      }
+      if (differ.empty() || cost > hw::getBitWidth(type))
+        continue;
+      Operation *one = b.clone(*t);
+      for (unsigned i : differ) {
+        DenseMap<Operation *, Value> at;
+        for (auto *op : ops)
+          at[op] = op->getOperand(i);
+        Value pick = rebuild(root, at);
+        track(pick);
+        one->setOperand(i, pick);
+      }
+      result = one->getResult(0);
+    }
+    root.getResult().replaceAllUsesWith(result);
+    for (Operation *op : inner)
+      op->dropAllUses();
+    for (Operation *op : inner)
+      erase(op);
+    for (Operation *op : ops)
+      if (op->use_empty())
+        erase(op);
+    auto retry = [&](comb::MuxOp m) {
+      if (pending.insert(m).second)
+        muxes.push_back(m);
+    };
+    for (auto m : made)
+      retry(m);
+    for (auto *user : result.getUsers())
+      if (isSelect(user))
+        retry(cast<comb::MuxOp>(user));
+    changed = true;
+  }
+  return changed;
+}
+
+/// One sequencer: a comparison of a narrow value with a value of the
+/// selected value alone (the selected value's frame end, a slot of the
+/// selected value's) is a table read at (value, compared value): one
+/// lookup, as a position's control is read from a table of its position,
+/// where a compare against a select of constants would be two. Only where
+/// the table's index is at most six bits (one LUT a bit). Exact: the table
+/// holds the comparison at every index, each of the selected value's bits
+/// evaluated through its function of the selector.
+bool tabulateCompares(hw::HWModuleOp mod, Value sel) {
+  unsigned selBits = hw::getBitWidth(sel.getType());
+  if (selBits > 4)
+    return false;
+  DenseSet<Value> bySel{sel};
+  SmallVector<Value> work{sel};
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    for (auto *user : v.getUsers())
+      if (isa<comb::CombDialect, hw::HWDialect>(user->getDialect()) && !isa<hw::InstanceOp, hw::OutputOp>(user) &&
+          mlir::isMemoryEffectFree(user) && llvm::all_of(user->getOperands(), [&](Value x) {
+            return bySel.count(x) || (x.getDefiningOp() && x.getDefiningOp()->hasTrait<OpTrait::ConstantLike>());
+          }))
+        for (auto result : user->getResults())
+          if (bySel.insert(result).second)
+            work.push_back(result);
+  }
+  // (A value of the selector alone at selector value `at`; none where an
+  // operation is not one this evaluates.)
+  std::function<std::optional<APInt>(Value, const APInt &, DenseMap<Value, APInt> &)> eval =
+      [&](Value v, const APInt &at, DenseMap<Value, APInt> &memo) -> std::optional<APInt> {
+    if (v == sel)
+      return at;
+    if (auto it = memo.find(v); it != memo.end())
+      return it->second;
+    Operation *op = v.getDefiningOp();
+    if (!op || !isa<IntegerType>(v.getType()))
+      return std::nullopt;
+    if (auto c = dyn_cast<hw::ConstantOp>(op))
+      return c.getValue();
+    SmallVector<APInt> in;
+    for (auto operand : op->getOperands()) {
+      auto x = eval(operand, at, memo);
+      if (!x)
+        return std::nullopt;
+      in.push_back(*x);
+    }
+    std::optional<APInt> out;
+    if (auto icmp = dyn_cast<comb::ICmpOp>(op)) {
+      bool r;
+      switch (icmp.getPredicate()) {
+      case comb::ICmpPredicate::eq: r = in[0] == in[1]; break;
+      case comb::ICmpPredicate::ne: r = in[0] != in[1]; break;
+      case comb::ICmpPredicate::ult: r = in[0].ult(in[1]); break;
+      case comb::ICmpPredicate::ule: r = in[0].ule(in[1]); break;
+      case comb::ICmpPredicate::ugt: r = in[0].ugt(in[1]); break;
+      case comb::ICmpPredicate::uge: r = in[0].uge(in[1]); break;
+      default: return std::nullopt;
+      }
+      out = APInt(1, r);
+    } else if (isa<comb::MuxOp>(op)) {
+      out = in[0].getBoolValue() ? in[1] : in[2];
+    } else if (isa<comb::AndOp, comb::OrOp, comb::XorOp>(op)) {
+      out = in[0];
+      for (auto &x : llvm::drop_begin(in))
+        out = isa<comb::AndOp>(op) ? (*out & x) : isa<comb::OrOp>(op) ? (*out | x) : (*out ^ x);
+    } else if (auto ext = dyn_cast<comb::ExtractOp>(op)) {
+      out = in[0].extractBits(hw::getBitWidth(v.getType()), ext.getLowBit());
+    } else if (isa<comb::ConcatOp>(op)) {
+      out = in[0];
+      for (auto &x : llvm::drop_begin(in))
+        out = out->concat(x);
+    } else if (isa<comb::AddOp>(op)) {
+      out = in[0];
+      for (auto &x : llvm::drop_begin(in))
+        out = *out + x;
+    } else {
+      return std::nullopt;
+    }
+    memo[v] = *out;
+    return out;
+  };
+  SmallVector<comb::ICmpOp> compares;
+  mod.walk([&](comb::ICmpOp icmp) {
+    bool l = bySel.count(icmp.getLhs()), r = bySel.count(icmp.getRhs());
+    if (l != r)
+      compares.push_back(icmp);
+  });
+  bool changed = false;
+  for (auto icmp : compares) {
+    bool selLeft = bySel.count(icmp.getLhs());
+    Value x = selLeft ? icmp.getRhs() : icmp.getLhs(), s = selLeft ? icmp.getLhs() : icmp.getRhs();
+    if (isa_and_nonnull<hw::ConstantOp>(s.getDefiningOp()) || isa_and_nonnull<hw::ConstantOp>(x.getDefiningOp()))
+      continue;
+    unsigned xBits = hw::getBitWidth(x.getType());
+    if (xBits + selBits > 6 || !isa<IntegerType>(x.getType()))
+      continue;
+    // (Index: the selector above the compared value; element i at
+    // position N-1-i of the attribute's list.)
+    unsigned n = 1u << (xBits + selBits);
+    SmallVector<Attribute> fields(n);
+    bool ok = true;
+    for (uint64_t k = 0; k < (uint64_t(1) << selBits) && ok; ++k) {
+      DenseMap<Value, APInt> memo;
+      auto sv = eval(s, APInt(selBits, k), memo);
+      if (!sv) {
+        ok = false;
+        break;
+      }
+      for (uint64_t j = 0; j < (uint64_t(1) << xBits); ++j) {
+        APInt xv(xBits, j), l = selLeft ? *sv : xv, r = selLeft ? xv : *sv;
+        bool bit;
+        switch (icmp.getPredicate()) {
+        case comb::ICmpPredicate::eq: bit = l == r; break;
+        case comb::ICmpPredicate::ne: bit = l != r; break;
+        case comb::ICmpPredicate::ult: bit = l.ult(r); break;
+        case comb::ICmpPredicate::ule: bit = l.ule(r); break;
+        case comb::ICmpPredicate::ugt: bit = l.ugt(r); break;
+        case comb::ICmpPredicate::uge: bit = l.uge(r); break;
+        default: ok = false; bit = false; break;
+        }
+        uint64_t index = (k << xBits) | j;
+        fields[n - 1 - index] = BoolAttr::get(icmp.getContext(), bit);
+      }
+    }
+    if (!ok)
+      continue;
+    OpBuilder b(icmp);
+    auto table = hw::AggregateConstantOp::create(b, icmp.getLoc(), hw::ArrayType::get(b.getI1Type(), n),
+                                                 ArrayAttr::get(b.getContext(), fields));
+    Value index = comb::ConcatOp::create(b, icmp.getLoc(), ValueRange{sel, x});
+    auto read = hw::ArrayGetOp::create(b, icmp.getLoc(), table, index);
+    icmp.getResult().replaceAllUsesWith(read.getResult());
+    icmp.erase();
+    changed = true;
+  }
+  return changed;
+}
+
+} // namespace
+#endif
 
 // FOLDSCOUT_MULTISCHED: separate schedules for run-time enables. The simulators
 // foldsim-fold-static built for each value of an enable alone
@@ -1653,7 +2762,312 @@ void TieSelectorPass::runOnOperation() {
 // above, so the united simulator is v's at v as before.
 void UnionSchedulesPass::runOnOperation() {
   auto top = getOperation();
+#ifndef FOLDSCOUT_MULTISCHED
   top.emitError("foldsim-union-schedules is FOLDSCOUT_MULTISCHED's (separate schedules for run-time "
                 "enables), which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)");
   return signalPassFailure();
+#else
+  if (param.empty() || port.empty() || sim.empty() ||
+      !llvm::all_of(param, [](char c) { return llvm::isAlnum(c) || c == '_'; })) {
+    top.emitError("foldsim-union-schedules: a parameter (letters, digits, _), a port and a simulator");
+    return signalPassFailure();
+  }
+  Union u;
+  u.top = top;
+  u.param = param;
+  u.topName = sim;
+  u.selectorPort = port;
+  if (!select.empty())
+    for (auto row : llvm::split(StringRef(select), '/')) {
+      auto [key, to] = row.split('=');
+      uint64_t k = 0, v = 0;
+      if (key.getAsInteger(10, k) || to.getAsInteger(10, v)) {
+        top.emitError("foldsim-union-schedules: select: '") << row << "' is not <key>=<value>";
+        return signalPassFailure();
+      }
+      u.selectTable.push_back({k, v});
+    }
+  u.alts.push_back({value, top, {}});
+  std::vector<OwningOpRef<ModuleOp>> others;
+  for (auto &entry : variants) {
+    auto [key, path] = StringRef(entry).split('=');
+    uint64_t k = 0;
+    if (key.getAsInteger(10, k) || path.empty() ||
+        llvm::any_of(u.alts, [&](auto &a) { return a.key == k; })) {
+      top.emitError("foldsim-union-schedules: variants: '")
+          << entry << "' is not <key>=<file>, each key once";
+      return signalPassFailure();
+    }
+    auto other = parseSourceFile<ModuleOp>(path, ParserConfig(&getContext()));
+    if (!other) {
+      top.emitError("foldsim-union-schedules: cannot read '") << path << "'";
+      return signalPassFailure();
+    }
+    u.alts.push_back({k, other.get(), {}});
+    others.push_back(std::move(other));
+  }
+  if (u.alts.size() < 2) {
+    top.emitError("foldsim-union-schedules: one value: nothing to unite");
+    return signalPassFailure();
+  }
+  // Each value's frame and instances a class (its simulator's foldsim.frame
+  // and foldsim.threads), before the simulators are united.
+  auto *ctx = &getContext();
+  SmallVector<std::pair<uint64_t, int64_t>> frames;
+  std::map<std::string, int64_t> threads;
+  struct Own {
+    uint64_t key = 0;
+    SmallVector<std::string> counted, runtime;
+    SmallVector<std::pair<SmallVector<std::string>, int64_t>> rows;
+  };
+  SmallVector<Own> owns;
+  for (auto &alt : u.alts) {
+    auto mod = alt.top.lookupSymbol<hw::HWModuleOp>(sim);
+    if (!mod) {
+      top.emitError("foldsim-union-schedules: no simulator '") << sim << "' at " << param << "=" << alt.key;
+      return signalPassFailure();
+    }
+    // (A value's own run-time inputs -- counts, latencies, chains, sizes --
+    // and its frame at each combination of its counts, as its fold lists
+    // them: united below, each combination's row with the value's key.)
+    auto strings = [&](StringRef attr) {
+      SmallVector<std::string> out;
+      if (auto list = mod->getAttrOfType<ArrayAttr>(attr))
+        for (auto entry : list.getAsValueRange<StringAttr>())
+          out.push_back(entry.str());
+      return out;
+    };
+    Own &own = owns.emplace_back();
+    own.key = alt.key;
+    own.counted = strings("foldsim.runtime_counted");
+    own.runtime = strings("foldsim.runtime");
+    for (auto &row : strings("foldsim.runtime_frames")) {
+      auto [counts, length] = StringRef(row).rsplit(':');
+      SmallVector<StringRef> parts;
+      if (!counts.empty())
+        counts.split(parts, ',');
+      int64_t n = 0;
+      if (parts.size() != own.counted.size() || length.getAsInteger(10, n)) {
+        top.emitError("foldsim-union-schedules: the simulator at ")
+            << param << "=" << alt.key << ": a frame '" << row << "' not of its counts ("
+            << own.counted.size() << ")";
+        return signalPassFailure();
+      }
+      own.rows.push_back({SmallVector<std::string>(llvm::map_range(parts, [](StringRef x) { return x.str(); })), n});
+    }
+    if (llvm::is_contained(own.counted, std::string(port))) {
+      top.emitError("foldsim-union-schedules: the simulator at ")
+          << param << "=" << alt.key << " counts by '" << port << "' already";
+      return signalPassFailure();
+    }
+    auto frame = mod->getAttrOfType<IntegerAttr>("foldsim.frame");
+    frames.push_back({alt.key, frame ? frame.getInt() : 0});
+    if (auto list = mod->getAttrOfType<ArrayAttr>("foldsim.threads"))
+      for (auto entry : list.getAsValueRange<StringAttr>()) {
+        auto [name, n] = entry.rsplit('=');
+        int64_t x = 0;
+        if (!n.getAsInteger(10, x))
+          threads[name.str()] = std::max(threads[name.str()], x);
+      }
+  }
+  if (!u.run()) {
+    top.emitError("foldsim-union-schedules: ") << param << ": " << u.error;
+    return signalPassFailure();
+  }
+  if (u.oneSequencer()) {
+    // One sequencer: like registers and selects of like operations shared,
+    // the module made canonical between rounds (so that what two values
+    // compute alike is one value), until nothing more is shared.
+    for (unsigned round = 0; round < 16; ++round) {
+      OpPassManager pm(ModuleOp::getOperationName());
+      if (failed(parsePassPipeline("canonicalize,foldsim-sort,cse,canonicalize", pm)) ||
+          failed(runPipeline(pm, top)))
+        return signalPassFailure();
+      bool changed = false;
+      for (auto &name : u.united) {
+        auto mod = top.lookupSymbol<hw::HWModuleOp>(name);
+        if (!mod)
+          continue;
+        Value sel;
+        std::string selName = name == sim ? std::string(port) : "foldscout_schedule_" + std::string(param);
+        for (auto [i, arg] : llvm::enumerate(mod.getBodyBlock()->getArguments()))
+          if (mod.getInputName(i) == selName)
+            sel = arg;
+        changed |= shareAlike(mod);
+        if (sel)
+          changed |= factorSelects(mod, sel);
+        if (sel)
+          changed |= tabulateCompares(mod, sel);
+      }
+      if (!changed)
+        break;
+    }
+    top.walk([&](Operation *op) { op->removeAttr(kKeys); });
+  }
+  // The united simulator: its frame the longest value's (the frame it is
+  // built for), each value's frame by the port's key (as a count's frames
+  // are listed), the instances of every value's classes.
+  if (auto mod = top.lookupSymbol<hw::HWModuleOp>(sim)) {
+    int64_t most = 0;
+    SmallVector<Attribute> rows;
+    llvm::sort(frames);
+    // (`select`: a value is a group of the port's keys; a row each key.)
+    auto keysOf = [&](uint64_t value) {
+      SmallVector<uint64_t> keys;
+      if (u.selectTable.empty())
+        keys.push_back(value);
+      for (auto &[k, v] : u.selectTable)
+        if (v == value)
+          keys.push_back(k);
+      return keys;
+    };
+    for (auto &[key, frame] : frames) {
+      most = std::max(most, frame);
+      for (uint64_t k : keysOf(key))
+        rows.push_back(StringAttr::get(ctx, std::to_string(k) + ":" + std::to_string(frame)));
+    }
+    mod->setAttr("foldsim.frame", IntegerAttr::get(IntegerType::get(ctx, 64), most));
+    // The counts of every value (in the order the values list them), then
+    // the port: a row a combination of the counts at a value. A count that
+    // is not one of a value's (its model none of the value's) does not
+    // change that value's frame: the value's rows at each combination of
+    // such counts the other values list.
+    SmallVector<std::string> counted;
+    for (auto &own : owns)
+      for (auto &name : own.counted)
+        if (!llvm::is_contained(counted, name))
+          counted.push_back(name);
+    if (!counted.empty()) {
+      rows.clear();
+      for (auto &own : owns) {
+        SmallVector<unsigned> missing;
+        for (auto [i, name] : llvm::enumerate(counted))
+          if (!llvm::is_contained(own.counted, name))
+            missing.push_back(i);
+        // (The combinations of the missing counts the other values list.)
+        std::set<SmallVector<std::string>> fill;
+        for (auto &other : owns)
+          for (auto &row : other.rows) {
+            SmallVector<std::string> part;
+            for (unsigned i : missing) {
+              auto at = llvm::find(other.counted, counted[i]);
+              if (at == other.counted.end())
+                break;
+              part.push_back(row.first[at - other.counted.begin()]);
+            }
+            if (part.size() == missing.size())
+              fill.insert(part);
+          }
+        if (fill.empty())
+          fill.insert(SmallVector<std::string>(missing.size(), "0"));
+        auto mine = own.rows;
+        if (mine.empty())
+          mine.push_back({{}, llvm::find_if(frames, [&](auto &f) { return f.first == own.key; })->second});
+        for (auto &row : mine)
+          for (auto &part : fill) {
+            std::string text;
+            unsigned m = 0;
+            for (auto [i, name] : llvm::enumerate(counted)) {
+              auto at = llvm::find(own.counted, name);
+              text += (i ? "," : "") +
+                      (at != own.counted.end() ? row.first[at - own.counted.begin()] : part[m++]);
+            }
+            for (uint64_t k : keysOf(own.key))
+              rows.push_back(StringAttr::get(ctx, text + "," + std::to_string(k) + ":" +
+                                                      std::to_string(row.second)));
+          }
+      }
+    }
+    counted.push_back(std::string(port));
+    mod->setAttr("foldsim.runtime_counted",
+                 ArrayAttr::get(ctx, SmallVector<Attribute>(llvm::map_range(counted, [&](auto &n) -> Attribute {
+                   return StringAttr::get(ctx, n);
+                 }))));
+    mod->setAttr("foldsim.runtime_frames", ArrayAttr::get(ctx, rows));
+    // Each value's run-time inputs, by port: one entry a port (the values'
+    // ranges and listed values together; its default the built value's).
+    SmallVector<std::string> entries;
+    for (auto &own : owns)
+      for (auto &e : own.runtime) {
+        SmallVector<StringRef> f;
+        StringRef(e).split(f, ':');
+        if (f.size() < 6) {
+          entries.push_back(e);
+          continue;
+        }
+        auto at = llvm::find_if(entries, [&](auto &x) {
+          SmallVector<StringRef> g;
+          StringRef(x).split(g, ':');
+          return g.size() >= 6 && g[1] == f[1];
+        });
+        if (at == entries.end()) {
+          entries.push_back(e);
+          continue;
+        }
+        SmallVector<StringRef> g;
+        StringRef(*at).split(g, ':');
+        uint64_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+        if (g[0] != f[0] || g[3].getAsInteger(10, lo0) || g[4].getAsInteger(10, hi0) ||
+            f[3].getAsInteger(10, lo1) || f[4].getAsInteger(10, hi1)) {
+          top.emitError("foldsim-union-schedules: the run-time input '")
+              << f[1] << "' is of other kinds at different values";
+          return signalPassFailure();
+        }
+        std::set<uint64_t> listed;
+        for (auto *list : {&g, &f})
+          if (list->size() > 6)
+            for (auto v : llvm::split((*list)[6], '/')) {
+              uint64_t x = 0;
+              if (!v.getAsInteger(10, x))
+                listed.insert(x);
+            }
+        std::string what = g[2].str();
+        for (auto part : llvm::split(f[2], '+')) {
+          SmallVector<StringRef> have;
+          StringRef(what).split(have, '+');
+          if (!llvm::is_contained(have, part))
+            what += "+" + part.str();
+        }
+        std::string merged = (g[0] + ":" + g[1] + ":" + what + ":" + Twine(std::min(lo0, lo1)) + ":" +
+                              Twine(std::max(hi0, hi1)) + ":" + g[5])
+                                 .str();
+        if (!listed.empty()) {
+          std::string values;
+          for (auto x : listed)
+            values += (values.empty() ? ":" : "/") + std::to_string(x);
+          merged += values;
+        }
+        *at = merged;
+      }
+    if (!entries.empty())
+      mod->setAttr("foldsim.runtime",
+                   ArrayAttr::get(ctx, SmallVector<Attribute>(llvm::map_range(entries, [&](auto &n) -> Attribute {
+                     return StringAttr::get(ctx, n);
+                   }))));
+    SmallVector<Attribute> list;
+    for (auto &[name, n] : threads)
+      list.push_back(StringAttr::get(ctx, name + "=" + std::to_string(n)));
+    if (!list.empty())
+      mod->setAttr("foldsim.threads", ArrayAttr::get(ctx, list));
+    for (auto attr : {kUnion, kValues, kInputs, kOutputs, kInputTypes, kOutputTypes})
+      mod->removeAttr(attr);
+  }
+  if (!report.empty()) {
+    SmallVector<uint64_t> keys;
+    for (auto &alt : u.alts)
+      keys.push_back(alt.key);
+    llvm::json::Object out{{"param", std::string(param)},
+                           {"values", llvm::json::Array(keys)},
+                           {"port", std::string(port)},
+                           {"bits", int64_t(u.selBits)},
+                           {"modules", std::move(u.report)}};
+    std::error_code ec;
+    llvm::raw_fd_ostream file(report, ec);
+    if (ec) {
+      top.emitError("report: ") << ec.message();
+      return signalPassFailure();
+    }
+    file << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(out)));
+  }
+#endif
 }

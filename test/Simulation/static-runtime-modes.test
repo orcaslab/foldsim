@@ -1,0 +1,69 @@
+# REQUIRES: verilator, foldscout, foldscout_multisched
+# FOLDSCOUT_MULTISCHED on designs whose run-time MODE changes the same-cycle
+# path (--enables: one schedule for every mode; --enables --multi-schedule:
+# a schedule a mode). A same-cycle chain costs the one schedule no position
+# by itself; it costs ORDER: the instances on it run one after another, on
+# whichever copies they sit. One schedule holds every mode to the order of
+# the modes united; a schedule a mode runs the copies that mode does not
+# chain side by side. Every mode is run switched in one run, plain and
+# stalled, against the RTL elaborated at it.
+#
+# Driver/Inputs/mode_cgra: a row of four PE tiles on two class copies; the
+# mode selects the same-cycle route through the row (none, one hop, all
+# four; the modes nest). One schedule: 5 host cycles at every mode; a
+# schedule a mode: 3, 3, 5.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/mode_cgra
+# RUN: foldscout --param MODE=0,1,2 --enables --srcs top.f --top Top --out %t/c1 PeA PeB > %t/c1.log 2>&1
+# RUN: FileCheck %s --check-prefix=CONE < %t/c1/schedule.txt
+# RUN: python3 %S/Inputs/run_switch.py --json %t/c1/foldscout.json --verilator %verilator --work %t/c1sw --jobs 3 --in-order top.sv %t/c1/foldsim_sim.sv | FileCheck %s --check-prefix=CONESW
+# RUN: foldscout --param MODE=0,1,2 --enables --multi-schedule --srcs top.f --top Top --out %t/cm PeA PeB > %t/cm.log 2>&1
+# RUN: FileCheck %s --check-prefix=CMULTI < %t/cm/schedule.txt
+# RUN: python3 %S/Inputs/run_switch.py --json %t/cm/foldscout.json --verilator %verilator --work %t/cmsw --jobs 3 --in-order top.sv %t/cm/foldsim_sim.sv | FileCheck %s --check-prefix=CMULTISW
+# CONE: II = 5
+# CONE-NOT: separate schedules
+# CONESW: MATCH segment 0 at  0: {{.*}} H 5.00
+# CONESW: MATCH segment 1 at  1: {{.*}} H 5.00
+# CONESW: MATCH segment 2 at  2: {{.*}} H 5.00
+# CONESW: stalled: 3 of 3 segments match
+# CONESW: ALL 3 segments match
+# CMULTI: II = 5
+# CMULTI-NEXT: separate schedules (FOLDSCOUT_MULTISCHED) param_MODE: 0: II 3, 1: II 3, 2: II 5
+# CMULTISW: MATCH segment 0 at  0: {{.*}} H 3.00
+# CMULTISW: MATCH segment 1 at  1: {{.*}} H 3.00
+# CMULTISW: MATCH segment 2 at  2: {{.*}} H 5.00
+# CMULTISW: stalled: 3 of 3 segments match
+# CMULTISW: ALL 3 segments match
+#
+# Driver/Inputs/mode_ops: two operator chains of three stages, one after
+# the other; the mode puts one of them in the same cycle (the modes' late
+# paths are disjoint). One schedule waits for both chains at either mode
+# (7); a schedule a mode for that mode's own (4, 5).
+# RUN: cd %S/../Driver/Inputs/mode_ops
+# RUN: foldscout --param MODE=0,1 --enables --srcs top.f --top Top --out %t/o1 OpA OpB > %t/o1.log 2>&1
+# RUN: FileCheck %s --check-prefix=OONE < %t/o1/schedule.txt
+# RUN: python3 %S/Inputs/run_switch.py --json %t/o1/foldscout.json --verilator %verilator --work %t/o1sw --jobs 2 --in-order top.sv %t/o1/foldsim_sim.sv | FileCheck %s --check-prefix=OONESW
+# RUN: foldscout --param MODE=0,1 --enables --multi-schedule --srcs top.f --top Top --out %t/om OpA OpB > %t/om.log 2>&1
+# RUN: FileCheck %s --check-prefix=OMULTI < %t/om/schedule.txt
+# RUN: python3 %S/Inputs/run_switch.py --json %t/om/foldscout.json --verilator %verilator --work %t/omsw --jobs 2 --in-order top.sv %t/om/foldsim_sim.sv | FileCheck %s --check-prefix=OMULTISW
+# OONE: II = 7
+# OONESW: MATCH segment 0 at  0: {{.*}} H {{(6.99|7.00)}}
+# OONESW: MATCH segment 1 at  1: {{.*}} H {{(6.99|7.00)}}
+# OONESW: ALL 2 segments match
+# OMULTI: separate schedules (FOLDSCOUT_MULTISCHED) param_MODE: 0: II 4, 1: II 5
+# OMULTISW: MATCH segment 0 at  0: {{.*}} H {{(3.99|4.00)}}
+# OMULTISW: MATCH segment 1 at  1: {{.*}} H 5.00
+# OMULTISW: stalled: 2 of 2 segments match
+# OMULTISW: ALL 2 segments match
+#
+# Driver/Inputs/mode_bypass: a mode that REMOVES instances (a stage of six
+# units in a same-cycle chain, bypassed at BYP = 1): the one schedule
+# already leaves their positions out, each mode at its own frame, and a
+# schedule a mode adds nothing (7 and 6 both ways).
+# RUN: cd %S/../Driver/Inputs/mode_bypass
+# RUN: foldscout --param BYP=0,1 --enables --srcs top.f --top Top --out %t/b1 Prod Filt Cons > %t/b1.log 2>&1
+# RUN: python3 %S/Inputs/run_switch.py --json %t/b1/foldscout.json --verilator %verilator --work %t/b1sw --jobs 2 --in-order top.sv %t/b1/foldsim_sim.sv | FileCheck %s --check-prefix=BSW
+# RUN: foldscout --param BYP=0,1 --enables --multi-schedule --srcs top.f --top Top --out %t/bm Prod Filt Cons > %t/bm.log 2>&1
+# RUN: python3 %S/Inputs/run_switch.py --json %t/bm/foldscout.json --verilator %verilator --work %t/bmsw --jobs 2 --in-order top.sv %t/bm/foldsim_sim.sv | FileCheck %s --check-prefix=BSW
+# BSW: MATCH segment 0 at  0: {{.*}} H {{(6.99|7.00)}}
+# BSW: MATCH segment 1 at  1: {{.*}} H 6.00
+# BSW: ALL 2 segments match

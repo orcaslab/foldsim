@@ -1,0 +1,43 @@
+# REQUIRES: verilator, foldscout, foldscout_multisched
+# FOLDSCOUT_MULTISCHED, a link between two copies whose storage differs by
+# schedule (foldsim-union-schedules, shareTwins). Driver/Inputs/mode_cgra on
+# two copies a class: at MODE 0 a tile's output is its register, an early
+# output, and the link to the next tile's copy is a memory of two entries by
+# frame parity; at MODE 2 the output is logic of the tile's input, a late
+# output, and the link is a register that the reader's read register
+# repeats (both are loaded with the same value). United, the simulator
+# holds the link in the memory and in the read register, which the modes
+# share, and in no register of the link's own beside them: the name
+# PeB_q_to_PeA_copy1_d_0 is a memory alone. (A link read a host cycle
+# after its register at some mode, PeA_q_to_PeB_d_0 at MODE 1, keeps that
+# register.) Every mode is run switched in one run, plain and stalled,
+# against the RTL elaborated at it; the frames are each mode's own.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/mode_cgra
+# RUN: foldscout --param MODE=0,1,2 --enables --multi-schedule --copies PeA:2,PeB:2 --interleave-copies --srcs top.f --top Top --out %t/l PeA PeB > %t/l.log 2>&1
+# RUN: FileCheck %s --check-prefix=SCHED < %t/l/schedule.txt
+# RUN: grep -E '%PeB_q_to_PeA_copy1_d_0[_0-9]* = seq\.fir' %t/l/foldsim_sim.mlir | FileCheck %s --check-prefix=LINK
+# RUN: grep -E '%PeA_q_to_PeB_d_0[_0-9]* = seq\.fir' %t/l/foldsim_sim.mlir | FileCheck %s --check-prefix=KEPT
+# RUN: python3 %S/Inputs/run_switch.py --json %t/l/foldscout.json --verilator %verilator --work %t/lsw --jobs 3 --in-order top.sv %t/l/foldsim_sim.sv | FileCheck %s --check-prefix=SW
+# SCHED: separate schedules (FOLDSCOUT_MULTISCHED) param_MODE: 0: II 3, 1: II 3, 2: II 5
+# LINK-NOT: seq.firreg
+# LINK: seq.firmem
+# LINK-NOT: seq.firreg
+# KEPT-DAG: seq.firmem
+# KEPT-DAG: seq.firreg
+# SW: MATCH segment 0 at  0: {{.*}} H 3.00
+# SW: MATCH segment 1 at  1: {{.*}} H 3.00
+# SW: MATCH segment 2 at  2: {{.*}} H 5.00
+# SW: stalled: 3 of 3 segments match
+# SW: ALL 3 segments match
+#
+# A link memory of other depths at other modes (the same design on one copy
+# a class: a link holds an entry a tile of the class, banked where the
+# output is early, so 4 entries at some modes and 2 at others): one memory
+# of the name, the deepest, in place of one a depth.
+# RUN: foldscout --param MODE=0,1,2 --enables --multi-schedule --srcs top.f --top Top --out %t/d PeA PeB > %t/d.log 2>&1
+# RUN: grep -E ' = seq\.firmem ' %t/d/foldsim_sim.mlir | FileCheck %s --check-prefix=DEPTH
+# RUN: grep -c -E ' = seq\.firmem ' %t/d/foldsim_sim.mlir | FileCheck %s --check-prefix=COUNT
+# RUN: python3 %S/Inputs/run_switch.py --json %t/d/foldscout.json --verilator %verilator --work %t/dsw --jobs 3 --in-order top.sv %t/d/foldsim_sim.sv | FileCheck %s --check-prefix=SW
+# DEPTH-DAG: %PeB_q_to_PeA_d_0 = seq.firmem {{.*}}<4 x 16
+# DEPTH-DAG: %PeA_q_to_PeB_d_0 = seq.firmem {{.*}}<4 x 16
+# COUNT: 5

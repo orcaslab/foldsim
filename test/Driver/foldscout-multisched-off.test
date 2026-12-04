@@ -1,0 +1,17 @@
+# UNSUPPORTED: foldscout_multisched
+# A foldsim built without FOLDSCOUT_MULTISCHED (separate schedules for run-time
+# enables; cmake -DFOLDSCOUT_MULTISCHED=ON, which needs FoldScout): its driver option
+# is refused by name before anything is elaborated, its pass and its fold
+# option refuse to run.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/ssrt_order
+# RUN: not foldsim --srcs top.f --top Top --out %t/s --static --define E=2 --multi-schedule P Q R 2>&1 | FileCheck %s --check-prefix=DRIVER
+# RUN: not ls %t/s
+# RUN: echo 'hw.module @Top() { hw.output }' > %t/m.mlir
+# RUN: not foldsim-opt %t/m.mlir --pass-pipeline='builtin.module(foldsim-union-schedules{param=E port=param_E})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=PASS
+# RUN: not foldsim-opt %t/m.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top enable-schedule=0})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=FOLD
+# RUN: not foldsim-opt %t/m.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top schedule-keys=p=1})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=KEYS
+# RUN: not foldsim-opt %t/m.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top copy-frame=3})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=KEYS
+# KEYS: error: schedule-keys (and copy-state-gaps, copy-rings, copy-frame) is FOLDSCOUT_MULTISCHED's (separate schedules), which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)
+# DRIVER: foldsim: --multi-schedule: FOLDSCOUT_MULTISCHED's (separate schedules for run-time enables), which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)
+# PASS: error: foldsim-union-schedules is FOLDSCOUT_MULTISCHED's (separate schedules for run-time enables), which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)
+# FOLD: error: enable-schedule is FOLDSCOUT_MULTISCHED's (separate schedules for run-time enables), which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)

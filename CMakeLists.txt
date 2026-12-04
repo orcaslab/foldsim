@@ -37,6 +37,22 @@ option(FOLDSCOUT_ENABLE "Build FoldScout (run-time hardware parameters)" OFF)
 if(FOLDSCOUT_ENABLE)
   add_compile_definitions(FOLDSCOUT_ENABLE=1)
 endif()
+# FOLDSCOUT_MULTISCHED: a schedule a group of run-time keys, layered on
+# FoldScout: each value of a run-time enable (--runtime-enables,
+# --multi-schedule) or each group of a run-time count's values
+# (foldscout --count-schedules, foldsim --key-schedules: run-time K) is
+# scheduled on its own (its own frame) in the one simulator, for the logic of
+# a sequencer and a set of links a schedule: a frame against area trade-off.
+# Off unless the user asks for it (nothing turns it on or off); it needs
+# FoldScout. Without it FoldScout is the one-schedule FoldScout.
+option(FOLDSCOUT_MULTISCHED "Build a schedule a group of run-time keys: FoldScout's run-time enables' values, a run-time count's groups (needs FOLDSCOUT_ENABLE)" OFF)
+if(FOLDSCOUT_MULTISCHED)
+  if(NOT FOLDSCOUT_ENABLE)
+    message(FATAL_ERROR "FOLDSCOUT_MULTISCHED (separate schedules for run-time enables) is an extension of "
+                        "FoldScout: configure with -DFOLDSCOUT_ENABLE=ON too, or leave FOLDSCOUT_MULTISCHED OFF")
+  endif()
+  add_compile_definitions(FOLDSCOUT_MULTISCHED=1)
+endif()
 
 # FOLDSIM_PROFILE: profiling of the target, out of band (observers: counters
 # and other state the target cannot read, folded with the class they watch;

@@ -1,0 +1,70 @@
+# REQUIRES: verilator, foldscout, foldscout_multisched
+# FOLDSCOUT_MULTISCHED, a schedule a group of a count's keys (foldscout
+# --count-schedules, foldsim --key-schedules; foldsim-fold-static
+# schedule-keys, foldsim-union-schedules select): the one schedule of every
+# key is shaped by the keys that need the most -- an output late at some
+# keys only keeps its producer's ready pass at every key --, so a group of
+# keys whose own schedule is shorter gets it, beside every key's; the group
+# is selected by the parameter's own input. Every row of the run matrix is
+# run against the RTL elaborated at that value, plain and stalled.
+#
+# Driver/Inputs/count_arbiter RdyTop: `tag` to the units is logic of the
+# top's input at N <= RK_AT and a register above, and the units' late output
+# reads it. A copy a unit: one schedule 4 at every count; with a schedule a
+# group, 3 above RK_AT (the design built for that count alone), 4 at or below.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define GW=3 --define RK_AT=2 --env-sinks gv,gidx,gdata,go --copies RdyUnit:7 --interleave-copies --count-schedules each --srcs ref.f --top RdyTop --out %t/a RdyUnit > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=APLAN < %t/a/schedule.txt
+# RUN: FileCheck %s --check-prefix=ALOG < %t/a.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/a/foldscout.json --verilator %verilator --work %t/arun --pick all --ports-macro COUNT --define TOP=RdyTop --define GW=3 --define RK_AT=2 %S/Inputs/tb_arbiter.sv ref.sv %t/a/foldsim_sim.sv | FileCheck %s --check-prefix=AMATRIX
+# APLAN: II = 4
+# APLAN-NEXT: separate schedules (FOLDSCOUT_MULTISCHED, a group of keys each) every key: II 4, param_N = 3: II 3, param_N = 7: II 3
+# ALOG: --key-schedules: param_N = 2: its own schedule is not shorter at its keys (4 against 4): every key's kept there
+# AMATRIX: MATCH row 0 (N=2){{.*}}H 4.00
+# AMATRIX: MATCH row 1 (N=3){{.*}}H 3.00
+# AMATRIX: MATCH row 2 (N=7){{.*}}H 3.00
+# AMATRIX: ALL 3 of 3 configurations match
+# The class copies are one module in every schedule's simulator (built for
+# the least state gap of any): only the top's model and the simulator are
+# united.
+# RUN: grep -c '"united": true' %t/a/schedules.json | FileCheck %s --check-prefix=AUNITED
+# AUNITED: {{^}}2{{$}}
+# The modes of the union's timing (flow/v80/key_modes.tcl): the keys each
+# kept schedule serves; a group that is not kept is every other key's.
+# RUN: FileCheck %s --check-prefix=AMODES < %t/a/foldsim_modes.txt
+# AMODES: mode every key
+# AMODES-NEXT: select foldscout_schedule_KEYS_param_N 0
+# AMODES-NEXT: key param_N 2
+# AMODES-NEXT: mode param_N = 3
+# AMODES-NEXT: select foldscout_schedule_KEYS_param_N 2
+# AMODES-NEXT: key param_N 3
+# AMODES-NEXT: mode param_N = 7
+# AMODES-NEXT: select foldscout_schedule_KEYS_param_N 3
+# AMODES-NEXT: key param_N 7
+# (The selected schedule is one register of the simulator.)
+# RUN: grep -c 'reg .*foldscout_schedule_KEYS_param_N;' %t/a/foldsim_sim.sv | FileCheck %s --check-prefix=AUNITED1
+# AUNITED1: {{^}}1{{$}}
+#
+# A range across a power of two, groups given; units with constants of
+# their own (-DRKID): 2..8, logic at N <= 3.
+# RUN: foldscout --param N=2..8 --runtime-widths --define GW=3 --define RK_AT=3 --define RKID --env-sinks gv,gidx,gdata,go --copies RdyUnit:8 --interleave-copies --key-schedules 'param_N=2/3|param_N=4/5/6/7/8' --srcs ref.f --top RdyTop --out %t/b RdyUnit > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=BPLAN < %t/b/schedule.txt
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/b/foldscout.json --verilator %verilator --work %t/brun --pick all --ports-macro COUNT --define TOP=RdyTop --define GW=3 --define RK_AT=3 --define RKID %S/Inputs/tb_arbiter.sv ref.sv %t/b/foldsim_sim.sv | FileCheck %s --check-prefix=BMATRIX
+# BPLAN: separate schedules (FOLDSCOUT_MULTISCHED, a group of keys each) every key: II 4, param_N = 4/5/6/7/8: II 3
+# BMATRIX: ALL 7 of 7 configurations match
+# RUN: FileCheck %s --check-prefix=BMODES < %t/b/foldsim_modes.txt
+# BMODES: mode every key
+# BMODES-NEXT: select foldscout_schedule_KEYS_param_N 0
+# BMODES-NEXT: key param_N 2 3
+# BMODES-NEXT: mode param_N = 4/5/6/7/8
+# BMODES-NEXT: select foldscout_schedule_KEYS_param_N 2
+# BMODES-NEXT: key param_N 4 5 6 7 8
+#
+# Two units a copy: the instances a group's counts never run stay in its
+# design (its copies are every key's) and are laid out of its frame, which
+# is that of its own instances: 4 5 9 where one schedule has 5 6 9.
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define GW=3 --define RK_AT=2 --env-sinks gv,gidx,gdata,go --copies RdyUnit:2 --interleave-copies --count-schedules each --srcs ref.f --top RdyTop --out %t/c RdyUnit > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=CPLAN < %t/c/schedule.txt
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/c/foldscout.json --verilator %verilator --work %t/crun --pick all --ports-macro COUNT --define TOP=RdyTop --define GW=3 --define RK_AT=2 %S/Inputs/tb_arbiter.sv ref.sv %t/c/foldsim_sim.sv | FileCheck %s --check-prefix=CMATRIX
+# CPLAN: separate schedules (FOLDSCOUT_MULTISCHED, a group of keys each) every key: II 9, param_N = 2: II 4, param_N = 3: II 5
+# CMATRIX: ALL 3 of 3 configurations match

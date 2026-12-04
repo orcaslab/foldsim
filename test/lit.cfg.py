@@ -34,6 +34,9 @@ llvm_config.add_tool_substitutions(["foldsim-opt", "foldsim"],
 if str(config.foldscout).upper() in ("ON", "1", "TRUE", "YES"):
     config.available_features.add("foldscout")
     llvm_config.add_tool_substitutions(["foldscout"], [config.foldsim_tools_dir])
+# FOLDSCOUT_MULTISCHED (an extension of FoldScout at configuration): separate schedules for run-time enables.
+if str(getattr(config, "foldscout_multisched", "")).upper() in ("ON", "1", "TRUE", "YES"):
+    config.available_features.add("foldscout_multisched")
 
 # The simulation tests build a simulator with firtool and run it with
 # Verilator (FOLDSIM_VERILATOR at configuration).

@@ -21,6 +21,13 @@ if {[info exists ::env(FOLDSIM_FLOORPLAN)] && $::env(FOLDSIM_FLOORPLAN) ne ""} {
     puts "INFO: foldsim floorplan $::env(FOLDSIM_FLOORPLAN) attached to impl_1"
 }
 
+# A simulator of several schedules (foldsim --key-schedules, FOLDSCOUT_MULTISCHED):
+# the paths that no key takes are not timed, from before placement on.
+if {[info exists ::env(FOLDSIM_KEY_MODES)] && $::env(FOLDSIM_KEY_MODES) ne ""} {
+    set_property STEPS.PLACE_DESIGN.TCL.PRE [file join $fs_hook_dir key_modes_hook.tcl] [get_runs impl_1]
+    puts "INFO: foldsim key modes $::env(FOLDSIM_KEY_MODES) attached to impl_1"
+}
+
 # FOLDSIM_STOP_AFTER=place|phys_opt stops the implementation after that step
 # (a placement-only image), its checkpoint and reports written. Attached after
 # the strategy, which decides whether phys_opt_design runs at all.
