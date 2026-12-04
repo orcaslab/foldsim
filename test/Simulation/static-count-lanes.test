@@ -1,0 +1,78 @@
+# REQUIRES: verilator, foldscout
+# A run-time count in FoldScout's one form of it: the instances of the class
+# given are the lanes, the parent's model reads every lane and is
+# generalized over their number (--runtime-widths), the lanes a count leaves
+# out absent; no lane is folded in time, so the frame is plain FoldSim's at
+# the largest value. One case a parent of Driver/Inputs/count_arbiter/ref.sv
+# that no other test builds in this form; each built once at the largest,
+# its frame plain FoldSim's there, and matched against the design
+# elaborated at every value, plain and with stalled channels:
+#  - BufTop over 2..5 (-DIDXN): a buffer on the grant, the index of one bit at two lanes;
+#  - LoopTop over 2..6 (-DGW=3, -DLOCK): a loop arbiter with a lock;
+#  - DecTop over 1,2,4 (-DGW=3): a decoded grant, lane slices of a parent
+#    vector; one lane at 1 is not a count of the others' design: its own
+#    design, an alternative selected at run time (N_ALT);
+#  - OneTop over 1,2,4: one lane at 1 served by the same model;
+#  - RegTop over 2,3,7 (-DGW=3): the grant's index in a register, another shape at each value;
+#  - FlipTop over 1,3,4 (-DFLIPRST): a generate that follows N (a register stage from 4 lanes on);
+#  - GrpTop over 2..6 (-DGW=3, -DK=2): lanes dealt to outputs in groups of 2;
+#  - PendTop over 2..5 (-DGW=3, -DSELAT=3): a pending register whose select flips at 3 lanes;
+#  - WrapTop over 3..4 (-DBUSY): the arbiter under a wrapper, a busy count over the lanes.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldsim --srcs ref.f --top BufTop --define N=5 --define IDXN --static --relay-broadcasts --out %t/bplain Req > %t/bplain.log 2>&1
+# RUN: foldscout --param N=2..5 --runtime-widths --define IDXN --srcs ref.f --top BufTop --out %t/b Req > %t/b.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/b/schedule.txt %t/bplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/b/foldscout.json --verilator %verilator --work %t/brun --pick all --ports-macro COUNT --define TOP=BufTop --define IDXN %S/Inputs/tb_arbiter.sv ref.sv %t/b/foldsim_sim.sv > %t/brun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP4 < %t/brun.log
+# RUN: foldsim --srcs ref.f --top LoopTop --define N=6 --define GW=3 --define LOCK --static --relay-broadcasts --out %t/lplain Req > %t/lplain.log 2>&1
+# RUN: foldscout --param N=2..6 --runtime-widths --define GW=3 --define LOCK --srcs ref.f --top LoopTop --out %t/l Req > %t/l.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/l/schedule.txt %t/lplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/l/foldscout.json --verilator %verilator --work %t/lrun --pick all --ports-macro COUNT --define TOP=LoopTop --define GW=3 --define LOCK %S/Inputs/tb_arbiter.sv ref.sv %t/l/foldsim_sim.sv > %t/lrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP5 < %t/lrun.log
+# RUN: foldsim --srcs ref.f --top DecTop --define N=4 --define GW=3 --static --relay-broadcasts --out %t/dplain Req > %t/dplain.log 2>&1
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --srcs ref.f --top DecTop --out %t/d Req > %t/d.log 2>&1
+# RUN: FileCheck %s --check-prefix=ALT < %t/d.log
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/d/schedule.txt %t/dplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/d/foldscout.json --verilator %verilator --work %t/drun --pick all --ports-macro COUNT --define TOP=DecTop --define GW=3 %S/Inputs/tb_arbiter.sv ref.sv %t/d/foldsim_sim.sv > %t/drun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/drun.log
+# RUN: foldsim --srcs ref.f --top OneTop --define N=4 --static --relay-broadcasts --out %t/oplain Req > %t/oplain.log 2>&1
+# RUN: foldscout --param N=1,2,4 --runtime-widths --srcs ref.f --top OneTop --out %t/o Req > %t/o.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/o/schedule.txt %t/oplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/o/foldscout.json --verilator %verilator --work %t/orun --pick all --ports-macro COUNT --define TOP=OneTop %S/Inputs/tb_arbiter.sv ref.sv %t/o/foldsim_sim.sv > %t/orun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/orun.log
+# RUN: foldsim --srcs ref.f --top RegTop --define N=7 --define GW=3 --static --relay-broadcasts --out %t/xplain Req > %t/xplain.log 2>&1
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define GW=3 --srcs ref.f --top RegTop --out %t/x Req > %t/x.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/x/schedule.txt %t/xplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/x/foldscout.json --verilator %verilator --work %t/xrun --pick all --ports-macro COUNT --define TOP=RegTop --define GW=3 %S/Inputs/tb_arbiter.sv ref.sv %t/x/foldsim_sim.sv > %t/xrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/xrun.log
+# RUN: foldsim --srcs ref.f --top FlipTop --define N=4 --define FLIPRST --static --relay-broadcasts --out %t/fplain Req > %t/fplain.log 2>&1
+# RUN: foldscout --param N=1,3,4 --runtime-widths --define FLIPRST --srcs ref.f --top FlipTop --out %t/f Req > %t/f.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/f/schedule.txt %t/fplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/f/foldscout.json --verilator %verilator --work %t/frun --pick all --ports-macro COUNT --define TOP=FlipTop --define FLIPRST %S/Inputs/tb_arbiter.sv ref.sv %t/f/foldsim_sim.sv > %t/frun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/frun.log
+# RUN: foldsim --srcs ref.f --top GrpTop --define N=6 --define GW=3 --define K=2 --static --relay-broadcasts --out %t/gplain Req > %t/gplain.log 2>&1
+# RUN: foldscout --param N=2..6 --runtime-widths --define GW=3 --define K=2 --srcs ref.f --top GrpTop --out %t/g Req > %t/g.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/g/schedule.txt %t/gplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/g/foldscout.json --verilator %verilator --work %t/grun --pick all --ports-macro COUNT --define TOP=GrpTop --define GW=3 --define K=2 %S/Inputs/tb_arbiter.sv ref.sv %t/g/foldsim_sim.sv > %t/grun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP5 < %t/grun.log
+# RUN: foldsim --srcs ref.f --top PendTop --define N=5 --define GW=3 --define SELAT=3 --static --relay-broadcasts --out %t/pplain Req > %t/pplain.log 2>&1
+# RUN: foldscout --param N=2..5 --runtime-widths --define GW=3 --define SELAT=3 --srcs ref.f --top PendTop --out %t/p Req > %t/p.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/p/schedule.txt %t/pplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/p/foldscout.json --verilator %verilator --work %t/prun --pick all --ports-macro COUNT --define TOP=PendTop --define GW=3 --define SELAT=3 %S/Inputs/tb_arbiter.sv ref.sv %t/p/foldsim_sim.sv > %t/prun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP4 < %t/prun.log
+# RUN: foldsim --srcs ref.f --top WrapTop --define N=4 --define BUSY --static --relay-broadcasts --out %t/wplain Req > %t/wplain.log 2>&1
+# RUN: foldscout --param N=3..4 --runtime-widths --define BUSY --srcs ref.f --top WrapTop --out %t/w Req > %t/w.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/w/schedule.txt %t/wplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/w/foldscout.json --verilator %verilator --work %t/wrun --pick all --ports-macro COUNT --define TOP=WrapTop --define BUSY %S/Inputs/tb_arbiter.sv ref.sv %t/w/foldsim_sim.sv > %t/wrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP2 < %t/wrun.log
+# The forms that fold the lanes in time are not FoldScout's: refused by name.
+# RUN: not foldscout --param N=2..4 --runtime-widths --srcs ref.f --top RefTop --out %t/r --lane-scan Req > %t/r.log 2>&1
+# RUN: FileCheck %s --check-prefix=REFUSED < %t/r.log
+# ALT: foldscout: N = 1: refused as counts of the others' design; each its own design, an alternative selected at run time (N_ALT: 1: 1), the count over N = 2,4
+# ALT: foldscout: run matrix: 3 configurations, inputs param_N, param_N_ALT
+# SAME: [[F:[0-9]+]] [[F]]
+# SWEEP2: ALL 2 of 2 configurations match
+# SWEEP3: ALL 3 of 3 configurations match
+# SWEEP4: ALL 4 of 4 configurations match
+# SWEEP5: ALL 5 of 5 configurations match
+# REFUSED: foldscout: --lane-scan: not an option of FoldScout

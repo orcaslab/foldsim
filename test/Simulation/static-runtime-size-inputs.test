@@ -1,0 +1,24 @@
+# REQUIRES: verilator, foldscout
+# A size whose logic reads another INPUT of its model at another value
+# (Driver/Inputs/size_inputs: which of a leaf's two data inputs it registers
+# follows DEPTH). The elaborations are one logic but for the input that
+# stands at that place: with --runtime-widths the generalized model selects
+# the value's input by a run-time flag (foldsim-generalize-sizes select: a
+# class an input, as for a lane's port that is another at another value,
+# also where no port is absent), and every value is checked as any size's:
+# the bound model must be the design's. Alone and beside a count, every row.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/size_inputs
+# RUN: foldscout --param DEPTH=3,4,6 --runtime-widths --srcs top.f --top Top --out %t/s Leaf > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/s/foldscout.json --verilator %verilator --work %t/srun --pick all %S/Inputs/tb_mix.sv top.sv %t/s/foldsim_sim.sv > %t/srun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP < %t/srun.log
+# RUN: foldscout --param N=1..3 --param DEPTH=3,4,6 --runtime-widths --srcs top.f --top Top --out %t/m Leaf > %t/m.log 2>&1
+# RUN: FileCheck %s --check-prefix=MLOG < %t/m.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/m/foldscout.json --verilator %verilator --work %t/mrun --pick all --jobs 3 %S/Inputs/tb_mix.sv top.sv %t/m/foldsim_sim.sv > %t/mrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=MSWEEP < %t/mrun.log
+# LOG: foldscout: DEPTH = 3,4,6: a size of Leaf
+# LOG: foldscout: run matrix: 3 configurations, inputs param_DEPTH
+# SWEEP: ALL 3 of 3 configurations match
+# MLOG: foldscout: DEPTH = 3,4,6: logic follows it too (constants, widths), in Leaf
+# MLOG: foldscout: run matrix: 9 configurations, inputs param_DEPTH, param_N
+# MSWEEP: ALL 9 of 9 configurations match

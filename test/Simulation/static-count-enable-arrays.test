@@ -1,0 +1,38 @@
+# REQUIRES: verilator, foldscout
+# A count beside an enable whose unit sits INSIDE the counted instance, with
+# several registers of one name (an array the frontend splits in its
+# elements) in both bodies of the enable's union:
+# FanTop -DUKIND -DUARR (Driver/Inputs/count_arbiter/ref.sv), each requester
+# with a table (a LUT RAM) read at an index that a unit of the requester
+# makes -- UHold at UKIND=1, UPass at 0, each a module at its value alone --
+# and a packed array of three registers written element by element (the
+# frontend makes three registers named `hist`), read whole and at the index
+# a unit swapped by UKIND makes. foldsim-union-alternatives shares them
+# across UKIND's bodies element by element (the k-th of each value's, of one
+# type, one register): the united requester holds three, not six. The
+# simulator, built once, matches the design
+# at every combination, plain and with stalled channels: N over 1,2,4 and
+# over 2,3,7, each by UKIND. (The check's side of it -- a united module's
+# two read ports of one memory and its bodies' copies of one register,
+# paired by what they are given and read by -- is
+# Transforms/equiv-states.mlir's pa/pb and ua/ub.)
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldscout --param N=1,2,4 --param UKIND=0,1 --runtime-widths --define UARR --srcs ref.f --top FanTop --out %t/a Req > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=ALOG < %t/a.log
+# RUN: sed -n '/hw.module @Req(/,/^  }/p' %t/a/scout/N_4/enables/united.mlir | grep -cE '= seq.(firreg|compreg)' | FileCheck %s --check-prefix=REGS
+# RUN: sed -n '/hw.module @Req(/,/^  }/p' %t/a/scout/N_4/enables/united.mlir | grep -cE '%hist[_0-9]* = seq.firreg' | FileCheck %s --check-prefix=HIST
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/a/foldscout.json --verilator %verilator --work %t/arun --pick all --ports-macro COUNT --define TOP=FanTop --define UARR %S/Inputs/tb_arbiter.sv ref.sv %t/a/foldsim_sim.sv > %t/arun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP < %t/arun.log
+# RUN: foldscout --param N=2,3,7 --param UKIND=0,1 --runtime-widths --define GW=3 --define UARR --srcs ref.f --top FanTop --out %t/b Req > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=BLOG < %t/b.log
+# RUN: sed -n '/hw.module @Req(/,/^  }/p' %t/b/scout/N_7/enables/united.mlir | grep -cE '%hist[_0-9]* = seq.firreg' | FileCheck %s --check-prefix=HIST
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/b/foldscout.json --verilator %verilator --work %t/brun --pick all --ports-macro COUNT --define TOP=FanTop --define GW=3 --define UARR %S/Inputs/tb_arbiter.sv ref.sv %t/b/foldsim_sim.sv > %t/brun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP < %t/brun.log
+# ALOG: foldscout: UKIND = 0,1: an enable beside the counts of N (modules elaborated at some values only: UHold at (N=4 UKIND=1); UPass at (N=4 UKIND=0))
+# ALOG: foldscout: the enable's values united as at N=4 at every point: Req, FanTop
+# ALOG: foldscout: run matrix: 6 configurations, inputs param_N, param_UKIND
+# BLOG: foldscout: the enable's values united as at N=7 at every point: Req, FanTop
+# BLOG: foldscout: run matrix: 6 configurations, inputs param_N, param_UKIND
+# REGS: {{^}}11{{$}}
+# HIST: {{^}}3{{$}}
+# SWEEP: ALL 6 of 6 configurations match

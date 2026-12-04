@@ -1,0 +1,26 @@
+# REQUIRES: verilator, foldscout
+# A run-time lane count where the lanes are kept in wide words: the lanes
+# stay packed in their holders' models as plain FoldSim keeps them, each
+# model generalized over the number of lanes as a size (--runtime-widths:
+# the copies past a value's count absent -- their state, their ports, their
+# terms in a reduction). No lane is folded in time: the frame is plain
+# FoldSim's at the largest value. Each built once at the largest and
+# matched at every value, plain and with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/lane_split
+#
+# (e) Wiring that follows the parameter between a parent's port and a
+# child's ports a channel (chanreq.sv -DADDR -DRSP -DWRAP, ReqSide > ReqLsuWrap
+# > ReqLsu each a class: the ready word of C bits and the response words cut
+# a channel, one channel at 2) is made in the READER (foldsim-model-wiring
+# reader): the netlists pass the parent's word on and ReqLsu cuts its
+# channel's bit itself, so no value passes through a parent's model on the
+# way and the classes are evaluated where plain FoldSim has them. Over 2,3,7.
+# RUN: foldsim --srcs chanreq.f --top ReqTop --define N=7 --define ADDR --define RSP --define WRAP --static --nest --direct-outputs --out %t/eplain ReqSide ReqLsuWrap ReqLsu > %t/eplain.log 2>&1
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define ADDR --define RSP --define WRAP --srcs chanreq.f --top ReqTop --out %t/e --nest --direct-outputs ReqSide ReqLsuWrap ReqLsu > %t/e.log 2>&1
+# RUN: FileCheck %s --check-prefix=READER < %t/e.log
+# RUN: python3 -c "import re, sys; print(*[' '.join(re.findall(r'^  (\w+) x1.*\n(?:    late.*\n)*    state: (\d+)', open(f).read(), re.M)[k][1] for k in range(4)) for f in sys.argv[1:]], sep=' | ')" %t/e/schedule.txt %t/eplain/schedule.txt | FileCheck %s --check-prefix=PLACES
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/e/foldscout.json --verilator %verilator --work %t/erun --pick all --ports-macro COUNT --define TOP=ReqTop --define ADDR --define RSP --define WRAP %S/Inputs/tb_perow.sv chanreq.sv %t/e/foldsim_sim.sv > %t/erun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/erun.log
+# READER: model-wiring: ReqLsuWrap lsu {{.*}} (in ReqLsu)
+# PLACES: [[A:[0-9]+]] [[B:[0-9]+]] [[C:[0-9]+]] [[D:[0-9]+]] | [[A]] [[B]] [[C]] [[D]]
+# SWEEP3: ALL 3 of 3 configurations match

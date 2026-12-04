@@ -1,0 +1,58 @@
+# REQUIRES: verilator, foldscout
+# Run-time counts of models in lock step. Driver/Inputs/count_lock: N lanes,
+# each a cell and a unit, cell i reading unit i and unit i cell i. With
+# runtime-counts=Cell+Unit:<min> the two models have one count (the input
+# count_Cell), and a read between their instances stays at its instance:
+# only a reader outside both (the top, of the last cell) reads the moving
+# end. Against the design built with n lanes, with a least count of 2 --
+# count 3 keeps cell 2 reading unit 2, where two counts moved that read to
+# unit 1 (lane 2 is at or past the least count: a mismatch at 3) -- and of 1.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_lock
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --runtime-counts Cell+Unit:2 Cell Unit > %t/g.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/g/schedule.txt
+# RUN: FileCheck %s --check-prefix=PORT < %t/g/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DMODEL_N=Cell -Mdir %t/g/obj2 %S/Inputs/tb_counts.sv top.sv %t/g/foldsim_sim.sv > %t/g/build2.log 2>&1
+# RUN: %t/g/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s --check-prefix=H9
+# RUN: %t/g/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DMODEL_N=Cell -Mdir %t/g/obj3 %S/Inputs/tb_counts.sv top.sv %t/g/foldsim_sim.sv > %t/g/build3.log 2>&1
+# RUN: %t/g/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=H10
+# RUN: %t/g/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DMODEL_N=Cell -Mdir %t/g/obj4 %S/Inputs/tb_counts.sv top.sv %t/g/foldsim_sim.sv > %t/g/build4.log 2>&1
+# RUN: %t/g/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s --check-prefix=H10
+# RUN: %t/g/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+104 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/o --static --runtime-counts Cell+Unit:1 Cell Unit > %t/o.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DMODEL_N=Cell -Mdir %t/o/obj1 %S/Inputs/tb_counts.sv top.sv %t/o/foldsim_sim.sv > %t/o/build1.log 2>&1
+# RUN: %t/o/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+21 | FileCheck %s --check-prefix=H8
+# RUN: %t/o/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+201 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DMODEL_N=Cell -Mdir %t/o/obj2 %S/Inputs/tb_counts.sv top.sv %t/o/foldsim_sim.sv > %t/o/build2.log 2>&1
+# RUN: %t/o/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+22 | FileCheck %s --check-prefix=H9
+# RUN: %t/o/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+202 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DMODEL_N=Cell -Mdir %t/o/obj3 %S/Inputs/tb_counts.sv top.sv %t/o/foldsim_sim.sv > %t/o/build3.log 2>&1
+# RUN: %t/o/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+23 | FileCheck %s --check-prefix=H10
+# RUN: %t/o/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+203 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DMODEL_N=Cell -Mdir %t/o/obj4 %S/Inputs/tb_counts.sv top.sv %t/o/foldsim_sim.sv > %t/o/build4.log 2>&1
+# RUN: %t/o/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+24 | FileCheck %s --check-prefix=H10
+# RUN: %t/o/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+204 +stall=40 | FileCheck %s
+# The two as two counts: each model reads instances of the other that move
+# with its count, which two counts do not keep (the simulator was wrong at
+# count 3, silently): refused by name. And models of different numbers of
+# instances are not in lock step.
+# RUN: not foldsim --srcs top.f --top Top --out %t/two --static --runtime-counts Cell:2,Unit:2 Cell Unit > %t/two.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWO < %t/two.log
+# RUN: cd %S/../Driver/Inputs/count_two
+# RUN: not foldsim --srcs top.f --top Top --out %t/odd --static --runtime-counts Leaf+Node:1 Leaf Node > %t/odd.log 2>&1
+# RUN: FileCheck %s --check-prefix=ODD < %t/odd.log
+# PLAN: runtime count Cell: 2..4
+# PLAN-NEXT: runtime count Unit: 2..4, with Cell
+# PLAN-NEXT: counts Cell 2, Unit 2: frame 9
+# PLAN-NEXT: counts Cell 3, Unit 3: frame 10
+# PLAN-NEXT: counts Cell 4, Unit 4: frame 10
+# PLAN-NOT: counts Cell
+# PORT: input [2:0] count_Cell
+# PORT-NOT: count_Unit
+# TWO: runtime-counts: 'Unit' and 'Cell' each read instances of the other that move with its count (Unit_d): two counts do not keep such reads; in lock step, they have one count (runtime-counts=Cell+Unit:<min>)
+# ODD: runtime-counts: 'Leaf+Node:1': 'Node' has 3 instances and 'Leaf' 4 (models in lock step have one count)
+# H8: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 8.0
+# H9: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 9.0
+# H10: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 10.0
+# CHECK: {{^}}MATCH

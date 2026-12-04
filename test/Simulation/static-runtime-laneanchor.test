@@ -1,0 +1,30 @@
+# REQUIRES: verilator, foldscout
+# Runs of fields between fixed ends (foldsim-split-words; LANEANCHOR of
+# Driver/Inputs/rt_widths/top.sv): {v (1 bit), lanes (N pieces of 3 bits),
+# c (4 bits), m (N bits)}. The lanes are as many fields as N says and taken
+# as one run; at N = 4 m has c's width, so that value alone has a run of m
+# and c and the runs differ. The fields below the first run every value has
+# and above the last stay apart (`s0=~4/2/1`): the same 4 fields at every N,
+# no shift at run time (17 shifts, 392 LUTs counted before; 268 now, plain
+# FoldSim 194 at N = 8), the frame plain FoldSim's. N = 2..8, checked against
+# the design elaborated at 2, 3, 4 and 8, plain and with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_widths
+# RUN: foldsim --srcs top.f --top Top --define N=8 --define LANEANCHOR --static --out %t/plain Unit > %t/plain.log 2>&1
+# RUN: foldscout --param N=2..8 --runtime-widths --define LANEANCHOR --srcs top.f --top Top --out %t/rec Unit > %t/rec.log 2>&1
+# RUN: FileCheck %s --check-prefix=SIZES < %t/rec.log
+# RUN: python3 -c "import re, sys; f = [int(re.search(r'II = (\d+)', open(p).read()).group(1)) for p in sys.argv[1:]]; print('frame', f[0], 'plain', f[1])" %t/rec/schedule.txt %t/plain/schedule.txt | FileCheck %s --check-prefix=FRAME
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLANEANCHOR -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/rec/obj2 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build2.log 2>&1
+# RUN: %t/rec/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/rec/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLANEANCHOR -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/rec/obj3 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build3.log 2>&1
+# RUN: %t/rec/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/rec/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLANEANCHOR -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/rec/obj4 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build4.log 2>&1
+# RUN: %t/rec/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/rec/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLANEANCHOR -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/rec/obj8 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build8.log 2>&1
+# RUN: %t/rec/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/rec/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+104 +stall=40 | FileCheck %s
+# SIZES: Unit: {{[0-9]+}} masks, 0 shifts,
+# FRAME: frame [[F:[0-9]+]] plain [[F]]
+# CHECK: {{^}}MATCH

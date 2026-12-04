@@ -203,6 +203,9 @@ module tb;
     .rst_valid(vr), .rst_bits(ir < 2), .rst_ready(rr),
 `endif
     .y_ready(yr), .y_valid(yv), .y_bits(yb),
+`ifdef RTPORT
+    .`RTPORT(`RTVAL),
+`endif
 `ifdef BUBBLES
     .advance(adv),
 `endif

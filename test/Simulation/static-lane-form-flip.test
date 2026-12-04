@@ -1,0 +1,23 @@
+# REQUIRES: verilator, foldscout
+# A run-time lane count where the lanes are kept in wide words: the lanes
+# stay packed in their holders' models as plain FoldSim keeps them, each
+# model generalized over the number of lanes as a size (--runtime-widths:
+# the copies past a value's count absent -- their state, their ports, their
+# terms in a reduction). No lane is folded in time: the frame is plain
+# FoldSim's at the largest value. Each built once at the largest and
+# matched at every value, plain and with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/lane_split
+#
+# The packed form beside a generate flip (chan.sv -DEN: a buffer on `neg` or
+# a wire in its place): a size beside a flip is a mix (not one enable of
+# their 16 combinations), EN the enable and N checked on the united designs.
+# The united top's instances carry the values of EN they are at; the ports a
+# value of N has not are left out of them with those attributes kept.
+# RUN: foldscout --param N=2..9 --param EN=0,1 --runtime-widths --srcs chan.f --top ChanTop --out %t/n ChanLsu ChanMem > %t/n.log 2>&1
+# RUN: FileCheck %s --check-prefix=NLOG < %t/n.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/n/foldscout.json --verilator %verilator --work %t/nrun --pick 0,3,6,9,12,15 --ports-macro COUNT --define TOP=ChanTop %S/Inputs/tb_perow.sv chan.sv %t/n/foldsim_sim.sv > %t/nrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=NSWEEP < %t/nrun.log
+# NLOG: foldscout: N, EN: parameters of several kinds, 16 combinations of their values
+# NLOG: foldscout: EN = 0,1: an enable beside N (modules elaborated at some values only: ChanBuf at EN=1): they are checked on the design united over its values at each of their combinations
+# NLOG: foldscout: run matrix: 16 configurations, inputs param_EN, param_N
+# NSWEEP: ALL 6 of 16 configurations match

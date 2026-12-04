@@ -1,0 +1,43 @@
+# REQUIRES: foldscout
+# FoldScout, a parent that drives every instance and a chain's end read back.
+# Inputs/count_arbiter/top.sv is a round-robin arbiter over N ports in chain
+# form: the parent gives every port the pointer and the grant's index (each
+# port compares its own), and every port reads the end of the AND chain.
+# - The parent's model has an output per port: those of the ports a count
+#   leaves out go with them (and the netlist's constants only they were
+#   given), so each smaller design is the largest with instances left out.
+# - The chain's end, which every port reads, passes through the parent's
+#   model (foldsim-extract-models relay-broadcasts, which foldscout sets):
+#   the parent reads the last port kept, and no port reads one left out.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/count_arbiter
+# RUN: foldscout --param N=2..4 --srcs top.f --top Top --out %t/arb Port > %t/arb.log 2>&1
+# RUN: FileCheck %s --check-prefix=ARB < %t/arb.log
+# RUN: FileCheck %s --check-prefix=PLAN < %t/arb/schedule.txt
+# RUN: FileCheck %s --check-prefix=RELAY < %t/arb/models.mlir
+# Without the relay, each port reads the last port's output itself: the read
+# of an instance the count leaves out is named (the driver alone, as the
+# check is foldscout's).
+# RUN: foldsim --srcs top.f --top Top --out %t/direct --static --models-only --define N=4 Port > %t/direct.log 2>&1
+# RUN: FileCheck %s --check-prefix=DIRECT < %t/direct/models.mlir
+# One port: the netlist gives it the grant's index as a constant and its own
+# AND, other wiring than a port's of several. Refused, with the lines that
+# differ.
+# RUN: not foldscout --param N=1..4 --check-only --srcs top.f --top Top --out %t/one Port > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=ONE < %t/one.log
+
+# ARB: foldscout: N = 2..4: Port x2..4 (2: 2, 3: 3, 4: 4)
+# ARB: foldscout: N=2 (Port x2): netlist and models as count 2 keeps them
+# ARB: foldscout: N=3 (Port x3): netlist and models as count 3 keeps them
+# ARB: --relay-broadcasts {{.*}}--define N=4 --runtime-counts Port:2
+# PLAN: runtime count Port: 2..4
+# PLAN: count 2: frame 8
+# PLAN: count 3: frame 9
+# PLAN: count 4: frame 10
+# The end of the AND chain: an input of the parent's model from the last
+# port, an output of it to every port.
+# RELAY: hw.module private @Top_model({{.*}}in %g_3_p_and_out : i1{{.*}}out g_0_p_go : i1{{.*}}out g_3_p_go : i1
+# RELAY: "g_0.p" @Port({{.*}}go: %logic.g_0_p_go: i1
+# DIRECT: "g_0.p" @Port({{.*}}go: %g_3.p.and_out: i1
+# ONE: foldscout: N=1: the design is not the largest one with instances left out, bits apart:
+# ONE: module Top: expected, absent:
+# ONE: foldscout: N does not act as a count of Port at N=1: no simulator built

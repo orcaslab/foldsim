@@ -1,0 +1,390 @@
+# REQUIRES: foldscout
+# FoldScout: one simulator for a range of a design parameter. `foldscout
+# --param N=1..4` elaborates the design at every N of the range, finds the
+# model whose instance count follows N, and checks that each smaller design
+# is the largest one with instances left out, as a run-time count keeps them
+# (the last instance's reader reading the last one kept); then builds the
+# simulator at N = 4 with that model's count a run-time input.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/count_chain
+# RUN: foldscout --param N=1..4 --srcs top.f --top Top --out %t/chain Leaf > %t/chain.log 2>&1
+# RUN: FileCheck %s --check-prefix=CHAIN < %t/chain.log
+# RUN: FileCheck %s --check-prefix=JSON < %t/chain/foldscout.json
+# RUN: FileCheck %s --check-prefix=PLAN < %t/chain/schedule.txt
+# A part of the range: the least count is its lowest value's.
+# RUN: foldscout --param N=3..4 --check-only --srcs top.f --top Top --out %t/part Leaf > %t/part.log 2>&1
+# RUN: FileCheck %s --check-prefix=PART < %t/part.log
+# A design whose own logic reads every instance (a sum over the leaves) is
+# not the same logic at another N: refused, with what differs, and no
+# simulator is built.
+# RUN: cd %S/Inputs/count_star
+# RUN: not foldscout --param N=1..4 --srcs top.f --top Top --out %t/star Leaf > %t/star.log 2>&1
+# RUN: FileCheck %s --check-prefix=STAR < %t/star.log
+# RUN: not ls %t/star/foldsim_sim.sv
+# A parameter that changes nothing.
+# RUN: cd %S/Inputs/count_chain
+# RUN: not foldscout --param M=1..2 --srcs top.f --top Top --out %t/none Leaf > %t/none.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/none.log
+# A latency: no instance count follows L, and with the latency taken out of
+# every pipeline (foldsim-collapse-pipelines) the models are the same at
+# every L, so the designs differ in stages of delay alone. The simulator is
+# built at L = 8 with the pipeline's latency a run-time input.
+# RUN: cd %S/Inputs/latency_pipe
+# RUN: foldscout --param L=3..8 --srcs top.f --top Top --out %t/lat Unit > %t/lat.log 2>&1
+# RUN: FileCheck %s --check-prefix=LAT < %t/lat.log
+# RUN: FileCheck %s --check-prefix=LATJSON < %t/lat/foldscout.json
+# A pipeline in the logic of a class that holds another class: its model
+# (Unit_model) has one instance in its netlist, and the netlist two, so it
+# is a model of two instances and its pipeline is folded and built.
+# RUN: cd %S/Inputs/latency_nested
+# RUN: foldscout --param L=3..5 --srcs top.f --top Top --out %t/nested Unit Leaf > %t/nested.log 2>&1
+# RUN: FileCheck %s --check-prefix=NESTED < %t/nested.log
+# A size whose memory carries a synthesis hint (sv.attributes): the
+# generalized model keeps it, and is the design's at every value.
+# RUN: cd %S/Inputs/size_hint
+# RUN: foldscout --check-only --param ENTRIES=4,8,16 --srcs top.f --top Top --out %t/hint Table > %t/hint.log 2>&1
+# RUN: FileCheck %s --check-prefix=HINT < %t/hint.log
+# A pipeline whose logic depends on its stages (one more added at each) is
+# not the same function at another L: refused.
+# RUN: cd %S/Inputs/latency_logic
+# RUN: not foldscout --param L=4..6 --srcs top.f --top Top --out %t/logic Unit > %t/logic.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOGIC < %t/logic.log
+# RUN: not ls %t/logic/foldsim_sim.sv
+# Chains: a valid bit and the tags beside it in reset shift chains. With
+# their latency taken out too (each chain its elements read, from the
+# farthest from its end), a gated pipeline and its valid chain that follow L
+# together are accepted and built with --runtime-latencies alone (the valid
+# chain follows the pipeline); chains alone that follow L are built with
+# --runtime-chains, a chain of fixed depth beside them staying.
+# RUN: cd %S/Inputs/chain_both
+# RUN: foldscout --param L=3..8 --srcs top.f --top Top --out %t/cboth Unit > %t/cboth.log 2>&1
+# RUN: FileCheck %s --check-prefix=CBOTH < %t/cboth.log
+# RUN: FileCheck %s --check-prefix=CBOTHJSON < %t/cboth/foldscout.json
+# RUN: cd %S/Inputs/chain_alone
+# RUN: foldscout --param L=2..8 --srcs top.f --top Top --out %t/calone Unit > %t/calone.log 2>&1
+# RUN: FileCheck %s --check-prefix=CALONE < %t/calone.log
+# RUN: FileCheck %s --check-prefix=CALONEJSON < %t/calone/foldscout.json
+# RUN: ls %t/calone/foldsim_sim.sv
+# Refused: a chain read in the middle at a place that does not keep its
+# distance from the end (element 2 whatever L), and tags reset to L (the
+# chain's update depends on L).
+# RUN: cd %S/Inputs/chain_mid
+# RUN: not foldscout --param L=3..8 --srcs top.f --top Top --out %t/cmid Unit > %t/cmid.log 2>&1
+# RUN: FileCheck %s --check-prefix=CMID < %t/cmid.log
+# RUN: not ls %t/cmid/foldsim_sim.sv
+# RUN: cd %S/Inputs/chain_logic
+# RUN: not foldscout --param L=3..8 --srcs top.f --top Top --out %t/clogic Unit > %t/clogic.log 2>&1
+# RUN: FileCheck %s --check-prefix=CLOGIC < %t/clogic.log
+# RUN: not ls %t/clogic/foldsim_sim.sv
+# Copies of the counted model: the instances are numbered in the netlist's
+# order whatever copies simulate them, so the check is the same and the
+# options go to the build. count_fan at one leaf is not the largest design
+# with leaves left out as the models are written (its top adds the first
+# leaf's output to the last one's, one leaf's to itself there, which the
+# import folds to a shift). It is the largest design's top with its two
+# inputs one, as a count of one feeds them: checked so at N = 1 (the top's
+# model of the largest design, its ports brought to the design's at 1,
+# against the model elaborated there), and held.
+# RUN: cd %S/Inputs/count_fan
+# RUN: foldscout --param N=2..8 --copies Leaf:2 --interleave-copies --srcs top.f --top Top --out %t/fan Leaf > %t/fan.log 2>&1
+# RUN: FileCheck %s --check-prefix=FAN < %t/fan.log
+# RUN: FileCheck %s --check-prefix=FANPLAN < %t/fan/schedule.txt
+# RUN: foldscout --param N=1..8 --check-only --srcs top.f --top Top --out %t/fan1 Leaf > %t/fan1.log 2>&1
+# RUN: FileCheck %s --check-prefix=FAN1 < %t/fan1.log
+# Models in lock step (count_lock: a cell and a unit a lane, cell i and
+# unit i reading each other): not the largest design under each model's
+# rule alone, they are checked together and built together, on one count.
+# RUN: cd %S/Inputs/count_lock
+# RUN: foldscout --param N=1..4 --srcs top.f --top Top --out %t/lock Cell Unit > %t/lock.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOCK < %t/lock.log
+# RUN: FileCheck %s --check-prefix=LOCKJSON < %t/lock/foldscout.json
+# RUN: ls %t/lock/foldsim_sim.sv
+# Two parameters, each with the model whose count follows it: every
+# combination of their values is compared with the largest under both
+# models' rules, and the simulator takes a count input a model.
+# RUN: cd %S/Inputs/count_two
+# RUN: foldscout --param N=1..4 --param M=1..3 --srcs top.f --top Top --out %t/two Leaf Node > %t/two.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWO < %t/two.log
+# RUN: FileCheck %s --check-prefix=TWOJSON < %t/two/foldscout.json
+# RUN: FileCheck %s --check-prefix=TWOPLAN < %t/two/schedule.txt
+# A count whose logic brings an RTL module at some of its values only
+# (Inputs/count_two_helper: the top's sum a module of its own from three
+# nodes on) is a count all the same, not a generate flip beside the other
+# count: a count input a model, no design a value.
+# RUN: cd %S/Inputs/count_two_helper
+# RUN: foldscout --param N=1..4 --param M=1..4 --check-only --srcs top.f --top Top --out %t/twoh Leaf Node > %t/twoh.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWOH < %t/twoh.log
+# TWOH-NOT: an enable beside
+# TWOH: foldscout: N = 1..4: Leaf x1..4 (1: 1, 2: 2, 3: 3, 4: 4)
+# TWOH: foldscout: M = 1..4: Node x1..4 (1: 1, 2: 2, 3: 3, 4: 4)
+# TWOH: foldscout: run matrix: 16 configurations, inputs count_Leaf, count_Node
+# Nested: N is the leaves in each core (their count in the netlist that
+# holds them, a module of three instances), C the cores, a netlist counted
+# by its own logic's model. FoldScout adds --nest to the build.
+# RUN: cd %S/Inputs/count_cores
+# RUN: foldscout --param N=1..4 --param C=1..3 --srcs top.f --top Top --out %t/cores Leaf Core > %t/cores.log 2>&1
+# RUN: FileCheck %s --check-prefix=CORES < %t/cores.log
+# RUN: FileCheck %s --check-prefix=CORESJSON < %t/cores/foldscout.json
+# RUN: FileCheck %s --check-prefix=CORESPLAN < %t/cores/schedule.txt
+# What several parameters do not take, each refused by name: a parameter
+# given twice; one that no count follows; a count that follows two (the
+# leaves of the whole design, with the cores not a class); a model with
+# instances in a second netlist (a leaf of the top's own); a counted netlist
+# with no logic's model to count it by (a driver that writes such models).
+# RUN: not foldscout --param N=1..2 --param N=1..3 --srcs top.f --top Top --out %t/tw Leaf Core > %t/tw.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWICE < %t/tw.log
+# RUN: not foldscout --param N=1..2 --param Q=1..3 --check-only --srcs top.f --top Top --out %t/nq Leaf Core > %t/nq.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOQ < %t/nq.log
+# RUN: not foldscout --param N=1..2 --param C=1..2 --check-only --srcs top.f --top Top --out %t/nc Leaf > %t/nc.log 2>&1
+# RUN: FileCheck %s --check-prefix=BOTH < %t/nc.log
+# RUN: not foldscout --param N=1..3 --define EXTRA --check-only --srcs top.f --top Top --out %t/ex Leaf Core > %t/ex.log 2>&1
+# RUN: FileCheck %s --check-prefix=EXTRA < %t/ex.log
+# RUN: not foldscout --param C=1..3 --check-only --foldsim %S/Inputs/scout_bare_driver.py --out %t/bare > %t/bare.log 2>&1
+# RUN: FileCheck %s --check-prefix=BARE < %t/bare.log
+# A size: no instance count and no pipeline's stages follow ENTRIES, and the
+# Table models differ between the values (the listed ones: sizes are powers
+# of two). They are generalized into one model, its constants that follow
+# ENTRIES run-time inputs (foldsim-generalize-sizes); what moves is reported;
+# each value is then checked on its own (the model with the value's constants
+# bound, at the bits its values need, is the design's at that value) and the
+# simulator built at the largest, the parameter's value its input.
+# RUN: cd %S/Inputs/size_table
+# RUN: foldscout --param ENTRIES=2,4,8,16 --srcs top.f --top Top --out %t/size Table > %t/size.log 2>&1
+# RUN: FileCheck %s --check-prefix=SIZE < %t/size.log
+# RUN: FileCheck %s --check-prefix=SIZEJSON < %t/size/foldscout.json
+# RUN: FileCheck %s --check-prefix=SIZEPLAN < %t/size/schedule.txt
+# RUN: FileCheck %s --check-prefix=SIZEPORT < %t/size/foldsim_sim.sv
+# A range with a value at which the model is other logic (a generate
+# threshold: the queue of 2 entries passes its input on while empty): left
+# out by name, tried at the constants the other values suggest and refused
+# by the check, with the values that hold; nothing is built. --restrict
+# builds the simulator of those. At a depth that is not a power of two the
+# simulator's memory has more rows than the design's: the condition the
+# check rests on there (no address past the depth) is reported.
+# RUN: cd %S/Inputs/size_queue
+# RUN: not foldscout --param DEPTH=2..8 --srcs top.f --top Top --out %t/range Queue > %t/range.log 2>&1
+# RUN: FileCheck %s --check-prefix=RANGE < %t/range.log
+# RUN: not ls %t/range/foldsim_sim.sv
+# RUN: foldscout --param DEPTH=2..8 --restrict --srcs top.f --top Top --out %t/held Queue > %t/held.log 2>&1
+# RUN: FileCheck %s --check-prefix=HELD < %t/held/foldscout.json
+# RUN: FileCheck %s --check-prefix=HELDPLAN < %t/held/schedule.txt
+# A value whose elaboration is only folded another way by the import (a FIFO
+# of depth 2: one-bit pointers, a compare against zero) is not the same
+# logic to generalize from, but it is the generalized model at the constants
+# the other values suggest: the check passes at it, and it is held.
+# RUN: cd %S/Inputs/size_fifo
+# RUN: foldscout --param DEPTH=2,4,8,16 --check-only --srcs top.f --top Top --out %t/fold Fifo > %t/fold.log 2>&1
+# RUN: FileCheck %s --check-prefix=FOLDED < %t/fold.log
+# RUN: FileCheck %s --check-prefix=FOLDEDJSON < %t/fold/foldscout.json
+# A design whose logic changes with the size (the table's index a hash of
+# the address, as many XOR terms as index-sized pieces) is refused, with
+# what differs.
+# RUN: cd %S/Inputs/size_table
+# RUN: not foldscout --param ENTRIES=4,8,16 --define HASH=1 --srcs top.f --top Top --out %t/hash Table > %t/hash.log 2>&1
+# RUN: FileCheck %s --check-prefix=HASH < %t/hash.log
+# RUN: not ls %t/hash/foldsim_sim.sv
+# A bound on a table's entries. A fully associative table (a valid bit, a
+# key and a comparator an entry: Inputs/size_cam) is not the same logic at
+# another number of entries: as written it is refused, with the operations
+# that differ.
+# RUN: cd %S/Inputs/size_cam
+# RUN: not foldscout --param ENTRIES=2,4,8 --srcs top.f --top Top --out %t/cam Cam > %t/cam.log 2>&1
+# RUN: FileCheck %s --check-prefix=CAM < %t/cam.log
+# RUN: not ls %t/cam/foldsim_sim.sv
+# Where the design takes the bound on an input (with MASKED defined, `usable`:
+# a bit an entry the table may use, tied to ENTRIES ones), that input is what follows
+# ENTRIES, and the table of 8 entries with n usable is the table of n if no
+# entry past n is ever valid. That is checked at each value: with the input
+# tied, the model of 8 entries and the model of n, each brought to the bits
+# and the state its values need, are the same. The simulator is the one of 8
+# entries, its `usable` the value listed for param_ENTRIES.
+# RUN: foldscout --param ENTRIES=2,4,8 --define MASKED=1 --srcs top.f --top Top --out %t/masked Cam > %t/masked.log 2>&1
+# RUN: FileCheck %s --check-prefix=MASKED < %t/masked.log
+# RUN: FileCheck %s --check-prefix=MASKEDJSON < %t/masked/foldscout.json
+# RUN: FileCheck %s --check-prefix=MASKEDPLAN < %t/masked/schedule.txt
+# A table that applies the bound to `full` alone (with LEAKY defined: a put
+# into a full table takes an entry past the bound) does not keep the
+# invariant: refused.
+# RUN: not foldscout --param ENTRIES=2,4,8 --define MASKED=1 --define LEAKY=1 --srcs top.f --top Top --out %t/leaky Cam > %t/leaky.log 2>&1
+# RUN: FileCheck %s --check-prefix=LEAKY < %t/leaky.log
+# RUN: not ls %t/leaky/foldsim_sim.sv
+# A bound that is a number (the wrap value of Inputs/rt_bound's counters,
+# tied to B) is found the same way.
+# RUN: cd %S/Inputs/rt_bound
+# RUN: foldscout --param B=1..8 --check-only --srcs top.f --top Top --out %t/bound Unit Solo > %t/bound.log 2>&1
+# RUN: FileCheck %s --check-prefix=BOUND < %t/bound.log
+# CHAIN: foldscout: N = 1..4: Leaf x1..4
+# CHAIN: foldscout: N=1 (Leaf x1): netlist and models as count 1 keeps them
+# CHAIN: foldscout: N=2 (Leaf x2): netlist and models as count 2 keeps them
+# CHAIN: foldscout: N=3 (Leaf x3): netlist and models as count 3 keeps them
+# CHAIN: --runtime-counts Leaf:1
+# JSON: "model": "Leaf",
+# JSON: "most": 4,
+# JSON: "least": 1,
+# JSON: "port": "count_Leaf",
+# JSON: "exact": true,
+# PLAN: runtime count Leaf: 1..4
+# PLAN-NEXT: count 1: frame 7
+# PART: foldscout: N = 3..4: Leaf x3..4
+# PART: foldscout: N=3 (Leaf x3): netlist and models as count 3 keeps them
+# STAR: foldscout: N=3 (Leaf x3): the design is not the largest one with instances left out:
+# STAR: module Top_model:
+# STAR: foldscout: N does not act as a count of Leaf at N=1, N=2, N=3: no simulator built
+# NONE: foldscout: M changes neither an instance count nor a pipeline's stages
+# LAT: foldscout: L=3: the models are the largest value's but for stages of delay
+# LAT: foldscout: L=7: the models are the largest value's but for stages of delay
+# LAT: foldscout: Unit pipeline 0: 3..8 stages
+# LAT: --runtime-latencies Unit:0:3
+# LAT: runtime latency Unit fold0: 3..8 (a store of 7 slots)
+# LATJSON: "kind": "latency",
+# LATJSON: "port": "latency_Unit_fold0"
+# LATJSON: "exact": true,
+# HINT: foldscout: ENTRIES=4: Table with the constants of 4 bound: the design's at ENTRIES=4
+# HINT: foldscout: ENTRIES=16: Table with the constants of 16 bound: the design's at ENTRIES=16
+# NESTED: foldscout: Unit_model pipeline 0: 3..5 stages
+# NESTED-NOT: has one instance
+# NESTED: runtime latency Unit_model fold0: 3..5
+# NESTED: foldsim: Top_model x1, Leaf x2, Unit_model x2
+# LOGIC: foldscout: L=4: the design is not the largest one less stages of delay:
+# LOGIC: module Unit:
+# LOGIC: foldscout: L does not act as a latency: no simulator built
+# FAN: foldscout: N = 2..8: Leaf x2..8
+# FAN: foldscout: N=2 (Leaf x2): netlist and models as count 2 keeps them
+# FAN: foldscout: N=7 (Leaf x7): netlist and models as count 7 keeps them
+# FAN: --copies Leaf:2 --interleave-copies {{.*}} --define N=8 --runtime-counts Leaf:2
+# (The last leaf read first, in the copies' own rotation: the frame is 7 at every count.)
+# FANPLAN: runtime count Leaf: 2..8
+# FANPLAN-NEXT: count 2: frame 7;
+# FANPLAN: count 8: frame 7
+# FAN1: foldscout: N=1: Top_model is not the same logic as at N=8:
+# FAN1: foldscout: N=1: held: the generalized model at the constants the other values suggest is the design's at N=1
+# FAN1: foldscout: N=1 (Leaf x1): the wiring as the counts keep it; Top_model with the constants of the value bound: the design's
+# TWO: foldscout: N = 1..4: Leaf x1..4
+# TWO: foldscout: M = 1..3: Node x1..3
+# TWO: foldscout: N=1, M=1 (Leaf x1, Node x1): netlists and models as the counts keep them
+# TWO: foldscout: N=4, M=2 (Leaf x4, Node x2): netlists and models as the counts keep them
+# TWO: --define N=4 --define M=3 --runtime-counts Leaf:1,Node:1
+# TWOJSON: "kind": "count",
+# TWOJSON: "exact": true,
+# TWOJSON: "port": "count_Leaf"
+# TWOJSON: "port": "count_Node"
+# TWOPLAN: runtime count Leaf: 1..4
+# TWOPLAN-NEXT: runtime count Node: 1..3
+# TWOPLAN-NEXT: counts Leaf 1, Node 1: frame 8
+# CORES: foldscout: N = 1..4: Leaf x1..4 (1: 1, 2: 2, 3: 3, 4: 4) in each Core
+# CORES: foldscout: C = 1..3: Core x1..3
+# CORES: foldscout: N=1, C=1 (Leaf x1, Core x1): netlists and models as the counts keep them
+# CORES: foldscout: N=3, C=2 (Leaf x3, Core x2): netlists and models as the counts keep them
+# CORES: --define N=4 --define C=3 --nest --runtime-counts Leaf:1,Core_model:1
+# CORESJSON: "holder": "Core",
+# CORESJSON: "port": "count_Leaf"
+# CORESJSON: "module": "Core",
+# CORESJSON: "port": "count_Core_model"
+# CORESJSON: "nested": true,
+# CORESPLAN: runtime count Leaf: 1..4 under each of 3 Core_model
+# CORESPLAN-NEXT: runtime count Core_model: 1..3
+# TWICE: foldscout: --param N given twice
+# NOQ: foldscout: nothing of the design follows Q (no instance count, no pipeline's stages or chain's depth, no model's logic, no generate condition): no simulator built
+# BOTH: foldscout: the count of Leaf in Top follows N, C: not a count of one parameter
+# EXTRA: foldscout: Leaf, whose count in Core follows N, has instances in other netlists too (not supported yet)
+# BARE: foldscout: Core, whose count follows C, is a netlist with no logic of its own (Core_model): nothing to count it by (not supported yet)
+# CBOTH: foldscout: L=3: the models are the largest value's but for stages of delay
+# CBOTH: foldscout: Unit pipeline 0: 3..8 stages (3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8), its valid chain 0 with it
+# CBOTH: --runtime-latencies Unit:0:3
+# CBOTH-NOT: --runtime-chains
+# CBOTH: runtime chain Unit chain 0: 8 deep, following fold0
+# CBOTHJSON: "valid_chain": 0
+# CBOTHJSON: "chains": [],
+# CBOTHJSON: "exact": true,
+# CALONE: foldscout: L=2: the models are the largest value's but for stages of delay
+# CALONE: foldscout: Unit chain 0: 2..8 deep (2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8)
+# CALONE-NOT: Unit chain 1:
+# CALONE: --runtime-chains Unit:0:2
+# CALONE: runtime chain Unit chain 0: 8 deep, its own input
+# CALONEJSON: "chains": [
+# CALONEJSON: "port": "latency_Unit_chain0"
+# CALONEJSON: "exact": true,
+# CMID: foldscout: L=3: the design is not the largest one less stages of delay:
+# CMID: module Unit:
+# CMID: foldscout: L does not act as a latency: no simulator built
+# CLOGIC: foldscout: L=3: the design is not the largest one less stages of delay:
+# CLOGIC: module Unit: not expected: %c3_i3 = hw.constant 3 : i3
+# CLOGIC: foldscout: L does not act as a latency: no simulator built
+# SIZE: foldscout: ENTRIES = 2,4,8,16: a size of Table
+# SIZE-NEXT: foldscout: Table: shift ENTRIES_k0 (3 bits): 2: 1, 4: 2, 8: 3, 16: 4
+# SIZE-NEXT: foldscout: Table: mask ENTRIES_k1 (4 bits): 2: 1, 4: 3, 8: 7, 16: 15
+# SIZE-NEXT: foldscout: Table: mask ENTRIES_k2 (16 bits): 2: 3, 4: 15, 8: 255, 16: 65535
+# SIZE-DAG: foldscout: Table: memory tags: 2: 2 x 11, 4: 4 x 10, 8: 8 x 9, 16: 16 x 8
+# SIZE-DAG: foldscout: Table: register valid: 2: 2 bits, 4: 4 bits, 8: 8 bits, 16: 16 bits
+# SIZE: foldscout: ENTRIES=2: Table with the constants of 2 bound: the design's at ENTRIES=2
+# SIZE-NEXT: foldscout: ENTRIES=4: Table with the constants of 4 bound: the design's at ENTRIES=4
+# SIZE-NEXT: foldscout: ENTRIES=8: Table with the constants of 8 bound: the design's at ENTRIES=8
+# SIZE-NEXT: foldscout: ENTRIES=16: Table with the constants of 16 bound: the design's at ENTRIES=16
+# SIZE: --runtime-sizes Table:ENTRIES=16:2=
+# SIZEJSON: "kind": "size",
+# SIZEJSON: "port": "param_ENTRIES",
+# SIZEJSON: "model": "Table",
+# SIZEJSON: "name": "ENTRIES_k0",
+# SIZEJSON: "role": "shift",
+# SIZEJSON: "exact": true,
+# SIZEJSON: "name": "param_ENTRIES",
+# SIZEJSON-NEXT: "bits": 5,
+# SIZEJSON: "16": 16
+# SIZEPLAN: runtime input Table:ENTRIES_k0 (3 bits): param_ENTRIES = 16: 4, 2: 1, 4: 2, 8: 3
+# SIZEPORT: input [4:0] param_ENTRIES
+# RANGE: foldscout: DEPTH = 2,3,4,5,6,7,8: a size of Queue
+# RANGE-NEXT: foldscout: DEPTH=2: Queue is not the same logic as at DEPTH=8:
+# RANGE: foldscout: DEPTH=2: refused: nor is it the generalized model at the constants the other values suggest
+# RANGE: foldscout: DEPTH=3: Queue with the constants of 3 bound: the design's at DEPTH=3
+# RANGE-NEXT: foldscout:     on a condition not checked: memory 'mem' of 'Queue': 3 rows against 4, the same if no address is past row 2 (undefined in the design)
+# RANGE-NEXT: foldscout: DEPTH=4: Queue with the constants of 4 bound: the design's at DEPTH=4
+# RANGE-NEXT: foldscout: DEPTH=5: Queue with the constants of 5 bound: the design's at DEPTH=5
+# RANGE: foldscout: DEPTH does not act as a size at DEPTH=2 (it does at 3,4,5,6,7,8: --param DEPTH=3,4,5,6,7,8, or --restrict): no simulator built
+# HELD: "exact": false,
+# HELD: "held": [
+# HELD-NEXT: 3,
+# HELD-NEXT: 4,
+# HELD: "conditions": {
+# HELD-NEXT: "3": [
+# HELD-NEXT: "memory 'mem' of 'Queue': 3 rows against 4, the same if no address is past row 2"
+# HELD: "refused": {
+# HELD-NEXT: "2": [
+# HELDPLAN: runtime input Queue:DEPTH_k0 (3 bits): param_DEPTH = 8: 7, 3: 3, 4: 3, 5: 7, 6: 7, 7: 7
+# FOLDED: foldscout: DEPTH=2: Fifo is not the same logic as at DEPTH=16:
+# FOLDED: foldscout: DEPTH=2: held: the generalized model at the constants the other values suggest is the design's at DEPTH=2
+# FOLDED: foldscout: Fifo: mask DEPTH_k0 (4 bits): 2: 1, 4: 3, 8: 7, 16: 15
+# FOLDED: foldscout: DEPTH=2: Fifo with the constants of 2 bound: the design's at DEPTH=2
+# FOLDEDJSON: "exact": true,
+# FOLDEDJSON: "suggested": [
+# FOLDEDJSON-NEXT: 2
+# HASH: foldscout: ENTRIES=4: Table is not the same logic as at ENTRIES=16:
+# HASH-NEXT: comb.xor {{.*}} where ENTRIES=16 has `{{.*}} = comb.xor {{.*}}` (another number of operands)
+# HASH: foldscout: ENTRIES does not act as a size: no two values at which Table is the same logic: no simulator built
+# CAM: foldscout: ENTRIES=4: Cam is not the same logic as at ENTRIES=8:
+# CAM-NEXT: comb.concat {{.*}} : i1, i1, i1, i1` where ENTRIES=8 has `{{.*}} = comb.concat {{.*}} : i1, i1, i1, i1, i1, i1, i1, i1` (another number of operands) (from output 'hit')
+# CAM: foldscout: ENTRIES does not act as a size: no two values at which Cam is the same logic: no simulator built
+# MASKED: foldscout: ENTRIES = 2,4,8: a bound on Cam:usable
+# MASKED-NEXT: foldscout: Cam: input usable (8 bits): 2: 3, 4: 15, 8: 255
+# MASKED-NEXT: foldscout: ENTRIES=2: Cam of ENTRIES=8 with the inputs of 2: the design's at ENTRIES=2
+# MASKED-NEXT: foldscout: ENTRIES=4: Cam of ENTRIES=8 with the inputs of 4: the design's at ENTRIES=4
+# MASKED-NEXT: foldscout: ENTRIES=8: Cam of ENTRIES=8 with the inputs of 8: the design's at ENTRIES=8
+# MASKED-NEXT: --runtime-inputs Cam:usable=param_ENTRIES@2=3/4=15/8=255
+# MASKEDJSON: "kind": "size",
+# MASKEDJSON: "exact": true,
+# MASKEDJSON: "bound": [
+# MASKEDJSON: "model": "Cam",
+# MASKEDJSON-NEXT: "input": "usable",
+# MASKEDJSON: "name": "param_ENTRIES",
+# MASKEDPLAN: runtime input Cam:usable (8 bits): param_ENTRIES = 2: 3, 4: 15, 8: 255
+# LEAKY: foldscout: ENTRIES = 2,4,8: a bound on Cam:usable
+# LEAKY: foldscout: ENTRIES=2: refused: the design at ENTRIES=8 with the inputs of 2 is not the design at ENTRIES=2:
+# LEAKY: foldsim-same-model: 'Cam' is not the model of
+# LEAKY: foldscout: ENTRIES=4: refused: the design at ENTRIES=8 with the inputs of 4 is not the design at ENTRIES=4:
+# LEAKY: foldscout: ENTRIES does not act as a bound on Cam:usable: no simulator built
+# BOUND: foldscout: B = 1,2,3,4,5,6,7,8: a bound on Solo:limit, Unit:bound
+# BOUND: foldscout: B=1: Solo, Unit of B=8 with the inputs of 1: the design's at B=1
+# LOCK: foldscout: the counts of Cell, Unit move in lock step: checked together
+# LOCK: foldscout: N=3 (Cell x3, Unit x3): netlists and models as the counts keep them
+# LOCK: --runtime-counts Cell+Unit:1
+# LOCKJSON: "together": true
+# LOCKJSON: "model": "Unit"
+# LOCKJSON: "port": "count_Cell"

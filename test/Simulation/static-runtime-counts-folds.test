@@ -1,0 +1,74 @@
+# REQUIRES: verilator, foldscout
+# Run-time instance counts with folded pipelines' stores off chip.
+# Driver/Inputs/count_fold_stream: N leaves in a chain, the leaf of
+# Driver/Inputs/fold_stream (four folded pipelines, stores of 1 to 600 bits
+# a row), against models of the kernel's controllers
+# (Inputs/tb_vmem_multi.sv), each count against the design built with that
+# many leaves, answers a host cycle on and 5 to 60 on, stalled channels,
+# controllers out of room.
+# fold-store-stream: a streamed store's landing is counted in its class's
+# state passes and placed by the positions between them, which an instance
+# a count leaves out does not pass: with a count the folded stores are not
+# streamed (as without the option), with vmem-rings and fold-store-rings
+# too. (Streamed, the runs differed from the target at the smaller counts.)
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_fold_stream
+# RUN: foldsim --srcs top.f --top Top --out %t/a --static --fold-store-stream --runtime-counts Leaf:1 Leaf > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOSTREAM < %t/a.log
+# RUN: python3 %S/Inputs/vmem_bind.py %t/a/foldsim_sim.json %t/a
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/a -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/a/obj1 %S/Inputs/tb_vmem_multi.sv top.sv %t/a/foldsim_sim.sv > %t/a/build1.log 2>&1
+# RUN: %t/a/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | FileCheck %s
+# RUN: %t/a/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/a -DN=5 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/a/obj5 %S/Inputs/tb_vmem_multi.sv top.sv %t/a/foldsim_sim.sv > %t/a/build5.log 2>&1
+# RUN: %t/a/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 | FileCheck %s
+# RUN: %t/a/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/a -DN=16 -DRTPORT=count_Leaf -DRTVAL=16 -Mdir %t/a/obj16 %S/Inputs/tb_vmem_multi.sv top.sv %t/a/foldsim_sim.sv > %t/a/build16.log 2>&1
+# RUN: %t/a/obj16/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=1 | FileCheck %s
+# RUN: %t/a/obj16/Vtb +verilator+rand+reset+0 +verilator+seed+6 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/v --static --state-in-ram Leaf::4 --fold-store-stream --vmem-rings 4 --runtime-counts Leaf:1 Leaf > %t/v.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOSTREAM < %t/v.log
+# RUN: python3 %S/Inputs/vmem_bind.py %t/v/foldsim_sim.json %t/v
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/v -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/v/obj1 %S/Inputs/tb_vmem_multi.sv top.sv %t/v/foldsim_sim.sv > %t/v/build1.log 2>&1
+# RUN: %t/v/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=1 | FileCheck %s
+# RUN: %t/v/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/v -DN=3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/v/obj3 %S/Inputs/tb_vmem_multi.sv top.sv %t/v/foldsim_sim.sv > %t/v/build3.log 2>&1
+# RUN: %t/v/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=1 | FileCheck %s
+# RUN: %t/v/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+10 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --state-in-ram Leaf::4 --fold-store-stream --fold-store-rings 4 --runtime-counts Leaf:1 Leaf > %t/r.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOSTREAM < %t/r.log
+# RUN: python3 %S/Inputs/vmem_bind.py %t/r/foldsim_sim.json %t/r
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/r -DN=2 -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/r/obj2 %S/Inputs/tb_vmem_multi.sv top.sv %t/r/foldsim_sim.sv > %t/r/build2.log 2>&1
+# RUN: %t/r/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+11 +lo=1 | FileCheck %s
+# RUN: %t/r/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+12 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/r -DN=5 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/r/obj5 %S/Inputs/tb_vmem_multi.sv top.sv %t/r/foldsim_sim.sv > %t/r/build5.log 2>&1
+# RUN: %t/r/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+13 +lo=1 | FileCheck %s
+# RUN: %t/r/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+14 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# Folded stores in HBM read at the passes (fold-store-hbm): a store's
+# landing buffer is read a host cycle before the instance's next state pass,
+# after its results have landed, outAt + 2 host cycles after their issue: a
+# count's frame is outAt + 3 host cycles or more (a position kept). Without
+# that (FOLDSIM_COUNT_NO_LANDING) the run at one leaf, a frame of 7, differs.
+# RUN: foldsim --srcs top.f --top Top --out %t/h --static --fold-store-hbm 1 --state-scratch-bits 0 --runtime-counts Leaf:1 Leaf > %t/h.log 2>&1
+# RUN: FileCheck %s --check-prefix=LANDING < %t/h/schedule.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/h/foldsim_sim.json %t/h
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/h -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/h/obj1 %S/Inputs/tb_vmem_multi.sv top.sv %t/h/foldsim_sim.sv > %t/h/build1.log 2>&1
+# RUN: %t/h/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+15 +lo=1 | FileCheck %s
+# RUN: %t/h/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+16 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/h -DN=2 -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/h/obj2 %S/Inputs/tb_vmem_multi.sv top.sv %t/h/foldsim_sim.sv > %t/h/build2.log 2>&1
+# RUN: %t/h/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+17 +lo=1 | FileCheck %s
+# RUN: %t/h/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+18 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/h -DN=9 -DRTPORT=count_Leaf -DRTVAL=9 -Mdir %t/h/obj9 %S/Inputs/tb_vmem_multi.sv top.sv %t/h/foldsim_sim.sv > %t/h/build9.log 2>&1
+# RUN: %t/h/obj9/Vtb +verilator+rand+reset+0 +verilator+seed+19 +lo=1 | FileCheck %s
+# RUN: %t/h/obj9/Vtb +verilator+rand+reset+0 +verilator+seed+20 +lo=5 +hi=60 +full=30 +stall=20 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_NO_LANDING=1 foldsim --srcs top.f --top Top --out %t/hn --static --fold-store-hbm 1 --state-scratch-bits 0 --runtime-counts Leaf:1 Leaf > %t/hn.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOLANDING < %t/hn/schedule.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/hn/foldsim_sim.json %t/hn
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/hn -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/hn/obj1 %S/Inputs/tb_vmem_multi.sv top.sv %t/hn/foldsim_sim.sv > %t/hn/build1.log 2>&1
+# RUN: %t/hn/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | FileCheck %s --check-prefix=WRONG
+# NOSTREAM: fold-store-stream: the folded stores are not streamed (runtime-counts
+# LANDING: count 1: frame 8 (positions 1..14 left out); kept for a folded store in HBM, whose results land before the next state pass in a frame of 8 host cycles or more
+# LANDING-NEXT: count 2: frame 8 (positions 2..15 left out)
+# NOLANDING: count 1: frame 7 (positions 1..15 left out)
+# WRONG: {{^}}MISMATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
+# CHECK: {{^}}MATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}

@@ -1,0 +1,92 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with the links kept by the host cycles between
+# positions of the whole frame -- staged-links (a copy of an early link at a
+# position of its reads' window), link-rings (K entries, an entry read
+# before the write K entries on), csf-single-bank (one bank, every read
+# before the write): the positions those host cycles are counted from are
+# kept, as many as each needs (a staged link's copy position and the one
+# after it, a ring read's write position and the one before it and the read's
+# and the 3 after it, a single bank's last read and the 3 after it), and
+# those forms are for links of producers no count leaves instances out of; a
+# ring or a single bank of a counted class is built as without the option (a
+# staged or compact link of one: static-runtime-counts-staged.test). Each of FoldSim's designs for the option
+# behind a chain of N instances of Pre from the design's input
+# (Driver/Inputs/count_broadcast, count_stateless, count_ringlinks), the
+# count Pre's, against the design built at it (Inputs/tb_reset.sv), with
+# stalled channels and bubbles; the option's links are in the simulator.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_broadcast
+# RUN: foldsim --srcs top.f --top Top --out %t/sl --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --share-links --compact-links --staged-links --staged-link-memories --runtime-counts Pre:1 Lane Pre > %t/sl.log 2>&1
+# RUN: FileCheck %s --check-prefix=STAGED < %t/sl/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DRTPORT=count_Pre -DRTVAL=1 -Mdir %t/sl/obj1 %S/Inputs/tb_reset.sv top.sv %t/sl/foldsim_sim.sv > %t/sl/build1.log 2>&1
+# RUN: %t/sl/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DRTPORT=count_Pre -DRTVAL=4 -Mdir %t/sl/obj4 %S/Inputs/tb_reset.sv top.sv %t/sl/foldsim_sim.sv > %t/sl/build4.log 2>&1
+# RUN: %t/sl/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=6 -DRTPORT=count_Pre -DRTVAL=6 -Mdir %t/sl/obj6 %S/Inputs/tb_reset.sv top.sv %t/sl/foldsim_sim.sv > %t/sl/build6.log 2>&1
+# RUN: %t/sl/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 | FileCheck %s
+# Without the staged copies' positions (FOLDSIM_COUNT_NO_FORMS) count 5 leaves
+# a copy position out and the run differs; the fallback
+# (FOLDSIM_COUNT_KEEP_FORMS) keeps every position.
+# RUN: env FOLDSIM_COUNT_NO_FORMS=1 foldsim --srcs top.f --top Top --out %t/sln --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --share-links --compact-links --staged-links --staged-link-memories --runtime-counts Pre:1 Lane Pre > %t/sln.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOFORMS < %t/sln/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DRTPORT=count_Pre -DRTVAL=5 -Mdir %t/sln/obj5 %S/Inputs/tb_reset.sv top.sv %t/sln/foldsim_sim.sv > %t/sln/build5.log 2>&1
+# RUN: %t/sln/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 | FileCheck %s --check-prefix=WRONG
+# RUN: env FOLDSIM_COUNT_KEEP_FORMS=1 foldsim --srcs top.f --top Top --out %t/slk --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --share-links --compact-links --staged-links --staged-link-memories --runtime-counts Pre:1 Lane Pre > %t/slk.log 2>&1
+# RUN: FileCheck %s --check-prefix=KEPT < %t/slk/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DRTPORT=count_Pre -DRTVAL=5 -Mdir %t/sl/obj5 %S/Inputs/tb_reset.sv top.sv %t/sl/foldsim_sim.sv > %t/sl/build5.log 2>&1
+# RUN: %t/sl/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/count_stateless
+# RUN: foldsim --srcs top.f --top Top --out %t/sb --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --compact-links --link-block-depth 2 --csf-single-bank --runtime-counts Pre:1 Sm Agu Pre > %t/sb.log 2>&1
+# RUN: FileCheck %s --check-prefix=SINGLE < %t/sb/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DRTPORT=count_Pre -DRTVAL=1 -Mdir %t/sb/obj1 %S/Inputs/tb_reset.sv top.sv %t/sb/foldsim_sim.sv > %t/sb/build1.log 2>&1
+# RUN: %t/sb/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DRTPORT=count_Pre -DRTVAL=3 -Mdir %t/sb/obj3 %S/Inputs/tb_reset.sv top.sv %t/sb/foldsim_sim.sv > %t/sb/build3.log 2>&1
+# RUN: %t/sb/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=6 -DRTPORT=count_Pre -DRTVAL=6 -Mdir %t/sb/obj6 %S/Inputs/tb_reset.sv top.sv %t/sb/foldsim_sim.sv > %t/sb/build6.log 2>&1
+# RUN: %t/sb/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=30 | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/count_ringlinks
+# RUN: foldsim --srcs top.f --top Top --out %t/lr --static --nest --modulo --compact-links --share-links --zero-latency-links --zero-latency-chains --bubbles --csf-ready-copies Node:2 --csf-ready-cones --link-rings 8 --runtime-counts Pre:1 Node Grp Pre > %t/lr.log 2>&1
+# RUN: FileCheck %s --check-prefix=RINGS < %t/lr/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DBUBBLES -DRTPORT=count_Pre -DRTVAL=2 -Mdir %t/lr/obj2 %S/Inputs/tb_reset.sv top.sv %t/lr/foldsim_sim.sv > %t/lr/build2.log 2>&1
+# RUN: %t/lr/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+7 +stall=30 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=6 -DBUBBLES -DRTPORT=count_Pre -DRTVAL=6 -Mdir %t/lr/obj6 %S/Inputs/tb_reset.sv top.sv %t/lr/foldsim_sim.sv > %t/lr/build6.log 2>&1
+# RUN: %t/lr/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=30 +bubble=30 | FileCheck %s
+# Where no link of the design takes the form (Driver/Inputs/count_fan: its
+# only class of several instances is the counted one, whose links are built
+# as without the option), the option keeps no position: the frame at each
+# count is as without it.
+# RUN: cd %S/../Driver/Inputs/count_fan
+# RUN: foldsim --srcs top.f --top Top --out %t/nsl --static --define N=8 --staged-links --runtime-counts Leaf:1 Leaf > %t/nsl.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/nsl/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/nsl/obj1 %S/Inputs/tb_counts.sv top.sv %t/nsl/foldsim_sim.sv > %t/nsl/build1.log 2>&1
+# RUN: %t/nsl/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+81 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -Mdir %t/nsl/obj5 %S/Inputs/tb_counts.sv top.sv %t/nsl/foldsim_sim.sv > %t/nsl/build5.log 2>&1
+# RUN: %t/nsl/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+82 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/nlr --static --define N=8 --link-rings 2 --runtime-counts Leaf:1 Leaf > %t/nlr.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/nlr/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/nlr/obj1 %S/Inputs/tb_counts.sv top.sv %t/nlr/foldsim_sim.sv > %t/nlr/build1.log 2>&1
+# RUN: %t/nlr/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+83 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -Mdir %t/nlr/obj5 %S/Inputs/tb_counts.sv top.sv %t/nlr/foldsim_sim.sv > %t/nlr/build5.log 2>&1
+# RUN: %t/nlr/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+84 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/nsb --static --define N=8 --csf-single-bank --runtime-counts Leaf:1 Leaf > %t/nsb.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/nsb/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/nsb/obj1 %S/Inputs/tb_counts.sv top.sv %t/nsb/foldsim_sim.sv > %t/nsb/build1.log 2>&1
+# RUN: %t/nsb/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+85 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -Mdir %t/nsb/obj5 %S/Inputs/tb_counts.sv top.sv %t/nsb/foldsim_sim.sv > %t/nsb/build5.log 2>&1
+# RUN: %t/nsb/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+86 +stall=40 | FileCheck %s
+# NONE: II = 14
+# NONE: runtime count Leaf: 1..8
+# NONE-NEXT: count 1: frame 7 (positions 1..7 left out)
+# STAGED: count 1: frame 6 (positions 4..4 left out)
+# STAGED: count 5: frame 7
+# STAGED-NOT: every position kept
+# NOFORMS: count 5: frame 6 (positions 5..5 left out)
+# KEPT: count 1: frame 7 (every position kept for staged-links)
+# WRONG: {{^}}MISMATCH
+# STAGED: staged: 7 links
+# SINGLE: count 1: frame 8
+# SINGLE-NOT: every position kept
+# SINGLE: csf single-bank 6 (136 bits in one bank), two banks 6
+# RINGS: count 1: frame 66
+# RINGS-NOT: every position kept
+# RINGS: rings 2 (
+# CHECK: {{^}}MATCH

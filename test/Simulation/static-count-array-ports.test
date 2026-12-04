@@ -1,0 +1,33 @@
+# REQUIRES: verilator, foldscout
+# A count whose class has arrays on its ports whose entries' bits follow the
+# count (ArrUnit of Driver/Inputs/count_arbiter/ref.sv: each unit takes an
+# identifier of max(1, clog2 N) bits as an array of one entry, and gives two
+# entries, each the identifier above eight bits of data). With
+# --runtime-widths every model's arrays are words, its ports' too
+# (foldsim-pack-arrays): the netlist's arrays between models are bits as its
+# integers are, an entry's bits that follow the count a word's that does.
+# Built once at the largest, the simulator matches the design elaborated at
+# every value, plain and stalled.
+# PtrTop: the units read by a round-robin pointer; the parent's model reads
+# every unit's output, the units a count leaves out gated off (absent
+# inputs): no distance in the schedule to wait for at a count that leaves the
+# unit out. Over 1..8 and over the list 1,3,4,7 (N=1 served apart).
+# StrTop: a struct on the unit's port whose nested field follows N (packed
+# as a word as an array is). Over 1..8 and 1,3,4,7.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldscout --param N=1..8 --runtime-widths --define GW=3 --srcs ref.f --top PtrTop --out %t/p ArrUnit > %t/p.log 2>&1
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/p/foldscout.json --verilator %verilator --work %t/prun --pick all --ports-macro COUNT --define TOP=PtrTop --define GW=3 %S/Inputs/tb_arbiter.sv ref.sv %t/p/foldsim_sim.sv > %t/prun.log 2>&1
+# RUN: FileCheck %s --check-prefix=PSWEEP < %t/prun.log
+# PSWEEP: ALL 8 of 8 configurations match
+# RUN: foldscout --param N=1,3,4,7 --runtime-widths --define GW=3 --srcs ref.f --top PtrTop --out %t/q ArrUnit > %t/q.log 2>&1
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/q/foldscout.json --verilator %verilator --work %t/qrun --pick all --ports-macro COUNT --define TOP=PtrTop --define GW=3 %S/Inputs/tb_arbiter.sv ref.sv %t/q/foldsim_sim.sv > %t/qrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=QSWEEP < %t/qrun.log
+# QSWEEP: ALL 4 of 4 configurations match
+# RUN: foldscout --param N=1..8 --runtime-widths --define GW=4 --srcs ref.f --top StrTop --out %t/s StrUnit > %t/s.log 2>&1
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/s/foldscout.json --verilator %verilator --work %t/srun --pick all --ports-macro COUNT --define TOP=StrTop --define GW=4 %S/Inputs/tb_arbiter.sv ref.sv %t/s/foldsim_sim.sv > %t/srun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SSWEEP < %t/srun.log
+# SSWEEP: ALL 8 of 8 configurations match
+# RUN: foldscout --param N=1,3,4,7 --runtime-widths --define GW=4 --srcs ref.f --top StrTop --out %t/u StrUnit > %t/u.log 2>&1
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/u/foldscout.json --verilator %verilator --work %t/urun --pick all --ports-macro COUNT --define TOP=StrTop --define GW=4 %S/Inputs/tb_arbiter.sv ref.sv %t/u/foldsim_sim.sv > %t/urun.log 2>&1
+# RUN: FileCheck %s --check-prefix=USWEEP < %t/urun.log
+# USWEEP: ALL 4 of 4 configurations match

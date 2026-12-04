@@ -1,0 +1,22 @@
+# REQUIRES: foldscout
+# A run-time enable (--runtime-enables) with --stage-levels is refused by
+# name: a united instance whose input differs between the values reads a
+# select of each value's drives, and with --stage-levels its class is a
+# staged reader that selects between late links, which reads a stale value
+# (the build completed and one value's run differed from the RTL:
+# Driver/Inputs/enable_buf at BUF = 1). The driver refuses before anything
+# is united; foldscout reports it and builds nothing.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/enable_buf
+# RUN: foldsim --srcs top.f --top Top --out %t/b0 --static --models-only --alternative-of BUF --define BUF=0 Prod Buf Cons > %t/b0.log 2>&1
+# RUN: not foldsim --srcs top.f --top Top --out %t/b --static --define BUF=1 --stage-levels 2 --runtime-enables BUF=1:0=%t/b0/flat.mlir Prod Buf Cons > %t/b.log 2>&1
+# RUN: FileCheck %s < %t/b.log
+# RUN: not ls %t/b/foldsim_sim.sv
+# RUN: not foldsim --srcs top.f --top Top --out %t/c --static --define BUF=1 --stage-levels-class Cons:2 --runtime-enables BUF=1:0=%t/b0/flat.mlir Prod Buf Cons > %t/c.log 2>&1
+# RUN: FileCheck %s < %t/c.log
+# RUN: not foldscout --param BUF=0,1 --srcs top.f --top Top --out %t/s --stage-levels 2 Prod Buf Cons > %t/s.log 2>&1
+# RUN: FileCheck %s < %t/s.log
+# RUN: not ls %t/s/foldsim_sim.sv
+# Without --stage-levels, as before.
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --define BUF=1 --runtime-enables BUF=1:0=%t/b0/flat.mlir Prod Buf Cons > %t/p.log 2>&1
+# RUN: ls %t/p/foldsim_sim.sv
+# CHECK: --runtime-enables with --stage-levels: refused: a staged class that selects between late links (an enable's select of each value's drives) reads a stale value; exact without --stage-levels: no simulator built

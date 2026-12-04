@@ -1,0 +1,21 @@
+# REQUIRES: verilator, foldscout
+# A count beside a size, in one simulator (Driver/Inputs/mix_scan: the
+# requesters behind a round-robin arbiter of count_arbiter/ref.sv, 5 to 8 of
+# them; LIM, a constant of every requester). The requesters are the lanes
+# (the class given), the parent's model reads every one and is generalized
+# over their number (--runtime-widths); the requester's model follows LIM.
+# foldscout checks every combination and builds once, at 8 requesters and
+# LIM = 20. The simulator at each row of the run matrix (the first, the
+# middle and the last here) matches the design elaborated there, plain and
+# with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/mix_scan
+# RUN: foldscout --param N=5..8 --param LIM=17..20 --runtime-widths --define GW=3 --srcs top.f --top RefTop --out %t/a Req > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=ALOG < %t/a.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/a/foldscout.json --verilator %verilator --work %t/arun --pick ends --ports-macro COUNT --define GW=3 %S/Inputs/tb_arbiter.sv top.sv %t/a/foldsim_sim.sv > %t/arun.log 2>&1
+# RUN: FileCheck %s --check-prefix=ASWEEP < %t/arun.log
+# ALOG: foldscout: N, LIM: parameters of several kinds, 16 combinations of their values
+# ALOG: foldscout: run matrix: 16 configurations, inputs
+# ASWEEP: MATCH row 0 (N=5 LIM=17): MATCH N=5: {{.*}}; stalled: MATCH N=5:
+# ASWEEP: MATCH row 8 (N=7 LIM=17): MATCH N=7: {{.*}}; stalled: MATCH N=7:
+# ASWEEP: MATCH row 15 (N=8 LIM=20): MATCH N=8: {{.*}}; stalled: MATCH N=8:
+# ASWEEP: ALL 3 of 16 configurations match

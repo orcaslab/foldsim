@@ -5,7 +5,13 @@
 // tb_vmem.sv (+lo, +hi, +full, +stall, read first). Prints MATCH or the first
 // difference, PROTOCOL on a read of an instance with one outstanding. The image's
 // answers may take their own latency: +lo1=<n> +hi1=<n> (default +lo/+hi).
-module vmem_model #(parameter IW = 2, AW = 4, TW = 0, ROWS = 1 << AW) (
+// With INSTLIMIT, a request of the memory of an instance at or past it, or of
+// the image of such an instance's row, prints RANGE and fails the run (a class run at a count below its instances
+// issues no read, and its ring no prefetch, of an instance left out).
+`ifndef INSTLIMIT
+`define INSTLIMIT 0
+`endif
+module vmem_model #(parameter IW = 2, AW = 4, TW = 0, ROWS = 1 << AW, LIMIT = 0, ROWLIMIT = 0) (
     input logic clk, rst,
     input int cyc, lo, hi, full, fifo, drain,
     output logic rsp_valid, output logic [IW-1:0] rsp_inst, output logic [7:0] rsp_data,
@@ -60,6 +66,11 @@ module vmem_model #(parameter IW = 2, AW = 4, TW = 0, ROWS = 1 << AW) (
     if (rsp_valid) outstanding[rsp_inst] = 0;
     if (fifo > 0 && q.size() != 0 && $urandom % 100 < drain)
       apply(q.pop_front());
+    if ((LIMIT > 0 && ((rd_valid && rd_inst >= LIMIT) || (wr_valid && wr_inst >= LIMIT))) ||
+        (ROWLIMIT > 0 && ((rd_valid && rd_row >= ROWLIMIT) || (wr_valid && wr_row >= ROWLIMIT)))) begin
+      if (ok) $display("RANGE: a request of an instance past the first %0d at host cycle %0d", LIMIT + ROWLIMIT, cyc);
+      ok = 0;
+    end
     if (rd_valid) begin
       reads++;
       if (outstanding[rd_inst]) begin
@@ -139,6 +150,9 @@ module tb;
 `ifdef BUBBLES
     .advance(adv),
 `endif
+`ifdef RTPORT
+    .`RTPORT(`RTVAL),
+`endif
     .vm0_rsp_valid(rsp_valid[0]), .vm0_rsp_inst(rsp_inst[0][3:0]), .vm0_rsp_data(rsp_data[0]),
     .vm0_free(free[0]), .vm0_rd_valid(rd_valid[0]), .vm0_rd_inst(rd_inst[0][3:0]), .vm0_rd_row(rd_row[0]),
     .vm0_wr_valid(wr_valid[0]), .vm0_wr_inst(wr_inst[0][3:0]), .vm0_wr_row(wr_row[0]),
@@ -172,7 +186,7 @@ module tb;
   end
   for (genvar k = 0; k < V; k++) begin : g_vm
     localparam IWK = k ? `IW1 : 4;
-    vmem_model #(.IW(IWK), .AW(4), .TW(k ? `IW1 - 1 : 0)) model(.clk, .rst, .cyc, .lo(k ? lo1 : lo), .hi(k ? hi1 : hi), .full, .fifo, .drain,
+    vmem_model #(.IW(IWK), .AW(4), .TW(k ? `IW1 - 1 : 0), .LIMIT(k ? 0 : `INSTLIMIT), .ROWLIMIT(k ? `INSTLIMIT : 0)) model(.clk, .rst, .cyc, .lo(k ? lo1 : lo), .hi(k ? hi1 : hi), .full, .fifo, .drain,
       .rsp_valid(rsp_valid[k]), .rsp_inst(rsp_inst[k][IWK-1:0]), .rsp_data(rsp_data[k]), .free(free[k]),
       .rd_valid(rd_valid[k]), .rd_inst(rd_inst[k][IWK-1:0]), .rd_row(rd_row[k]),
       .wr_valid(wr_valid[k]), .wr_inst(wr_inst[k][IWK-1:0]), .wr_row(wr_row[k]),

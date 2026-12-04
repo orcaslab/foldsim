@@ -1,0 +1,187 @@
+# REQUIRES: verilator, foldscout
+# Run-time instance counts with virtual memories (--virtual-memories): an
+# instance a count leaves out has no pass, so it issues no request and no
+# position waits on an answer of its own; the position after a run of
+# positions left out is the sequencer's (the waiting position's next, which
+# the readiness tables are read at, steps over the run as the position
+# does; with a count the lookahead registers of those tables are the tables
+# at that next). The frame at each count is as without virtual memories.
+# Driver/Inputs/count_vmem: N leaves in a chain, then 8 nodes, each with a
+# RAM read through a register, the RAMs virtual (Inputs/tb_vmem.sv: a model
+# of each class's controller, answers 1 to 30 host cycles on, out of room
+# at times; INSTLIMIT: a request of a leaf at or past the count fails the
+# run). Each count against the design built with that many leaves, with
+# stalled channels, with the readiness ahead (--ready-ahead, --room-ahead,
+# --advance-partials), bubbles, overlapped frames, copies, held reads
+# skipped, and the slot decoders.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_vmem
+# RUN: foldsim --srcs top.f --top Top --out %t/a --static --virtual-memories ram --runtime-counts Leaf:1 Leaf Node > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/a/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=1 -DIW=3 -DCOPIES2 -DINSTLIMIT=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/a/obj1 %S/Inputs/tb_vmem.sv top.sv %t/a/foldsim_sim.sv > %t/a/build1.log 2>&1
+# RUN: %t/a/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 +hi=3 | FileCheck %s --check-prefix=H15
+# RUN: %t/a/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +stall=20 +full=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=3 -DIW=3 -DCOPIES2 -DINSTLIMIT=3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/a/obj3 %S/Inputs/tb_vmem.sv top.sv %t/a/foldsim_sim.sv > %t/a/build3.log 2>&1
+# RUN: %t/a/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=3 | FileCheck %s --check-prefix=H17
+# RUN: %t/a/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 +hi=30 +stall=20 +full=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=8 -DIW=3 -DCOPIES2 -DINSTLIMIT=8 -DRTPORT=count_Leaf -DRTVAL=8 -Mdir %t/a/obj8 %S/Inputs/tb_vmem.sv top.sv %t/a/foldsim_sim.sv > %t/a/build8.log 2>&1
+# RUN: %t/a/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=1 +hi=3 | FileCheck %s --check-prefix=H22
+# RUN: %t/a/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+6 +lo=1 +hi=30 +stall=20 +full=10 | FileCheck %s
+# The readiness ahead, nested, with bubbles and overlapped frames.
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --virtual-memories ram --ready-ahead --room-ahead --advance-partials --modulo --nest --bubbles --runtime-counts Leaf:1 Leaf Node > %t/b.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=2 -DIW=3 -DCOPIES2 -DBUBBLES -DINSTLIMIT=2 -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/b/obj2 %S/Inputs/tb_vmem.sv top.sv %t/b/foldsim_sim.sv > %t/b/build2.log 2>&1
+# RUN: %t/b/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=1 +hi=30 +stall=20 +full=10 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=6 -DIW=3 -DCOPIES2 -DBUBBLES -DINSTLIMIT=6 -DRTPORT=count_Leaf -DRTVAL=6 -Mdir %t/b/obj6 %S/Inputs/tb_vmem.sv top.sv %t/b/foldsim_sim.sv > %t/b/build6.log 2>&1
+# RUN: %t/b/obj6/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=1 +hi=30 +stall=20 +full=10 +bubble=30 | FileCheck %s
+# Held reads skipped, a least count of 4.
+# RUN: foldsim --srcs top.f --top Top --out %t/h --static --virtual-memories ram --vmem-skip-held-reads --runtime-counts Leaf:4 Leaf Node > %t/h.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=4 -DIW=3 -DCOPIES2 -DINSTLIMIT=4 -DRTPORT=count_Leaf -DRTVAL=4 -Mdir %t/h/obj4 %S/Inputs/tb_vmem.sv top.sv %t/h/foldsim_sim.sv > %t/h/build4.log 2>&1
+# RUN: %t/h/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=1 +hi=30 +stall=20 +full=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=7 -DIW=3 -DCOPIES2 -DINSTLIMIT=7 -DRTPORT=count_Leaf -DRTVAL=7 -Mdir %t/h/obj7 %S/Inputs/tb_vmem.sv top.sv %t/h/foldsim_sim.sv > %t/h/build7.log 2>&1
+# RUN: %t/h/obj7/Vtb +verilator+rand+reset+0 +verilator+seed+10 +lo=1 +hi=30 +stall=20 +full=10 | FileCheck %s
+# Two copies of the leaves (each its own controller), interleaved, with
+# short leads and overlapped frames.
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --define NO_NODES --virtual-memories ram --copies Leaf:2 --interleave-copies --short-lead --modulo --runtime-counts Leaf:1 Leaf > %t/c.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=1 -DNO_NODES -DIW=2 -DCOPIES2 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/c/obj1 %S/Inputs/tb_vmem.sv top.sv %t/c/foldsim_sim.sv > %t/c/build1.log 2>&1
+# RUN: %t/c/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+11 +lo=1 +hi=40 +stall=30 +full=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=5 -DNO_NODES -DIW=2 -DCOPIES2 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/c/obj5 %S/Inputs/tb_vmem.sv top.sv %t/c/foldsim_sim.sv > %t/c/build5.log 2>&1
+# RUN: %t/c/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+12 +lo=1 +hi=40 +stall=30 +full=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=8 -DNO_NODES -DIW=2 -DCOPIES2 -DRTPORT=count_Leaf -DRTVAL=8 -Mdir %t/c/obj8 %S/Inputs/tb_vmem.sv top.sv %t/c/foldsim_sim.sv > %t/c/build8.log 2>&1
+# RUN: %t/c/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+13 +lo=1 +hi=40 +stall=30 +full=10 | FileCheck %s
+# The slot decoders (a frame of 100 positions; FOLDSIM_SLOT_CHECK builds
+# each table beside its decoder and stops the simulation where they differ).
+# RUN: env FOLDSIM_SLOT_CHECK=1 foldsim --srcs top.f --top Top --out %t/s --static --virtual-memories ram --slot-segments 8 --slot-ahead 1 --min-ii 100 --runtime-counts Leaf:1 Leaf Node > %t/s.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=3 -DIW=3 -DCOPIES2 -DINSTLIMIT=3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/s/obj3 %S/Inputs/tb_vmem.sv top.sv %t/s/foldsim_sim.sv > %t/s/build3.log 2>&1
+# RUN: %t/s/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+14 +lo=1 +hi=30 +stall=20 +full=10 | FileCheck %s
+# vmem-rings (the read buffers fixed rings, prefetched from an image a lead
+# before each use: Inputs/tb_vmem_ring.sv): a count's frame keeps the
+# prefetch's position of each use group of an instance it has, and the
+# positions that keep the prefetch as many host cycles after its read's issue
+# and before its first use as the ring's plan needs; a group of an instance
+# left out has no prefetch and no use (INSTLIMIT: a request of the memory or
+# of the image's row of an instance at or past the count fails the run; as it
+# does with those groups not masked, FOLDSIM_COUNT_UNMASKED). An entry is its
+# prefetch's rank in the schedule's frame at every count.
+# The memories on page engines (--vmem-on-engines), behind vports with the
+# rings' image a copy (Inputs/tb_vmem_multi.sv): a member's request leaves
+# its pass's position, or a fixed number of positions run after it, so a
+# count's frame keeps those positions after each pass of an instance it has,
+# and once the engines are assigned each combination is checked in the host
+# cycles of the positions it keeps: an engine's reads, and its writes, each
+# in a host cycle of its own (the simulator stops at two in one), a
+# staggered request gone before the class's next pass, a port's fences no
+# longer than the least write-to-read distance, a copy ring's shifted
+# prefetch before its use's decision; a combination where one does not hold
+# keeps every position (FOLDSIM_COUNT_KEEP_ALL: as if none held). The
+# instances left out have no pass, and issue no read.
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --define N=16 --define NO_NODES --define HOLD --virtual-memories ram --vmem-rings 8 --runtime-counts Leaf:1 Leaf > %t/r.log 2>&1
+# RUN: FileCheck %s --check-prefix=RING < %t/r/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=2 -DNO_NODES -DHOLD -DIW1=6 -DINSTLIMIT=2 -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/r/obj2 %S/Inputs/tb_vmem_ring.sv top.sv %t/r/foldsim_sim.sv > %t/r/build2.log 2>&1
+# RUN: %t/r/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+15 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=7 -DNO_NODES -DHOLD -DIW1=6 -DINSTLIMIT=7 -DRTPORT=count_Leaf -DRTVAL=7 -Mdir %t/r/obj7 %S/Inputs/tb_vmem_ring.sv top.sv %t/r/foldsim_sim.sv > %t/r/build7.log 2>&1
+# RUN: %t/r/obj7/Vtb +verilator+rand+reset+0 +verilator+seed+16 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=16 -DNO_NODES -DHOLD -DIW1=6 -DINSTLIMIT=16 -DRTPORT=count_Leaf -DRTVAL=16 -Mdir %t/r/obj16 %S/Inputs/tb_vmem_ring.sv top.sv %t/r/foldsim_sim.sv > %t/r/build16.log 2>&1
+# RUN: %t/r/obj16/Vtb +verilator+rand+reset+0 +verilator+seed+17 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# RUN: %t/r/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+23 +lo=1 +hi=3 | FileCheck %s --check-prefix=H14
+# RUN: env FOLDSIM_COUNT_UNMASKED=1 foldsim --srcs top.f --top Top --out %t/ru --static --define N=16 --define NO_NODES --define HOLD --virtual-memories ram --vmem-rings 8 --runtime-counts Leaf:1 Leaf > %t/ru.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=7 -DNO_NODES -DHOLD -DIW1=6 -DINSTLIMIT=7 -DRTPORT=count_Leaf -DRTVAL=7 -Mdir %t/ru/obj7 %S/Inputs/tb_vmem_ring.sv top.sv %t/ru/foldsim_sim.sv > %t/ru/build7.log 2>&1
+# RUN: %t/ru/obj7/Vtb +verilator+rand+reset+0 +verilator+seed+16 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s --check-prefix=UNMASKED
+# A ring built that is not the one the counts' frames were checked with keeps
+# every position at every count (FOLDSIM_COUNT_KEEP_ALL: as if one were).
+# RUN: env FOLDSIM_COUNT_KEEP_ALL=1 foldsim --srcs top.f --top Top --out %t/rk --static --define N=16 --define NO_NODES --define HOLD --virtual-memories ram --vmem-rings 8 --runtime-counts Leaf:1 Leaf > %t/rk.log 2>&1
+# RUN: FileCheck %s --check-prefix=KEEPALL < %t/rk/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=7 -DNO_NODES -DHOLD -DIW1=6 -DRTPORT=count_Leaf -DRTVAL=7 -Mdir %t/rk/obj7 %S/Inputs/tb_vmem_ring.sv top.sv %t/rk/foldsim_sim.sv > %t/rk/build7.log 2>&1
+# RUN: %t/rk/obj7/Vtb +verilator+rand+reset+0 +verilator+seed+16 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# A longer frame, the lead shorter than a decision's, with bubbles and
+# overlapped frames; the class's rings under one control.
+# RUN: foldsim --srcs top.f --top Top --out %t/q --static --define N=16 --define NO_NODES --define HOLD --virtual-memories ram --vmem-rings 4 --min-ii 60 --modulo --bubbles --vmem-ring-class-control --runtime-counts Leaf:1 Leaf > %t/q.log 2>&1
+# RUN: FileCheck %s --check-prefix=RINGQ < %t/q/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=1 -DNO_NODES -DHOLD -DBUBBLES -DIW1=6 -DINSTLIMIT=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/q/obj1 %S/Inputs/tb_vmem_ring.sv top.sv %t/q/foldsim_sim.sv > %t/q/build1.log 2>&1
+# RUN: %t/q/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+24 +lo=5 +hi=300 +full=30 +stall=30 +bubble=30 +burst=8 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DN=12 -DNO_NODES -DHOLD -DBUBBLES -DIW1=6 -DINSTLIMIT=12 -DRTPORT=count_Leaf -DRTVAL=12 -Mdir %t/q/obj12 %S/Inputs/tb_vmem_ring.sv top.sv %t/q/foldsim_sim.sv > %t/q/build12.log 2>&1
+# RUN: %t/q/obj12/Vtb +verilator+rand+reset+0 +verilator+seed+25 +lo=5 +hi=300 +full=30 +stall=30 +fifo=6 +drain=40 +bubble=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/e --static --virtual-memories '(Leaf|Node):.*' --page-engines 16 --vmem-on-engines --runtime-counts Leaf:1 Leaf Node > %t/e.log 2>&1
+# RUN: FileCheck %s --check-prefix=ENGINES < %t/e/schedule.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/e/foldsim_sim.json %t/e
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/e/obj1 %S/Inputs/tb_vmem_multi.sv top.sv %t/e/foldsim_sim.sv > %t/e/build1.log 2>&1
+# RUN: %t/e/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+18 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/e/obj3 %S/Inputs/tb_vmem_multi.sv top.sv %t/e/foldsim_sim.sv > %t/e/build3.log 2>&1
+# RUN: %t/e/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+19 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=8 -DRTPORT=count_Leaf -DRTVAL=8 -Mdir %t/e/obj8 %S/Inputs/tb_vmem_multi.sv top.sv %t/e/foldsim_sim.sv > %t/e/build8.log 2>&1
+# RUN: %t/e/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+20 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: %t/e/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+26 +lo=1 +hi=3 | FileCheck %s --check-prefix=H18
+# Staggered requests (a staged copy's passes apart), with bubbles.
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --virtual-memories '(Leaf|Node):.*' --stage-levels 1 --page-engines 16 --vmem-on-engines --vmem-stagger 4 --bubbles --runtime-counts Leaf:1 Leaf Node > %t/g.log 2>&1
+# RUN: FileCheck %s --check-prefix=STAGGER < %t/g/schedule.txt
+# RUN: FileCheck %s --check-prefix=STAGGERED < %t/g.log
+# RUN: python3 %S/Inputs/vmem_bind.py %t/g/foldsim_sim.json %t/g
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/g -DN=2 -DBUBBLES -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/g/obj2 %S/Inputs/tb_vmem_multi.sv top.sv %t/g/foldsim_sim.sv > %t/g/build2.log 2>&1
+# RUN: %t/g/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+27 +lo=5 +hi=40 +full=30 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/g -DN=7 -DBUBBLES -DRTPORT=count_Leaf -DRTVAL=7 -Mdir %t/g/obj7 %S/Inputs/tb_vmem_multi.sv top.sv %t/g/foldsim_sim.sv > %t/g/build7.log 2>&1
+# RUN: %t/g/obj7/Vtb +verilator+rand+reset+0 +verilator+seed+28 +lo=5 +hi=40 +full=30 +stall=20 +bubble=30 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_KEEP_ALL=1 foldsim --srcs top.f --top Top --out %t/ek --static --virtual-memories '(Leaf|Node):.*' --page-engines 16 --vmem-on-engines --runtime-counts Leaf:1 Leaf Node > %t/ek.log 2>&1
+# RUN: FileCheck %s --check-prefix=ENGINESKEPT < %t/ek/schedule.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/ek/foldsim_sim.json %t/ek
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/ek -DN=3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/ek/obj3 %S/Inputs/tb_vmem_multi.sv top.sv %t/ek/foldsim_sim.sv > %t/ek/build3.log 2>&1
+# RUN: %t/ek/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+29 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/v --static --define N=16 --define NO_NODES --define HOLD --modulo --bubbles --min-ii 160 --virtual-memories 'Leaf:.*' --vmem-rings 16 --page-engines 16 --vmem-on-engines --vport-engines --vport-hz 8 --vport-copy --vport-share 75 --runtime-counts Leaf:1 Leaf > %t/v.log 2>&1
+# RUN: FileCheck %s --check-prefix=VPORT < %t/v/schedule.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/v/foldsim_sim.json %t/v
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/v -DN=5 -DNO_NODES -DHOLD -DBUBBLES -DVMEM_DEPTH=16 -DVMEM_ROWS=1024 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/v/obj5 %S/Inputs/tb_vmem_multi.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vport.sv top.sv %t/v/foldsim_sim.sv > %t/v/build5.log 2>&1
+# RUN: %t/v/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+21 +lo=5 +hi=60 +full=30 +stall=20 +bubble=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/v -DN=16 -DNO_NODES -DHOLD -DBUBBLES -DVMEM_DEPTH=16 -DVMEM_ROWS=1024 -DRTPORT=count_Leaf -DRTVAL=16 -Mdir %t/v/obj16 %S/Inputs/tb_vmem_multi.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vport.sv top.sv %t/v/foldsim_sim.sv > %t/v/build16.log 2>&1
+# RUN: %t/v/obj16/Vtb +verilator+rand+reset+0 +verilator+seed+22 +lo=5 +hi=60 +full=30 +stall=20 +bubble=20 | FileCheck %s
+# PLAN: II = 22
+# PLAN: runtime count Leaf: 1..8
+# PLAN-NEXT: count 1: frame 15 (positions 1..7 left out)
+# PLAN-NEXT: count 2: frame 16 (positions 2..7 left out)
+# PLAN: count 7: frame 21 (positions 7..7 left out)
+# PLAN-NEXT: count 8: frame 22
+# RING: II = 22
+# RING: runtime count Leaf: 1..16
+# RING-NEXT: count 1: frame 13 (positions 6..13, 15..15 left out); kept for Leaf[0]'s ring prefetch fewer than 6 host cycles before its use
+# RING-NEXT: count 2: frame 14 (positions 6..13 left out)
+# RING: count 7: frame 15 (positions 7..13 left out)
+# RING: count 13: frame 21 (positions 13..13 left out)
+# RING-NEXT: count 14: frame 22
+# RING: count 16: frame 22
+# RING-NOT: every position kept
+# KEEPALL: runtime count Leaf: 1..16
+# KEEPALL-NEXT: count 1: frame 22 (every position kept for vmem-rings)
+# KEEPALL: count 16: frame 22
+# KEEPALL-NOT: left out
+# RINGQ: II = 60
+# RINGQ: runtime count Leaf: 1..16
+# RINGQ-NEXT: count 1: frame 45 (positions 1..15 left out); kept for Leaf[0]'s ring prefetch fewer than 5 host cycles before its use
+# RINGQ: count 12: frame 56 (positions 12..15 left out)
+# RINGQ: count 16: frame 60
+# H14: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 14.
+# UNMASKED: {{^}}RANGE: a request of an instance past the first 7
+# ENGINES: II = 22
+# ENGINES: count 1: frame 16 (positions 2..7 left out)
+# ENGINES-NEXT: count 2: frame 17 (positions 3..7 left out)
+# ENGINES-NEXT: count 3: frame 18 (positions 4..7 left out)
+# ENGINES: count 6: frame 21 (positions 7..7 left out)
+# ENGINES-NEXT: count 7: frame 22
+# ENGINES-NEXT: count 8: frame 22
+# STAGGER: II = 38
+# STAGGER: count 1: frame 25 (positions 3..15 left out)
+# STAGGER-NEXT: count 2: frame 27 (positions 5..15 left out)
+# STAGGER: count 7: frame 37 (positions 15..15 left out)
+# STAGGER-NEXT: count 8: frame 38
+# STAGGERED: vmem-stagger: 2 leave after their pass
+# ENGINESKEPT: count 1: frame 22 (every position kept for page-engines: FOLDSIM_COUNT_KEEP_ALL)
+# ENGINESKEPT: count 6: frame 22 (every position kept for page-engines: FOLDSIM_COUNT_KEEP_ALL)
+# ENGINESKEPT-NEXT: count 7: frame 22
+# VPORT: II = 160
+# VPORT: count 1: frame 136 (positions 2..15, 145..154 left out)
+# VPORT: count 5: frame 140 (positions 6..15, 149..158 left out)
+# VPORT: count 14: frame 158 (positions 15..15, 158..158 left out)
+# VPORT-NEXT: count 15: frame 160
+# VPORT-NEXT: count 16: frame 160
+# H18: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 18.0
+# H15: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 15.0
+# H17: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 17.0
+# H22: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 22.0
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
+# CHECK: {{^}}MATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}

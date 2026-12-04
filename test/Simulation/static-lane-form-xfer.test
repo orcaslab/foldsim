@@ -1,0 +1,20 @@
+# REQUIRES: verilator, foldscout
+# A run-time lane count where the lanes are kept in wide words: the lanes
+# stay packed in their holders' models as plain FoldSim keeps them, each
+# model generalized over the number of lanes as a size (--runtime-widths:
+# the copies past a value's count absent -- their state, their ports, their
+# terms in a reduction). No lane is folded in time: the frame is plain
+# FoldSim's at the largest value. Each built once at the largest and
+# matched at every value, plain and with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/lane_split
+#
+# (d) A class's output whose constant bits lie at another place at another
+# value (xfer.sv -DPADW: a word of N bits, two zeros, one bit): the parent's
+# model takes the output whole at every value (foldsim-extract-models
+# whole-inputs), not a run of bits between the constants; over 2,3,7.
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define PADW --srcs xfer.f --top XferRow --out %t/d XferSrc XferExe XferAcc > %t/d.log 2>&1
+# RUN: FileCheck %s --check-prefix=WHOLE < %t/d.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/d/foldscout.json --verilator %verilator --work %t/drun --pick all --ports-macro COUNT --define TOP=XferRow --define PADW %S/Inputs/tb_perow.sv xfer.sv %t/d/foldsim_sim.sv > %t/drun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/drun.log
+# WHOLE: other runs at another value: acc_stat: the outputs taken whole (--whole-inputs), the scout run again
+# SWEEP3: ALL 3 of 3 configurations match

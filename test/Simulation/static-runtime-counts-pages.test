@@ -1,0 +1,136 @@
+# REQUIRES: verilator, foldscout
+# Run-time instance counts with paged state and with link streams.
+# Driver/Inputs/count_paged: N leaves in a chain, the leaf of
+# Driver/Inputs/paged (a 160-bit shift, a sum and a byte that page, a RAM,
+# a late output). Pages on chip (--page, with stage-levels and overlapped
+# frames; --state-in-ram): a page's fetch is a lead before its instance's
+# state pass in the position stream, which an instance a count leaves out
+# does not have; the frame at each count as without pages. Each count
+# against the design built with that many leaves (Inputs/tb_count.sv), with
+# stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_paged
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --page 4 --stage-levels 6 --modulo --runtime-counts Leaf:1 Leaf > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=PAGED < %t/p/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/p/obj1 %S/Inputs/tb_count.sv top.sv %t/p/foldsim_sim.sv > %t/p/build1.log 2>&1
+# RUN: %t/p/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/p/obj2 %S/Inputs/tb_count.sv top.sv %t/p/foldsim_sim.sv > %t/p/build2.log 2>&1
+# RUN: %t/p/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+2 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -Mdir %t/p/obj5 %S/Inputs/tb_count.sv top.sv %t/p/foldsim_sim.sv > %t/p/build5.log 2>&1
+# RUN: %t/p/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+3 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -Mdir %t/p/obj8 %S/Inputs/tb_count.sv top.sv %t/p/foldsim_sim.sv > %t/p/build8.log 2>&1
+# RUN: %t/p/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+4 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/sir --static --state-in-ram Leaf --runtime-counts Leaf:1 Leaf > %t/sir.log 2>&1
+# RUN: FileCheck %s --check-prefix=SIR < %t/sir/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/sir/obj2 %S/Inputs/tb_count.sv top.sv %t/sir/foldsim_sim.sv > %t/sir/build2.log 2>&1
+# RUN: %t/sir/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+5 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -Mdir %t/sir/obj7 %S/Inputs/tb_count.sv top.sv %t/sir/foldsim_sim.sv > %t/sir/build7.log 2>&1
+# RUN: %t/sir/obj7/Vtb +verilator+rand+reset+0 +verilator+seed+6 +stall=20 | FileCheck %s
+# A page's fetch is at a position of its own, a page lead before its
+# evaluation's read, which no placement rule puts among the positions of
+# instances a count has: every position from the fetch to the read is kept
+# for an instance the count has. Four pages of a copy of one stage: without
+# that (FOLDSIM_COUNT_NO_FETCH) the fetches of instances a count has fall on
+# positions it leaves out, and the run differs from the target.
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --page 4 --stage-levels 2 --runtime-counts Leaf:1 Leaf > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=FETCH < %t/f/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/f/obj1 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build1.log 2>&1
+# RUN: %t/f/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+31 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/f/obj2 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build2.log 2>&1
+# RUN: %t/f/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+32 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -Mdir %t/f/obj3 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build3.log 2>&1
+# RUN: %t/f/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+33 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -Mdir %t/f/obj4 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build4.log 2>&1
+# RUN: %t/f/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+34 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -Mdir %t/f/obj5 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build5.log 2>&1
+# RUN: %t/f/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+35 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=6 -Mdir %t/f/obj6 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build6.log 2>&1
+# RUN: %t/f/obj6/Vtb +verilator+rand+reset+0 +verilator+seed+36 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -Mdir %t/f/obj7 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build7.log 2>&1
+# RUN: %t/f/obj7/Vtb +verilator+rand+reset+0 +verilator+seed+37 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -Mdir %t/f/obj8 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build8.log 2>&1
+# RUN: %t/f/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+38 +stall=20 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_NO_FETCH=1 foldsim --srcs top.f --top Top --out %t/fn --static --page 4 --stage-levels 2 --runtime-counts Leaf:1 Leaf > %t/fn.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOFETCH < %t/fn/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -Mdir %t/fn/obj4 %S/Inputs/tb_count.sv top.sv %t/fn/foldsim_sim.sv > %t/fn/build4.log 2>&1
+# RUN: %t/fn/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+34 +stall=20 | FileCheck %s --check-prefix=WRONG
+# Pages off chip (pages=hbm: each page read at its fetch's positions and
+# written after the state pass, through a virtual memory), fetched directly
+# on their own controllers: a count's frame keeps every position from the
+# fetch to the last write-back of each instance it has (the host cycles
+# between its fetch, its evaluation and its write-back the schedule's; the
+# instances' fetches and write-backs in the schedule's order), and an
+# instance left out has no fetch and no write-back (INSTLIMIT: a request of
+# one fails the run; as it does with those not masked,
+# FOLDSIM_COUNT_UNMASKED). With --page-engines (the pages' beats shared by
+# engines, moved to free positions; state rows off chip on them too):
+# planned again from the positions as placed, in
+# static-runtime-counts-engines.test. Against
+# Inputs/tb_pages.sv (the virtual memories' model, answers 5 to 40 host
+# cycles on, out of room at times), with stalls and bubbles.
+# RUN: foldsim --srcs top.f --top Top --out %t/h --static --page 2 --storage Leaf:pages=hbm --runtime-counts Leaf:1 Leaf > %t/h.log 2>&1
+# RUN: FileCheck %s --check-prefix=HBM < %t/h/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/h -DN=1 -DINSTLIMIT=2 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/h/obj1 %S/Inputs/tb_pages.sv top.sv %t/h/foldsim_sim.sv > %t/h/build1.log 2>&1
+# RUN: %t/h/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/h -DN=5 -DINSTLIMIT=10 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/h/obj5 %S/Inputs/tb_pages.sv top.sv %t/h/foldsim_sim.sv > %t/h/build5.log 2>&1
+# RUN: %t/h/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/h -DN=8 -DINSTLIMIT=16 -DRTPORT=count_Leaf -DRTVAL=8 -Mdir %t/h/obj8 %S/Inputs/tb_pages.sv top.sv %t/h/foldsim_sim.sv > %t/h/build8.log 2>&1
+# RUN: %t/h/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %t/h/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+17 +lo=1 +hi=3 | FileCheck %s --check-prefix=H12
+# RUN: env FOLDSIM_COUNT_UNMASKED=1 foldsim --srcs top.f --top Top --out %t/hu --static --page 2 --storage Leaf:pages=hbm --runtime-counts Leaf:1 Leaf > %t/hu.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/hu -DN=5 -DINSTLIMIT=10 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/hu/obj5 %S/Inputs/tb_pages.sv top.sv %t/hu/foldsim_sim.sv > %t/hu/build5.log 2>&1
+# RUN: %t/hu/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s --check-prefix=UNMASKED
+# Three pages in columns of their own controllers, with bubbles and
+# overlapped frames; four pages of a staged copy.
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --page 3 --storage Leaf:pages=hbm --bubbles --modulo --page-hbm-column-bits 32 --runtime-counts Leaf:1 Leaf > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=COLUMNS < %t/c/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/c -DN=3 -DINSTLIMIT=12 -DBUBBLES -DVM1 -DVM2 -DVM3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/c/obj3 %S/Inputs/tb_pages.sv top.sv %t/c/foldsim_sim.sv > %t/c/build3.log 2>&1
+# RUN: %t/c/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+18 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/c -DN=6 -DINSTLIMIT=24 -DBUBBLES -DVM1 -DVM2 -DVM3 -DRTPORT=count_Leaf -DRTVAL=6 -Mdir %t/c/obj6 %S/Inputs/tb_pages.sv top.sv %t/c/foldsim_sim.sv > %t/c/build6.log 2>&1
+# RUN: %t/c/obj6/Vtb +verilator+rand+reset+0 +verilator+seed+19 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --page 4 --stage-levels 6 --modulo --storage Leaf:pages=hbm --runtime-counts Leaf:1 Leaf > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=STAGED < %t/s/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/s -DN=2 -DINSTLIMIT=8 -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/s/obj2 %S/Inputs/tb_pages.sv top.sv %t/s/foldsim_sim.sv > %t/s/build2.log 2>&1
+# RUN: %t/s/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+20 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/s -DN=7 -DINSTLIMIT=28 -DRTPORT=count_Leaf -DRTVAL=7 -Mdir %t/s/obj7 %S/Inputs/tb_pages.sv top.sv %t/s/foldsim_sim.sv > %t/s/build7.log 2>&1
+# RUN: %t/s/obj7/Vtb +verilator+rand+reset+0 +verilator+seed+21 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# HBM link streams (--link-kinds <producer>:<reader>:hbm), the same way:
+# Driver/Inputs/count_linkhbm, eight units and N readers, the units' rows a
+# stream the readers' passes land (Inputs/tb_linkhbm.sv), with bubbles.
+# RUN: cd %S/../Driver/Inputs/count_linkhbm
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --link-kinds Unit:Reader:hbm,Reader:Unit:hbm --runtime-counts Reader:1 Unit Reader > %t/l.log 2>&1
+# RUN: FileCheck %s --check-prefix=STREAM < %t/l/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=1 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=1 -Mdir %t/l/obj1 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build1.log 2>&1
+# RUN: %t/l/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+14 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=3 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=3 -Mdir %t/l/obj3 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build3.log 2>&1
+# RUN: %t/l/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+15 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=8 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=8 -Mdir %t/l/obj8 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build8.log 2>&1
+# RUN: %t/l/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+16 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# PAGED: runtime count Leaf: 1..8
+# PAGED-NEXT: count 1: frame {{[0-9]+}} (positions
+# SIR: runtime count Leaf: 1..8
+# SIR-NEXT: count 1: frame 7 (positions 1..7 left out)
+# FETCH: II = 32
+# FETCH: count 1: frame 13 (positions 3..15, 17..18, 21..22, 25..26 left out)
+# FETCH: count 4: frame 25 (positions 15..15, 17..18, 21..22, 25..26 left out)
+# FETCH: count 8: frame 32
+# NOFETCH: count 4: frame 20 (positions 8..8, 11..12, 15..15, 17..18, 21..22, 25..26, 29..30 left out)
+# WRONG: {{^}}MISMATCH
+# HBM: II = 21
+# HBM: count 1: frame 10 (positions 3..13 left out)
+# HBM-NEXT: count 2: frame 12 (positions 5..13 left out)
+# HBM: count 6: frame 20 (positions 13..13 left out)
+# HBM-NEXT: count 7: frame 21
+# HBM-NEXT: count 8: frame 21
+# HBM-NOT: every position kept
+# COLUMNS: II = 28
+# COLUMNS: count 1: frame 11 (positions 4..20 left out)
+# COLUMNS-NEXT: count 2: frame 14 (positions 7..20 left out)
+# STAGED: count 1: frame 12 (positions 5..27 left out)
+# STAGED-NEXT: count 2: frame 16 (positions 9..27 left out)
+# H12: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 12.
+# UNMASKED: {{^}}RANGE: a request of an instance past the first 10
+# STREAM: count 1: frame 31 (positions 30..30 left out); kept for Reader[0]'s link stream landing fewer than 23 host cycles after its request
+# STREAM: link streams: 1 streams, 2 links
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
+# CHECK: {{^}}MATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}

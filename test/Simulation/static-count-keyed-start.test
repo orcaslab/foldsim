@@ -1,0 +1,36 @@
+# REQUIRES: verilator, foldscout
+# A first value that follows a run-time key (foldsim-fold-static,
+# RuntimeStarts.cpp; ZkTop of Driver/Inputs/count_arbiter/ref.sv). The unit's
+# `idle` is gated by a constant of the elaboration: 0 in the first cycle at
+# N = 1 and 1 at every larger N, so no one constant masks it; at N = 1 the
+# parent gives it back to the unit within the cycle. Written late (as before),
+# the unit took a pass before the parent's and another after at every N: a
+# frame of 8 where plain FoldSim's is 6. Here the unit writes it XOR its first
+# value (a function of its run-time inputs) and the parent, given the same
+# run-time inputs, XORs it back: it stays early, the unit has one pass, and
+# the frame at the largest is plain FoldSim's. The target's state has first
+# values and no reset: storage starts at 0 (run_matrix.py --start 0), and
+# `go`'s first token is compared (FIRST). Over 1,2,4 and over 1,2,3 (N = 1 served apart:
+# the key is the count's and an enable's), each value plain and with stalled
+# channels (run_matrix.py).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldsim --srcs ref.f --top ZkTop --define N=4 --define GW=3 --static --out %t/plain ZkUnit > %t/plain.log 2>&1
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --srcs ref.f --top ZkTop --out %t/a ZkUnit > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=ZK < %t/a.log
+# RUN: FileCheck %s --check-prefix=PASS < %t/a/schedule.txt
+# RUN: python3 -c "import re, sys; f = [int(re.search(r'II = (\d+)', open(p).read()).group(1)) for p in sys.argv[1:]]; print('frame', f[0], 'plain', f[1])" %t/a/schedule.txt %t/plain/schedule.txt | FileCheck %s --check-prefix=FRAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/a/foldscout.json --verilator %verilator --work %t/arun --pick all --start 0 --ports-macro COUNT --define TOP=ZkTop --define GW=3 --define FIRST %S/Inputs/tb_arbiter.sv ref.sv %t/a/foldsim_sim.sv > %t/arun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/arun.log
+# RUN: foldsim --srcs ref.f --top ZkTop --define N=3 --define GW=3 --static --out %t/plain3 ZkUnit > %t/plain3.log 2>&1
+# RUN: foldscout --param N=1,2,3 --runtime-widths --define GW=3 --srcs ref.f --top ZkTop --out %t/b ZkUnit > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=ZK < %t/b.log
+# RUN: FileCheck %s --check-prefix=PASS < %t/b/schedule.txt
+# RUN: python3 -c "import re, sys; f = [int(re.search(r'II = (\d+)', open(p).read()).group(1)) for p in sys.argv[1:]]; print('frame', f[0], 'plain', f[1])" %t/b/schedule.txt %t/plain3/schedule.txt | FileCheck %s --check-prefix=FRAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/b/foldscout.json --verilator %verilator --work %t/brun --pick all --start 0 --ports-macro COUNT --define TOP=ZkTop --define GW=3 --define FIRST %S/Inputs/tb_arbiter.sv ref.sv %t/b/foldsim_sim.sv > %t/brun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/brun.log
+# (With FOLDSCOUT_MULTISCHED the parent's outputs to the units, one of each
+# unit, are taken across the units too: one more a unit.)
+# ZK: zero-start: {{[0-9]+}} early outputs whose first value follows a run-time key written XOR it
+# PASS-NOT: ZkUnit x{{[0-9]+}} (ready pass)
+# FRAME: frame [[F:[0-9]+]] plain [[F]]
+# SWEEP3: ALL 3 of 3 configurations match

@@ -1,0 +1,50 @@
+# REQUIRES: verilator, foldscout
+# A record register one of whose fields is a packed union, beside fields whose
+# bits follow N (Driver/Inputs/rt_union: a packed struct of a kind bit, a mask
+# of N bits, an index of $clog2(N) + 1 bits, an argument that is one of two
+# packed structs of the same bits, and a tail; loaded or stepped field by
+# field, the argument through either member). The union's own bits do not
+# follow N, but the record is another type at every N. `foldscout
+# --runtime-widths` takes it as a size: the record register a register a
+# field (foldsim-pack-arrays), the union field a register of the union's bits,
+# a member read and written at its offset, so every field keeps its place
+# whatever the bits of the fields before it. Each value is checked before the
+# build; the simulator, built ONCE at the largest N, matches the design at
+# every value listed, also with stalled channels, and at another value of
+# param_N it does not.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_union
+# The values {2,3,7}.
+# RUN: foldscout --param N=2,3,7 --runtime-widths --srcs top.f --top Top --out %t/a Unit > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=LIST < %t/a.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/a/o2_2 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b2_2.log 2>&1
+# RUN: %t/a/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/a/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/a/o3_3 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b3_3.log 2>&1
+# RUN: %t/a/o3_3/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/a/o3_3/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DRTPORT=param_N -DRTVAL=7 -Mdir %t/a/o7_7 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b7_7.log 2>&1
+# RUN: %t/a/o7_7/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/a/o7_7/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# The design at 7 against param_N at 3: not the same.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/a/o7_3 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b7_3.log 2>&1
+# RUN: %t/a/o7_3/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s --check-prefix=WRONG
+# A range across a power of two.
+# RUN: foldscout --param N=2..9 --runtime-widths --srcs top.f --top Top --out %t/b Unit > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=RANGE < %t/b.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/b/o5_5 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b5_5.log 2>&1
+# RUN: %t/b/o5_5/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s
+# RUN: %t/b/o5_5/Vtb +verilator+rand+reset+2 +verilator+seed+105 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/b/o8_8 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b8_8.log 2>&1
+# RUN: %t/b/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s
+# RUN: %t/b/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+106 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/b/o9_9 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b9_9.log 2>&1
+# RUN: %t/b/o9_9/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %t/b/o9_9/Vtb +verilator+rand+reset+2 +verilator+seed+107 +stall=40 | FileCheck %s
+# LIST: N = 2,3,7: a size of Unit
+# LIST: register r.mask: 2: 2 bits, 3: 3 bits, 7: 7 bits
+# LIST: N=2: Unit with the constants of 2 bound: the design's at N=2
+# LIST: N=3: Unit with the constants of 3 bound: the design's at N=3
+# LIST: N=7: Unit with the constants of 7 bound: the design's at N=7
+# RANGE-COUNT-8: Unit with the constants of {{[0-9]+}} bound: the design's at N=
+# CHECK: {{^}}MATCH 397 cycles
+# WRONG: {{^}}MISMATCH

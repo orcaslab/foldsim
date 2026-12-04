@@ -1,0 +1,46 @@
+# REQUIRES: verilator, foldscout
+# A mix of run-time parameters of three kinds in one simulator, each
+# independent of the others (Driver/Inputs/mix_chain: a chain of N units, a
+# count from 1; each a queue of DEPTH entries, a size; behind L stages of
+# delay, a latency). foldscout elaborates and checks every combination --
+# the latency at each against the combination with L at its largest, the
+# count and the size together at those -- builds once, at the largest of
+# each, and lists every combination with its run-time inputs (the run
+# matrix). The size's check at the 12 combinations of N and DEPTH runs once
+# per DEPTH: N changes nothing of Unit's text, and a check is reused by it.
+# The simulator at a row's inputs matches the design elaborated at
+# the row's values, plain and with stalled channels (the first, the middle
+# and the last row here; every row of N=1..4 x DEPTH=3..8 x L=2..4 was run by
+# hand), and differs from it at another row's inputs.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/mix_chain
+# RUN: foldscout --param N=1..4 --param DEPTH=3,5,8 --param L=2..4 --srcs top.f --top Top --out %t/s Unit > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: FileCheck %s --check-prefix=JSON < %t/s/foldscout.json
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/s/foldscout.json --verilator %verilator --work %t/run --pick ends %S/Inputs/tb_mix.sv top.sv %t/s/foldsim_sim.sv > %t/run.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP < %t/run.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/s/foldscout.json --verilator %verilator --work %t/run --pick 0 --other %S/Inputs/tb_mix.sv top.sv %t/s/foldsim_sim.sv | FileCheck %s --check-prefix=OTHER
+# LOG: foldscout: N, DEPTH, L: parameters of several kinds, 36 combinations of their values
+# LOG: foldscout: L: at each of 36 combinations the models are those with L at 4 but for stages of delay
+# LOG: foldscout: Unit pipeline 0: 2..4 stages, following L
+# LOG: foldscout: N = 1..4: Unit x1..4 (1: 1, 2: 2, 3: 3, 4: 4)
+# LOG: foldscout: DEPTH = 3,5,8: logic follows it too (constants, widths), in Unit
+# LOG: foldscout: Unit: 12 combinations checked, 3 of them by running the check
+# LOG: foldscout: N=1, DEPTH=3, L=4 (Unit x1): the wiring as the counts keep it; Unit with the constants of the value bound: the design's
+# LOG: foldscout: N=4, DEPTH=8, L=4 (Unit x4): the wiring as the counts keep it; Unit with the constants of the value bound: the design's
+# LOG: foldscout: run matrix: 36 configurations, inputs count_Unit, latency_Unit_fold0, param_DEPTH
+# PLAN: runtime count Unit: 1..4
+# PLAN: runtime input Unit:DEPTH_k0 (4 bits): param_DEPTH = 8: 8, 3: 3, 5: 5
+# JSON: "matrix": [
+# JSON: "N": 1,
+# JSON-NEXT: "DEPTH": 3,
+# JSON-NEXT: "L": 2
+# JSON: "param_DEPTH": 3,
+# JSON-NEXT: "count_Unit": 1,
+# JSON-NEXT: "latency_Unit_fold0": 2
+# JSON: "matrix_inputs": {
+# SWEEP: MATCH row 0 (N=1 DEPTH=3 L=2): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: MATCH row 18 (N=3 DEPTH=3 L=2): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: MATCH row 35 (N=4 DEPTH=8 L=4): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: ALL 3 of 36 configurations match
+# OTHER: OTHER row 0 (N=1 DEPTH=3 L=2) at another row's inputs

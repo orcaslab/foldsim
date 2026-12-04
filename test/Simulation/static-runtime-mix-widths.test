@@ -1,0 +1,51 @@
+# REQUIRES: verilator, foldscout
+# A count beside a width that truncates (Driver/Inputs/mix_width: a chain of
+# N units, each with fields of $clog2(W) and $clog2(W+1) bits -- a pointer
+# that wraps, a popcount and a priority encoder over W request bits).
+# Without --runtime-widths the unit is not the same logic at every W and
+# the mix is refused; with it the unit is generalized with selects (each
+# an input on param_W, listed by value), checked at every combination of N
+# and W (once per W: N changes nothing of the unit's text; at W=2 by what
+# the two compute), and built with --runtime-widths. The simulator at a
+# row's inputs matches the design elaborated there, plain and stalled (the
+# ends here; all 18 rows were run by hand). With W = A * B (JOINT) the unit
+# follows A and B together: its selects on the joint key param_A__B.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/mix_width
+# RUN: not foldscout --param N=1..3 --param W=1..6 --check-only --srcs top.f --top Top --out %t/p Unit > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAIN < %t/p.log
+# RUN: foldscout --param N=1..3 --param W=1..6 --runtime-widths --srcs top.f --top Top --out %t/s Unit > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/s/foldscout.json --verilator %verilator --work %t/run --pick ends %S/Inputs/tb_mix.sv top.sv %t/s/foldsim_sim.sv > %t/run.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP < %t/run.log
+# RUN: foldscout --param N=1..2 --param A=1..3 --param B=1..2 --runtime-widths --define JOINT --srcs top.f --top Top --out %t/j Unit > %t/j.log 2>&1
+# RUN: FileCheck %s --check-prefix=JLOG < %t/j.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/j/foldscout.json --verilator %verilator --work %t/jrun --pick ends --define JOINT %S/Inputs/tb_mix.sv top.sv %t/j/foldsim_sim.sv > %t/jrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=JSWEEP < %t/jrun.log
+# PLAIN: Unit is not the same logic at every W
+# LOG: foldscout: Unit: 18 combinations checked, 6 of them by running the check
+# LOG: foldscout: Unit: select W_k{{[0-9]+}} (1 bits):
+# LOG: foldscout: N=1, W=2 (Unit x1): {{.*}}the design's (by what it computes: foldsim-equiv)
+# LOG: foldscout: + {{.*}} --runtime-widths
+# LOG: foldscout: run matrix: 18 configurations, inputs count_Unit, param_W
+# PLAN: runtime count Unit: 1..3
+# SWEEP: MATCH row 0 (N=1 W=1): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: MATCH row 17 (N=3 W=6): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: ALL 3 of 18 configurations match
+# JLOG: foldscout: Unit: its logic follows A, B together
+# JLOG: foldscout: Unit: select A__B_k{{[0-9]+}} (1 bits):
+# JLOG: foldscout: run matrix: 12 configurations, inputs count_Unit, param_A__B
+# JSWEEP: ALL 3 of 12 configurations match
+#
+# -DSHIFT: the unit also holds a register of W bits that shifts and is read
+# at its end -- by its text a reset chain W deep, so that W moved "a chain's
+# depth" and the mix took it for a latency (refused: more than stages of
+# delay follows it). With --runtime-widths a latency in a mix is a parameter
+# whose designs differ in stages of delay alone; W is checked as a size.
+# RUN: foldscout --param N=1..3 --param W=2..6 --runtime-widths --define SHIFT --srcs top.f --top Top --out %t/h Unit > %t/h.log 2>&1
+# RUN: FileCheck %s --check-prefix=HLOG < %t/h.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/h/foldscout.json --verilator %verilator --work %t/hrun --pick 0,4,7,10,14 --define SHIFT %S/Inputs/tb_mix.sv top.sv %t/h/foldsim_sim.sv > %t/hrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=HSWEEP < %t/hrun.log
+# HLOG: foldscout: W: more than stages of delay follows it (--runtime-widths): no latency, checked as a size
+# HLOG: foldscout: run matrix: 15 configurations, inputs count_Unit, param_W
+# HSWEEP: ALL 5 of 15 configurations match

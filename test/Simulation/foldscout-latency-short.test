@@ -1,0 +1,16 @@
+# REQUIRES: verilator, foldscout
+# A latency built by foldscout in a model with a pipeline too short to fold
+# beside it (Driver/Inputs/latency_short): foldsim-collapse-pipelines numbers
+# the moving pipeline 1, the static fold 0, and the build takes the fold's
+# number. The simulator matches the design at L = 4 and L = 6.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/latency_short
+# RUN: foldscout --param L=4..6 --srcs top.f --top Top --out %t/sim Unit > %t/gen.log 2>&1
+# RUN: FileCheck %s --check-prefix=GEN < %t/gen.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=4 -Mdir %t/obj4 %S/Inputs/tb_latency.sv top.sv %t/sim/foldsim_sim.sv > %t/build4.log 2>&1
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=6 -Mdir %t/obj6 %S/Inputs/tb_latency.sv top.sv %t/sim/foldsim_sim.sv > %t/build6.log 2>&1
+# RUN: %t/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# GEN: foldscout: Unit pipeline 1: 4..6 stages
+# GEN: --runtime-latencies Unit:0:4
+# GEN: runtime latency Unit fold0: 4..6
+# CHECK: {{^}}MATCH

@@ -1,0 +1,51 @@
+# REQUIRES: verilator, foldscout
+# What runs after FoldScout's per-value checks, checked too.
+# (1) The fold's own rewrite of the models (RuntimeStarts.cpp: an early output
+# whose first value follows a run-time key written XOR it, read XORed back)
+# runs inside foldsim-fold-static, after every per-value check. The driver
+# runs the step alone first (foldsim-keyed-starts) and shows the design it
+# leaves to be the design it was given at every key: both written with their
+# keyed inputs read from their tables and the key a free input
+# (foldsim-read-keys), every module inlined, by what they compute
+# (foldsim-equiv). ZkTop of Driver/Inputs/count_arbiter/ref.sv has one such
+# output.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --srcs ref.f --top ZkTop --out %t/a ZkUnit > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=STEP < %t/a.log
+# (With FOLDSCOUT_MULTISCHED the parent's outputs to the units, one of each
+# unit, are taken across the units too: one more a unit, as in
+# static-count-keyed-start.test; the step is shown the same way.)
+# RUN: grep -E 'keyed-starts: .* \([0-9]+ outputs; by function: ZkTop\)' %t/a/check_times.txt
+# STEP: foldsim: keyed-starts: {{[0-9]+}} outputs written XOR their first value: the design it made is the design before it at every key
+# STEP: foldsim-fold-static: zero-start: {{[0-9]+}} early outputs whose first value follows a run-time key written XOR it
+# (2) What the fold makes of the models is a scheduled simulator, no design
+# of the same cycle: foldscout_gate.py runs it at every row of the run
+# matrix against the RTL elaborated at the row's values, on random tokens,
+# plain and stalled, every output in every cycle, both from storage of
+# zeros. The design is known by its top's ports alone.
+# RUN: python3 %foldsim_tools/foldscout_gate.py --out %t/a --verilator %verilator --srcs ref.f --define TOP=ZkTop --define GW=3 --define FIRST --cycles 1500 --jobs 3 --json %t/a/gate.json > %t/agate.log 2>&1
+# RUN: FileCheck %s --check-prefix=GATE < %t/agate.log
+# RUN: grep '"match": true' %t/a/gate.json
+# GATE-DAG: MATCH row {{[0-9]}} (N=1): seed 0: MATCH 1500 cycles{{.*}}; seed 0 stalled 40%: MATCH 1500 cycles{{.*}}; seed 1: MATCH 1500 cycles
+# GATE-DAG: MATCH row {{[0-9]}} (N=2)
+# GATE-DAG: MATCH row {{[0-9]}} (N=4)
+# GATE: foldscout_gate: ALL 3 of 3 configurations match the RTL on 2 x 1500 cycles of random tokens, plain and stalled
+# The gate tells the configurations apart: with each row given the next
+# row's inputs it refuses.
+# RUN: mkdir -p %t/x && cp %t/a/foldsim_sim.sv %t/a/foldsim_sim.json %t/x/
+# RUN: python3 -c "import json, sys; j = json.load(open(sys.argv[1])); m = j['matrix']; ins = [r['inputs'] for r in m]; [r.update(inputs=ins[(k + 1) %% len(m)]) for k, r in enumerate(m)]; json.dump(j, open(sys.argv[2], 'w'))" %t/a/foldscout.json %t/x/foldscout.json
+# RUN: not python3 %foldsim_tools/foldscout_gate.py --out %t/x --verilator %verilator --srcs ref.f --define TOP=ZkTop --define GW=3 --define FIRST --cycles 1500 --jobs 3 > %t/xgate.log 2>&1
+# RUN: FileCheck %s --check-prefix=OTHER < %t/xgate.log
+# OTHER: DIFFERS row
+# OTHER: MISMATCH cycle
+# OTHER: foldscout_gate: NOT ALL 3 of 3 configurations match the RTL
+# From storage of anything (--starts, with the reset held first): a design
+# whose reset decides its outputs gives them whatever its storage held, and
+# so must the simulator; compared on the bits the RTL gives the same from
+# zeros, ones and two random fills (ArrTop -DARRCONST: no output of it is
+# read from a link in the first frame).
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --define ARRCONST --srcs ref.f --top ArrTop --out %t/r ArrUnit > %t/r.log 2>&1
+# RUN: python3 %foldsim_tools/foldscout_gate.py --out %t/r --verilator %verilator --srcs ref.f --define TOP=ArrTop --define GW=3 --define ARRCONST --cycles 1500 --reset reset:3 --starts 2 --jobs 3 > %t/rgate.log 2>&1
+# RUN: FileCheck %s --check-prefix=STARTS < %t/rgate.log
+# STARTS: MATCH row {{[0-9]}} (N=2): seed 0: MATCH 1500 cycles{{.*}}; seed 0 random start 1: MATCH 1500 cycles ({{[0-9]+}} bits the RTL decides)
+# STARTS: foldscout_gate: ALL 3 of 3 configurations match the RTL

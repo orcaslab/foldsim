@@ -1,0 +1,53 @@
+# REQUIRES: verilator, foldscout
+# A memory whose word and whose write mask follow N (Driver/Inputs/rt_maskmem:
+# 8 rows of N lanes of 4 bits, written by lane -- a write enable a lane -- and
+# read a row at a time: <8 x N*4, mask N>). A mask bit covers the same 4 bits
+# of the word at every N, so the value's word and mask are the low bits of
+# the largest's: foldsim-generalize-sizes makes the memory at the widest word
+# and mask, and foldsim-narrow-widths (the check) narrows such a memory by
+# whole lanes. (A mask of several bits whose bits cover other bits of the
+# word at another value is still refused by name.) Each value is checked
+# before the build; the simulator, built ONCE at the largest N, matches the
+# design at every value listed, also with stalled channels, and at another
+# value of param_N it does not.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_maskmem
+# The values {2,3,7}.
+# RUN: foldscout --param N=2,3,7 --runtime-widths --srcs top.f --top Top --out %t/a Unit > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=LIST < %t/a.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/a/o2_2 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b2_2.log 2>&1
+# RUN: %t/a/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/a/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/a/o3_3 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b3_3.log 2>&1
+# RUN: %t/a/o3_3/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/a/o3_3/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DRTPORT=param_N -DRTVAL=7 -Mdir %t/a/o7_7 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b7_7.log 2>&1
+# RUN: %t/a/o7_7/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/a/o7_7/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# The design at 7 against param_N at 3: not the same.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/a/o7_3 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b7_3.log 2>&1
+# RUN: %t/a/o7_3/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s --check-prefix=WRONG
+# The values {4,8,16,32}.
+# RUN: foldscout --param N=4,8,16,32 --runtime-widths --srcs top.f --top Top --out %t/b Unit > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=POW < %t/b.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/b/o4_4 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b4_4.log 2>&1
+# RUN: %t/b/o4_4/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s
+# RUN: %t/b/o4_4/Vtb +verilator+rand+reset+2 +verilator+seed+105 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=16 -DRTPORT=param_N -DRTVAL=16 -Mdir %t/b/o16_16 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b16_16.log 2>&1
+# RUN: %t/b/o16_16/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s
+# RUN: %t/b/o16_16/Vtb +verilator+rand+reset+2 +verilator+seed+106 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=32 -DRTPORT=param_N -DRTVAL=32 -Mdir %t/b/o32_32 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b32_32.log 2>&1
+# RUN: %t/b/o32_32/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %t/b/o32_32/Vtb +verilator+rand+reset+2 +verilator+seed+107 +stall=40 | FileCheck %s
+# Four lanes at every N, of $clog2(N) + 1 bits: a mask bit covers other bits at another N.
+# RUN: not foldscout --param N=4,8,16 --runtime-widths --define FIXED --srcs top.f --top Top --out %t/c Unit > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=REFUSED < %t/c.log
+# REFUSED: follows N and is written by lanes (a mask of several bits, a bit of which covers other bits of the word at another value: not supported)
+# LIST: N = 2,3,7: a size of Unit
+# LIST: memory mem: 2: 8 x 8, 3: 8 x 12, 7: 8 x 28
+# LIST: N=2: Unit with the constants of 2 bound: the design's at N=2
+# LIST: N=3: Unit with the constants of 3 bound: the design's at N=3
+# LIST: N=7: Unit with the constants of 7 bound: the design's at N=7
+# POW: memory mem: 4: 8 x 16, 8: 8 x 32, 16: 8 x 64, 32: 8 x 128
+# POW: N=16: Unit with the constants of 16 bound: the design's at N=16
+# CHECK: {{^}}MATCH 397 cycles
+# WRONG: {{^}}MISMATCH

@@ -1,0 +1,25 @@
+# REQUIRES: verilator, foldscout
+# A run-time count of the ports of a round-robin arbiter in chain form
+# (Driver/Inputs/count_arbiter/top.sv: the grant's index given to every port,
+# the end of the AND chain read back by every port through the parent's
+# model): the simulator foldscout builds once at 4 ports, at a count n,
+# matches the design as a designer writes it (ref.sv: a table arbiter for n
+# requesters, its pointer reset to n - 1, the grant one-hot, the AND read by
+# every requester) elaborated at N = n, for every n of the range, the
+# target's reset driven mid-run, with stalled channels too.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldscout --param N=2..4 --srcs top.f --top Top --out %t/sim Port > %t/gen.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 '-DCOUNT=, .count_Port(`N)' -Mdir %t/obj2 %S/Inputs/tb_arbiter.sv ref.sv %t/sim/foldsim_sim.sv > %t/build2.log 2>&1
+# RUN: %t/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=N2
+# RUN: %t/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 '-DCOUNT=, .count_Port(`N)' -Mdir %t/obj3 %S/Inputs/tb_arbiter.sv ref.sv %t/sim/foldsim_sim.sv > %t/build3.log 2>&1
+# RUN: %t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=N3
+# RUN: %t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 '-DCOUNT=, .count_Port(`N)' -Mdir %t/obj4 %S/Inputs/tb_arbiter.sv ref.sv %t/sim/foldsim_sim.sv > %t/build4.log 2>&1
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=N4
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=40 | FileCheck %s
+
+# CHECK: MATCH N={{[234]}}: 2999 target cycles
+# N2: MATCH N=2: 2999 target cycles ({{[0-9]+}} with a grant) in {{[0-9]+}} host cycles, H 8.00
+# N3: MATCH N=3: 2999 target cycles ({{[0-9]+}} with a grant) in {{[0-9]+}} host cycles, H 9.00
+# N4: MATCH N=4: 2999 target cycles ({{[0-9]+}} with a grant) in {{[0-9]+}} host cycles, H 10.00

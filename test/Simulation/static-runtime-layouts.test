@@ -1,0 +1,203 @@
+# REQUIRES: verilator, foldscout
+# Run-time widths, layouts: a word whose fields MOVE with the parameter --
+# N elements whose bits follow N (a tag of $clog2(N+1) bits in each), a
+# header above them -- put together by concats, passed through storage and
+# switching that know nothing of its fields (queues, an AND/OR arbiter, a pipe
+# register, a memory) and taken apart by extracts. Low-packed (each value's
+# word at the low bits of the widest) element i lies at another offset at
+# each N, and every step is a select among shifts. foldsim-generalize-sizes
+# `layout` (foldscout --runtime-widths) decides a layout for the whole word
+# before anything is built: the words that must be laid out alike are a
+# class, what puts them together and takes them apart its attachments, the
+# attachments that keep one distance at every N a field at one place of the
+# model's word; anything else is converted where it is. Each N is checked
+# before the build (the bound model, its registers' and memories' bits
+# between the fields taken out again, is the design's there), and the one
+# simulator matches the design elaborated at every N of the range, cycle for
+# cycle, also with stalled channels; at another value of param_N it does not.
+# Driver/Inputs/rt_layout: two instances of the unit, chained.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_layout
+# N elements of 4 + $clog2(N+1) bits through two queues, an arbiter and a pipe
+# register: one class, laid out; no shift by a run-time amount is left.
+# RUN: foldscout --param N=1..9 --runtime-widths --srcs top.f --top Top --out %t/elem Unit > %t/elem.log 2>&1
+# RUN: FileCheck %s --check-prefix=LAID < %t/elem/sizes_Unit.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/elem/obj1 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build1.log 2>&1
+# RUN: %t/elem/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/elem/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/elem/obj2 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build2.log 2>&1
+# RUN: %t/elem/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/elem/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/elem/obj3 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build3.log 2>&1
+# RUN: %t/elem/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/elem/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/elem/obj4 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build4.log 2>&1
+# RUN: %t/elem/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/elem/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+104 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/elem/obj5 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build5.log 2>&1
+# RUN: %t/elem/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s
+# RUN: %t/elem/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+105 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=6 -DRTPORT=param_N -DRTVAL=6 -Mdir %t/elem/obj6 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build6.log 2>&1
+# RUN: %t/elem/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s
+# RUN: %t/elem/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+106 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DRTPORT=param_N -DRTVAL=7 -Mdir %t/elem/obj7 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build7.log 2>&1
+# RUN: %t/elem/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %t/elem/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+107 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/elem/obj8 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build8.log 2>&1
+# RUN: %t/elem/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+8 | FileCheck %s
+# RUN: %t/elem/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+108 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/elem/obj9 %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/build9.log 2>&1
+# RUN: %t/elem/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s
+# RUN: %t/elem/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+109 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/elem/neg %S/Inputs/tb_param.sv top.sv %t/elem/foldsim_sim.sv > %t/elem/neg.log 2>&1
+# RUN: %t/elem/neg/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=NEG
+# An element {hi, tag, lo} (the field that grows in the middle), held element by
+# element in registers of its own, under a header above the elements: a range
+# that starts above 1 and ends off a power of two.
+# RUN: foldscout --param N=3..11 --runtime-widths --define NESTED --srcs top.f --top Top --out %t/nest Unit > %t/nest.log 2>&1
+# RUN: FileCheck %s --check-prefix=SOME < %t/nest/sizes_Unit.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/nest/obj3 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build3.log 2>&1
+# RUN: %t/nest/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+10 | FileCheck %s
+# RUN: %t/nest/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+110 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/nest/obj4 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build4.log 2>&1
+# RUN: %t/nest/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+11 | FileCheck %s
+# RUN: %t/nest/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+111 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/nest/obj5 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build5.log 2>&1
+# RUN: %t/nest/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+12 | FileCheck %s
+# RUN: %t/nest/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+112 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=6 -DRTPORT=param_N -DRTVAL=6 -Mdir %t/nest/obj6 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build6.log 2>&1
+# RUN: %t/nest/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+13 | FileCheck %s
+# RUN: %t/nest/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+113 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=7 -DRTPORT=param_N -DRTVAL=7 -Mdir %t/nest/obj7 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build7.log 2>&1
+# RUN: %t/nest/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+14 | FileCheck %s
+# RUN: %t/nest/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+114 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/nest/obj8 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build8.log 2>&1
+# RUN: %t/nest/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+15 | FileCheck %s
+# RUN: %t/nest/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+115 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/nest/obj9 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build9.log 2>&1
+# RUN: %t/nest/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+16 | FileCheck %s
+# RUN: %t/nest/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+116 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=10 -DRTPORT=param_N -DRTVAL=10 -Mdir %t/nest/obj10 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build10.log 2>&1
+# RUN: %t/nest/obj10/Vtb +verilator+rand+reset+2 +verilator+seed+17 | FileCheck %s
+# RUN: %t/nest/obj10/Vtb +verilator+rand+reset+2 +verilator+seed+117 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=11 -DRTPORT=param_N -DRTVAL=11 -Mdir %t/nest/obj11 %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build11.log 2>&1
+# RUN: %t/nest/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+18 | FileCheck %s
+# RUN: %t/nest/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+118 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DNESTED -DN=5 -DRTPORT=param_N -DRTVAL=6 -Mdir %t/nest/neg %S/Inputs/tb_param.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/neg.log 2>&1
+# RUN: %t/nest/neg/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=NEG
+# A queue whose entries are a memory's rows: the rows in the layout, the memory
+# cleared whole at every apply (FOLDSIM_LAYOUT_MEMORIES: not by default).
+# RUN: env FOLDSIM_LAYOUT_MEMORIES=1 foldscout --param N=1..8 --runtime-widths --define MEM --srcs top.f --top Top --out %t/mem Unit > %t/mem.log 2>&1
+# RUN: FileCheck %s --check-prefix=LAID < %t/mem/sizes_Unit.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DMEM -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/mem/obj1 %S/Inputs/tb_param.sv top.sv %t/mem/foldsim_sim.sv > %t/mem/build1.log 2>&1
+# RUN: %t/mem/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+19 | FileCheck %s
+# RUN: %t/mem/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+119 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DMEM -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/mem/obj2 %S/Inputs/tb_param.sv top.sv %t/mem/foldsim_sim.sv > %t/mem/build2.log 2>&1
+# RUN: %t/mem/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+20 | FileCheck %s
+# RUN: %t/mem/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+120 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DMEM -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/mem/obj3 %S/Inputs/tb_param.sv top.sv %t/mem/foldsim_sim.sv > %t/mem/build3.log 2>&1
+# RUN: %t/mem/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+21 | FileCheck %s
+# RUN: %t/mem/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+121 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DMEM -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/mem/obj4 %S/Inputs/tb_param.sv top.sv %t/mem/foldsim_sim.sv > %t/mem/build4.log 2>&1
+# RUN: %t/mem/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+22 | FileCheck %s
+# RUN: %t/mem/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+122 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DMEM -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/mem/obj5 %S/Inputs/tb_param.sv top.sv %t/mem/foldsim_sim.sv > %t/mem/build5.log 2>&1
+# RUN: %t/mem/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+23 | FileCheck %s
+# RUN: %t/mem/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+123 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DMEM -DN=7 -DRTPORT=param_N -DRTVAL=7 -Mdir %t/mem/obj7 %S/Inputs/tb_param.sv top.sv %t/mem/foldsim_sim.sv > %t/mem/build7.log 2>&1
+# RUN: %t/mem/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+24 | FileCheck %s
+# RUN: %t/mem/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+124 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DMEM -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/mem/obj8 %S/Inputs/tb_param.sv top.sv %t/mem/foldsim_sim.sv > %t/mem/build8.log 2>&1
+# RUN: %t/mem/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+25 | FileCheck %s
+# RUN: %t/mem/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+125 +stall=40 | FileCheck %s
+# A lane's tag read out of a memory of tags (rows of the tag's bits, cleared at every apply), which is
+# written the tag the word has after the transport: a field of the spread word and a memory feed one
+# another, and the bits between the fields are zero only by an induction over both (the check's; every
+# value by the models' text, none by what they compute).
+# RUN: foldscout --param N=1..9 --runtime-widths --define LOOP --srcs top.f --top Top --out %t/loop Unit > %t/loop.log 2>&1
+# RUN: FileCheck %s --check-prefix=SOME < %t/loop/sizes_Unit.json
+# RUN: not grep foldsim-equiv %t/loop.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLOOP -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/loop/obj1 %S/Inputs/tb_param.sv top.sv %t/loop/foldsim_sim.sv > %t/loop/build1.log 2>&1
+# RUN: %t/loop/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+40 | FileCheck %s
+# RUN: %t/loop/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+140 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLOOP -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/loop/obj2 %S/Inputs/tb_param.sv top.sv %t/loop/foldsim_sim.sv > %t/loop/build2.log 2>&1
+# RUN: %t/loop/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+41 | FileCheck %s
+# RUN: %t/loop/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+141 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLOOP -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/loop/obj3 %S/Inputs/tb_param.sv top.sv %t/loop/foldsim_sim.sv > %t/loop/build3.log 2>&1
+# RUN: %t/loop/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+42 | FileCheck %s
+# RUN: %t/loop/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+142 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLOOP -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/loop/obj5 %S/Inputs/tb_param.sv top.sv %t/loop/foldsim_sim.sv > %t/loop/build5.log 2>&1
+# RUN: %t/loop/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+43 | FileCheck %s
+# RUN: %t/loop/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+143 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLOOP -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/loop/obj8 %S/Inputs/tb_param.sv top.sv %t/loop/foldsim_sim.sv > %t/loop/build8.log 2>&1
+# RUN: %t/loop/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+44 | FileCheck %s
+# RUN: %t/loop/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+144 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DLOOP -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/loop/obj9 %S/Inputs/tb_param.sv top.sv %t/loop/foldsim_sim.sv > %t/loop/build9.log 2>&1
+# RUN: %t/loop/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+45 | FileCheck %s
+# RUN: %t/loop/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+145 +stall=40 | FileCheck %s
+# The word also read as a number (a sum, an ordered compare) and at bits that are
+# no field's at every N: low-packed is cheaper, and kept.
+# RUN: foldscout --param N=1..9 --runtime-widths --define CONFLICT --srcs top.f --top Top --out %t/conf Unit > %t/conf.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/conf/sizes_Unit.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/conf/obj1 %S/Inputs/tb_param.sv top.sv %t/conf/foldsim_sim.sv > %t/conf/build1.log 2>&1
+# RUN: %t/conf/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+26 | FileCheck %s
+# RUN: %t/conf/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+126 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/conf/obj2 %S/Inputs/tb_param.sv top.sv %t/conf/foldsim_sim.sv > %t/conf/build2.log 2>&1
+# RUN: %t/conf/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+27 | FileCheck %s
+# RUN: %t/conf/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+127 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/conf/obj3 %S/Inputs/tb_param.sv top.sv %t/conf/foldsim_sim.sv > %t/conf/build3.log 2>&1
+# RUN: %t/conf/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+28 | FileCheck %s
+# RUN: %t/conf/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+128 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/conf/obj5 %S/Inputs/tb_param.sv top.sv %t/conf/foldsim_sim.sv > %t/conf/build5.log 2>&1
+# RUN: %t/conf/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+29 | FileCheck %s
+# RUN: %t/conf/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+129 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/conf/obj8 %S/Inputs/tb_param.sv top.sv %t/conf/foldsim_sim.sv > %t/conf/build8.log 2>&1
+# RUN: %t/conf/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+30 | FileCheck %s
+# RUN: %t/conf/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+130 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/conf/obj9 %S/Inputs/tb_param.sv top.sv %t/conf/foldsim_sim.sv > %t/conf/build9.log 2>&1
+# RUN: %t/conf/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+31 | FileCheck %s
+# RUN: %t/conf/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+131 +stall=40 | FileCheck %s
+# Every class that has a layout laid out, cheaper or not (FOLDSIM_LAYOUT_FORCE, a development aid): the
+# conversions -- a word in a layout read as a number, bits that are no field's -- at work.
+# RUN: cd %S/../Driver/Inputs/rt_layout
+# RUN: env FOLDSIM_LAYOUT_FORCE=1 foldscout --param N=1..9 --runtime-widths --define CONFLICT --srcs top.f --top Top --out %t/fconf Unit > %t/fconf.log 2>&1
+# RUN: FileCheck %s --check-prefix=SOME < %t/fconf/sizes_Unit.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/fconf/obj1 %S/Inputs/tb_param.sv top.sv %t/fconf/foldsim_sim.sv > %t/fconf/build1.log 2>&1
+# RUN: %t/fconf/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+61 | FileCheck %s
+# RUN: %t/fconf/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+161 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/fconf/obj2 %S/Inputs/tb_param.sv top.sv %t/fconf/foldsim_sim.sv > %t/fconf/build2.log 2>&1
+# RUN: %t/fconf/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+62 | FileCheck %s
+# RUN: %t/fconf/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+162 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=6 -DRTPORT=param_N -DRTVAL=6 -Mdir %t/fconf/obj6 %S/Inputs/tb_param.sv top.sv %t/fconf/foldsim_sim.sv > %t/fconf/build6.log 2>&1
+# RUN: %t/fconf/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+63 | FileCheck %s
+# RUN: %t/fconf/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+163 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCONFLICT -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/fconf/obj9 %S/Inputs/tb_param.sv top.sv %t/fconf/foldsim_sim.sv > %t/fconf/build9.log 2>&1
+# RUN: %t/fconf/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+64 | FileCheck %s
+# RUN: %t/fconf/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+164 +stall=40 | FileCheck %s
+# The same of rt_record (a header above N lanes, split into its fields before; a memory of the lanes, read
+# through logic that some values alone have): rows in a layout by the memory, whatever tuple a port reaches it by.
+# RUN: cd %S/../Driver/Inputs/rt_record
+# RUN: env FOLDSIM_LAYOUT_FORCE=1 FOLDSIM_LAYOUT_MEMORIES=1 foldscout --param N=1..9 --runtime-widths --srcs top.f --top Top --out %t/frec Unit > %t/frec.log 2>&1
+# RUN: FileCheck %s --check-prefix=SOME < %t/frec/sizes_Unit.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/frec/obj1 %S/Inputs/tb_param.sv top.sv %t/frec/foldsim_sim.sv > %t/frec/build1.log 2>&1
+# RUN: %t/frec/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+71 | FileCheck %s
+# RUN: %t/frec/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+171 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/frec/obj5 %S/Inputs/tb_param.sv top.sv %t/frec/foldsim_sim.sv > %t/frec/build5.log 2>&1
+# RUN: %t/frec/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+72 | FileCheck %s
+# RUN: %t/frec/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+172 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=6 -DRTPORT=param_N -DRTVAL=6 -Mdir %t/frec/obj6 %S/Inputs/tb_param.sv top.sv %t/frec/foldsim_sim.sv > %t/frec/build6.log 2>&1
+# RUN: %t/frec/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+73 | FileCheck %s
+# RUN: %t/frec/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+173 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/frec/obj8 %S/Inputs/tb_param.sv top.sv %t/frec/foldsim_sim.sv > %t/frec/build8.log 2>&1
+# RUN: %t/frec/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+74 | FileCheck %s
+# RUN: %t/frec/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+174 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/frec/obj9 %S/Inputs/tb_param.sv top.sv %t/frec/foldsim_sim.sv > %t/frec/build9.log 2>&1
+# RUN: %t/frec/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+75 | FileCheck %s
+# RUN: %t/frec/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+175 +stall=40 | FileCheck %s
+# LAID: "layouts": [
+# LAID-NEXT: {
+# LAID: "shifts": 0,
+# SOME: "layouts": [
+# SOME-NEXT: {
+# NONE: "layouts": [],
+# CHECK: {{^}}MATCH 397 cycles
+# NEG: {{^}}MISMATCH

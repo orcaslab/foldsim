@@ -1,0 +1,32 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with paged links (`--link-kinds
+# <producer>:<reader>:block:<p>`): a page is written a host cycle each over
+# the p after the producer's pass and gathered over the p + 1 before the
+# reader's slot by tables of the frame's positions, the writes and reads p
+# apart and each write 2p + 3 host cycles before its read, all in the whole
+# frame's host cycles. A count's frame, with positions left out, keeps none of
+# that, so where a link is paged every position is kept (the frame the
+# schedule's at every count). Driver/Inputs/count_linkpage: linkpage's ring
+# of four units and four readers (Unit -> Reader paged, p 2) and a chain of N
+# leaves (the count) whose last output is the readers' x, the leaves'
+# positions among the units'. The simulator built with eight leaves, run at a
+# count n, against the target built at N = n (tb_reset.sv), with stalls; and
+# without the rule (FOLDSIM_COUNT_NO_PAGED_LINKS: positions left out, and a
+# count below the most differs).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_linkpage
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --no-drop-dead-inputs --no-staged-link-direct --link-block-depth 2 --link-kinds Unit:Reader:block:2,Reader:Unit:block:2 --runtime-counts Leaf:1 Leaf Unit Reader > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/p/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=1 -DN=1 -Mdir %t/p/obj1 %S/Inputs/tb_reset.sv top.sv %t/p/foldsim_sim.sv > %t/p/build1.log 2>&1
+# RUN: %t/p/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=5 -DN=5 -Mdir %t/p/obj5 %S/Inputs/tb_reset.sv top.sv %t/p/foldsim_sim.sv > %t/p/build5.log 2>&1
+# RUN: %t/p/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_NO_PAGED_LINKS=1 foldsim --srcs top.f --top Top --out %t/u --static --no-drop-dead-inputs --no-staged-link-direct --link-block-depth 2 --link-kinds Unit:Reader:block:2,Reader:Unit:block:2 --runtime-counts Leaf:1 Leaf Unit Reader > %t/u.log 2>&1
+# RUN: FileCheck %s --check-prefix=UNKEPT < %t/u/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=1 -DN=1 -Mdir %t/u/obj1 %S/Inputs/tb_reset.sv top.sv %t/u/foldsim_sim.sv > %t/u/build1.log 2>&1
+# RUN: %t/u/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=WRONG
+# PLAN: II = 15
+# PLAN: count 1: frame 15 (every position kept for paged links)
+# PLAN: paged: 1 links
+# UNKEPT: count 1: frame 11 (positions 1..1, 3..3, 5..5, 7..7 left out)
+# CHECK: MATCH
+# WRONG: MISMATCH

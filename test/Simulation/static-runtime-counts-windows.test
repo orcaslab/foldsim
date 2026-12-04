@@ -1,0 +1,52 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with pages off chip behind an on-chip window
+# (--page-hbm-window: each instance's pages prefetched into its window slot
+# at the copy's state pass a window before its own, and fetched from the
+# window a lead before its evaluation). The window is chosen once the
+# schedule is known, so the counts are planned again then: a count's frame
+# keeps every position from an instance's prefetch to its last write-back for
+# each instance it has (its pages pending before its fetch is decided, as in
+# the schedule's frame), and its next frame's prefetch 2 host cycles after its
+# state pass at least; the prefetches keep their order, so a slot's next
+# occupant is prefetched after its fetch. An instance left out has no
+# prefetch and no write-back (INSTLIMIT; not masked, FOLDSIM_COUNT_UNMASKED,
+# one requests). Before, every position was kept with a window at every
+# count. Against Inputs/tb_pages.sv (answers 1 to 60 or 5 to 40 host cycles
+# on, out of room at times, stalled channels, bubbles).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_paged
+# RUN: foldsim --srcs top.f --top Top --out %t/w --static --page 2 --storage Leaf:pages=hbm --page-hbm-window 2 --stage-levels 1 --runtime-counts Leaf:1 Leaf > %t/w.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWO < %t/w/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/w -DN=1 -DINSTLIMIT=2 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/w/obj1 %S/Inputs/tb_pages.sv top.sv %t/w/foldsim_sim.sv > %t/w/build1.log 2>&1
+# RUN: %t/w/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/w -DN=3 -DINSTLIMIT=6 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/w/obj3 %S/Inputs/tb_pages.sv top.sv %t/w/foldsim_sim.sv > %t/w/build3.log 2>&1
+# RUN: %t/w/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/w -DN=5 -DINSTLIMIT=10 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/w/obj5 %S/Inputs/tb_pages.sv top.sv %t/w/foldsim_sim.sv > %t/w/build5.log 2>&1
+# RUN: %t/w/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_UNMASKED=1 foldsim --srcs top.f --top Top --out %t/wu --static --page 2 --storage Leaf:pages=hbm --page-hbm-window 2 --stage-levels 1 --runtime-counts Leaf:1 Leaf > %t/wu.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/wu -DN=3 -DINSTLIMIT=6 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/wu/obj3 %S/Inputs/tb_pages.sv top.sv %t/wu/foldsim_sim.sv > %t/wu/build3.log 2>&1
+# RUN: %t/wu/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s --check-prefix=RANGE
+# A window of four slots, three pages, overlapped frames and bubbles; and
+# its two columns on page engines.
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --page 3 --storage Leaf:pages=hbm --page-hbm-window 4 --stage-levels 1 --nest --short-lead --bubbles --modulo --runtime-counts Leaf:1 Leaf > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=FOUR < %t/f/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/f -DN=1 -DBUBBLES -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/f/obj1 %S/Inputs/tb_pages.sv top.sv %t/f/foldsim_sim.sv > %t/f/build1.log 2>&1
+# RUN: %t/f/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/f -DN=6 -DBUBBLES -DRTPORT=count_Leaf -DRTVAL=6 -Mdir %t/f/obj6 %S/Inputs/tb_pages.sv top.sv %t/f/foldsim_sim.sv > %t/f/build6.log 2>&1
+# RUN: %t/f/obj6/Vtb +verilator+rand+reset+0 +verilator+seed+6 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/e --static --page 3 --storage Leaf:pages=hbm --page-hbm-window 4 --stage-levels 1 --nest --short-lead --bubbles --modulo --page-hbm-column-bits 32 --page-engines auto --runtime-counts Leaf:1 Leaf > %t/e.log 2>&1
+# RUN: FileCheck %s --check-prefix=FOUR < %t/e/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=3 -DBUBBLES -DVM1 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/e/obj3 %S/Inputs/tb_pages.sv top.sv %t/e/foldsim_sim.sv > %t/e/build3.log 2>&1
+# RUN: %t/e/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s
+# TWO: count 1: frame 14 (positions 4..11 left out)
+# TWO-NEXT: count 2: frame 16 (positions 6..11 left out)
+# TWO: count 5: frame 22
+# TWO-NOT: every position kept
+# FOUR: count 1: frame 17 (positions 6..15 left out)
+# FOUR-NEXT: count 2: frame 21 (positions 10..15 left out)
+# FOUR-NEXT: count 3: frame 25 (positions 14..15 left out)
+# FOUR-NEXT: count 4: frame 27
+# FOUR-NOT: every position kept
+# RANGE: {{^}}RANGE: a request of an instance past the first 6
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
+# CHECK: {{^}}MATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}

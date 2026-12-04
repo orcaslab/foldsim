@@ -1,0 +1,98 @@
+# REQUIRES: verilator, foldscout
+# FoldScout's run-time parameters with SLR groups (--slr-groups): the
+# groups are cut from the simulator as built, so a count's registers (the
+# count, the positions its sequencer steps over, the instances it leaves
+# out), a latency's and a chain's taps and a runtime-input's value are the
+# level's, read by the groups, or with --slr-group-own each reading group's
+# own replicas. With --slr-group-env the parameter's port reaches them as
+# `advance` does: a register in the level (`<port>_env1`) and one that
+# slr-group-own replicates into each reading group (`<port>_env2`), of no
+# reset -- the input is held from before the target's reset, and the
+# simulator's reset for the host cycles the stages take -- so no SLR reads
+# the port through logic (foldsim_xcheck: no cross-group edge through
+# logic; foldsim_locality: nothing refused).
+# A count: Driver/Inputs/count_chain with nine leaves in three copies over
+# two groups, the top's logic in a third; each count against the design
+# built with that many leaves, with stalls and bubbles.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_chain
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --define N=9 --nest --copies Leaf:3 --slr-groups --slr-count 3 --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:1,Top_model:2 --runtime-counts Leaf:1 Leaf > %t/g.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/g/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/g/obj1 %S/Inputs/tb_count.sv top.sv %t/g/foldsim_sim.sv > %t/g/build1.log 2>&1
+# RUN: %t/g/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -Mdir %t/g/obj4 %S/Inputs/tb_count.sv top.sv %t/g/foldsim_sim.sv > %t/g/build4.log 2>&1
+# RUN: %t/g/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -Mdir %t/g/obj9 %S/Inputs/tb_count.sv top.sv %t/g/foldsim_sim.sv > %t/g/build9.log 2>&1
+# RUN: %t/g/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/e --static --define N=9 --nest --bubbles --copies Leaf:3 --zero-latency-links --zero-latency-chains --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:1,Top_model:2 --slr-groups --slr-region v80 --slr-group-control --slr-group-reset --slr-level 2 --slr-group-local 1000 --slr-group-own 1000 --slr-group-env --runtime-counts Leaf:1 Leaf > %t/e.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/e.log
+# RUN: FileCheck %s --check-prefix=SV < %t/e/foldsim_sim.sv
+# RUN: python3 %foldsim_tools/foldsim_locality.py %t/e --out %t/e/l > /dev/null
+# RUN: FileCheck %s --check-prefix=LOC < %t/e/l/locality.txt
+# RUN: python3 %foldsim_tools/foldsim_xcheck.py %t/e/foldsim_sim.mlir | FileCheck %s --check-prefix=X
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DBUBBLES -Mdir %t/e/obj1 %S/Inputs/tb_count.sv top.sv %t/e/foldsim_sim.sv > %t/e/build1.log 2>&1
+# RUN: %t/e/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+4  | FileCheck %s --check-prefix=H9
+# RUN: %t/e/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=40 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DBUBBLES -Mdir %t/e/obj2 %S/Inputs/tb_count.sv top.sv %t/e/foldsim_sim.sv > %t/e/build2.log 2>&1
+# RUN: %t/e/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=40 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DBUBBLES -Mdir %t/e/obj5 %S/Inputs/tb_count.sv top.sv %t/e/foldsim_sim.sv > %t/e/build5.log 2>&1
+# RUN: %t/e/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+7 +stall=40 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -DBUBBLES -Mdir %t/e/obj9 %S/Inputs/tb_count.sv top.sv %t/e/foldsim_sim.sv > %t/e/build9.log 2>&1
+# RUN: %t/e/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+8  | FileCheck %s --check-prefix=H16
+# RUN: %t/e/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+9 +stall=40 +bubble=30 | FileCheck %s
+# A latency (Driver/Inputs/latency_pipe), a chain's depth (chain_alone) and
+# a runtime-input (rt_bound: a bound two classes in two groups read).
+# RUN: cd %S/../Driver/Inputs/latency_pipe
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --bubbles --copies Unit:2 --slr-assign Unit:0,Unit_copy1:1 --slr-groups --slr-region v80 --slr-group-control --slr-group-reset --slr-level 1 --slr-group-local 1000 --slr-group-own 1000 --slr-group-env --runtime-latencies Unit:0:3 Unit > %t/l.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/l.log
+# RUN: python3 %foldsim_tools/foldsim_xcheck.py %t/l/foldsim_sim.mlir | FileCheck %s --check-prefix=X
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 -DBUBBLES -Mdir %t/l/obj3 %S/Inputs/tb_latency.sv top.sv %t/l/foldsim_sim.sv > %t/l/build3.log 2>&1
+# RUN: %t/l/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+10 +stall=40 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=5 -DBUBBLES -Mdir %t/l/obj5 %S/Inputs/tb_latency.sv top.sv %t/l/foldsim_sim.sv > %t/l/build5.log 2>&1
+# RUN: %t/l/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+11 +stall=40 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=8 -DBUBBLES -Mdir %t/l/obj8 %S/Inputs/tb_latency.sv top.sv %t/l/foldsim_sim.sv > %t/l/build8.log 2>&1
+# RUN: %t/l/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+12 +stall=40 +bubble=30 | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/chain_alone
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --copies Unit:2 --slr-assign Unit:0,Unit_copy1:1 --slr-groups --slr-region v80 --slr-group-control --slr-group-reset --slr-level 1 --slr-group-local 1000 --slr-group-own 1000 --slr-group-env --runtime-chains Unit:0:2 Unit > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/c.log
+# RUN: python3 %foldsim_tools/foldsim_xcheck.py %t/c/foldsim_sim.mlir | FileCheck %s --check-prefix=X
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=2 -DCHAIN0 -Mdir %t/c/obj2 %S/Inputs/tb_chain.sv top.sv %t/c/foldsim_sim.sv > %t/c/build2.log 2>&1
+# RUN: %t/c/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+13 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=5 -DCHAIN0 -Mdir %t/c/obj5 %S/Inputs/tb_chain.sv top.sv %t/c/foldsim_sim.sv > %t/c/build5.log 2>&1
+# RUN: %t/c/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+14 +stall=30 | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/rt_bound
+# RUN: foldsim --srcs top.f --top Top --out %t/i --static --slr-assign Unit:0,Solo:1 --slr-groups --slr-region v80 --slr-group-control --slr-group-reset --slr-level 1 --slr-group-local 1000 --slr-group-own 1000 --slr-group-env --runtime-inputs Unit:bound=bound,Solo:limit=bound Unit Solo > %t/i.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/i.log
+# RUN: python3 %foldsim_tools/foldsim_xcheck.py %t/i/foldsim_sim.mlir | FileCheck %s --check-prefix=X
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=1 -DRTPORT=bound -DRTVAL=1 -Mdir %t/i/obj1 %S/Inputs/tb_param.sv top.sv %t/i/foldsim_sim.sv > %t/i/build1.log 2>&1
+# RUN: %t/i/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+15 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=3 -DRTPORT=bound -DRTVAL=3 -Mdir %t/i/obj3 %S/Inputs/tb_param.sv top.sv %t/i/foldsim_sim.sv > %t/i/build3.log 2>&1
+# RUN: %t/i/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+16 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=6 -DRTPORT=bound -DRTVAL=6 -Mdir %t/i/obj6 %S/Inputs/tb_param.sv top.sv %t/i/foldsim_sim.sv > %t/i/build6.log 2>&1
+# RUN: %t/i/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+17 +stall=40 | FileCheck %s
+# With slr-hop-registers (fold-a32-S30): a link between groups two apart is
+# registered once per SLR boundary, so the leaves of group 0 reach the top
+# (group 2) a host cycle later than the copies' (group 1); the moving end's
+# reads, from either group as the count gives, keep each one's latency.
+# RUN: cd %S/../Driver/Inputs/count_chain
+# RUN: foldsim --srcs top.f --top Top --out %t/h --static --define N=9 --nest --copies Leaf:3 --slr-groups --slr-count 3 --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:1,Top_model:2 --slr-hop-registers --runtime-counts Leaf:1 Leaf > %t/h.log 2>&1
+# RUN: FileCheck %s --check-prefix=HOP < %t/h/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/h/obj1 %S/Inputs/tb_count.sv top.sv %t/h/foldsim_sim.sv > %t/h/build1.log 2>&1
+# RUN: %t/h/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+18 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -Mdir %t/h/obj4 %S/Inputs/tb_count.sv top.sv %t/h/foldsim_sim.sv > %t/h/build4.log 2>&1
+# RUN: %t/h/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+19 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -Mdir %t/h/obj9 %S/Inputs/tb_count.sv top.sv %t/h/foldsim_sim.sv > %t/h/build9.log 2>&1
+# RUN: %t/h/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+20 +stall=40 | FileCheck %s
+# PLAN: II = 17
+# PLAN: runtime count Leaf: 1..9
+# PLAN-NEXT: count 1: frame 9 (positions 1..2, 4..9 left out)
+# PLAN: count 9: frame 17
+# LOG: slr-group-env: {{.*}}1 run-time parameters staged
+# LOG-NOT: left as they are
+# SV: count_Leaf_env1
+# SV: count_Leaf_env2
+# LOC-NOT: REFUSE
+# X: cross-group edges: {{.*}} LOGIC 0 (0 bits); group outputs read by the level: {{[0-9]+}}, LOGIC 0
+# H9: {{^}}MATCH 198 cycles in {{[0-9]+}} host cycles, H 9.0
+# H16: {{^}}MATCH 190 cycles in {{[0-9]+}} host cycles, H 16.0
+# HOP: _hop1
+# CHECK: {{^}}MATCH

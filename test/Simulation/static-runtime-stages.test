@@ -1,0 +1,82 @@
+# REQUIRES: verilator, foldscout
+# A chain of stages whose number and whose per-stage work follow N, read at
+# its end (Driver/Inputs/rt_stages: an array of N entries of $clog2(N) + 1
+# bits enters the chain, each stage computes the next STEP entries from the one
+# before -- STEP 2 at N <= 8, 1 above -- so ceil((N - 1) / STEP) stages, a bound
+# carried down the chain beside the entries that the last stage has not; the
+# output folds the last stage's entries). At another N it is another function
+# (another depth, other entries a stage computes, other widths), not stages of
+# delay (the run-time latencies do not apply). `foldscout --runtime-widths`
+# takes it as a size: the arrays as their elements (foldsim-pack-arrays: a
+# register an element, `<name>[i]`, so an element keeps its place whatever
+# its bits; an element no output reads -- one every later stage writes before
+# reading -- is no state), the deepest chain kept, each stage's logic of one
+# shape at several values generalized once and of another shape selected,
+# the stage the output reads selected per value, the registers that some
+# values have not (the deeper stages; an entry a stage computes at a smaller N
+# that the largest computes later) unread there. Each value is checked before
+# the build; the simulator, built ONCE at the largest N, matches the design at
+# every value listed, also with stalled channels, and at another value of
+# param_N it does not.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_stages
+# The values {4,8,16,32}.
+# RUN: foldscout --param N=4,8,16,32 --runtime-widths --srcs top.f --top Top --out %t/a Unit > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=LIST < %t/a.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/a/o4_4 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b4_4.log 2>&1
+# RUN: %t/a/o4_4/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/a/o4_4/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/a/o8_8 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b8_8.log 2>&1
+# RUN: %t/a/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/a/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=16 -DRTPORT=param_N -DRTVAL=16 -Mdir %t/a/o16_16 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b16_16.log 2>&1
+# RUN: %t/a/o16_16/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/a/o16_16/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=32 -DRTPORT=param_N -DRTVAL=32 -Mdir %t/a/o32_32 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b32_32.log 2>&1
+# RUN: %t/a/o32_32/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/a/o32_32/Vtb +verilator+rand+reset+2 +verilator+seed+104 +stall=40 | FileCheck %s
+# The design at 16 against param_N at 32, and at 8 against 4: not the same.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=16 -DRTPORT=param_N -DRTVAL=32 -Mdir %t/a/o16_32 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b16_32.log 2>&1
+# RUN: %t/a/o16_32/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=WRONG
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/a/o8_4 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b8_4.log 2>&1
+# RUN: %t/a/o8_4/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s --check-prefix=WRONG
+# The values {2,3,7} (one stage at 2 and 3, three at 7).
+# RUN: foldscout --param N=2,3,7 --runtime-widths --srcs top.f --top Top --out %t/b Unit > %t/b.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/b/o2_2 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b2_2.log 2>&1
+# RUN: %t/b/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %t/b/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+107 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/b/o3_3 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b3_3.log 2>&1
+# RUN: %t/b/o3_3/Vtb +verilator+rand+reset+2 +verilator+seed+8 | FileCheck %s
+# RUN: %t/b/o3_3/Vtb +verilator+rand+reset+2 +verilator+seed+108 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DRTPORT=param_N -DRTVAL=7 -Mdir %t/b/o7_7 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b7_7.log 2>&1
+# RUN: %t/b/o7_7/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s
+# RUN: %t/b/o7_7/Vtb +verilator+rand+reset+2 +verilator+seed+109 +stall=40 | FileCheck %s
+# A range across the step change, from no stage at all (N=1: the output logic of the input).
+# RUN: foldscout --param N=1..10 --runtime-widths --srcs top.f --top Top --out %t/c Unit > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=RANGE < %t/c.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/c/o1_1 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b1_1.log 2>&1
+# RUN: %t/c/o1_1/Vtb +verilator+rand+reset+2 +verilator+seed+10 | FileCheck %s
+# RUN: %t/c/o1_1/Vtb +verilator+rand+reset+2 +verilator+seed+110 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/c/o2_2 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b2_2.log 2>&1
+# RUN: %t/c/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+11 | FileCheck %s
+# RUN: %t/c/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+111 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/c/o5_5 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b5_5.log 2>&1
+# RUN: %t/c/o5_5/Vtb +verilator+rand+reset+2 +verilator+seed+12 | FileCheck %s
+# RUN: %t/c/o5_5/Vtb +verilator+rand+reset+2 +verilator+seed+112 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/c/o8_8 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b8_8.log 2>&1
+# RUN: %t/c/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+13 | FileCheck %s
+# RUN: %t/c/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+113 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/c/o9_9 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b9_9.log 2>&1
+# RUN: %t/c/o9_9/Vtb +verilator+rand+reset+2 +verilator+seed+14 | FileCheck %s
+# RUN: %t/c/o9_9/Vtb +verilator+rand+reset+2 +verilator+seed+114 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=10 -DRTPORT=param_N -DRTVAL=10 -Mdir %t/c/o10_10 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b10_10.log 2>&1
+# RUN: %t/c/o10_10/Vtb +verilator+rand+reset+2 +verilator+seed+15 | FileCheck %s
+# RUN: %t/c/o10_10/Vtb +verilator+rand+reset+2 +verilator+seed+115 +stall=40 | FileCheck %s
+# LIST: N = 4,8,16,32: a size of Unit
+# LIST: register g_st_1.t_r[2]: 4: 3 bits, 8: 4 bits, 16: absent, 32: absent
+# LIST: N=4: Unit with the constants of 4 bound: the design's at N=4
+# LIST: N=8: Unit with the constants of 8 bound: the design's at N=8
+# LIST: N=16: Unit with the constants of 16 bound: the design's at N=16
+# LIST: N=32: Unit with the constants of 32 bound: the design's at N=32
+# RANGE-COUNT-10: Unit with the constants of {{[0-9]+}} bound: the design's at N=
+# CHECK: {{^}}MATCH 397 cycles
+# WRONG: {{^}}MISMATCH

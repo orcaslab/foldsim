@@ -1,0 +1,77 @@
+# REQUIRES: foldscout
+# foldscout on a mix of parameters of several kinds: every combination of
+# their values elaborated and checked, what follows two parameters found and
+# taken or refused by name, more combinations than the limit refused or
+# sampled and said so, and the run matrix. (The simulators built and run
+# against the designs: Simulation/static-runtime-mix*.test.)
+#
+# Two sizes, one model following both (Inputs/mix_dep: a pointer through
+# A * B places, its wrap and its bits no function of A alone or of B alone;
+# another model following B alone): the model that follows both gets one key
+# of the two, the number of their combination; the other B's. Where the
+# model is another logic (a pointer of one bit at A = B = 1) the combination
+# is refused by name; --restrict takes the others.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/mix_dep
+# RUN: not foldscout --param A=1..4 --param B=1..4 --check-only --srcs top.f --top Top --out %t/dep Walk Hold > %t/dep.log 2>&1
+# RUN: FileCheck %s --check-prefix=DEP < %t/dep.log
+# RUN: not grep -q '"matrix"' %t/dep/foldscout.json
+# RUN: foldscout --param A=1..4 --param B=1..4 --restrict --check-only --srcs top.f --top Top --out %t/depr Walk Hold > %t/depr.log 2>&1
+# RUN: FileCheck %s --check-prefix=DEPR < %t/depr.log
+# RUN: FileCheck %s --check-prefix=DEPJ < %t/depr/foldscout.json
+# DEP: foldscout: A, B: parameters of several kinds, 16 combinations of their values
+# DEP: foldscout: Walk: its logic follows A, B together
+# DEP: foldscout: A__B: A, B together, one key: 0: (A=1 B=1), 1: (A=1 B=2), 2: (A=1 B=3), 3: (A=1 B=4), 4: (A=2 B=1),{{.*}} 15: (A=4 B=4)
+# DEP: foldscout: B = 1,2,3,4: logic follows it too (constants, widths), in Hold
+# DEP: foldscout: A__B=0: Walk is not the same logic as at A__B=15:
+# DEP: foldscout: B=1: held: the generalized model at the constants the other values suggest is the design's at B=1
+# DEP: foldscout: A, B do not act as sizes at (A=1 B=1) (--restrict: the simulator of the combinations that hold): no simulator built
+# DEPR: foldscout: A, B: refused at (A=1 B=1); --restrict: the simulator of the 15 combinations that hold
+# DEPR: foldscout: run matrix: 15 configurations, inputs param_A__B, param_B
+# DEPJ: "restricted": [
+# DEPJ-NEXT: "(A=1 B=1)"
+# DEPJ: "matrix": [
+# DEPJ: "A": 1,
+# DEPJ-NEXT: "B": 2
+# DEPJ: "param_B": 2,
+# DEPJ-NEXT: "param_A__B": 1
+#
+# A flip that is there at some values of a count only (Inputs/mix_when: a
+# buffer class after the chain from three leaves on): no enable of its own,
+# refused by name; with --enables, the count and the flip are one enable of
+# their combinations.
+# RUN: cd %S/Inputs/mix_when
+# RUN: not foldscout --param N=1..4 --param BUF=0,1 --check-only --srcs top.f --top Top --out %t/when Leaf Buf > %t/when.log 2>&1
+# RUN: FileCheck %s --check-prefix=WHEN < %t/when.log
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --enables --check-only --srcs top.f --top Top --out %t/whene Leaf Buf > %t/whene.log 2>&1
+# RUN: FileCheck %s --check-prefix=WHENE < %t/whene.log
+# WHEN: foldscout: the generate condition that BUF flips depends on N (the modules elaborated at some values of BUF only, at N=1: none; N=2: none; N=3: Buf at BUF=1; N=4: Buf at BUF=1): a flip that is there at some values of another parameter is no enable of its own. With --enables, BUF and N are one enable of their combinations (every combination's design built): no simulator built
+# WHENE: foldscout: N__BUF = 0,1,2,3,4,5,6,7: an enable
+# WHENE: foldscout: N__BUF=7: the united design with 7 selected is the design elaborated at N__BUF=7
+# WHENE: foldscout: run matrix: 8 configurations, inputs param_N__BUF
+#
+# More combinations than the limit (Inputs/mix_chain: a count, a size and a
+# latency, 4 x 3 x 3): refused; with --sampled, a sample of them is checked
+# and said to be one, the run matrix the sample alone.
+# RUN: cd %S/Inputs/mix_chain
+# RUN: not foldscout --param N=1..4 --param DEPTH=3,5,8 --param L=2..4 --combinations 20 --check-only --srcs top.f --top Top --out %t/lim Unit > %t/lim.log 2>&1
+# RUN: FileCheck %s --check-prefix=LIMIT < %t/lim.log
+# RUN: foldscout --param N=1..4 --param DEPTH=3,5,8 --param L=2..4 --combinations 20 --sampled --check-only --srcs top.f --top Top --out %t/sam Unit > %t/sam.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAMPLED < %t/sam.log
+# RUN: FileCheck %s --check-prefix=SAMJ < %t/sam/foldscout.json
+# LIMIT: foldscout: 36 combinations of N, DEPTH, L, more than 20: not every one can be elaborated and checked (--combinations N: elaborate and check that many; fewer values; or --sampled: a sample, the simulator shown exact at the sample alone): no simulator built
+# SAMPLED: foldscout: SAMPLED: 25 of the 36 combinations are elaborated and checked: every parameter's values and every two parameters' combinations with the others at their largest, and every parameter at its least. The others are NOT checked.
+# SAMPLED: foldscout: L: at each of 25 combinations the models are those with L at 4 but for stages of delay
+# SAMPLED: foldscout: Unit pipeline 0: 2..4 stages, following L
+# SAMPLED: foldscout: N = 1..4: Unit x1..4 (1: 1, 2: 2, 3: 3, 4: 4)
+# SAMPLED: foldscout: DEPTH = 3,5,8: logic follows it too (constants, widths), in Unit
+# SAMPLED: foldscout: SAMPLED: 25 combinations were elaborated and checked, of the more that the values given make; the simulator is shown exact at those alone, and the run matrix lists those alone. The others are NOT checked.
+# SAMPLED: foldscout: run matrix: 25 configurations, inputs count_Unit, latency_Unit_fold0, param_DEPTH
+# SAMJ: "product": 36,
+# SAMJ-NEXT: "elaborated": 25,
+# SAMJ-NEXT: "sampled": true,
+#
+# The run matrix of one parameter, too (a count: Inputs/count_chain).
+# RUN: cd %S/Inputs/count_chain
+# RUN: foldscout --param N=1..4 --check-only --srcs top.f --top Top --out %t/one Leaf > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=ONE < %t/one.log
+# ONE: foldscout: run matrix: 4 configurations, inputs count_Leaf

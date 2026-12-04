@@ -1,0 +1,53 @@
+# REQUIRES: verilator, foldscout
+# Run-time instance counts with the slot decoders (--slot-segments, with
+# --slot-ahead, --slot-column-affine and --slot-table-compose): a slot table
+# of more than 64 rows is decoded from the position and its counters -- the
+# quotient and remainder of a period (PosCounters), and with slot-ahead a
+# register of the table loaded a host cycle before. A count's sequencer
+# steps from the position before a run of positions left out to the one
+# after it: a constant of the combination of counts, so the quotient, the
+# remainder and each ahead register load that position's values, tables of
+# the combination (registers `count_skip<r>_q<d>`, `_r<d>`, `_ahead<k>`),
+# where the position jumps. The schedule and each count's frame are as
+# without the decoders.
+# Driver/Inputs/count_cores with 12 cores of 8 leaves (a frame of 114, the
+# leaves' slots 9 apart by core): counts of both, each against the design
+# built at them, with stalled channels and with bubbles. FOLDSIM_SLOT_CHECK
+# builds each table beside its decoder and stops the simulation where they
+# differ.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_cores
+# RUN: env FOLDSIM_SLOT_CHECK=1 foldsim --srcs top.f --top Top --out %t/a --static --define N=8 --define C=12 --nest --slot-segments 8 --slot-ahead 1 --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/a.log
+# RUN: FileCheck %s --check-prefix=PLAN < %t/a/schedule.txt
+# RUN: FileCheck %s --check-prefix=SIM < %t/a/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DC=5 -DM=5 -DMODEL_M=Core_model -DWARM=120 -Mdir %t/a/obj1_5 %S/Inputs/tb_counts.sv top.sv %t/a/foldsim_sim.sv > %t/a/build1_5.log 2>&1
+# RUN: %t/a/obj1_5/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=7 -DM=7 -DMODEL_M=Core_model -DWARM=120 -Mdir %t/a/obj3_7 %S/Inputs/tb_counts.sv top.sv %t/a/foldsim_sim.sv > %t/a/build3_7.log 2>&1
+# RUN: %t/a/obj3_7/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DC=11 -DM=11 -DMODEL_M=Core_model -DWARM=120 -Mdir %t/a/obj8_11 %S/Inputs/tb_counts.sv top.sv %t/a/foldsim_sim.sv > %t/a/build8_11.log 2>&1
+# RUN: %t/a/obj8_11/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DC=12 -DM=12 -DMODEL_M=Core_model -DWARM=120 -Mdir %t/a/obj8_12 %S/Inputs/tb_counts.sv top.sv %t/a/foldsim_sim.sv > %t/a/build8_12.log 2>&1
+# RUN: %t/a/obj8_12/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=30 | FileCheck %s
+# Two segments a table, columns affine and tables composed, with bubbles.
+# RUN: env FOLDSIM_SLOT_CHECK=1 foldsim --srcs top.f --top Top --out %t/b --static --define N=8 --define C=12 --nest --bubbles --slot-segments 2 --slot-ahead 1 --slot-column-affine --slot-table-compose --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/b.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=12 -DM=12 -DMODEL_M=Core_model -DWARM=120 -DBUBBLES -Mdir %t/b/obj2_12 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build2_12.log 2>&1
+# RUN: %t/b/obj2_12/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=30 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DC=3 -DM=3 -DMODEL_M=Core_model -DWARM=120 -DBUBBLES -Mdir %t/b/obj5_3 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build5_3.log 2>&1
+# RUN: %t/b/obj5_3/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=30 +bubble=30 | FileCheck %s
+# Overlapped frames, without the ahead registers.
+# RUN: env FOLDSIM_SLOT_CHECK=1 foldsim --srcs top.f --top Top --out %t/c --static --define N=8 --define C=12 --nest --modulo --slot-segments 8 --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/c.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=9 -DM=9 -DMODEL_M=Core_model -DWARM=120 -Mdir %t/c/obj4_9 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build4_9.log 2>&1
+# RUN: %t/c/obj4_9/Vtb +verilator+rand+reset+2 +verilator+seed+7 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DC=2 -DM=2 -DMODEL_M=Core_model -DWARM=120 -Mdir %t/c/obj7_2 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build7_2.log 2>&1
+# RUN: %t/c/obj7_2/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=30 | FileCheck %s
+# LOG: foldsim-fold-static: II = 114
+# LOG: foldsim-fold-static: slot-sequencer: {{[1-9][0-9]*}} tables decoded
+# PLAN: counts Leaf 1, Core_model 5: frame 16 (positions 1..7, 10..16, 19..25, 28..34, 37..43, 45..107 left out)
+# PLAN: counts Leaf 3, Core_model 7: frame 34
+# PLAN: counts Leaf 8, Core_model 12: frame 114
+# SIM-DAG: count_skip0_q
+# SIM-DAG: count_skip0_ahead
+# CHECK-NOT: differs
+# CHECK: {{^}}MATCH

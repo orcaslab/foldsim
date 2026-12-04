@@ -1,0 +1,48 @@
+# REQUIRES: verilator, foldscout
+# State the values share (foldsim-union-alternatives): registers and a
+# memory of one name and type in both values' bodies are one, their next
+# values and writes the selected value's (Driver/Inputs/enable_share: a
+# unit's body picked by ALT, its counter, an array register, a register each
+# value computes otherwise and reads as an output, one 5 bits wide at one
+# value and 8 at the other, and a memory written with
+# other data at each value; ALT = 1 a register of its own). The united
+# design is checked at each value as it is made (before the canonicalizer
+# merges the logic the values compute alike), it holds each shared state
+# once, and switched between the values in one run it matches the RTL at
+# each, the memory read only where written since the reset.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/enable_share
+# RUN: foldsim --srcs top.f --top Top --out %t/f0 --static --models-only --alternative-of ALT --define ALT=0 Unit Acc > %t/f0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --define ALT=1 --runtime-enables ALT=1:0=%t/f0/flat.mlir Unit Acc > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/f.log
+# RUN: sed -n '/hw.module @Unit(/,/^  }/p' %t/f/flat.mlir | grep -E 'seq.firreg|= seq.firmem ' | sed -E 's/ = .*: / : /' | sort | FileCheck %s --check-prefix=FLAT
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DALT=0 -Mdir %t/r0 %S/Inputs/tb_enable_ref.sv top.sv > %t/r0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DALT=1 -Mdir %t/r1 %S/Inputs/tb_enable_ref.sv top.sv > %t/r1.log 2>&1
+# RUN: %t/r0/Vtb_enable_ref +seed=0 +out=%t/f_0_0.txt > /dev/null
+# RUN: %t/r1/Vtb_enable_ref +seed=1 +out=%t/f_1_1.txt > /dev/null
+# RUN: %t/r1/Vtb_enable_ref +seed=2 +out=%t/f_1_2.txt > /dev/null
+# RUN: %t/r0/Vtb_enable_ref +seed=3 +out=%t/f_0_3.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_ALT -DPARAM_W=1 -Mdir %t/s %S/Inputs/tb_enable.sv %t/f/foldsim_sim.sv > %t/s.log 2>&1
+# RUN: %t/s/Vtb +verilator+rand+reset+2 +segments=4 +v0=0 +ref0=%t/f_0_0.txt +s0=0 +v1=1 +ref1=%t/f_1_1.txt +s1=1 +v2=1 +ref2=%t/f_1_2.txt +s2=2 +v3=0 +ref3=%t/f_0_3.txt +s3=3 | FileCheck %s --check-prefix=SEG
+# RUN: %t/s/Vtb +verilator+rand+reset+2 +verilator+seed+2 +segments=4 +v0=1 +ref0=%t/f_1_1.txt +s0=1 +v1=0 +ref1=%t/f_0_0.txt +s1=0 +v2=0 +ref2=%t/f_0_3.txt +s2=3 +v3=1 +ref3=%t/f_1_2.txt +s3=2 +stall=40 | FileCheck %s --check-prefix=SEGSTALL
+# At the other value, the RTL's outputs differ.
+# RUN: %t/s/Vtb +segments=1 +v0=0 +ref0=%t/f_1_1.txt +s0=1 | FileCheck %s --check-prefix=WRONG
+
+# LOG: --runtime-enables: ALT=0: the united design with 0 selected is the design elaborated at ALT=0
+# LOG: --runtime-enables: ALT=1: the united design with 1 selected is the design elaborated at ALT=1
+# FLAT:      %acc : i8
+# FLAT-NEXT: %cnt : i5
+# FLAT-NEXT: %g_b.extra : i8
+# FLAT-NEXT: %hist : !hw.array<4xi8>
+# FLAT-NEXT: %mem : <16 x 8, mask 1>
+# FLAT-NEXT: %tag : i8
+# FLAT-NEXT: %wptr : i4
+# FLAT-EMPTY:
+# SEG: MATCH segment 0 at 0
+# SEG: MATCH segment 1 at 1
+# SEG: MATCH segment 2 at 1
+# SEG: MATCH segment 3 at 0
+# SEGSTALL: MATCH segment 0 at 1
+# SEGSTALL: MATCH segment 1 at 0
+# SEGSTALL: MATCH segment 2 at 0
+# SEGSTALL: MATCH segment 3 at 1
+# WRONG: MISMATCH

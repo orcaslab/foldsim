@@ -1,0 +1,107 @@
+# REQUIRES: verilator, foldscout
+# A ring under a run-time count. A copy of so few instances
+# (register-state-entries) keeps their registers in a ring of flops: the head
+# is the evaluated instance's, and a state pass turns it. An instance a count
+# leaves out has no state pass, so under runtime-counts the ring turns for it
+# in a host cycle after the state pass of the instance before it, once for
+# each instance left out (the copy's `turn3`): the ring stays in the
+# instances' order, with no store, read select or bypass, at every count.
+# The frames of every count must leave those host cycles before the next
+# instance's first pass; where one does not, the class keeps its stores.
+# Checked on the chain of leaves under a parent with a memory of its
+# environment (Driver/Inputs/count_envmem with HELD: registers written every
+# cycle and registers written under an enable, read by their own next
+# values), at every count against the design built at that count, with the
+# endpoint stalled and its announcement left out; and under a run-time
+# enable (below).
+# Two copies of two leaves (interleaved: at count 1 a copy holds one leaf and
+# a copy none, at 3 one of the two holds one), the frame of 2 at one leaf.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_envmem
+# RUN: foldsim --srcs top.f --top Top --out %t/an --static --unstaged-env --short-lead --announced-env --define HELD --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf > %t/an.log 2>&1
+# RUN: FileCheck %s --check-prefix=EARLY < %t/an/schedule.txt
+# RUN: FileCheck %s --check-prefix=RING < %t/an/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DCOUNT -DHELD  -Mdir %t/an1 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/an/foldsim_sim.sv > %t/an1.log 2>&1
+# RUN: %t/an1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=H2
+# RUN: %t/an1/Vtb +verilator+rand+reset+2 +verilator+seed+2 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DCOUNT -DHELD  -Mdir %t/an2 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/an/foldsim_sim.sv > %t/an2.log 2>&1
+# RUN: %t/an2/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=H3
+# RUN: %t/an2/Vtb +verilator+rand+reset+2 +verilator+seed+4 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DCOUNT -DHELD  -Mdir %t/an3 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/an/foldsim_sim.sv > %t/an3.log 2>&1
+# RUN: %t/an3/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=H4
+# RUN: %t/an3/Vtb +verilator+rand+reset+2 +verilator+seed+6 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DCOUNT -DHELD  -Mdir %t/an4 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/an/foldsim_sim.sv > %t/an4.log 2>&1
+# RUN: %t/an4/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s --check-prefix=H5
+# RUN: %t/an4/Vtb +verilator+rand+reset+2 +verilator+seed+8 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# Rings of three: five leaves in copies of three and two (a copy of three
+# with one leaf at count 1 turns twice more after its state pass, within the
+# frame of 3), no announcement.
+# RUN: foldsim --srcs top.f --top Top --out %t/r3 --static --unstaged-env --short-lead --define N=5 --define HELD --register-state-entries 3 --copies Leaf:2 --runtime-counts Leaf:1 Leaf > %t/r3.log 2>&1
+# RUN: FileCheck %s --check-prefix=THREE < %t/r3/schedule.txt
+# RUN: FileCheck %s --check-prefix=RING < %t/r3/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DCOUNT -DHELD -DNOSOON -Mdir %t/r31 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/r3/foldsim_sim.sv > %t/r31.log 2>&1
+# RUN: %t/r31/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s
+# RUN: %t/r31/Vtb +verilator+rand+reset+2 +verilator+seed+10 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DCOUNT -DHELD -DNOSOON -Mdir %t/r32 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/r3/foldsim_sim.sv > %t/r32.log 2>&1
+# RUN: %t/r32/Vtb +verilator+rand+reset+2 +verilator+seed+11 | FileCheck %s
+# RUN: %t/r32/Vtb +verilator+rand+reset+2 +verilator+seed+12 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DCOUNT -DHELD -DNOSOON -Mdir %t/r33 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/r3/foldsim_sim.sv > %t/r33.log 2>&1
+# RUN: %t/r33/Vtb +verilator+rand+reset+2 +verilator+seed+13 | FileCheck %s
+# RUN: %t/r33/Vtb +verilator+rand+reset+2 +verilator+seed+14 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DCOUNT -DHELD -DNOSOON -Mdir %t/r34 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/r3/foldsim_sim.sv > %t/r34.log 2>&1
+# RUN: %t/r34/Vtb +verilator+rand+reset+2 +verilator+seed+15 | FileCheck %s
+# RUN: %t/r34/Vtb +verilator+rand+reset+2 +verilator+seed+16 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DCOUNT -DHELD -DNOSOON -Mdir %t/r35 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/r3/foldsim_sim.sv > %t/r35.log 2>&1
+# RUN: %t/r35/Vtb +verilator+rand+reset+2 +verilator+seed+17 | FileCheck %s
+# RUN: %t/r35/Vtb +verilator+rand+reset+2 +verilator+seed+18 +stall=30 | FileCheck %s
+# A frame too short for the turns (one copy of three leaves, the frame of 2
+# at one leaf): no ring, a store a register as before.
+# RUN: foldsim --srcs top.f --top Top --out %t/st --static --unstaged-env --short-lead --announced-env --define N=3 --define HELD --register-state-entries 3 --runtime-counts Leaf:1 Leaf > %t/st.log 2>&1
+# RUN: FileCheck %s --check-prefix=STORE < %t/st/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DCOUNT -DHELD  -Mdir %t/st1 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/st/foldsim_sim.sv > %t/st1.log 2>&1
+# RUN: %t/st1/Vtb +verilator+rand+reset+2 +verilator+seed+19 | FileCheck %s
+# RUN: %t/st1/Vtb +verilator+rand+reset+2 +verilator+seed+20 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DCOUNT -DHELD  -Mdir %t/st3 %S/Inputs/tb_announce.sv top.sv %S/../../shell/rtl/foldsim_token.sv %t/st/foldsim_sim.sv > %t/st3.log 2>&1
+# RUN: %t/st3/Vtb +verilator+rand+reset+2 +verilator+seed+21 | FileCheck %s
+# RUN: %t/st3/Vtb +verilator+rand+reset+2 +verilator+seed+22 +quiet=50 +stall=20 +close=30 | FileCheck %s
+# Under a run-time enable (Driver/Inputs/enable_buf with DUO defined, two buffers in
+# a row, the second of BUF = 1 alone, so one of the class's two instances is
+# left out at BUF = 0): the ring turns for it too, the simulator switched
+# between the values in one run (tb_enable) and matched at each.
+# RUN: cd %S/../Driver/Inputs/enable_buf
+# RUN: foldsim --srcs top.f --top Top --out %t/b0 --static --models-only --alternative-of BUF --define BUF=0 --define DUO Prod Buf Cons > %t/b0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --define BUF=1 --define DUO --runtime-enables BUF=1:0=%t/b0/flat.mlir Prod Buf Cons > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=DUO < %t/b/schedule.txt
+# RUN: FileCheck %s --check-prefix=DUORING < %t/b/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBUF=0 -DDUO -Mdir %t/br0 %S/Inputs/tb_enable_ref.sv top.sv > %t/br0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBUF=1 -DDUO -Mdir %t/br1 %S/Inputs/tb_enable_ref.sv top.sv > %t/br1.log 2>&1
+# RUN: %t/br0/Vtb_enable_ref +seed=0 +out=%t/b_0_0.txt > /dev/null
+# RUN: %t/br1/Vtb_enable_ref +seed=1 +out=%t/b_1_1.txt > /dev/null
+# RUN: %t/br1/Vtb_enable_ref +seed=2 +out=%t/b_1_2.txt > /dev/null
+# RUN: %t/br0/Vtb_enable_ref +seed=3 +out=%t/b_0_3.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BUF -DPARAM_W=1 -Mdir %t/bs %S/Inputs/tb_enable.sv %t/b/foldsim_sim.sv > %t/bs.log 2>&1
+# RUN: %t/bs/Vtb +verilator+rand+reset+2 +segments=4 +v0=0 +ref0=%t/b_0_0.txt +s0=0 +v1=1 +ref1=%t/b_1_1.txt +s1=1 +v2=1 +ref2=%t/b_1_2.txt +s2=2 +v3=0 +ref3=%t/b_0_3.txt +s3=3 | FileCheck %s --check-prefix=SEG4
+# RUN: %t/bs/Vtb +verilator+rand+reset+2 +verilator+seed+2 +segments=4 +v0=1 +ref0=%t/b_1_1.txt +s0=1 +v1=0 +ref1=%t/b_0_0.txt +s1=0 +v2=0 +ref2=%t/b_0_3.txt +s2=3 +v3=1 +ref3=%t/b_1_2.txt +s3=2 +stall=40 | FileCheck %s --check-prefix=SEG4
+# EARLY: count 1: frame 2
+# EARLY: count 2: frame 3
+# EARLY: count 3: frame 4
+# EARLY: count 4: frame 5
+# THREE: count 1: frame 3
+# THREE: count 2: frame 3
+# THREE: count 3: frame 4
+# THREE: count 5: frame 6
+# RING: {{^ +}}turn3,
+# RING: r_ring0 <= region0_turn ? r_ring1 : r_ring0;
+# STORE-NOT: turn3
+# STORE-NOT: r_ring0
+# H2: {{^}}MATCH 398 cycles in {{[0-9]+}} host cycles, H 2.0
+# H3: {{^}}MATCH 398 cycles in {{[0-9]+}} host cycles, H 3.0
+# H4: {{^}}MATCH 398 cycles in {{[0-9]+}} host cycles, H 4.0
+# H5: {{^}}MATCH 398 cycles in {{[0-9]+}} host cycles, H 5.0
+# CHECK: {{^}}MATCH 398 cycles
+# DUO: runtime enable param_BUF: 0: Buf 1 of 2 out; 1: every instance
+# DUORING: {{^ +}}turn3,
+# DUORING: w_ring0 <= region0_turn ? w_ring1 : w_ring0;
+# SEG4: {{^}}MATCH segment 0
+# SEG4-NEXT: {{^}}MATCH segment 1
+# SEG4-NEXT: {{^}}MATCH segment 2
+# SEG4-NEXT: {{^}}MATCH segment 3

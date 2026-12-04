@@ -1,0 +1,62 @@
+# REQUIRES: foldscout
+# foldscout --runtime-widths: a size whose fields truncate (Inputs/rt_widths:
+# units of $clog2(N)-bit indices, wrapping pointers, an array of N slots, a
+# reduction over N terms). Without the option the values at which the unit
+# is another logic are refused by name; with it every value of the range is
+# held: the logic of one shape at several values built once with run-time
+# masks, the rest in classes selected by run-time flags (reported), each
+# value checked against its own elaboration before anything is built.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/rt_widths
+# RUN: not foldscout --param N=1..8 --check-only --define ENCODE --srcs top.f --top Top --out %t/plain Unit > %t/plain.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAIN < %t/plain.log
+# RUN: foldscout --param N=1..8 --runtime-widths --check-only --define ENCODE --srcs top.f --top Top --out %t/enc Unit > %t/enc.log 2>&1
+# RUN: FileCheck %s --check-prefix=ENC < %t/enc.log
+# RUN: FileCheck %s --check-prefix=JSON < %t/enc/foldscout.json
+# RUN: foldscout --param N=1..8 --runtime-widths --check-only --define WRAP --srcs top.f --top Top --out %t/wrap Unit > %t/wrap.log 2>&1
+# RUN: FileCheck %s --check-prefix=WRAP < %t/wrap.log
+# RUN: foldscout --param N=1..8 --runtime-widths --check-only --define PERMUTE --srcs top.f --top Top --out %t/perm Unit > %t/perm.log 2>&1
+# RUN: FileCheck %s --check-prefix=PERM < %t/perm.log
+# The arrays packed: no array is left in the model, the slots one register.
+# RUN: foldsim-opt %t/perm/scout/N_3/models.mlir --pass-pipeline='builtin.module(foldsim-pack-arrays{model=Unit},canonicalize)' | FileCheck %s --check-prefix=PACK
+# PLAIN: Unit is not the same logic as at N=8
+# PLAIN: no simulator built
+# ENC: foldscout: N = 1,2,3,4,5,6,7,8: a size of Unit
+# ENC: foldscout: Unit: {{[0-9]+}} masks, {{[0-9]+}} shifts, {{[1-9][0-9]*}} selects, {{[0-9]+}} sign extensions at run time
+# ENC: foldscout: Unit: register req: 1: 1 bits, 2: 2 bits, 3: 3 bits, 4: 4 bits, 5: 5 bits, 6: 6 bits, 7: 7 bits, 8: 8 bits
+# ENC: foldscout: N=1: Unit with the constants of 1 bound: the design's at N=1
+# ENC: foldscout: N=3: Unit with the constants of 3 bound: the design's at N=3
+# ENC: foldscout: N=8: Unit with the constants of 8 bound: the design's at N=8
+# ENC-NOT: refused
+# JSON: "kind": "size"
+# JSON: "selects":
+# JSON: "exact": true
+# WRAP: foldscout: Unit: register left: 1: 1 bits, 2: 2 bits, 3: 2 bits, 4: 3 bits, 5: 3 bits, 6: 3 bits, 7: 3 bits, 8: 4 bits
+# WRAP: foldscout: N=3: Unit with the constants of 3 bound: the design's at N=3
+# WRAP: foldscout: N=7: Unit with the constants of 7 bound: the design's at N=7
+# WRAP-NOT: refused
+# (The N slots: a register a slot, `slot[i]`, of 8 bits wherever it is: no
+# word whose bits follow N, no shift by a run-time amount to reach a slot.)
+# PERM: foldscout: Unit: {{[0-9]+}} masks, 0 shifts,
+# PERM: foldscout: Unit: register ptr: 1: 1 bits, 2: 1 bits, 3: 2 bits, 4: 2 bits, 5: 3 bits, 6: 3 bits, 7: 3 bits, 8: 3 bits
+# PERM: foldscout: N=5: Unit with the constants of 5 bound: the design's at N=5
+# PERM-NOT: refused
+# (foldsim-pack-arrays at N=3: the three slots a register each.)
+# PACK-NOT: hw.array
+# PACK-DAG: seq.firreg {{.*}} {name = "slot[0]"} : i8
+# PACK-DAG: seq.firreg {{.*}} {name = "slot[1]"} : i8
+# PACK-DAG: seq.firreg {{.*}} {name = "slot[2]"} : i8
+# PACK-NOT: hw.array
+# Vortex's warp shuffle (VX_alu_int.sv, g_shfl, verbatim; Inputs/rt_widths_shfl)
+# at 2..8 lanes of 8: lane indices of $clog2(N) bits, a signed bound compare,
+# reads of the lanes by them. Every value held by the model's text: signed
+# compares and names are brought to one form on both sides by the check; where
+# the canonicalizer leaves an element read's places in another form, the two
+# are proven to compute the same (foldsim-equiv).
+# RUN: cd %S/Inputs/rt_widths_shfl
+# RUN: foldscout --param N=2..8 --values all --runtime-widths --check-only --define MAXL=8 --srcs top.f --top Top --out %t/shfl Unit > %t/shfl.log 2>&1
+# RUN: FileCheck %s --check-prefix=SHFL < %t/shfl.log
+# SHFL: foldscout: N = 2,3,4,5,6,7,8: a size of Unit
+# SHFL: foldscout: N=2: Unit with the constants of 2 bound: the design's at N=2{{( \(by what it computes: foldsim-equiv\))?$}}
+# SHFL: foldscout: N=5: Unit with the constants of 5 bound: the design's at N=5{{( \(by what it computes: foldsim-equiv\))?$}}
+# SHFL: foldscout: N=8: Unit with the constants of 8 bound: the design's at N=8{{( \(by what it computes: foldsim-equiv\))?$}}
+# SHFL-NOT: refused

@@ -1,0 +1,41 @@
+# REQUIRES: verilator, foldscout
+# Run-time widths, a record carried as a word whose run of fields is one
+# field (foldsim-split-words; RECRUN of Driver/Inputs/rt_widths/top.sv): two
+# records {rw, addr, data, tag (LB bits)} picked by a run-time index (an
+# arbiter), held in a register and read back by their fields. The fields
+# above the tag keep their places among themselves at every N, so the split
+# register holds them as one field (s__w1) beside the tag (s__w0). A record
+# entering the network by its bits gives that field the parts of its fields
+# in the record's order, the first the highest. (They were put in low first:
+# rw at bit 0 and data where addr belongs, at every N -- design D's memory
+# requests, all to address 0. The check did not see it: the values' models
+# it compares with are split by the same code.)
+# The simulator, built once over N=1..8, matches the design at every N cycle
+# for cycle, also with stalled channels; at another value of param_N it does
+# not.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_widths
+# RUN: foldscout --param N=1..8 --runtime-widths --define RECRUN --srcs top.f --top Top --out %t/rec Unit > %t/rec.log 2>&1
+# RUN: FileCheck %s --check-prefix=SPLIT < %t/rec.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRECRUN -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/rec/obj1 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build1.log 2>&1
+# RUN: %t/rec/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/rec/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRECRUN -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/rec/obj2 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build2.log 2>&1
+# RUN: %t/rec/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/rec/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRECRUN -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/rec/obj3 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build3.log 2>&1
+# RUN: %t/rec/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/rec/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRECRUN -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/rec/obj4 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build4.log 2>&1
+# RUN: %t/rec/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/rec/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+104 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRECRUN -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/rec/obj5 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build5.log 2>&1
+# RUN: %t/rec/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s
+# RUN: %t/rec/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+105 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRECRUN -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/rec/obj8 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build8.log 2>&1
+# RUN: %t/rec/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+8 | FileCheck %s
+# RUN: %t/rec/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+108 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRECRUN -DN=1 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/rec/neg %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/neg.log 2>&1
+# RUN: %t/rec/neg/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=NEG
+# SPLIT: Unit: register s__w0: 1: 1 bits, 2: 1 bits, 3: 2 bits, 4: 2 bits, 5: 3 bits, 6: 3 bits, 7: 3 bits, 8: 3 bits
+# CHECK: {{^}}MATCH 397 cycles
+# NEG: {{^}}MISMATCH

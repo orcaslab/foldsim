@@ -1,0 +1,65 @@
+# REQUIRES: verilator, foldscout
+# Nested run-time instance counts, and copies of the counted class, with
+# vmem-rings, page engines and pages off chip: the frame of each combination
+# keeps what those need of the instances it has (static-runtime-counts-
+# vmem.test, -pages.test), an instance left out by its own count or under a
+# parent left out has no prefetch, request, fetch or write-back.
+# Driver/Inputs/count_nested_mem: C cores, each a chain of N leaves (the
+# leaf of count_paged: a RAM, paged state); each combination against the
+# design built with that many of each, answers late, stalled channels,
+# controllers out of room.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_nested_mem
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --nest --virtual-memories ram --vmem-rings 8 --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/r.log 2>&1
+# RUN: FileCheck %s --check-prefix=RING < %t/r/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/r -DN=1 -DC=1 -DNO_NODES -DIW1=6 -DRTPORT=count_Leaf "-DRTVAL=1), .count_Core_model(1" -Mdir %t/r/obj11 %S/Inputs/tb_vmem_ring.sv top.sv %t/r/foldsim_sim.sv > %t/r/build11.log 2>&1
+# RUN: %t/r/obj11/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/r -DN=8 -DC=1 -DNO_NODES -DIW1=6 -DRTPORT=count_Leaf "-DRTVAL=8), .count_Core_model(1" -Mdir %t/r/obj81 %S/Inputs/tb_vmem_ring.sv top.sv %t/r/foldsim_sim.sv > %t/r/build81.log 2>&1
+# RUN: %t/r/obj81/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/r -DN=5 -DC=2 -DNO_NODES -DIW1=6 -DRTPORT=count_Leaf "-DRTVAL=5), .count_Core_model(2" -Mdir %t/r/obj52 %S/Inputs/tb_vmem_ring.sv top.sv %t/r/foldsim_sim.sv > %t/r/build52.log 2>&1
+# RUN: %t/r/obj52/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/e --static --nest --virtual-memories 'Leaf:.*' --page-engines 16 --vmem-on-engines --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/e.log 2>&1
+# RUN: FileCheck %s --check-prefix=ENGINES < %t/e/schedule.txt
+# RUN: python3 %S/Inputs/vmem_bind.py %t/e/foldsim_sim.json %t/e
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=1 -DC=1  -DRTPORT=count_Leaf "-DRTVAL=1), .count_Core_model(1" -Mdir %t/e/obj11 %S/Inputs/tb_vmem_multi.sv top.sv %t/e/foldsim_sim.sv > %t/e/build11.log 2>&1
+# RUN: %t/e/obj11/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=4 -DC=1  -DRTPORT=count_Leaf "-DRTVAL=4), .count_Core_model(1" -Mdir %t/e/obj41 %S/Inputs/tb_vmem_multi.sv top.sv %t/e/foldsim_sim.sv > %t/e/build41.log 2>&1
+# RUN: %t/e/obj41/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=7 -DC=2  -DRTPORT=count_Leaf "-DRTVAL=7), .count_Core_model(2" -Mdir %t/e/obj72 %S/Inputs/tb_vmem_multi.sv top.sv %t/e/foldsim_sim.sv > %t/e/build72.log 2>&1
+# RUN: %t/e/obj72/Vtb +verilator+rand+reset+0 +verilator+seed+6 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --nest --page 2 --storage Leaf:pages=hbm --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=PAGES < %t/p/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p -DN=1 -DC=1  -DRTPORT=count_Leaf "-DRTVAL=1), .count_Core_model(1" -Mdir %t/p/obj11 %S/Inputs/tb_pages.sv top.sv %t/p/foldsim_sim.sv > %t/p/build11.log 2>&1
+# RUN: %t/p/obj11/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p -DN=4 -DC=1  -DRTPORT=count_Leaf "-DRTVAL=4), .count_Core_model(1" -Mdir %t/p/obj41 %S/Inputs/tb_pages.sv top.sv %t/p/foldsim_sim.sv > %t/p/build41.log 2>&1
+# RUN: %t/p/obj41/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p -DN=2 -DC=2  -DRTPORT=count_Leaf "-DRTVAL=2), .count_Core_model(2" -Mdir %t/p/obj22 %S/Inputs/tb_pages.sv top.sv %t/p/foldsim_sim.sv > %t/p/build22.log 2>&1
+# RUN: %t/p/obj22/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# Copies of the counted class (each its own ring, engine members and page
+# controller), interleaved.
+# RUN: cd %S/../Driver/Inputs/count_vmem
+# RUN: foldsim --srcs top.f --top Top --out %t/cr --static --define N=16 --define NO_NODES --define HOLD --virtual-memories ram --vmem-rings 8 --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf > %t/cr.log 2>&1
+# RUN: python3 %S/Inputs/vmem_bind.py %t/cr/foldsim_sim.json %t/cr
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/cr -DN=2 -DNO_NODES -DHOLD -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/cr/obj2 %S/Inputs/tb_vmem_multi.sv top.sv %t/cr/foldsim_sim.sv > %t/cr/build2.log 2>&1
+# RUN: %t/cr/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+10 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/cr -DN=9 -DNO_NODES -DHOLD -DRTPORT=count_Leaf -DRTVAL=9 -Mdir %t/cr/obj9 %S/Inputs/tb_vmem_multi.sv top.sv %t/cr/foldsim_sim.sv > %t/cr/build9.log 2>&1
+# RUN: %t/cr/obj9/Vtb +verilator+rand+reset+0 +verilator+seed+11 +lo=20 +hi=200 +full=50 +stall=10 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/ce --static --define NO_NODES --virtual-memories 'Leaf:.*' --page-engines 16 --vmem-on-engines --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf > %t/ce.log 2>&1
+# RUN: python3 %S/Inputs/vmem_bind.py %t/ce/foldsim_sim.json %t/ce
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/ce -DN=1 -DNO_NODES -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/ce/obj1 %S/Inputs/tb_vmem_multi.sv top.sv %t/ce/foldsim_sim.sv > %t/ce/build1.log 2>&1
+# RUN: %t/ce/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+12 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/ce -DN=5 -DNO_NODES -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/ce/obj5 %S/Inputs/tb_vmem_multi.sv top.sv %t/ce/foldsim_sim.sv > %t/ce/build5.log 2>&1
+# RUN: %t/ce/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+13 +lo=5 +hi=40 +full=30 +stall=20 | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/count_paged
+# RUN: foldsim --srcs top.f --top Top --out %t/cp --static --page 2 --storage Leaf:pages=hbm --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf > %t/cp.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/cp -DN=1 -DVM1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/cp/obj1 %S/Inputs/tb_pages.sv top.sv %t/cp/foldsim_sim.sv > %t/cp/build1.log 2>&1
+# RUN: %t/cp/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+14 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/cp -DN=5 -DVM1 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/cp/obj5 %S/Inputs/tb_pages.sv top.sv %t/cp/foldsim_sim.sv > %t/cp/build5.log 2>&1
+# RUN: %t/cp/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+15 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RING: runtime count Leaf: 1..8 under each of 2 Core_model
+# RING: counts Leaf 1, Core_model 1: frame 14 (positions
+# RING: counts Leaf 8, Core_model 2: frame 24
+# ENGINES: counts Leaf 1, Core_model 1: frame 10 (positions 2..7, 10..17 left out)
+# PAGES: counts Leaf 1, Core_model 1: frame 14 (positions 3..12, 16..29 left out)
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
+# CHECK: {{^}}MATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
