@@ -1,0 +1,122 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE under staged evaluation (--stage-levels): observers folded
+# with a staged class are written at its state pass from its last stage, their
+# next values whole (a hold left at the write would read, at the state pass,
+# the register of the instance the first stage then reads), so the tap's
+# valid, instance and target cycle are the state pass's. The stages are the
+# target's: the stage count and the target's cut (soonest or latest, the
+# levels a stage) are made without the observers' logic, which goes at the
+# latest stage of its operands. Driver/Inputs/prof_stage: prof_late's leaves
+# (three instances: a class of several) and a top whose model is a class of one
+# instance that the target's own logic stages (observers of an event of its
+# late input and of a register). The decoded stream is the unfolded RTL's at
+# every sampled target cycle, the frame and the cut are the build's without
+# --profile: one copy with stalls, bubbles to 90 %, three copies, nested
+# sequencers (modulo), the exact stall at a sample every cycle, run-time counts
+# (Driver/Inputs/prof_count at n = 2, 5) and lifted read-out counters
+# (Driver/Inputs/prof_lift, --lift-counters watch, two copies).
+# stage-levels-mapped maps the target alone (the observers and the logic only they read taken out of the
+# mapped clone): the mapped depths, the stages and II are the plain build's, the profile the RTL's, with an
+# observer deeper than the target's logic too (DEEP_OBS).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_stage
+# RUN: foldsim --srcs top.f --top Top --out %t/p1 --static --stage-levels 1 Leaf > %t/p1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s1 --static --profile --stage-levels 1 Leaf > %t/s1.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/p1/schedule.txt | head -1 > %t/p1.ii
+# RUN: grep -o 'II = [0-9]*' %t/s1/schedule.txt | head -1 | cmp - %t/p1.ii
+# RUN: grep -o 'staged: .*' %t/p1.log > %t/p1.cut
+# RUN: grep -o 'staged: .*' %t/s1.log | cmp - %t/p1.cut
+# RUN: FileCheck %s --check-prefix=STAGED < %t/s1.log
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s1/foldsim_sim.json --target target -o %t/s1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/s1 -Mdir %t/s1/obj %S/Inputs/tb_prof_late.sv top.sv %t/s1/foldsim_sim.sv > %t/s1/build.log 2>&1
+# RUN: %t/s1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +pstall=30 +mask=1 +dir=%t/s1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s1/foldsim_sim.json %t/s1/profile.hex -o %t/s1/sim.csv
+# RUN: env LC_ALL=C sort %t/s1/ref.csv | cmp - %t/s1/sim.csv
+# RUN: FileCheck %s --check-prefix=CSV < %t/s1/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/p2 --static --bubbles --stage-levels 2 Leaf > %t/p2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s2 --static --profile --bubbles --stage-levels 2 Leaf > %t/s2.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/p2/schedule.txt | head -1 > %t/p2.ii
+# RUN: grep -o 'II = [0-9]*' %t/s2/schedule.txt | head -1 | cmp - %t/p2.ii
+# RUN: grep -o 'staged: .*' %t/p2.log > %t/p2.cut
+# RUN: grep -o 'staged: .*' %t/s2.log | cmp - %t/p2.cut
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s2/foldsim_sim.json --target target -o %t/s2/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/s2 -Mdir %t/s2/obj %S/Inputs/tb_prof_late.sv top.sv %t/s2/foldsim_sim.sv > %t/s2/build.log 2>&1
+# RUN: %t/s2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +bubble=90 +stall=10 +mask=1 +dir=%t/s2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s2/foldsim_sim.json %t/s2/profile.hex -o %t/s2/sim.csv
+# RUN: env LC_ALL=C sort %t/s2/ref.csv | cmp - %t/s2/sim.csv
+# RUN: test -s %t/s2/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/c3 --static --profile --bubbles --stage-levels 2 --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/c3.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/c3/foldsim_sim.json --target target -o %t/c3/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/c3 -Mdir %t/c3/obj %S/Inputs/tb_prof_late.sv top.sv %t/c3/foldsim_sim.sv > %t/c3/build.log 2>&1
+# RUN: %t/c3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +bubble=60 +stall=20 +mask=1 +dir=%t/c3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/c3/foldsim_sim.json %t/c3/profile.hex -o %t/c3/sim.csv
+# RUN: env LC_ALL=C sort %t/c3/ref.csv | cmp - %t/c3/sim.csv
+# RUN: test -s %t/c3/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --profile --bubbles --stage-levels 2 --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/nest.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/nest/foldsim_sim.json --target target -o %t/nest/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/nest -Mdir %t/nest/obj %S/Inputs/tb_prof_late.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build.log 2>&1
+# RUN: %t/nest/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +bubble=60 +burst=8 +stall=20 +mask=1 +dir=%t/nest | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nest/foldsim_sim.json %t/nest/profile.hex -o %t/nest/sim.csv
+# RUN: env LC_ALL=C sort %t/nest/ref.csv | cmp - %t/nest/sim.csv
+# RUN: test -s %t/nest/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/hold --static --profile --profile-stall --bubbles --stage-levels 2 Leaf > %t/hold.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/hold/foldsim_sim.json --target target -o %t/hold/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DPROF_HOLD -I%t/hold -Mdir %t/hold/obj %S/Inputs/tb_prof_late.sv top.sv %t/hold/foldsim_sim.sv > %t/hold/build.log 2>&1
+# RUN: %t/hold/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=20 +pstall=95 +mask=0 +dir=%t/hold | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/hold/foldsim_sim.json %t/hold/profile.hex -o %t/hold/sim.csv
+# RUN: env LC_ALL=C sort %t/hold/ref.csv | cmp - %t/hold/sim.csv
+# RUN: test -s %t/hold/sim.csv
+# Run-time counts (C11) under stages.
+# RUN: cd %S/../Driver/Inputs/prof_count
+# RUN: foldsim --srcs top.f --top Top --out %t/k --static --profile --define N=8 --runtime-counts Leaf:1 --stage-levels 2 Leaf > %t/k.log 2>&1
+# RUN: mkdir -p %t/k/n2 && %foldsim_tools/foldsim_profile.py refgen --json %t/k/foldsim_sim.json --counts Leaf=2 --rename 'g_(\d+)=g[\1]' --target target -o %t/k/n2/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DCOUNT_LEAF=2 -I%t/k/n2 -Mdir %t/k/n2/obj %S/Inputs/tb_prof_late.sv top.sv %t/k/foldsim_sim.sv > %t/k/n2/build.log 2>&1
+# RUN: %t/k/n2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +mask=1 +stall=20 +dir=%t/k/n2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=2 --json %t/k/foldsim_sim.json %t/k/n2/profile.hex -o %t/k/n2/sim.csv
+# RUN: env LC_ALL=C sort %t/k/n2/ref.csv | cmp - %t/k/n2/sim.csv
+# RUN: test -s %t/k/n2/sim.csv
+# RUN: mkdir -p %t/k/n5 && %foldsim_tools/foldsim_profile.py refgen --json %t/k/foldsim_sim.json --counts Leaf=5 --rename 'g_(\d+)=g[\1]' --target target -o %t/k/n5/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DCOUNT_LEAF=5 -I%t/k/n5 -Mdir %t/k/n5/obj %S/Inputs/tb_prof_late.sv top.sv %t/k/foldsim_sim.sv > %t/k/n5/build.log 2>&1
+# RUN: %t/k/n5/obj/Vtb +verilator+rand+reset+2 +verilator+seed+7 +mask=1 +stall=20 +dir=%t/k/n5 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=5 --json %t/k/foldsim_sim.json %t/k/n5/profile.hex -o %t/k/n5/sim.csv
+# RUN: env LC_ALL=C sort %t/k/n5/ref.csv | cmp - %t/k/n5/sim.csv
+# RUN: test -s %t/k/n5/sim.csv
+# Lifted read-out counters (C5) sampled in place under stages, two copies (an
+# array observer kept in flops: kept as its bits).
+# RUN: cd %S/../Driver/Inputs/prof_lift
+# RUN: foldsim --srcs top.f --top Top --out %t/lift --static --profile --lift-counters watch --stage-levels 2 --copies Leaf:2 Leaf > %t/lift.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/lift/foldsim_sim.json --target target -o %t/lift/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/lift -Mdir %t/lift/obj %S/Inputs/tb_prof_late.sv top.sv %t/lift/foldsim_sim.sv > %t/lift/build.log 2>&1
+# RUN: %t/lift/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=20 +mask=1 +dir=%t/lift | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/lift/foldsim_sim.json %t/lift/profile.hex -o %t/lift/sim.csv
+# RUN: env LC_ALL=C sort %t/lift/ref.csv | cmp - %t/lift/sim.csv
+# RUN: grep -q ',reg,' %t/lift/sim.csv
+# RUN: cd %S/../Driver/Inputs/prof_stage
+# RUN: foldsim --srcs top.f --top Top --out %t/map1p --static --stage-levels 1 --stage-levels-mapped versal Leaf > %t/map1p.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/map1 --static --profile --stage-levels 1 --stage-levels-mapped versal Leaf > %t/map1.log 2>&1
+# RUN: grep -o 'mapped depth .*\|staged: .*' %t/map1p.log > %t/map1p.cut
+# RUN: grep -o 'mapped depth .*\|staged: .*' %t/map1.log | cmp - %t/map1p.cut
+# RUN: grep -q 'mapped depth' %t/map1.log
+# RUN: grep -o 'II = [0-9]*' %t/map1p/schedule.txt | head -1 > %t/map1p.ii
+# RUN: grep -o 'II = [0-9]*' %t/map1/schedule.txt | head -1 | cmp - %t/map1p.ii
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/map1/foldsim_sim.json --target target -o %t/map1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/map1 -Mdir %t/map1/obj %S/Inputs/tb_prof_late.sv top.sv %t/map1/foldsim_sim.sv > %t/map1/build.log 2>&1
+# RUN: %t/map1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +pstall=30 +mask=1 +dir=%t/map1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/map1/foldsim_sim.json %t/map1/profile.hex -o %t/map1/sim.csv
+# RUN: env LC_ALL=C sort %t/map1/ref.csv | cmp - %t/map1/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/map2p --static --define DEEP_OBS --bubbles --stage-levels 2 --stage-levels-mapped versal Leaf > %t/map2p.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/map2 --static --profile --define DEEP_OBS --bubbles --stage-levels 2 --stage-levels-mapped versal Leaf > %t/map2.log 2>&1
+# RUN: grep -o 'mapped depth .*\|staged: .*' %t/map2p.log > %t/map2p.cut
+# RUN: grep -o 'mapped depth .*\|staged: .*' %t/map2.log | cmp - %t/map2p.cut
+# RUN: grep -q 'mapped depth' %t/map2.log
+# RUN: grep -o 'II = [0-9]*' %t/map2p/schedule.txt | head -1 > %t/map2p.ii
+# RUN: grep -o 'II = [0-9]*' %t/map2/schedule.txt | head -1 | cmp - %t/map2p.ii
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/map2/foldsim_sim.json --target target -o %t/map2/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DDEEP_OBS -I%t/map2 -Mdir %t/map2/obj %S/Inputs/tb_prof_late.sv top.sv %t/map2/foldsim_sim.sv > %t/map2/build.log 2>&1
+# RUN: %t/map2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +bubble=60 +stall=10 +mask=1 +dir=%t/map2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/map2/foldsim_sim.json %t/map2/profile.hex -o %t/map2/sim.csv
+# RUN: env LC_ALL=C sort %t/map2/ref.csv | cmp - %t/map2/sim.csv
+# STAGED: Leaf staged: 1 stages
+# STAGED: Top_model staged: 2 stages
+# CHECK: {{^}}MATCH 396 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# CSV: -,400,Top_model,Top_model,logic,,odd,acc,
+# CSV: -,400,Top_model,Top_model,logic,,s,max,

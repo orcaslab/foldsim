@@ -1,0 +1,40 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE C9 under FoldScout's run-time instance counts: a chain of leaves with asserts (Driver/Inputs/
+# assert/count.sv: an immediate assert in an always_ff, a concurrent one with disable iff), built at N = 8 and run
+# at a count n, reports each leaf's failures and first failing cycle as Verilator's report of the RTL at N = n
+# (tb_prof_late.sv runs it with --assert beside the simulator; no observer dump, no_dump.svh), and no leaf past
+# n (foldsim_profile.py --counts refuses such a row). One copy at n = 3 and 8; two interleaved copies with bubbles
+# at n = 5.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/../Driver/Inputs/assert/count.sv --top Top --out %t/one --static --profile --define N=8 --runtime-counts Leaf:1 Leaf > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/one.log
+# SAME: profile check: observers removed, the models are the build's without --profile
+# RUN: mkdir -p %t/one/n3 && cp %S/../Driver/Inputs/assert/no_dump.svh %t/one/n3/ref_dump.svh
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DCOUNT_LEAF=3 -I%t/one/n3 -Mdir %t/one/n3/obj %S/Inputs/tb_prof_late.sv %S/../Driver/Inputs/assert/count.sv %t/one/foldsim_sim.sv > %t/one/n3/build.log 2>&1
+# RUN: %t/one/n3/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +verilator+error+limit+1000000 +mask=7 +stall=20 +dir=%t/one/n3 > %t/one/n3/run.txt 2>&1
+# RUN: FileCheck %s < %t/one/n3/run.txt
+# RUN: %foldsim_tools/foldsim_profile.py asserts --counts Leaf=3 --json %t/one/foldsim_sim.json %t/one/n3/profile.hex -o %t/one/n3/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/one/n3/run.txt --like %t/one/n3/asserts.csv | diff - %t/one/n3/asserts.csv
+# RUN: FileCheck %s --check-prefix=N3 < %t/one/n3/asserts.csv
+# N3: g_2.l,,a_lo,assert,{{[1-9][0-9]*}},{{[0-9]+}}
+# N3-NOT: g_3.l
+# RUN: mkdir -p %t/one/n8 && cp %S/../Driver/Inputs/assert/no_dump.svh %t/one/n8/ref_dump.svh
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DCOUNT_LEAF=8 -I%t/one/n8 -Mdir %t/one/n8/obj %S/Inputs/tb_prof_late.sv %S/../Driver/Inputs/assert/count.sv %t/one/foldsim_sim.sv > %t/one/n8/build.log 2>&1
+# RUN: %t/one/n8/obj/Vtb +verilator+rand+reset+0 +verilator+seed+8 +verilator+error+limit+1000000 +mask=7 +stall=20 +dir=%t/one/n8 > %t/one/n8/run.txt 2>&1
+# RUN: FileCheck %s < %t/one/n8/run.txt
+# RUN: %foldsim_tools/foldsim_profile.py asserts --counts Leaf=8 --json %t/one/foldsim_sim.json %t/one/n8/profile.hex -o %t/one/n8/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/one/n8/run.txt --like %t/one/n8/asserts.csv | diff - %t/one/n8/asserts.csv
+# RUN: FileCheck %s --check-prefix=N8 < %t/one/n8/asserts.csv
+# N8: g_7.l,,a_lo,assert,{{[1-9][0-9]*}},{{[0-9]+}}
+#
+# RUN: foldsim --src %S/../Driver/Inputs/assert/count.sv --top Top --out %t/c2 --static --bubbles --profile --define N=8 --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf > %t/c2.log 2>&1
+# RUN: mkdir -p %t/c2/n5 && cp %S/../Driver/Inputs/assert/no_dump.svh %t/c2/n5/ref_dump.svh
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DN=5 -DCOUNT_LEAF=5 -I%t/c2/n5 -Mdir %t/c2/n5/obj %S/Inputs/tb_prof_late.sv %S/../Driver/Inputs/assert/count.sv %t/c2/foldsim_sim.sv > %t/c2/n5/build.log 2>&1
+# RUN: %t/c2/n5/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +verilator+error+limit+1000000 +mask=3 +bubble=60 +stall=20 +dir=%t/c2/n5 > %t/c2/n5/run.txt 2>&1
+# RUN: FileCheck %s < %t/c2/n5/run.txt
+# RUN: %foldsim_tools/foldsim_profile.py asserts --counts Leaf=5 --json %t/c2/foldsim_sim.json %t/c2/n5/profile.hex -o %t/c2/n5/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/c2/n5/run.txt --like %t/c2/n5/asserts.csv | diff - %t/c2/n5/asserts.csv
+# RUN: FileCheck %s --check-prefix=N5 < %t/c2/n5/asserts.csv
+# N5: g_4.l,,a_lo,assert,{{[1-9][0-9]*}},{{[0-9]+}}
+# N5-NOT: g_5.l
+# CHECK: MATCH 396 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0

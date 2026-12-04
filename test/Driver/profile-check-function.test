@@ -1,14 +1,16 @@
 # REQUIRES: profile
 # FOLDSIM_PROFILE: the build's check compares the profile build's models, observers stripped, with the plain
-# build's. The same circuit in another order of its operations passes (as a multiset, foldsim.order_free); a
-# module that is not the same operations is refused, whether or not it computes the same (another form of one
-# function, another function, another port). Reconvergent logic in another order is the same operations (a value
-# read twice is shared, not a loop); an operand swapped is refused.
+# build's. The canonicalizer's rewrites need not meet at one form from two orders of the same circuit: a module
+# that is not the same operations (as a multiset, foldsim.order_free) is checked by what it computes
+# (foldsim-equiv: inputs and registers by name, each output and next value the same at every assignment).
+# Another form of one function passes, saying which module; another function or another port is refused.
+# Reconvergent logic in another order is the same operations, shown so without a solver (a value read twice is
+# shared, not a loop: such a module was sent to foldsim-equiv, ~100 min on design D); an operand swapped is refused.
 # RUN: %python %S/Inputs/profile/same_function.py %foldsim_tools | FileCheck %s
 # CHECK-NOT: WRONG
 # CHECK: reordered: same, the same circuits with their operations in another order (ok)
-# CHECK: other form: refused: M: not the same operations{{.*}} (ok)
-# CHECK: other function: refused: M: not the same operations{{.*}} (ok)
-# CHECK: other port: refused: M: not the same operations{{.*}} (ok)
+# CHECK: other form: same, M in another form of the same function, shown by what it computes (foldsim-equiv) (ok)
+# CHECK: other function: refused: M: not the same operations, nor shown to compute the same: {{.*}} (ok)
+# CHECK: other port: refused: M: not the same operations, nor shown to compute the same: {{.*}} (ok)
 # CHECK: reconvergent, reordered: same, the same circuits with their operations in another order (ok)
-# CHECK: reconvergent, an operand swapped: refused: M: not the same operations{{.*}} (ok)
+# CHECK: reconvergent, an operand swapped: refused: M: not the same operations, nor shown to compute the same: {{.*}} (ok)

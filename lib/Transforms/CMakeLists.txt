@@ -50,6 +50,7 @@ add_mlir_library(FoldsimTransforms
   PassSplit.cpp
   PrepareNetlist.cpp
   ReconfigRegion.cpp
+  ObserverValues.cpp
   StaticFold.cpp
   VmemRings.cpp
 

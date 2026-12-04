@@ -1,0 +1,46 @@
+# REQUIRES: verilator, profile, foldscout
+# C13 host side on a real simulator: ONE FoldScout image (Driver/Inputs/prof_count built at N = 8 with
+# a run-time leaf count, two interleaved copies, observers in every leaf and in the top) run with the same
+# stimulus at Leaf = 1, 3, 5 and 8. foldsim_profile_matrix.py over the four decoded runs must equal
+# foldsim_profile_matrix.py over the four UNFOLDED designs' own observers (the benches' ref.csv at N = n): the
+# matrix (leaves past n ABSENT, empty, never 0) and the sensitivity table, byte for byte. Runs of 400 target
+# cycles: no 16-bit counter wraps, so ref.csv's raw values are totals.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_count
+# RUN: foldsim --srcs top.f --top Top --out %t/img --static --profile --define N=8 --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf > %t/img.log 2>&1
+# RUN: mkdir -p %t/n1 && %foldsim_tools/foldsim_profile.py refgen --json %t/img/foldsim_sim.json --counts Leaf=1 --rename 'g_(\d+)=g[\1]' --target target -o %t/n1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DCOUNT_LEAF=1 -I%t/n1 -Mdir %t/n1/obj %S/Inputs/tb_prof_late.sv top.sv %t/img/foldsim_sim.sv > %t/n1/build.log 2>&1
+# RUN: %t/n1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+7 +mask=7 +stall=20 +dir=%t/n1 > /dev/null
+# RUN: %foldsim_tools/foldsim_profile.py decode --counts Leaf=1 --json %t/img/foldsim_sim.json %t/n1/profile.hex -o %t/sim1.csv
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/ref1.csv && cat %t/n1/ref.csv >> %t/ref1.csv
+# RUN: mkdir -p %t/n3 && %foldsim_tools/foldsim_profile.py refgen --json %t/img/foldsim_sim.json --counts Leaf=3 --rename 'g_(\d+)=g[\1]' --target target -o %t/n3/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DCOUNT_LEAF=3 -I%t/n3 -Mdir %t/n3/obj %S/Inputs/tb_prof_late.sv top.sv %t/img/foldsim_sim.sv > %t/n3/build.log 2>&1
+# RUN: %t/n3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+7 +mask=7 +stall=20 +dir=%t/n3 > /dev/null
+# RUN: %foldsim_tools/foldsim_profile.py decode --counts Leaf=3 --json %t/img/foldsim_sim.json %t/n3/profile.hex -o %t/sim3.csv
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/ref3.csv && cat %t/n3/ref.csv >> %t/ref3.csv
+# RUN: mkdir -p %t/n5 && %foldsim_tools/foldsim_profile.py refgen --json %t/img/foldsim_sim.json --counts Leaf=5 --rename 'g_(\d+)=g[\1]' --target target -o %t/n5/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DCOUNT_LEAF=5 -I%t/n5 -Mdir %t/n5/obj %S/Inputs/tb_prof_late.sv top.sv %t/img/foldsim_sim.sv > %t/n5/build.log 2>&1
+# RUN: %t/n5/obj/Vtb +verilator+rand+reset+2 +verilator+seed+7 +mask=7 +stall=20 +dir=%t/n5 > /dev/null
+# RUN: %foldsim_tools/foldsim_profile.py decode --counts Leaf=5 --json %t/img/foldsim_sim.json %t/n5/profile.hex -o %t/sim5.csv
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/ref5.csv && cat %t/n5/ref.csv >> %t/ref5.csv
+# RUN: mkdir -p %t/n8 && %foldsim_tools/foldsim_profile.py refgen --json %t/img/foldsim_sim.json --counts Leaf=8 --rename 'g_(\d+)=g[\1]' --target target -o %t/n8/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DCOUNT_LEAF=8 -I%t/n8 -Mdir %t/n8/obj %S/Inputs/tb_prof_late.sv top.sv %t/img/foldsim_sim.sv > %t/n8/build.log 2>&1
+# RUN: %t/n8/obj/Vtb +verilator+rand+reset+2 +verilator+seed+7 +mask=7 +stall=20 +dir=%t/n8 > /dev/null
+# RUN: %foldsim_tools/foldsim_profile.py decode --counts Leaf=8 --json %t/img/foldsim_sim.json %t/n8/profile.hex -o %t/sim8.csv
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/ref8.csv && cat %t/n8/ref.csv >> %t/ref8.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_matrix.py %t/sim1.csv %t/sim3.csv %t/sim5.csv %t/sim8.csv --matrix %t/sim.m.csv --sensitivity %t/sim.s.csv --diff %t/sim.d.csv --base Leaf=3 --against Leaf=8 --heatmap %t/sim.svg 2>&1 | FileCheck %s --check-prefix=SIM
+# SIM: foldsim_profile_matrix: 4 configurations, [[EV:[0-9]+]] events
+# RUN: python3 %foldsim_tools/foldsim_profile_matrix.py %t/ref1.csv %t/ref3.csv %t/ref5.csv %t/ref8.csv --matrix %t/ref.m.csv --sensitivity %t/ref.s.csv --diff %t/ref.d.csv --base Leaf=3 --against Leaf=8
+# RUN: cmp %t/sim.m.csv %t/ref.m.csv
+# RUN: cmp %t/sim.s.csv %t/ref.s.csv
+# RUN: cmp %t/sim.d.csv %t/ref.d.csv
+# Each leaf past the count is absent: its 2 events have empty cells (target cycle, value, rate), never 0.
+# (Python's csv writes CRLF line ends, so the pattern is not anchored at the end.)
+# RUN: grep -c '^Leaf=1,[^,]*,[^,]*,[^,]*,[^,]*,,,' %t/sim.m.csv | FileCheck %s --check-prefix=ABS1
+# ABS1: {{^}}14{{$}}
+# RUN: grep -c '^Leaf=5,[^,]*,[^,]*,[^,]*,[^,]*,,,' %t/sim.m.csv | FileCheck %s --check-prefix=ABS5
+# ABS5: {{^}}6{{$}}
+# RUN: not grep '^Leaf=8,[^,]*,[^,]*,[^,]*,[^,]*,,,' %t/sim.m.csv
+# RUN: FileCheck %s --check-prefix=SENS < %t/sim.s.csv
+# SENS: parameter,from,to,held,event,rtl_path,label,kind,metric,at_from,at_to,change
+# SENS: Leaf,1,3,-,
+# SENS: Leaf,5,8,-,

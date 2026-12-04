@@ -1,0 +1,86 @@
+# REQUIRES: verilator, profile, foldscout, foldscout_pr
+# FOLDSIM_PROFILE with reconfigurable backends (C12): observers only some backends have that foldsim itself makes
+# are held at zero at the other values, as the RTL's own observers are (foldsim-observer-values): an event by
+# attribute and a C6 trace record (live wires of the copy's tap) of Mac_pipe alone, a dead counter
+# (--lift-counters dead, held by foldsim-lift-counters from observer_values.json; field held: true) of Mac_mem alone
+# (Driver/Inputs/prof_backends with PARTIAL). Each region then holds its own backend's observers alone; at each
+# value, beside the one static part, the decoded rows equal that value's unfolded models (--models-only, exported
+# with firtool) at every sample and instance, and the trace records equal theirs (value 1; none at 0 and 2).
+# A read-out counter of one backend under watch (the WATCHED define; the target's own register) is not held: its field
+# carries its values and held false, and is left out at the others (as static-profile-enable-lift checks).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_backends
+# RUN: foldsim --srcs top.f --top Top --out %t/a0 --static --profile --lift-counters dead --define PARTIAL --models-only --alternative-of BK --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/a0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a1 --static --profile --lift-counters dead --define PARTIAL --models-only --alternative-of BK --define BK=1 --define MAC=Mac_pipe --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/a1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a2 --static --profile --lift-counters dead --define PARTIAL --models-only --alternative-of BK --define BK=2 --define MAC=Mac_mem --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/a2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --profile --lift-counters dead --define PARTIAL --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir --reconfigurable Mac Mac Src > %t/r.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/r.log
+# RUN: python3 -c "import json,sys; p=json.load(open(sys.argv[1]))['profile']; [print(s['class'], f['label'], f.get('values', 'all')) for s in p['sources'] for f in s['fields'] if s['class'] == 'Mac']" %t/r/foldsim_sim.json | FileCheck %s --check-prefix=ROW
+# Each region keeps the stores of its own backend's observers (an observer's store, defined under its name;
+# a register of a constant a held observer's tap field may keep, foldsim_obs_<name>_wdata, is no store).
+# RUN: grep -o '%%foldsim_obs_[a-z]*__[a-z]* = ' %t/r/regions/Mac/BK_0/Mac_static.mlir | sed 's/^%%//; s/ = $//' | sort -u | FileCheck %s --check-prefix=R0
+# RUN: grep -o '%%foldsim_obs_[a-z]*__[a-z]* = ' %t/r/regions/Mac/BK_1/Mac_static.mlir | sed 's/^%%//; s/ = $//' | sort -u | FileCheck %s --check-prefix=R1
+# RUN: grep -o '%%foldsim_obs_[a-z]*__[a-z]* = ' %t/r/regions/Mac/BK_2/Mac_static.mlir | sed 's/^%%//; s/ = $//' | sort -u | FileCheck %s --check-prefix=R2
+# RUN: firtool --format=mlir %t/a0/models.mlir --preserve-values=named -o %t/a0/target.sv
+# RUN: firtool --format=mlir %t/a1/models.mlir --preserve-values=named -o %t/a1/target.sv
+# RUN: firtool --format=mlir %t/a2/models.mlir --preserve-values=named -o %t/a2/target.sv
+# Value 0: no record, no fill/hot/miss/stage.
+# RUN: mkdir -p %t/v0 && %foldsim_tools/foldsim_profile.py refgen --json %t/r/foldsim_sim.json --value 0 --target target --rename 'g_(\d+)\.u=g_\1_u' -o %t/v0/ref.svh
+# RUN: sed -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/v0/ref.svh > %t/v0/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTRACE '-DEXTRA_PORTS=.param_BK(0),.param_BK_unlisted(),' -I%t/v0 -Mdir %t/v0/obj %S/Inputs/tb_prof_late.sv %t/a0/target.sv %t/r/foldsim_sim.sv %t/r/regions/Mac/BK_0/Mac_static.sv > %t/v0/build.log 2>&1
+# RUN: %t/v0/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=20 +dir=%t/v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/r/foldsim_sim.json %t/v0/profile.hex -o %t/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/v0/ref.csv | cmp - %t/v0/sim.csv
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 4 --json %t/r/foldsim_sim.json %t/v0/profile.hex -o %t/v0/trace.csv
+# RUN: not test -s %t/v0/trace.csv
+# Value 1: the event and the trace record.
+# RUN: mkdir -p %t/v1 && %foldsim_tools/foldsim_profile.py refgen --json %t/r/foldsim_sim.json --value 1 --target target --rename 'g_(\d+)\.u=g_\1_u' -o %t/v1/ref.svh
+# RUN: sed -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/v1/ref.svh > %t/v1/ref_dump.svh
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/r/foldsim_sim.json --target target --rename 'g_(\d+)_u=g_\1_u' -o %t/v1/trace_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTRACE -DTRACE_REF '-DEXTRA_PORTS=.param_BK(1),.param_BK_unlisted(),' -I%t/v1 -Mdir %t/v1/obj %S/Inputs/tb_prof_late.sv %t/a1/target.sv %t/r/foldsim_sim.sv %t/r/regions/Mac/BK_1/Mac_static.sv > %t/v1/build.log 2>&1
+# RUN: %t/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/r/foldsim_sim.json %t/v1/profile.hex -o %t/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/v1/ref.csv | cmp - %t/v1/sim.csv
+# RUN: grep -c ',hot,acc,' %t/v1/sim.csv
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 4 --json %t/r/foldsim_sim.json %t/v1/profile.hex -o %t/v1/trace.csv
+# RUN: env LC_ALL=C sort %t/v1/trace_ref.csv | cmp - %t/v1/trace.csv
+# RUN: test -s %t/v1/trace.csv
+# Value 2: the lifted counter (its RTL name is the models' foldsim_obs_cnt__miss).
+# RUN: mkdir -p %t/v2 && %foldsim_tools/foldsim_profile.py refgen --json %t/r/foldsim_sim.json --value 2 --target target --rename 'g_(\d+)\.u=g_\1_u' -o %t/v2/ref.svh
+# RUN: sed -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' -e 's/\.miss\b/.foldsim_obs_cnt__miss/g' %t/v2/ref.svh > %t/v2/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTRACE '-DEXTRA_PORTS=.param_BK(2),.param_BK_unlisted(),' -I%t/v2 -Mdir %t/v2/obj %S/Inputs/tb_prof_late.sv %t/a2/target.sv %t/r/foldsim_sim.sv %t/r/regions/Mac/BK_2/Mac_static.sv > %t/v2/build.log 2>&1
+# RUN: %t/v2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +mask=3 +phase=1 +stall=20 +dir=%t/v2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 2 --json %t/r/foldsim_sim.json %t/v2/profile.hex -o %t/v2/sim.csv
+# RUN: env LC_ALL=C sort %t/v2/ref.csv | cmp - %t/v2/sim.csv
+# RUN: grep -c ',miss,cnt,' %t/v2/sim.csv
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 4 --json %t/r/foldsim_sim.json %t/v2/profile.hex -o %t/v2/trace.csv
+# RUN: not test -s %t/v2/trace.csv
+# The read-out counter (WATCHED): the target's own register, not held; its field is left out at the other values.
+# RUN: foldsim --srcs top.f --top Top --out %t/w1 --static --profile --lift-counters watch --define WATCHED --models-only --alternative-of BK --define BK=1 --define MAC=Mac_pipe --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/w1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/w2 --static --profile --lift-counters watch --define WATCHED --models-only --alternative-of BK --define BK=2 --define MAC=Mac_mem --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/w2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/w --static --profile --lift-counters watch --define WATCHED --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem --runtime-enables BK=0:1=%t/w1/flat.mlir,2=%t/w2/flat.mlir --reconfigurable Mac Mac Src > %t/w.log 2>&1
+# RUN: python3 -c "import json,sys; [print(f['label'], f['kind'], f.get('values'), f.get('held')) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields'] if f['kind'] == 'reg']" %t/w/foldsim_sim.json | FileCheck %s --check-prefix=WATCHED
+
+# LOG: foldsim: --profile: 7 observer(s) of some values of BK held at zero at the others
+# LOG: foldsim: profile check: observers removed, the models are the build's without --profile
+# ROW-DAG: Mac busy all
+# ROW-DAG: Mac fill [2]
+# ROW-DAG: Mac hot [1]
+# ROW-DAG: Mac stage [1]
+# ROW-DAG: Mac miss [2]
+# ROW-DAG: Mac top [0, 1]
+# ROW-DAG: Mac rd [2]
+# R0: foldsim_obs_acc__busy
+# R0-NEXT: foldsim_obs_max__top
+# R0-NEXT: foldsim_obs_tick__t
+# R1: foldsim_obs_acc__busy
+# R1-NEXT: foldsim_obs_acc__hot
+# R1-NEXT: foldsim_obs_acc__stage
+# R1-NEXT: foldsim_obs_max__top
+# R1-NEXT: foldsim_obs_tick__t
+# R2: foldsim_obs_acc__busy
+# R2-NEXT: foldsim_obs_acc__fill
+# R2-NEXT: foldsim_obs_cnt__miss
+# R2-NEXT: foldsim_obs_tick__t
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# WATCHED: rdc reg [0] False

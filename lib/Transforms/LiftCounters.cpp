@@ -580,6 +580,34 @@ struct Split {
 struct LiftCountersPass : public foldsim::impl::LiftCountersBase<LiftCountersPass> {
   using LiftCountersBase::LiftCountersBase;
 
+  /// The run-time enable's hold of a register only some values have (named
+  /// `was` in the RTL): zero while another value is selected.
+  LogicalResult holdPartial(hw::HWModuleOp module, seq::FirRegOp reg, StringRef was) {
+    auto m = partial.find(module.getName().str());
+    if (m == partial.end())
+      return success();
+    auto r = m->second.find(was.str());
+    if (r == m->second.end())
+      return success();
+    Value sel = selectOf(module);
+    if (!sel)
+      return module.emitError("foldsim-lift-counters: ")
+             << module.getName() << ": no select of " << param << " for " << was;
+    OpBuilder b(reg);
+    Location loc = reg.getLoc();
+    Value ours = hw::ConstantOp::create(b, loc, b.getI1Type(), 0);
+    for (int64_t v : r->second)
+      ours = comb::OrOp::create(
+          b, loc, ours,
+          comb::ICmpOp::create(b, loc, comb::ICmpPredicate::eq, sel,
+                               hw::ConstantOp::create(b, loc, sel.getType(), v)));
+    // (Zero of the register's type: an array's or a struct's from an integer's
+    // bits.)
+    Value zero = zeroOf(b, loc, reg.getType());
+    reg.getNextMutable().assign(comb::MuxOp::create(b, loc, ours, reg.getNext(), zero));
+    return success();
+  }
+
   /// `split`: the named counters of `module` (`splits`: register name ->
   /// instead), each a counter per child. Refused by name.
   LogicalResult splitCounters(hw::HWModuleOp module, const llvm::StringMap<bool> &splits,
@@ -668,6 +696,8 @@ struct LiftCountersPass : public foldsim::impl::LiftCountersBase<LiftCountersPas
         if (reg.getReset())
           next = comb::MuxOp::create(b, loc, reg.getReset(), hw::ConstantOp::create(b, loc, type, 0), next);
         mine.getNextMutable().assign(next);
+        if (failed(holdPartial(module, mine, was)))
+          return failure();
         std::string name = rename(mine, "cnt", names);
         llvm::json::Object event{
             {"name", name},
@@ -781,8 +811,57 @@ struct LiftCountersPass : public foldsim::impl::LiftCountersBase<LiftCountersPas
     return success();
   }
 
+  /// `values`: foldsim-observer-values' report -- the run-time enable's
+  /// parameter and, by module, the registers only some values have.
+  std::string param;
+  std::map<std::string, std::map<std::string, SmallVector<int64_t>>> partial;
+  LogicalResult loadValues() {
+    if (values.empty())
+      return success();
+    auto buffer = llvm::MemoryBuffer::getFile(values);
+    if (!buffer)
+      return getOperation().emitError("foldsim-lift-counters: cannot read ") << values;
+    auto parsed = llvm::json::parse((*buffer)->getBuffer());
+    if (!parsed) {
+      llvm::consumeError(parsed.takeError());
+      return getOperation().emitError("foldsim-lift-counters: ") << values << ": not JSON";
+    }
+    auto *top = parsed->getAsObject();
+    if (!top || !top->getString("param"))
+      return getOperation().emitError("foldsim-lift-counters: ") << values << ": no param";
+    param = top->getString("param")->str();
+    if (auto *regs = top->getObject("registers"))
+      for (auto &[module, list] : *regs)
+        if (auto *o = list.getAsObject())
+          for (auto &[reg, vs] : *o)
+            if (auto *a = vs.getAsArray())
+              for (auto &v : *a)
+                if (auto i = v.getAsInteger())
+                  partial[module.str()][reg.str()].push_back(*i);
+    return success();
+  }
+
+  /// The selected value of `param` in `module`: its input foldscout_<param>,
+  /// or (the top) the selector instance's output.
+  Value selectOf(hw::HWModuleOp module) {
+    for (auto [k, port] : llvm::enumerate(module.getInputNames()))
+      if (cast<StringAttr>(port).getValue() == "foldscout_" + param)
+        return module.getBodyBlock()->getArgument(k);
+    Value sel;
+    module.walk([&](hw::InstanceOp inst) {
+      auto *def = SymbolTable::lookupNearestSymbolFrom(inst, inst.getModuleNameAttr());
+      if (def && def->getAttrOfType<StringAttr>("foldscout.selector") &&
+          def->getAttrOfType<StringAttr>("foldscout.selector").getValue() == param &&
+          inst.getNumResults() == 1)
+        sel = inst.getResult(0);
+    });
+    return sel;
+  }
+
   void runOnOperation() override {
     llvm::json::Array lifted;
+    if (failed(loadValues()))
+      return signalPassFailure();
     if ((cut || cutOnly) && failed(checkCut()))
       return signalPassFailure();
     // `split`: MODULE.REG[:instead], by module.
@@ -963,6 +1042,7 @@ struct LiftCountersPass : public foldsim::impl::LiftCountersBase<LiftCountersPas
       };
       // An observer has no reset of its own (the simulator's zeroes it): the
       // target's becomes a selection of its next value.
+      bool failedHold = false;
       auto observer = [&](seq::FirRegOp reg, StringRef kind) {
         std::string was = reg.getName().str();
         auto part = partOf.lookup(reg);
@@ -976,6 +1056,11 @@ struct LiftCountersPass : public foldsim::impl::LiftCountersBase<LiftCountersPas
           reg.erase();
           reg = plain;
         }
+        // (A register only some values of the run-time enable have: zero
+        // while another is selected, as foldsim-observer-values holds an
+        // observer, so a backend's region keeps its own alone.)
+        if (failed(holdPartial(module, reg, was)))
+          failedHold = true;
         std::string name = rename(reg, kind, names);
         // (An aux register too, unsampled: its RTL name, for the snapshot.)
         record(reg, was, name, kind, part);
@@ -989,6 +1074,8 @@ struct LiftCountersPass : public foldsim::impl::LiftCountersBase<LiftCountersPas
           observer(reg, "aux");
         }
       }
+      if (failedHold)
+        return signalPassFailure();
       for (auto reg : readOut) {
         std::string was = reg.getName().str();
         record(reg, was, rename(reg, "reg", names), "reg", partOf.lookup(reg));

@@ -10,7 +10,8 @@
 # cycles next to each other, ones at random, the last. Shapes: a sweep of one record (N=1) and of several (banks:
 # 288 words), a short lead, rings of copies, two classes nested with modulo, folded pipelines.
 # --profile-self records count the hold's host cycles as the profile's own (`trace`).
-# Refused by name: --hold-at without --bubbles.
+# Refused by name: --hold-at without --bubbles (and with several schedules: FOLDSCOUT_MULTISCHED builds only,
+# not this test's).
 # RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_mix
 # RUN: foldsim --srcs top.f --top Top --out %t/h4 --static --bubbles --profile-self --hold-at --snapshot-port Cell > %t/h4.log 2>&1
 # RUN: FileCheck %s --check-prefix=LOG < %t/h4.log

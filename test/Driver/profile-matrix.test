@@ -1,0 +1,88 @@
+# foldsim_profile_matrix.py (FOLDSIM_PROFILE, C13): one workload's decoded profiles over many configurations, as a
+# profile matrix (configuration x RTL path x event), differential profiles and a per-parameter effect table.
+#
+# Random configuration grids with known truth (1 to 3 parameters of 2 to 4 values, numbers or names, points of the
+# grid left out, key order in the names free; instances present from a threshold of a parameter, an absent one
+# with no rows or rows of "absent"; runs of different lengths, 1 to 4 samples; kinds acc, hist<k>, val, cnt, reg
+# and the simulator's own self; the runs spread over several files, shuffled, lines repeated): the matrix, the
+# differential profile of the last configuration against the first and the sensitivity table equal the truth row
+# for row, and the heatmap draws.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/profile/matrix_sweep.py %foldsim_tools %t/sweep --seeds 24 | FileCheck %s --check-prefix=SWEEP
+# SWEEP-NOT: DIFFERS
+# SWEEP: matrix sweep: 24 of 24 cases exact
+#
+# By hand: three configurations of two parameters (n=2;value=1 not run), one instance absent at n=2, a design
+# counter (cnt) that falls within a run (the design clears it: no refusal).
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/r1.csv
+# RUN: printf 'n=2;value=0,100,L,0,top/l0,u_s,stall,acc,10\nn=2;value=0,200,L,0,top/l0,u_s,stall,acc,50\n' >> %t/r1.csv
+# RUN: printf 'n=2;value=0,200,L,0,top/l1,,stall,acc,absent\n' >> %t/r1.csv
+# RUN: printf 'n=2;value=0,100,L,0,top/l0,u_s,lvl,cnt,9\nn=2;value=0,200,L,0,top/l0,u_s,lvl,cnt,7\n' >> %t/r1.csv
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/r2.csv
+# RUN: printf 'n=4;value=0,400,L,0,top/l0,u_s,stall,acc,100\nn=4;value=0,400,L,0,top/l1,,stall,acc,300\n' >> %t/r2.csv
+# RUN: printf 'n=4;value=0,400,L,0,top/l0,u_s,lvl,cnt,3\nn=4;value=1,400,L,0,top/l0,u_s,stall,acc,200\n' >> %t/r2.csv
+# RUN: printf 'n=4;value=1,400,L,0,top/l1,,stall,acc,100\nn=4;value=1,400,L,0,top/l0,u_s,lvl,cnt,3\n' >> %t/r2.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_matrix.py %t/r1.csv %t/r2.csv --matrix %t/m.csv --diff %t/d.csv \
+# RUN:   --base 'n=2;value=0' --against 'n=4;value=0' --sensitivity %t/s.csv --heatmap %t/h.svg 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=OUT
+# OUT: foldsim_profile_matrix: 3 configurations, 3 events
+# RUN: FileCheck %s --check-prefix=MAT --match-full-lines < %t/m.csv
+# MAT: config,rtl_path,event,label,kind,target_cycle,value,rate
+# MAT-NEXT: n=2;value=0,top/l0/u_s,top/l0/u_s:lvl,lvl,cnt,200,7,
+# MAT-NEXT: n=2;value=0,top/l0/u_s,top/l0/u_s:stall,stall,acc,200,50,0.25
+# MAT-NEXT: n=2;value=0,top/l1,top/l1:stall,stall,acc,,,
+# MAT-NEXT: n=4;value=0,top/l0/u_s,top/l0/u_s:lvl,lvl,cnt,400,3,
+# MAT-NEXT: n=4;value=0,top/l0/u_s,top/l0/u_s:stall,stall,acc,400,100,0.25
+# MAT-NEXT: n=4;value=0,top/l1,top/l1:stall,stall,acc,400,300,0.75
+# MAT-NEXT: n=4;value=1,top/l0/u_s,top/l0/u_s:lvl,lvl,cnt,400,3,
+# MAT-NEXT: n=4;value=1,top/l0/u_s,top/l0/u_s:stall,stall,acc,400,200,0.5
+# MAT-NEXT: n=4;value=1,top/l1,top/l1:stall,stall,acc,400,100,0.25
+# Ranked by relative change (the cnt fell 4 of 7; the stall rate did not move); absent at A comes last.
+# RUN: FileCheck %s --check-prefix=DIFF --match-full-lines < %t/d.csv
+# DIFF: event,rtl_path,label,kind,metric,value_a,value_b,rate_a,rate_b,change,ratio
+# DIFF-NEXT: top/l0/u_s:lvl,top/l0/u_s,lvl,cnt,value,7,3,,,-4,0.428571
+# DIFF-NEXT: top/l0/u_s:stall,top/l0/u_s,stall,acc,rate,50,100,0.25,0.25,0,1
+# DIFF-NEXT: top/l1:stall,top/l1,stall,acc,rate,,300,,0.75,,
+# n steps 2 -> 4 only where value=0 (n=2;value=1 was not run); value steps 0 -> 1 at n=4.
+# RUN: FileCheck %s --check-prefix=SENS --match-full-lines < %t/s.csv
+# SENS: parameter,from,to,held,event,rtl_path,label,kind,metric,at_from,at_to,change
+# SENS-NEXT: n,2,4,value=0,top/l0/u_s:lvl,top/l0/u_s,lvl,cnt,value,7,3,-4
+# SENS-NEXT: n,2,4,value=0,top/l0/u_s:stall,top/l0/u_s,stall,acc,rate,0.25,0.25,0
+# SENS-NEXT: n,2,4,value=0,top/l1:stall,top/l1,stall,acc,rate,,0.75,
+# SENS-NEXT: value,0,1,n=4,top/l0/u_s:lvl,top/l0/u_s,lvl,cnt,value,3,3,0
+# SENS-NEXT: value,0,1,n=4,top/l0/u_s:stall,top/l0/u_s,stall,acc,rate,0.25,0.5,0.25
+# SENS-NEXT: value,0,1,n=4,top/l1:stall,top/l1,stall,acc,rate,0.75,0.25,-0.5
+# RUN: FileCheck %s --check-prefix=SVG < %t/h.svg
+# SVG: url(#absent)
+# SVG: n=4;value=1
+# SVG: </svg>
+#
+# --select keeps the matching events only.
+# RUN: python3 %foldsim_tools/foldsim_profile_matrix.py %t/r1.csv %t/r2.csv --select ':stall$' --matrix %t/sel.csv 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=SEL
+# SEL: 3 configurations, 2 events
+#
+# Refused by name.
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\nn=4;value=0,400,L,0,top/l1,,stall,acc,301\n' > %t/clash.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv %t/clash.csv --matrix %t/x.csv 2>&1 | FileCheck %s --check-prefix=CLASH
+# CLASH: top/l1:stall at target cycle 400 (config n=4;value=0): {{.*}}r2.csv has 300, {{.*}}clash.csv has 301
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\nn=8;value=0,400,L,0,top/l1,,stall,val,3\n' > %t/kind.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv %t/kind.csv --matrix %t/x.csv 2>&1 | FileCheck %s --check-prefix=KIND
+# KIND: event top/l1:stall is of kind acc and of kind val
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\nn=8,400,L,0,top/l1,,stall,acc,3\n' > %t/keys.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv %t/keys.csv --sensitivity %t/x.csv 2>&1 | FileCheck %s --check-prefix=KEYS
+# KEYS: --sensitivity: the configurations name different parameters (n and n,value)
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\nfast,400,L,0,top/l1,,stall,acc,3\n' > %t/name.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv %t/name.csv --sensitivity %t/x.csv 2>&1 | FileCheck %s --check-prefix=NAME
+# NAME: --sensitivity: configuration 'fast' is not named k=v;k=v
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\nvalue=1;n=4,400,L,0,top/l1,,stall,acc,100\n' > %t/same.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv %t/same.csv --sensitivity %t/x.csv 2>&1 | FileCheck %s --check-prefix=SAME
+# SAME: --sensitivity: configurations 'n=4;value=1' and 'value=1;n=4' name the same parameter values
+# RUN: not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv --diff %t/x.csv --base 'n=4;value=0' 2>&1 | FileCheck %s --check-prefix=PAIR
+# PAIR: --diff needs --base A and --against B
+# RUN: not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv --diff %t/x.csv --base 'n=4;value=0' --against n=9 2>&1 | FileCheck %s --check-prefix=NOCFG
+# NOCFG: no configuration 'n=9' (configurations: n=4;value=0, n=4;value=1)
+# RUN: not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv 2>&1 | FileCheck %s --check-prefix=NONE
+# NONE: nothing to write
+# RUN: python3 -c "import pyarrow" 2>/dev/null || not python3 %foldsim_tools/foldsim_profile_matrix.py %t/r2.csv --matrix %t/x.parquet 2>&1 | FileCheck %s --check-prefix=PQ
+# PQ: x.parquet: Parquet output needs the Python package pyarrow; write .csv instead

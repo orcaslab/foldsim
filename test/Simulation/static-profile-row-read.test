@@ -6,7 +6,7 @@
 # settle of the passes in flight. The frame (II) is the build's without it, and the decoded stream is the unfolded
 # RTL's at every sampled target cycle and instance: with stalls and bubbles, copies and nested sequencers (modulo),
 # a sample every frame, the row store (--profile-row-store), and a second design (prof_count). Refused by name:
-# without --bubbles or --profile.
+# without --bubbles or --profile, and with run-time counts.
 # RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_page
 # RUN: foldsim --srcs top.f --top Top --out %t/p --static --profile --bubbles Leaf > %t/p.log 2>&1
 # RUN: grep -o 'II = [0-9]*' %t/p/schedule.txt | head -1 > %t/p.ii
@@ -54,5 +54,7 @@
 # RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/c/foldsim_sim.json %t/c/profile.hex -o %t/c/sim.csv
 # RUN: env LC_ALL=C sort %t/c/ref.csv | cmp - %t/c/sim.csv
 # RUN: test -s %t/c/sim.csv
+# RUN: not foldsim --srcs top.f --top Top --out %t/rc --static --profile --profile-row-read --define N=8 --bubbles --runtime-counts Leaf:1 Leaf 2>&1 | FileCheck %s --check-prefix=COUNTS
 # CHECK: {{^}}MATCH {{[0-9]+}} cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
 # NEEDS: foldsim: --profile-row-read needs --profile and --bubbles
+# COUNTS: error: profile-row-read with run-time counts or enables: the walk would read the rows of instances the run leaves out

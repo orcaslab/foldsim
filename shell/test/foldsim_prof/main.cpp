@@ -14,10 +14,11 @@
 // The profile stream's registers end to end (FOLDSIM_PROFILE): a host on the kernel (foldsim_emul: the kernel's
 // top, the shell and a simulator built with --profile, in Verilator) reads the profile of a run as a runtime would,
 // through the control port (shell/include/foldsim_prof.h). Built by test/Simulation/shell-profile.test; the target
-// is test/Simulation/Inputs/prof_kernel/kern.sv (a run of a design started by the control endpoint's start command)
+// is test/Simulation/Inputs/cfg_kernel/kern.sv (a run of a design started by the control endpoint's start command)
 // around a design whose leaves have observers.
 //
-//   foldsim_prof_host <dir> [--mask M] [--phase P | --edge] [--lost] [--trace] [--wide] [--v1]
+//   foldsim_prof_host <dir> [--mask M] [--phase P | --edge] [--cfg | --counts a,b,...] [--lost] [--trace] [--wide]
+//                     [--v1]
 //
 // --wide: each read of a profile register reads the four registers of its 16-byte window, in address order, as a
 // card's control path did (T2 card run 1203_042935: a read of PROF_STATUS read PROF_WORD_HI too); a block of version
@@ -34,16 +35,20 @@
 // (not REFUSED) and the second run must be as exact as after a plain reset.
 //
 // Two runs of the target, each from the simulator's reset: the first after the kernel's; the second after the
-// kernel's reset again. Between them the stream is left with words in the FIFO, which the
+// kernel's reset again, or with --cfg (a kernel with FoldScout's configuration registers) after a configuration's
+// apply, which resets the simulator side alone. Between them the stream is left with words in the FIFO, which the
 // reset empties. A run:
 //   - The target is let finish its reset (the control endpoint's 64 cycles) and stopped (CTRL run 0): it takes no
 //     step, the endpoint's count of target cycles (TCYCLES) stays. Sampling is set then (MASK, PHASE, enable), at
 //     c0 = the target cycles since the simulator's reset (--edge: the phase c0 + 1, a sample in the cycle the
-//     simulator is stopped in, whose cut may lack instances that took their state pass of it).
+//     simulator is stopped in, whose cut may lack instances that took their state pass of it); after an apply sampling is on from the simulator's reset
+//     on (the settings survive the apply), so nothing changes at c0.
 //   - The start command is queued and the target let run: the endpoint gives the target cycle c0 with no command
 //     (the command reaches the queue's head as it finishes) and the start at cycle c0 + 1. The words are drained
 //     while the target runs; once the run is over (busy clear) the target is stopped again, at c1, and the rest
 //     drained.
+// --counts a,b,...: (a kernel with FoldScout's registers) sampling set once with the target stopped after the kernel's
+// reset, then a run for each value: input 0 (a run-time count) applied at it, the run from the apply's reset.
 // --lost: a run passes with rows dropped (LOST); without it a lost row fails it.
 //   - <dir>/profile<r>.bin: the words; <dir>/run<r>.txt: `<go cycle> <c1> <mask> <phase> <enabled at>` (enabled at:
 //     c0, or -1 from the simulator's reset on) for the reference bench (tb_prof_kern.sv), which runs the RTL for the
@@ -257,6 +262,8 @@ void leave_words() {
   printf("before the reset: words in the FIFO %s\n", FOLDSIM_PROF_STATUS_WORDS(s) ? "some" : "none");
 }
 
+// A configuration applied, with the target stopped (the apply needs no target step): input 0 = value, or the
+// values as they are (value < 0). The simulator side is reset, the block's settings kept.
 // The host's drain-then-reset with the stream running: the target let run (sampling and the ring on, nothing
 // drained) and the sequence started after k status reads, then waited for. True when it ends DONE, not REFUSED.
 bool drain_reset(long k) {
@@ -283,19 +290,35 @@ bool drain_reset(long k) {
   return done;
 }
 
+void apply(long value) {
+  wr(FOLDSIM_REG_CFG_CTRL, FOLDSIM_CFG_CTRL_HOLD);
+  poll(FOLDSIM_REG_CFG_STATUS, [](uint32_t s) { return (s & FOLDSIM_CFG_STATUS_HELD) != 0; }, "the target held");
+  if (value >= 0)
+    wr(FOLDSIM_REG_CFG_VALUE(0), uint32_t(value));
+  const uint32_t err = rd(FOLDSIM_REG_CFG_STATUS) & FOLDSIM_CFG_STATUS_ERROR;
+  wr(FOLDSIM_REG_CFG_CTRL, 0);
+  poll(FOLDSIM_REG_CFG_STATUS, [](uint32_t s) { return !(s & FOLDSIM_CFG_STATUS_APPLYING); }, "the apply");
+  if (value >= 0)
+    printf("applied input 0 = %ld%s\n", value, err ? ": ERROR" : "");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: %s <dir> [--mask M] [--phase P | --edge] [--lost] [--trace] [--ring L] [--wide] [--v1]\n", argv[0]);
+    fprintf(stderr, "usage: %s <dir> [--mask M] [--phase P | --edge] [--cfg | --counts a,b,...] [--lost] [--trace] [--ring L] [--wide] [--v1]\n", argv[0]);
     return 2;
   }
   dir = argv[1];
+  bool cfg = false;
+  std::vector<long> counts;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--mask") && i + 1 < argc)
       mask = uint32_t(strtoul(argv[++i], nullptr, 0));
     else if (!strcmp(argv[i], "--phase") && i + 1 < argc)
       phase = uint32_t(strtoul(argv[++i], nullptr, 0));
+    else if (!strcmp(argv[i], "--cfg"))
+      cfg = true;
     else if (!strcmp(argv[i], "--edge"))
       edge = true;
     else if (!strcmp(argv[i], "--trace"))
@@ -310,6 +333,12 @@ int main(int argc, char** argv) {
       wide = true;
     else if (!strcmp(argv[i], "--v1"))
       v1 = true;
+    else if (!strcmp(argv[i], "--counts") && i + 1 < argc)
+      for (char* p = argv[++i]; *p;) {
+        counts.push_back(strtol(p, &p, 0));
+        if (*p == ',')
+          ++p;
+      }
   }
   if (kernel.init() != 0)
     return 1;
@@ -326,6 +355,22 @@ int main(int argc, char** argv) {
          info.version, info.depth_log2, rd(FOLDSIM_REG_PROF_CTRL), rd(FOLDSIM_REG_PROF_MASK),
          rd(FOLDSIM_REG_PROF_PHASE));
   after_reset("the kernel's reset");
+  if (!counts.empty()) {
+    // --counts a,b,...: sampling set once, with the target stopped; then for each value a configuration applied
+    // (input 0 = it) and a run from the simulator's reset, sampling on from that reset on.
+    wr(FOLDSIM_REG_CTRL, 1);
+    wait_idle("finished the kernel's reset");
+    stop();
+    foldsim_prof_setup(reader, writer, mask, phase, true);
+    bool ok = true;
+    for (size_t r = 0; r < counts.size(); ++r) {
+      apply(counts[r]);
+      after_reset("the apply");
+      ok &= run(int(r + 1), tcycles(), false);
+    }
+    printf("%s\n", ok ? "PASSED" : "FAILED");
+    return ok ? 0 : 1;
+  }
   bool ok = run(1, 0, true);
   if (drain_k >= 0) {
     // The host's drain-then-reset, with the stream running: the kernel's reset, the block's settings back to theirs.
@@ -333,13 +378,19 @@ int main(int argc, char** argv) {
     popped = 0;
     after_reset("the drain-then-reset");
     ok &= run(2, 0, true);
-  } else {
+  } else if (!cfg) {
     leave_words();
     // The kernel's reset: the block's too, the settings back to theirs.
     kernel.reset();
     popped = 0;
     after_reset("the kernel's reset");
     ok &= run(2, 0, true);
+  } else {
+    leave_words();
+    // A configuration applied (the values as they are).
+    apply(-1);
+    after_reset("the apply");
+    ok &= run(2, tcycles(), false);
   }
   printf("%s\n", ok ? "PASSED" : "FAILED");
   return ok ? 0 : 1;

@@ -53,7 +53,7 @@
 # RUN: not python3 %foldsim_tools/foldsim_profile_topdown.py %t/p.csv --categories %t/o.toml --csv %t/o.csv 2>&1 | FileCheck %s --check-prefix=OVER
 # OVER: top/c0 (config -): categories a, b add up to 230, more than the total 200: they overlap
 #
-# An instance a run (config) leaves out is absent, not zero.
+# FoldScout: an instance left out by the configuration is absent, not zero.
 # RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\nk,10,Core,0,top/c0,,issue,acc,absent\nk,10,Core,0,top/c1,,issue,acc,4\n' > %t/f.csv
 # RUN: printf '[[category]]\nname = "issued"\nevents = ["issue"]\n' > %t/f.toml
 # RUN: python3 %foldsim_tools/foldsim_profile_topdown.py %t/f.csv --categories %t/f.toml --csv %t/f.out 2>/dev/null

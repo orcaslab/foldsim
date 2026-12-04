@@ -1,0 +1,131 @@
+# REQUIRES: verilator, profile, foldscout, foldscout_pr
+# FOLDSCOUT_PR pin cut (foldsim --profile-static-tick): the reconfigurable
+# class's profile tap gives its row alone; the state pass's valid, instance
+# and each instance's target cycle are computed in the static part from the
+# copy's own state3/inst3, so obs_valid, obs_inst and obs_tick no longer cross
+# the cut (Driver/Inputs/prof_backends, as static-profile-reconfig.test).
+# The copy's ports lose them (1 + 2 + 16 = 19 pins of 100 here) and every region
+# drops the copy's tick (read by nothing); the static part keeps a store of the
+# target cycles.
+# Exact: each region beside the cut static part decodes to the unfolded RTL at
+# its value, and its stream is the one of the build without the cut, byte for
+# byte (same seed); a swap 1,2,0,1 (each segment from its own reset, every
+# observer restarting at zero with it; others' fields held at zero) is the
+# RTL's at each value and the same bytes as the uncut build's swap. One
+# instance (ONE_MAC: no instance index, the target cycle a register) likewise.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_backends
+# RUN: foldsim --srcs top.f --top Top --out %t/a1 --static --profile --models-only --alternative-of BK --define BK=1 --define MAC=Mac_pipe --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/a1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a2 --static --profile --models-only --alternative-of BK --define BK=2 --define MAC=Mac_mem --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/a2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --profile --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir --reconfigurable Mac Mac Src > %t/r.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/t --static --profile --profile-static-tick --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir --reconfigurable Mac Mac Src > %t/t.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/t.log
+# The frame is the same.
+# RUN: grep '^foldsim-fold-static: II = ' %t/r/schedule.txt > %t/r.ii
+# RUN: grep '^foldsim-fold-static: II = ' %t/t/schedule.txt | cmp - %t/r.ii
+# The cut's pins (hostClock aside), all and the profile's, without and with.
+# RUN: python3 %S/Inputs/reconfig_pins.py %t/r Mac_static %t/t Mac_static | FileCheck %s --check-prefix=PINS
+# RUN: grep -c 'foldsim_obs_tick__t' %t/r/regions/Mac/BK_1/Mac_static.mlir
+# RUN: not grep -l 'foldsim_obs_tick__t\|obs_tick\|obs_inst\|obs_valid' %t/t/regions/Mac/BK_0/Mac_static.mlir %t/t/regions/Mac/BK_1/Mac_static.mlir %t/t/regions/Mac/BK_2/Mac_static.mlir
+# RUN: grep -c 'prof_Mac_tap_ticks = seq.firmem' %t/t/foldsim_sim_static.mlir
+# RUN: python3 -c "import json,sys; print([s.get('static_tick', False) for s in json.load(open(sys.argv[1]))['profile']['sources']])" %t/t/foldsim_sim.json | FileCheck %s --check-prefix=JSON
+# Each region beside the cut static part = the RTL; value 1's stream = the uncut build's.
+# RUN: mkdir -p %t/v0 && %foldsim_tools/foldsim_profile.py refgen --json %t/t/foldsim_sim.json --value 0 --target target --rename 'g_(\d+)=g[\1]' -o %t/v0/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBK=0 -DMAC=Mac '-DEXTRA_PORTS=.param_BK(0),.param_BK_unlisted(),' -I%t/v0 -Mdir %t/v0/obj %S/Inputs/tb_prof_late.sv top.sv %t/t/foldsim_sim.sv %t/t/regions/Mac/BK_0/Mac_static.sv > %t/v0/build.log 2>&1
+# RUN: %t/v0/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=20 +dir=%t/v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/t/foldsim_sim.json %t/v0/profile.hex -o %t/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/v0/ref.csv | cmp - %t/v0/sim.csv
+# RUN: mkdir -p %t/v1 && %foldsim_tools/foldsim_profile.py refgen --json %t/t/foldsim_sim.json --value 1 --target target --rename 'g_(\d+)=g[\1]' -o %t/v1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBK=1 -DMAC=Mac_pipe '-DEXTRA_PORTS=.param_BK(1),.param_BK_unlisted(),' -I%t/v1 -Mdir %t/v1/obj %S/Inputs/tb_prof_late.sv top.sv %t/t/foldsim_sim.sv %t/t/regions/Mac/BK_1/Mac_static.sv > %t/v1/build.log 2>&1
+# RUN: %t/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/t/foldsim_sim.json %t/v1/profile.hex -o %t/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/v1/ref.csv | cmp - %t/v1/sim.csv
+# RUN: mkdir -p %t/u1 && cp %t/v1/ref_dump.svh %t/u1/
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBK=1 -DMAC=Mac_pipe '-DEXTRA_PORTS=.param_BK(1),.param_BK_unlisted(),' -I%t/u1 -Mdir %t/u1/obj %S/Inputs/tb_prof_late.sv top.sv %t/r/foldsim_sim.sv %t/r/regions/Mac/BK_1/Mac_static.sv > %t/u1/build.log 2>&1
+# RUN: %t/u1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/u1 | FileCheck %s
+# RUN: cmp %t/u1/profile.hex %t/v1/profile.hex
+# RUN: mkdir -p %t/v2 && %foldsim_tools/foldsim_profile.py refgen --json %t/t/foldsim_sim.json --value 2 --target target --rename 'g_(\d+)=g[\1]' -o %t/v2/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBK=2 -DMAC=Mac_mem '-DEXTRA_PORTS=.param_BK(2),.param_BK_unlisted(),' -I%t/v2 -Mdir %t/v2/obj %S/Inputs/tb_prof_late.sv top.sv %t/t/foldsim_sim.sv %t/t/regions/Mac/BK_2/Mac_static.sv > %t/v2/build.log 2>&1
+# RUN: %t/v2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +mask=3 +phase=1 +dir=%t/v2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 2 --json %t/t/foldsim_sim.json %t/v2/profile.hex -o %t/v2/sim.csv
+# RUN: env LC_ALL=C sort %t/v2/ref.csv | cmp - %t/v2/sim.csv
+# The swap, cut and uncut: each segment the RTL's at its value from its reset, the same bytes.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_prof_ref -DBK=0 -DMAC=Mac -I%t/v0 -Mdir %t/f0 %S/Inputs/tb_prof_ref.sv top.sv > %t/f0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_prof_ref -DBK=1 -DMAC=Mac_pipe -I%t/v1 -Mdir %t/f1 %S/Inputs/tb_prof_ref.sv top.sv > %t/f1.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_prof_ref -DBK=2 -DMAC=Mac_mem -I%t/v2 -Mdir %t/f2 %S/Inputs/tb_prof_ref.sv top.sv > %t/f2.log 2>&1
+# RUN: mkdir -p %t/s0 %t/s1 %t/s2 %t/s3
+# RUN: %t/f1/Vtb_prof_ref +seed=1 +mask=7 +out=%t/s0/y.txt +dir=%t/s0 > /dev/null
+# RUN: %t/f2/Vtb_prof_ref +seed=2 +mask=7 +out=%t/s1/y.txt +dir=%t/s1 > /dev/null
+# RUN: %t/f0/Vtb_prof_ref +seed=3 +mask=7 +out=%t/s2/y.txt +dir=%t/s2 > /dev/null
+# RUN: %t/f1/Vtb_prof_ref +seed=4 +mask=7 +out=%t/s3/y.txt +dir=%t/s3 > /dev/null
+# RUN: python3 %S/Inputs/reconfig_swap.py %t/t 0,1,2 -o %t/w
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/w/obj %S/Inputs/tb_prof_swap.sv %t/t/foldsim_sim.sv %t/w/swap.sv > %t/w/build.log 2>&1
+# RUN: %t/w/obj/Vtb +verilator+rand+reset+2 +verilator+seed+11 +segments=4 +mask=7 +stall=20 +dir=%t/w +v0=1 +s0=1 +ref0=%t/s0/y.txt +v1=2 +s1=2 +ref1=%t/s1/y.txt +v2=0 +s2=3 +ref2=%t/s2/y.txt +v3=1 +s3=4 +ref3=%t/s3/y.txt | FileCheck %s --check-prefix=SWAP
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/t/foldsim_sim.json %t/w/profile_0.hex -o %t/s0/sim.csv
+# RUN: env LC_ALL=C sort %t/s0/ref.csv | cmp - %t/s0/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 2 --json %t/t/foldsim_sim.json %t/w/profile_1.hex -o %t/s1/sim.csv
+# RUN: env LC_ALL=C sort %t/s1/ref.csv | cmp - %t/s1/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/t/foldsim_sim.json %t/w/profile_2.hex -o %t/s2/sim.csv
+# RUN: env LC_ALL=C sort %t/s2/ref.csv | cmp - %t/s2/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/t/foldsim_sim.json %t/w/profile_3.hex -o %t/s3/sim.csv
+# RUN: env LC_ALL=C sort %t/s3/ref.csv | cmp - %t/s3/sim.csv
+# RUN: test -s %t/s3/sim.csv
+# RUN: python3 %S/Inputs/reconfig_swap.py %t/r 0,1,2 -o %t/wr
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/wr/obj %S/Inputs/tb_prof_swap.sv %t/r/foldsim_sim.sv %t/wr/swap.sv > %t/wr/build.log 2>&1
+# RUN: %t/wr/obj/Vtb +verilator+rand+reset+2 +verilator+seed+11 +segments=4 +mask=7 +stall=20 +dir=%t/wr +v0=1 +s0=1 +ref0=%t/s0/y.txt +v1=2 +s1=2 +ref1=%t/s1/y.txt +v2=0 +s2=3 +ref2=%t/s2/y.txt +v3=1 +s3=4 +ref3=%t/s3/y.txt | FileCheck %s --check-prefix=SWAP
+# RUN: cmp %t/wr/profile_0.hex %t/w/profile_0.hex
+# RUN: cmp %t/wr/profile_1.hex %t/w/profile_1.hex
+# RUN: cmp %t/wr/profile_2.hex %t/w/profile_2.hex
+# RUN: cmp %t/wr/profile_3.hex %t/w/profile_3.hex
+# One instance: the target cycle a register of the static part, no instance index (observers in flops, no sweep).
+# RUN: foldsim --srcs top.f --top Top --out %t/o1 --static --profile --models-only --alternative-of BK --define BK=1 --define MAC=Mac_pipe --define ONE_MAC --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/o1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/o2 --static --profile --models-only --alternative-of BK --define BK=2 --define MAC=Mac_mem --define ONE_MAC --class-backends Mac=Mac_pipe,Mac_mem Mac Src > %t/o2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/ot --static --profile --profile-static-tick --define BK=0 --define MAC=Mac --define ONE_MAC --class-backends Mac=Mac_pipe,Mac_mem --runtime-enables BK=0:1=%t/o1/flat.mlir,2=%t/o2/flat.mlir --reconfigurable Mac Mac Src > %t/ot.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/or --static --profile --define BK=0 --define MAC=Mac --define ONE_MAC --class-backends Mac=Mac_pipe,Mac_mem --runtime-enables BK=0:1=%t/o1/flat.mlir,2=%t/o2/flat.mlir --reconfigurable Mac Mac Src > %t/or.log 2>&1
+# RUN: python3 %S/Inputs/reconfig_pins.py %t/or Mac_static %t/ot Mac_static | FileCheck %s --check-prefix=PINS1
+# RUN: grep -c 'prof_Mac_tap_tick = seq.firreg' %t/ot/foldsim_sim_static.mlir
+# RUN: mkdir -p %t/x1 && %foldsim_tools/foldsim_profile.py refgen --json %t/ot/foldsim_sim.json --value 1 --target target --rename 'g_(\d+)=g[\1]' -o %t/x1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBK=1 -DMAC=Mac_pipe -DONE_MAC '-DEXTRA_PORTS=.param_BK(1),.param_BK_unlisted(),' -I%t/x1 -Mdir %t/x1/obj %S/Inputs/tb_prof_late.sv top.sv %t/ot/foldsim_sim.sv %t/ot/regions/Mac/BK_1/Mac_static.sv > %t/x1/build.log 2>&1
+# RUN: %t/x1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +mask=7 +stall=20 +dir=%t/x1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/ot/foldsim_sim.json %t/x1/profile.hex -o %t/x1/sim.csv
+# RUN: env LC_ALL=C sort %t/x1/ref.csv | cmp - %t/x1/sim.csv
+# RUN: grep -c ',stage,acc,' %t/x1/sim.csv
+# RUN: mkdir -p %t/y1 && cp %t/x1/ref_dump.svh %t/y1/
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBK=1 -DMAC=Mac_pipe -DONE_MAC '-DEXTRA_PORTS=.param_BK(1),.param_BK_unlisted(),' -I%t/y1 -Mdir %t/y1/obj %S/Inputs/tb_prof_late.sv top.sv %t/or/foldsim_sim.sv %t/or/regions/Mac/BK_1/Mac_static.sv > %t/y1/build.log 2>&1
+# RUN: %t/y1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +mask=7 +stall=20 +dir=%t/y1 | FileCheck %s
+# RUN: cmp %t/y1/profile.hex %t/x1/profile.hex
+# A later backend (--static-part, spare lanes): its region is the static part's only if both are built with the
+# cut or both without (refused by name otherwise); with it on both, the later region beside the old cut static
+# part is the RTL.
+# RUN: foldsim --srcs top.f --top Top --out %t/l1 --static --profile --models-only --alternative-of BK --define BK=1 --define MAC=Mac_pipe --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/l1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/l2 --static --profile --models-only --alternative-of BK --define BK=2 --define MAC=Mac_mem --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/l2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/l3 --static --profile --models-only --alternative-of BK --define BK=3 --define MAC=Mac_lite --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/l3.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/sp --static --profile --profile-spare 16 --define BK=0 --define MAC=Mac --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/l1/flat.mlir,2=%t/l2/flat.mlir --reserve-values 3 --reconfigurable Mac Mac Src > %t/sp.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/st --static --profile --profile-static-tick --profile-spare 16 --define BK=0 --define MAC=Mac --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/l1/flat.mlir,2=%t/l2/flat.mlir --reserve-values 3 --reconfigurable Mac Mac Src > %t/st.log 2>&1
+# RUN: not foldsim --srcs top.f --top Top --out %t/n1 --static --profile --profile-static-tick --define BK=0 --define MAC=Mac --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/l1/flat.mlir,2=%t/l2/flat.mlir,3=%t/l3/flat.mlir --static-part %t/sp --reconfigurable Mac Mac Src 2>&1 | FileCheck %s --check-prefix=MIX1
+# RUN: not foldsim --srcs top.f --top Top --out %t/n2 --static --profile --define BK=0 --define MAC=Mac --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/l1/flat.mlir,2=%t/l2/flat.mlir,3=%t/l3/flat.mlir --static-part %t/st --reconfigurable Mac Mac Src 2>&1 | FileCheck %s --check-prefix=MIX2
+# RUN: foldsim --srcs top.f --top Top --out %t/n3 --static --profile --profile-static-tick --define BK=0 --define MAC=Mac --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/l1/flat.mlir,2=%t/l2/flat.mlir,3=%t/l3/flat.mlir --static-part %t/st --reconfigurable Mac Mac Src > %t/n3.log 2>&1
+# RUN: mkdir -p %t/z3 && %foldsim_tools/foldsim_profile.py refgen --json %t/n3/foldsim_sim.json --value 3 --target target --rename 'g_(\d+)=g[\1]' -o %t/z3/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBK=3 -DMAC=Mac_lite -DFIXED_LAT '-DEXTRA_PORTS=.param_BK(3),.param_BK_unlisted(),' -I%t/z3 -Mdir %t/z3/obj %S/Inputs/tb_prof_late.sv top.sv %t/st/foldsim_sim.sv %t/n3/regions/Mac/BK_3/Mac_static.sv > %t/z3/build.log 2>&1
+# RUN: %t/z3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/z3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 3 --json %t/n3/foldsim_sim.json %t/z3/profile.hex -o %t/z3/sim.csv
+# RUN: env LC_ALL=C sort %t/z3/ref.csv | cmp - %t/z3/sim.csv
+# RUN: grep -c ',lite,acc,' %t/z3/sim.csv
+# Refused by name: the switch without a reconfigurable class.
+# RUN: not foldsim --srcs top.f --top Top --out %t/no --static --profile --profile-static-tick --define BK=0 --define MAC=Mac Mac Src 2>&1 | FileCheck %s --check-prefix=NORC
+
+# LOG: foldsim: --reconfigurable Mac: the static part in {{.*}} (copies Mac_static x1), a region a value of BK: 0
+# LOG: foldsim: profile check: observers removed, the models are the build's without --profile
+# PINS: {{.*}}/r Mac_static: 100 pins, 68 of the profile: foldscout_clear 1, foldscout_clear_row 3, obs_inst 2, obs_reset 1, obs_row 44, obs_tick 16, obs_valid 1
+# PINS: {{.*}}/t Mac_static: 81 pins, 49 of the profile: foldscout_clear 1, foldscout_clear_row 3, obs_reset 1, obs_row 44
+# PINS1: {{.*}}/or Mac_static: 92 pins, 62 of the profile: obs_reset 1, obs_row 44, obs_tick 16, obs_valid 1
+# PINS1: {{.*}}/ot Mac_static: 75 pins, 45 of the profile: obs_reset 1, obs_row 44
+# JSON: [False, True, False]
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SWAP: MATCH segment 0 at 1: 297 cycles in {{[0-9]+}} host cycles, lost 0
+# SWAP: MATCH segment 1 at 2: 297 cycles in {{[0-9]+}} host cycles, lost 0
+# SWAP: MATCH segment 2 at 0: 297 cycles in {{[0-9]+}} host cycles, lost 0
+# SWAP: MATCH segment 3 at 1: 297 cycles in {{[0-9]+}} host cycles, lost 0
+# MIX1: profile-static-tick: Mac: the static part ({{.*}}/sp/profile_sources.json) was built without it, so its copy's tap gives obs_valid, obs_inst and obs_tick: build this region without --profile-static-tick, or rebuild the static part
+# MIX2: profile-static-tick: Mac: the static part ({{.*}}/st/profile_sources.json) was built with it, so its copy's tap does not give obs_valid, obs_inst and obs_tick: build this region with --profile-static-tick, or rebuild the static part
+# NORC: foldsim: --profile-static-tick needs --profile and --reconfigurable (FOLDSCOUT_PR)

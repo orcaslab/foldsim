@@ -15,7 +15,7 @@
 // a simulator built with --profile --hold-at --snapshot-port, in Verilator) holds the simulator at target cycles it
 // names (PROF_HOLD_*), starts its readout there (PROF_SNAP_CTRL) and takes the words from the profile stream (MMIO pops
 // of the FIFO, or the ring in device memory), as a runtime would (shell/include/foldsim_prof.h). Built by
-// test/Simulation/shell-snapshot.test; the target is test/Simulation/Inputs/prof_kernel/kern.sv (a run of a design
+// test/Simulation/shell-snapshot.test; the target is test/Simulation/Inputs/cfg_kernel/kern.sv (a run of a design
 // started by the control endpoint's start command) around prof_chain.sv.
 //
 //   foldsim_snap_host <dir> --at F1[,F2,...] [--mask M] [--ring L] [--kreset N]
@@ -41,8 +41,10 @@
 // placed again where it is (VMEM_BASE_LO, _HI: they finish every request taken -- the simulator's reads answered
 // into its buffers, its writes in memory -- and write their dirty rows back; STATUS VMEM_MOVE until done; its rows
 // are no longer said zero, which memory now holds). Then the readout, then the region read (mem_read) to
-// <dir>/vmem_<k>.bin (the k-th F's), its bytes from VMEM_BASE. Every cycle here (c0, c1, F) is in frames,
-// counted from the simulator's reset.
+// <dir>/vmem_<k>.bin (the k-th F's), its bytes from VMEM_BASE. --cfg I=V,...: configuration input I (a run-time
+// count, ...) set to V (CFG hold, values, release) before the region is placed and the run starts. Every cycle here
+// (c0, c1, F) is in frames: an apply starts the simulator's frames again while TCYCLES runs on (the target's
+// held cycle before it), so TCYCLES less the frames at c0 is taken off.
 
 #include "foldsim_emul.h"
 #include "foldsim_prof.h"
@@ -145,7 +147,17 @@ int main(int argc, char** argv) {
   std::vector<std::string> at;
   long mask = -1;
   uint64_t kreset = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> cfg;
   for (int i = 2; i < argc; ++i) {
+    if (!strcmp(argv[i], "--cfg") && i + 1 < argc) {
+      for (char* p = strtok(argv[++i], ","); p; p = strtok(nullptr, ",")) {
+        char* eq = strchr(p, '=');
+        if (!eq)
+          return 2;
+        cfg.push_back({uint32_t(strtoul(p, nullptr, 0)), uint32_t(strtoul(eq + 1, nullptr, 0))});
+      }
+      continue;
+    }
     if (!strcmp(argv[i], "--at") && i + 1 < argc) {
       for (char* p = strtok(argv[++i], ","); p; p = strtok(nullptr, ","))
         at.push_back(p);
@@ -191,6 +203,26 @@ int main(int argc, char** argv) {
       return 1;
     printf("kernel reset after %" PRIu64 " frames, now %" PRIu64 "\n", f, foldsim_prof_frames(reader));
   }
+  if (!cfg.empty()) {
+    wr(FOLDSIM_REG_CFG_CTRL, FOLDSIM_CFG_CTRL_HOLD);
+    if (!poll(FOLDSIM_REG_CFG_STATUS, [](uint32_t s) { return (s & FOLDSIM_CFG_STATUS_HELD) != 0; })) {
+      printf("FAILED: the configuration not held\n");
+      return 1;
+    }
+    for (auto& [i, v] : cfg)
+      wr(FOLDSIM_REG_CFG_VALUE(i), v);
+    if (rd(FOLDSIM_REG_CFG_STATUS) & FOLDSIM_CFG_STATUS_ERROR) {
+      printf("FAILED: a configuration value refused\n");
+      return 1;
+    }
+    wr(FOLDSIM_REG_CFG_CTRL, 0);
+    if (!poll(FOLDSIM_REG_CFG_STATUS, [](uint32_t s) { return !(s & FOLDSIM_CFG_STATUS_APPLYING); })) {
+      printf("FAILED: the configuration not applied\n");
+      return 1;
+    }
+    for (auto& [i, v] : cfg)
+      printf("configuration input %u = %u\n", i, v);
+  }
   vmem_bytes = rd(FOLDSIM_REG_VMEM_BYTES) | (uint64_t(rd(FOLDSIM_REG_VMEM_BYTES_HI)) << 32);
   if (vmem_bytes) {
     printf("device memory: %" PRIu64 " bytes of virtual memories\n", vmem_bytes);
@@ -203,7 +235,8 @@ int main(int argc, char** argv) {
   wr(FOLDSIM_REG_CTRL, 1);
   for (int i = 0; i < 200000 && (rd(FOLDSIM_REG_STATUS) & FOLDSIM_STATUS_BUSY); ++i) {
   }
-  // (Target cycles here are the simulator's frames, counted from its reset.)
+  // (Target cycles here are the simulator's frames, counted from its reset: TCYCLES runs on across a
+  // configuration's apply, the frames start again, so the two differ by the cycles before the apply.)
   const uint64_t base = stop() - foldsim_prof_frames(reader);
   auto stop_frames = [&] { return stop() - base; };
   const uint64_t c0 = stop_frames();

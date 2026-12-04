@@ -1,0 +1,86 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE --profile-self (C15 v2): the simulator's host cycles by cause,
+# now with the position's stops split three ways (the profile's own hold under
+# --profile-stall: `trace`; the kernel's bubble; the virtual memories' wait:
+# `memory`), and each copy's host cycles derived on the host from the schedule
+# and the frames of each configuration (the JSON's self.copies / self.configs:
+# state passes, ready passes, passes of absent instances, positions with no
+# pass of the copy (ii_limited), and stopped). Exact against the simulator's
+# own signals in Verilator (prof_self_ref.py: the bubble input, prof_hold, the
+# sequencer's wait for its memories and its position, the record's moment, and
+# each copy's state control), at every record (prof_self_check.py: closure,
+# busy = frames x frame of each configuration, each copy's host cycles closing,
+# every cause equal to the reference, every copy's state passes equal to its
+# controls' count at one lead).
+# - Driver/Inputs/prof_count at N = 8: a run-time count, three interleaved
+#   copies, bubbles, --profile-stall with the stream held (trace), and the
+#   count changed twice in the run (8 -> 3 -> 5, 8 -> 1 -> 7): a frame of a
+#   changed configuration is always sampled, so each configuration's frames
+#   and host cycles are its own (decode's rows by configuration; the `self`
+#   table by configuration and copy, with a projected own frame).
+# - Driver/Inputs/prof_enable: a run-time enable whose value 0 leaves an
+#   instance out at a position kept for others (absent), and a ready pass.
+# - Driver/Inputs/vmem_room, no observer at all: the leaves' RAMs virtual,
+#   served slowly (memory), with bubbles.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_count
+# RUN: foldsim --srcs top.f --top Top --out %t/c3 --static --profile --profile-self --profile-stall --define N=8 --bubbles --copies Leaf:3 --interleave-copies --runtime-counts Leaf:1 Leaf > %t/c3.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/c3/foldsim_sim.json --counts Leaf=8 --rename 'g_(\d+)=g[\1]' --target target -o %t/c3/ref_dump.svh
+# RUN: %python %S/Inputs/prof_self_ref.py %t/c3 -o %t/c3/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DCOUNT_LEAF=8 -DCOUNT_SWITCH -DBUBBLES -DPROF_HOLD -DSELF_REF -I%t/c3 -Mdir %t/c3/obj %S/Inputs/tb_prof_late.sv top.sv %t/c3/foldsim_sim.sv > %t/c3/build.log 2>&1
+# RUN: %t/c3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +mask=0 +bubble=10 +pstall=90 +sw=100 +to=3 +to2=5 +dir=%t/c3 | FileCheck %s --check-prefix=SW
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/c3/foldsim_sim.json %t/c3/profile.hex -o %t/c3/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/c3/full.csv %t/c3/schedule.txt --json %t/c3/foldsim_sim.json --ref %t/c3/self_ref.txt | FileCheck %s --check-prefix=SELF --check-prefix=TRACE
+# RUN: FileCheck %s --check-prefix=CFG < %t/c3/full.csv
+# RUN: %foldsim_tools/foldsim_profile.py self --json %t/c3/foldsim_sim.json %t/c3/profile.hex --own-frame 'Leaf=3=8' | FileCheck %s --check-prefix=TABLE
+# RUN: %t/c3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +mask=1 +bubble=30 +burst=5 +pstall=50 +stall=30 +sw=130 +to=1 +to2=7 +dir=%t/c3 | FileCheck %s --check-prefix=SW
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/c3/foldsim_sim.json %t/c3/profile.hex -o %t/c3/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/c3/full.csv %t/c3/schedule.txt --json %t/c3/foldsim_sim.json --ref %t/c3/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: cd %S/../Driver/Inputs/prof_enable
+# RUN: foldsim --srcs top.f --top Top --out %t/en0 --static --profile --models-only --alternative-of BUF --define BUF=0 --define DUO=1 Prod Buf Cons > %t/en0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/en --static --profile --profile-self --define BUF=1 --define DUO=1 --runtime-enables BUF=1:0=%t/en0/flat.mlir Prod Buf Cons > %t/en.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/en/foldsim_sim.json --value 0 --target target -o %t/en/ref_dump.svh
+# RUN: %python %S/Inputs/prof_self_ref.py %t/en -o %t/en/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=0 -DDUO=1 '-DEXTRA_PORTS=.param_BUF(0),' -DSELF_REF -I%t/en -Mdir %t/en/obj %S/Inputs/tb_prof_late.sv top.sv %t/en/foldsim_sim.sv > %t/en/build.log 2>&1
+# RUN: %t/en/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=40 +dir=%t/en | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/en/foldsim_sim.json %t/en/profile.hex -o %t/en/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/en/full.csv %t/en/schedule.txt --json %t/en/foldsim_sim.json --ref %t/en/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: FileCheck %s --check-prefix=ABSENT < %t/en/full.csv
+# RUN: cd %S/../Driver/Inputs/vmem_room
+# RUN: foldsim --srcs top.f --top Top --out %t/vm --static --virtual-memories ram --bubbles --profile --profile-self Leaf > %t/vm.log 2>&1
+# RUN: %python %S/Inputs/prof_self_ref.py %t/vm -o %t/vm/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DBUBBLES -DPROFILE -DSELF_REF -I%t/vm -Mdir %t/vm/obj %S/Inputs/tb_vmem_queue.sv top.sv %t/vm/foldsim_sim.sv > %t/vm/build.log 2>&1
+# RUN: %t/vm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=5 +hi=60 +full=80 +bubble=20 +dir=%t/vm | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/vm/foldsim_sim.json %t/vm/profile.hex -o %t/vm/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/vm/full.csv %t/vm/schedule.txt --json %t/vm/foldsim_sim.json --ref %t/vm/self_ref.txt | FileCheck %s --check-prefix=SELF --check-prefix=MEMORY
+# RUN: %t/vm/obj/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=1 +hi=20 +full=60 +bubble=30 +dir=%t/vm | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/vm/foldsim_sim.json %t/vm/profile.hex -o %t/vm/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/vm/full.csv %t/vm/schedule.txt --json %t/vm/foldsim_sim.json --ref %t/vm/self_ref.txt | FileCheck %s --check-prefix=SELF --check-prefix=MEMORY
+# - Driver/Inputs/trace_rec: C6 trace records beside the self record under
+#   --profile-stall, the stream held: trace stops from the trace queues' hold,
+#   the records still exact.
+# RUN: cd %S/../Driver/Inputs/trace_rec
+# RUN: foldsim --srcs top.f --top Top --out %t/tr --static --bubbles --profile --profile-self --profile-stall --profile-tick-bits 6 Leaf > %t/tr.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/tr/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/tr/trace_ref.svh
+# RUN: firtool --format=mlir %t/tr/models.mlir --preserve-values=named -o %t/tr/target.sv
+# RUN: %python %S/Inputs/prof_self_ref.py %t/tr -o %t/tr/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -DSELF_REF -I%t/tr -Mdir %t/tr/obj %S/Inputs/tb_trace_rec.sv %t/tr/target.sv %t/tr/foldsim_sim.sv > %t/tr/build.log 2>&1
+# RUN: %t/tr/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 +pstall=85 +bubble=20 +dir=%t/tr | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/tr/foldsim_sim.json %t/tr/profile.hex -o %t/tr/sim.csv
+# RUN: env LC_ALL=C sort %t/tr/ref.csv | cmp - %t/tr/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/tr/foldsim_sim.json %t/tr/profile.hex -o %t/tr/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/tr/full.csv %t/tr/schedule.txt --json %t/tr/foldsim_sim.json --ref %t/tr/self_ref.txt | FileCheck %s --check-prefix=SELF --check-prefix=TRACEREC
+# CHECK: MATCH
+# SW: SWITCHED 2 times
+# SW-SAME: lost 0
+# SELF: records; last T
+# TRACE-SAME: 'trace': {{[1-9][0-9]*}}, 'changes': 2}
+# TRACEREC-SAME: 'trace': {{[1-9][0-9]*}}}
+# MEMORY-SAME: 'memory': {{[1-9][0-9]*}}}
+# SELF-SAME: closure+busy==II*T OK ; reference at
+# CFG-DAG: Leaf=3,100,(simulator),-,-,,busy,self,900
+# CFG-DAG: Leaf=5,{{[0-9]+}},Leaf,Leaf_copy1,-,(self)/Leaf_copy1,state,self,
+# TABLE: config,copy,frames,frame,host_cycles,busy,wait_input,wait_output,idle,bubble,memory,trace,state,ready,absent,ii_limited,host_per_target,own_frame,own_busy
+# TABLE: Leaf=3,(simulator),100,9,{{[0-9]+}},900,
+# TABLE-SAME: ,8,800
+# TABLE: Leaf=3,Leaf_copy1,100,9,{{[0-9]+}},900,{{[0-9,]+}},100,0,0,800,
+# ABSENT: -,{{[0-9]+}},Buf,Buf,-,(self)/Buf,absent,self,{{[1-9]}}

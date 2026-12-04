@@ -15,7 +15,7 @@
 // top, the shell and a simulator built with --profile, in Verilator) sets a host window's bounds through the
 // kernel's PROF_HIN registers and reads PROF_HIN_INFO's LATE and PROF_ASSERT, through the control port
 // (shell/include/foldsim_prof.h). Built by test/Simulation/shell-profile-host.test; the target is
-// test/Simulation/Inputs/prof_kernel/kern.sv around Inputs/prof_kernel/prof_chain.sv (HOSTWIN, ASSERT).
+// test/Simulation/Inputs/cfg_kernel/kern.sv around Inputs/prof_kernel/prof_chain.sv (HOSTWIN, ASSERT).
 //
 //   foldsim_hin_host <dir> --lo LSB --hi LSB --win A,B [--win2 A,B --at K] [--mask M] [--wide]
 //   foldsim_hin_host <dir> --assert [--mask M]

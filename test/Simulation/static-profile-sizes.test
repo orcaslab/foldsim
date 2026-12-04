@@ -1,0 +1,44 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE under FoldScout's run-time sizes (C11): one simulator for a
+# range of a parameter that sets a counter's bits and its compare constant
+# (Driver/Inputs/prof_size, DEPTH = 16, 8, 4), observers in the sized class
+# whose events depend on the size. foldsim-generalize-sizes takes each
+# observer as a root as it takes an output (the register of its name at every
+# value); run at a size, the profile holds at every sampled target cycle the
+# observers of the RTL built at that size. An observer that a value's model
+# lacks is refused by name.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_size
+# RUN: foldsim --srcs top.f --top Top --out %t/f8 --static --profile --models-only --define DEPTH=8 Leaf > %t/f8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f4 --static --profile --models-only --define DEPTH=4 Leaf > %t/f4.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --profile --define DEPTH=16 --runtime-sizes Leaf:DEPTH=16:8=%t/f8/models.mlir,4=%t/f4/models.mlir Leaf > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/f.log
+# (the check's plain side ran beside the build, and the check left none of its files.)
+# RUN: grep -q 'profile_check_plain.mlir &$' %t/f.log
+# RUN: ls %t/f | not grep -q profile_check
+# RUN: mkdir -p %t/d16 && %foldsim_tools/foldsim_profile.py refgen --json %t/f/foldsim_sim.json --target target -o %t/d16/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=16 '-DEXTRA_PORTS=.param_DEPTH(16),' -I%t/d16 -Mdir %t/d16/obj %S/Inputs/tb_prof_late.sv top.sv %t/f/foldsim_sim.sv > %t/d16/build.log 2>&1
+# RUN: %t/d16/obj/Vtb +verilator+rand+reset+2 +verilator+seed+16 +mask=7 +stall=20 +dir=%t/d16 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/f/foldsim_sim.json %t/d16/profile.hex -o %t/d16/sim.csv
+# RUN: env LC_ALL=C sort %t/d16/ref.csv | cmp - %t/d16/sim.csv
+# RUN: test -s %t/d16/sim.csv
+# RUN: mkdir -p %t/d8 && %foldsim_tools/foldsim_profile.py refgen --json %t/f/foldsim_sim.json --target target -o %t/d8/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 '-DEXTRA_PORTS=.param_DEPTH(8),' -I%t/d8 -Mdir %t/d8/obj %S/Inputs/tb_prof_late.sv top.sv %t/f/foldsim_sim.sv > %t/d8/build.log 2>&1
+# RUN: %t/d8/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +mask=7 +stall=20 +dir=%t/d8 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/f/foldsim_sim.json %t/d8/profile.hex -o %t/d8/sim.csv
+# RUN: env LC_ALL=C sort %t/d8/ref.csv | cmp - %t/d8/sim.csv
+# RUN: test -s %t/d8/sim.csv
+# RUN: mkdir -p %t/d4 && %foldsim_tools/foldsim_profile.py refgen --json %t/f/foldsim_sim.json --target target -o %t/d4/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=4 '-DEXTRA_PORTS=.param_DEPTH(4),' -I%t/d4 -Mdir %t/d4/obj %S/Inputs/tb_prof_late.sv top.sv %t/f/foldsim_sim.sv > %t/d4/build.log 2>&1
+# RUN: %t/d4/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/d4 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/f/foldsim_sim.json %t/d4/profile.hex -o %t/d4/sim.csv
+# RUN: env LC_ALL=C sort %t/d4/ref.csv | cmp - %t/d4/sim.csv
+# RUN: test -s %t/d4/sim.csv
+# The sizes differ in what they count: the wraps at 4 are not the wraps at 16.
+# RUN: not cmp -s %t/d4/sim.csv %t/d16/sim.csv
+# A value's models built without --profile have no observer: refused by name.
+# RUN: foldsim --srcs top.f --top Top --out %t/n8 --static --models-only --define DEPTH=8 Leaf > %t/n8.log 2>&1
+# RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --profile --define DEPTH=16 --runtime-sizes Leaf:DEPTH=16:8=%t/n8/models.mlir Leaf 2>&1 | FileCheck %s --check-prefix=LACKS
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SAME: foldsim: profile check: observers removed, the models are the build's without --profile
+# LACKS: DEPTH=8: no observer 'foldsim_obs_{{[a-z]+__[a-z]+}}' (an observer of a model with run-time sizes must be at every value)

@@ -672,12 +672,12 @@ void SnapshotRestorePass::runOnOperation() {
   hw::HWModuleOp simModule = simIt->second;
   auto *ctx = &getContext();
   auto intType = [&](unsigned w) { return IntegerType::get(ctx, w); };
-  // The sweep of the stores cleared after the simulator's reset (StaticFold's
+  // FoldScout's sweep of the memories cleared at every apply (StaticFold's
   // clearMemories) runs after the simulator's reset, over stores a restore
   // writes.
   for (auto reg : simModule.getOps<seq::FirRegOp>())
-    if (reg.getName() == "foldsim_clearing")
-      return fail("memories swept to zero after the reset (the simulator's clear sweep): the sweep "
+    if (reg.getName() == "foldscout_clearing")
+      return fail("memories swept to zero after the reset (FoldScout's cleared memories): the sweep "
                   "would overwrite the restored stores");
 
   std::vector<Copy> copies;

@@ -1,7 +1,7 @@
 # REQUIRES: verilator, profile
 # C7 host values and C9 assert state through the kernel (shell/rtl/foldsim_prof.sv: PROF_HIN_INFO, PROF_HIN_CTRL,
 # PROF_HIN_WORD(i), PROF_ASSERT), end to end in the emulated kernel (shell/emul) with a host program on its control
-# port (shell/test/foldsim_hin, through shell/include/foldsim_prof.h). The target is prof_kernel/kern.sv around
+# port (shell/test/foldsim_hin, through shell/include/foldsim_prof.h). The target is cfg_kernel/kern.sv around
 # Inputs/prof_kernel/prof_chain.sv, as shell-profile.test's.
 #
 # HOSTWIN: each leaf has a host window `hw` (foldsim_cycles = "host") gating an event count and a maximum; its
@@ -29,8 +29,8 @@
 # RUN: foldsim --srcs prof_chain.f --define HOSTWIN --top Kern --out %t/hw --static --profile --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/hw.log 2>&1
 # RUN: FileCheck %s --check-prefix=VH < %t/hw/foldsim_sim.vh
 # RUN: python3 -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1]))['profile']['host_inputs']))" %t/hw/foldsim_sim.json | FileCheck %s --check-prefix=JSON
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/hw -o %t/hw/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/hw -o %t/hw/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/hw -o %t/hw/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/hw -o %t/hw/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/hw -o %t/hw/kernel_srcs.f
 # RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/hw/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_hin/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/hw/obj -o ../host > %t/hw/build.log 2>&1
 # RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/hw/foldsim_sim.json --target target -o %t/hw/ref.svh
@@ -74,8 +74,8 @@
 #
 # RUN: foldsim --srcs prof_chain.f --define ASSERT=40 --top Kern --out %t/as --static --bubbles --profile --profile-stall --profile-assert-stop --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/as.log 2>&1
 # RUN: FileCheck %s --check-prefix=ASVH < %t/as/foldsim_sim.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/as -o %t/as/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/as -o %t/as/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/as -o %t/as/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/as -o %t/as/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/as -o %t/as/kernel_srcs.f
 # RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/as/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_hin/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/as/obj -o ../host > %t/as/build.log 2>&1
 # RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --x-initial unique -DASSERT=40 -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/as/ref > %t/as/ref.log 2>&1

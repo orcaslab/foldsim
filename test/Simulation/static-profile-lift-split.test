@@ -1,0 +1,149 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE (--split-counters): a parent's counter that sums events of
+# its children gets a counter per child (Driver/Inputs/prof_childsum). Mid's
+# busy adds the popcount of its two leaves' event ports under an enable and a
+# clear; Top's total (4 bits, wrapping) an event of each of its three
+# children, one through a register of Top's and gated by Top's input; Top's
+# perf is a live counter the target reads out. Each named counter gets an
+# observer of kind cnt per child (<reg>_<child>); with `:instead` the counter
+# itself is not lifted. The reference is the RTL's own count of each child's
+# events, written by hand beside the counter (SPLIT_REF: <counter>__<child>,
+# refgen's --split-ref default). At every sampled target cycle the profile
+# holds the reference's values, for every instance: Leaf and Mid classes
+# (Mid a class over Leaf) with one copy; every Leaf under a Mid with nested
+# sequencers over three chained copies under bubbles; Mid flattened into Top
+# (its counter Top's m0/busy, its children Top's); and under a run-time
+# instance count of a chain beside the children (n = 1, 3, 6). The frame is
+# the frame without --profile. Refused by name: each shape no split keeps
+# exact, a sum over a flattened child's two leaves, a sum over run-time
+# counted instances (the count refuses it), the switch without --profile.
+# Under a run-time enable (ALT: Mid's g_a body, at value 1 alone), the
+# children's counters of g_a's hot are held at zero at value 0, as the
+# counter is, and exact at each value.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_childsum
+# RUN: foldsim --srcs top.f --top Top --out %t/plain --static Leaf Mid > %t/plain.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/plain/schedule.txt | head -1 > %t/plain.ii
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --profile --lift-counters watch --split-counters Top.total,Top.perf,Mid.busy:instead Leaf Mid > %t/s.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/s/schedule.txt | head -1 | cmp - %t/plain.ii
+# RUN: %python -c "import json,sys; [print(f['label'], f['kind'], f.get('rtl', '-'), f.get('split_of', '-'), f.get('child', '-')) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields']]" %t/s/foldsim_sim.json | FileCheck %s --check-prefix=FIELDS
+# RUN: %python -c "import json,sys; [print(e['source'], e['name'], e.get('split_of', '-'), e.get('child', '-'), 'rtl' in e) for e in json.load(open(sys.argv[1]))]" %t/s/profile_events.json | FileCheck %s --check-prefix=REPORT
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s/foldsim_sim.json --rename '(m\d)_logic=\1' --target target -o %t/s/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DSPLIT_REF -I%t/s -Mdir %t/s/obj %S/Inputs/tb_prof_late.sv top.sv %t/s/foldsim_sim.sv > %t/s/build.log 2>&1
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=20 +mask=3 +dir=%t/s | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s/foldsim_sim.json %t/s/profile.hex -o %t/s/sim.csv
+# RUN: env LC_ALL=C sort %t/s/ref.csv | cmp - %t/s/sim.csv
+# (The children's counters add up to the counter, at its width: total wraps at 16.)
+# RUN: %python %S/Inputs/split_sums.py %t/s/sim.csv logic total total_m0,total_m1,total_l 16 | FileCheck %s --check-prefix=SUMS
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --profile --lift-counters dead --split-counters Top.total:instead,Top.perf,Mid.busy --define ALL_MID --bubbles --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf Mid > %t/nest.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/nest/foldsim_sim.json --rename '(m\d|l)_logic=\1' --target target -o %t/nest/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSPLIT_REF -DALL_MID -I%t/nest -Mdir %t/nest/obj %S/Inputs/tb_prof_late.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build.log 2>&1
+# RUN: %t/nest/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=50 +stall=20 +mask=3 +phase=1 +dir=%t/nest | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nest/foldsim_sim.json %t/nest/profile.hex -o %t/nest/sim.csv
+# RUN: env LC_ALL=C sort %t/nest/ref.csv | cmp - %t/nest/sim.csv
+# RUN: %python %S/Inputs/split_sums.py %t/nest/sim.csv l_logic busy busy_a,busy_b 1024 | FileCheck %s --check-prefix=BUSY
+# RUN: not grep ',total,' %t/nest/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/flat --static --profile --lift-counters watch --split-counters Top.m0/busy,Top.m1/busy:instead Leaf > %t/flat.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/flat/foldsim_sim.json --target target -o %t/flat/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DSPLIT_REF -I%t/flat -Mdir %t/flat/obj %S/Inputs/tb_prof_late.sv top.sv %t/flat/foldsim_sim.sv > %t/flat/build.log 2>&1
+# RUN: %t/flat/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=10 +mask=1 +dir=%t/flat | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/flat/foldsim_sim.json %t/flat/profile.hex -o %t/flat/sim.csv
+# RUN: env LC_ALL=C sort %t/flat/ref.csv | cmp - %t/flat/sim.csv
+# RUN: grep -c ',logic,m1,busy_a,cnt,' %t/flat/sim.csv
+# RUN: not foldsim --srcs top.f --top Top --out %t/flat2 --static --profile --split-counters Top.total Leaf > %t/flat2.log 2>&1
+# RUN: FileCheck %s --check-prefix=FLAT < %t/flat2.log
+# RUN: foldsim --srcs top.f --top Top --out %t/rc --static --profile --lift-counters dead --split-counters Mid.busy,Top.total --define CHAIN --define N=6 --runtime-counts Link:1 Leaf Mid Link > %t/rc.log 2>&1
+# RUN: mkdir -p %t/rc/n1 && %foldsim_tools/foldsim_profile.py refgen --json %t/rc/foldsim_sim.json --counts Link=1 --rename '(m\d)_logic=\1' --rename 'g_(\d+)=g[\1]' --target target -o %t/rc/n1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCHAIN -DN=1 -DSPLIT_REF '-DEXTRA_PORTS=.count_Link(1),' -I%t/rc/n1 -Mdir %t/rc/n1/obj %S/Inputs/tb_prof_late.sv top.sv %t/rc/foldsim_sim.sv > %t/rc/n1/build.log 2>&1
+# RUN: %t/rc/n1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +mask=7 +stall=20 +dir=%t/rc/n1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Link=1 --json %t/rc/foldsim_sim.json %t/rc/n1/profile.hex -o %t/rc/n1/sim.csv
+# RUN: env LC_ALL=C sort %t/rc/n1/ref.csv | cmp - %t/rc/n1/sim.csv
+# RUN: mkdir -p %t/rc/n3 && %foldsim_tools/foldsim_profile.py refgen --json %t/rc/foldsim_sim.json --counts Link=3 --rename '(m\d)_logic=\1' --rename 'g_(\d+)=g[\1]' --target target -o %t/rc/n3/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCHAIN -DN=3 -DSPLIT_REF '-DEXTRA_PORTS=.count_Link(3),' -I%t/rc/n3 -Mdir %t/rc/n3/obj %S/Inputs/tb_prof_late.sv top.sv %t/rc/foldsim_sim.sv > %t/rc/n3/build.log 2>&1
+# RUN: %t/rc/n3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=20 +dir=%t/rc/n3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Link=3 --json %t/rc/foldsim_sim.json %t/rc/n3/profile.hex -o %t/rc/n3/sim.csv
+# RUN: env LC_ALL=C sort %t/rc/n3/ref.csv | cmp - %t/rc/n3/sim.csv
+# RUN: mkdir -p %t/rc/n6 && %foldsim_tools/foldsim_profile.py refgen --json %t/rc/foldsim_sim.json --counts Link=6 --rename '(m\d)_logic=\1' --rename 'g_(\d+)=g[\1]' --target target -o %t/rc/n6/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCHAIN -DN=6 -DSPLIT_REF '-DEXTRA_PORTS=.count_Link(6),' -I%t/rc/n6 -Mdir %t/rc/n6/obj %S/Inputs/tb_prof_late.sv top.sv %t/rc/foldsim_sim.sv > %t/rc/n6/build.log 2>&1
+# RUN: %t/rc/n6/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +mask=7 +stall=20 +dir=%t/rc/n6 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Link=6 --json %t/rc/foldsim_sim.json %t/rc/n6/profile.hex -o %t/rc/n6/sim.csv
+# RUN: env LC_ALL=C sort %t/rc/n6/ref.csv | cmp - %t/rc/n6/sim.csv
+# RUN: grep -c ',total_m1,cnt,' %t/rc/n6/sim.csv
+# RUN: not foldsim --srcs top.f --top Top --out %t/rcno --static --profile --split-counters Top.links --define CHAIN --define REFUSALS --define N=6 --runtime-counts Link:1 Leaf Mid Link > %t/rcno.log 2>&1
+# RUN: FileCheck %s --check-prefix=COUNTED < %t/rcno.log
+# RUN: foldsim --srcs top.f --top Top --out %t/b0 --static --profile --lift-counters watch --models-only --alternative-of ALT --define ALT=0 Leaf Mid > %t/b0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --profile --lift-counters watch --split-counters Mid.g_a.hot --define ALT=1 --runtime-enables ALT=1:0=%t/b0/flat.mlir Leaf Mid > %t/b.log 2>&1
+# RUN: %python -c "import json,sys; [print(f['label'], f['kind'], f.get('values'), f.get('held')) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields']]" %t/b/foldsim_sim.json | FileCheck %s --check-prefix=VALUES
+# RUN: mkdir -p %t/b/v0 && %foldsim_tools/foldsim_profile.py refgen --json %t/b/foldsim_sim.json --value 0 --rename '(m\d)_logic=\1' --target target -o %t/b/v0/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DALT=0 -DSPLIT_REF '-DEXTRA_PORTS=.param_ALT(0),' -I%t/b/v0 -Mdir %t/b/v0/obj %S/Inputs/tb_prof_late.sv top.sv %t/b/foldsim_sim.sv > %t/b/v0/build.log 2>&1
+# RUN: %t/b/v0/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=20 +dir=%t/b/v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/b/foldsim_sim.json %t/b/v0/profile.hex -o %t/b/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/b/v0/ref.csv | cmp - %t/b/v0/sim.csv
+# RUN: not grep ',g_a_hot' %t/b/v0/sim.csv
+# (Held at zero at the other value: the decoder takes every field there and refuses a held one that is not.)
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/b/foldsim_sim.json %t/b/v0/profile.hex -o %t/b/v0/all.csv
+# RUN: grep ',g_a_hot_a,' %t/b/v0/all.csv | not grep -v ',0$'
+# RUN: mkdir -p %t/b/v1 && %foldsim_tools/foldsim_profile.py refgen --json %t/b/foldsim_sim.json --value 1 --rename '(m\d)_logic=\1' --target target -o %t/b/v1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DALT=1 -DSPLIT_REF '-DEXTRA_PORTS=.param_ALT(1),' -I%t/b/v1 -Mdir %t/b/v1/obj %S/Inputs/tb_prof_late.sv top.sv %t/b/foldsim_sim.sv > %t/b/v1/build.log 2>&1
+# RUN: %t/b/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/b/v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/b/foldsim_sim.json %t/b/v1/profile.hex -o %t/b/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/b/v1/ref.csv | cmp - %t/b/v1/sim.csv
+# RUN: %python %S/Inputs/split_sums.py %t/b/v1/sim.csv m1_logic g_a_hot g_a_hot_a,g_a_hot_b 256 | FileCheck %s --check-prefix=HOT
+# A snapshot of a split build: the children's counters are profiling state
+# (excluded by name), the target's state the RTL's.
+# RUN: foldsim --srcs top.f --top Top --out %t/snap --static --bubbles --profile --snapshot --lift-counters watch --split-counters Top.total,Mid.busy Leaf Mid > %t/snap.log 2>&1
+# RUN: %python %foldsim_tools/foldsim_snapshot.py check --gen %t/snap --work %t/snap/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s --check-prefix=SNAP
+# The refusals, by name (the pass alone, on the design's flat netlist).
+# RUN: foldsim --srcs top.f --top Top --out %t/ref --static --define REFUSALS Leaf Mid > %t/ref.log 2>&1
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.sat})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=SAT
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.tens})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=TENS
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.shared})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=SHARED
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.own})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=OWN
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.sw})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=SW
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.down})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=DOWN
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.five})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIVE
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.notcnt})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOTCNT
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Top.nope})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOREG
+# RUN: not foldsim-opt %t/ref/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{split=Leaf2.busy})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOMOD
+# RUN: not foldsim --srcs top.f --top Top --out %t/np --static --split-counters Top.total Leaf Mid 2>&1 | FileCheck %s --check-prefix=NEEDS
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# FIELDS-DAG: busy_a cnt - busy a
+# FIELDS-DAG: busy_b cnt - busy b
+# FIELDS-DAG: total cnt total - -
+# FIELDS-DAG: total_m0 cnt - total m0
+# FIELDS-DAG: total_m1 cnt - total m1
+# FIELDS-DAG: total_l cnt - total l
+# FIELDS-DAG: perf reg perf - -
+# FIELDS-DAG: perf_l cnt - perf l
+# FIELDS-DAG: perf_m0 cnt - perf m0
+# FIELDS-NOT: busy cnt
+# REPORT-DAG: split foldsim_obs_cnt__busy_a busy a False
+# REPORT-DAG: split foldsim_obs_cnt__total_m1 total m1 False
+# REPORT-DAG: lifted foldsim_obs_cnt__total - - True
+# SUMS: total = total_m0 + total_m1 + total_l (mod 16) at 100 samples
+# BUSY: busy = busy_a + busy_b (mod 1024) at 100 samples
+# VALUES-DAG: g_a_hot cnt [1] True
+# VALUES-DAG: g_a_hot_a cnt [1] True
+# VALUES-DAG: g_a_hot_b cnt [1] True
+# SNAP: EXCLUDED {{[0-9]+}}: {{.*}}foldsim_obs_cnt__{{(busy|total)}}_{{.*}}: an observer the profile build adds (not in the design)
+# SNAP: at 30: STATE-MATCH
+# SNAP-NEXT: at 30: REPLAY-MATCH 40 cycles
+# SNAP-NEXT: at 30: end: STATE-MATCH
+# SNAP-NEXT: at 77: STATE-MATCH
+# SNAP-NEXT: at 77: REPLAY-MATCH 40 cycles
+# SNAP-NEXT: at 77: end: STATE-MATCH
+# SNAP-NOT: MISMATCH
+# HOT: g_a_hot = g_a_hot_a + g_a_hot_b (mod 256) at 50 samples
+# FLAT: Top.total cannot be split into its children's counters: a term reads the ports of m0/{{[ab]}} and m0/{{[ab]}} (an event several children share: no one child's)
+# COUNTED: runtime-counts: {{.*}} reads instance 1 of 'Link', and at count 1 there is no instance for it to read
+# SAT: Top.sat cannot be split into its children's counters: its own value selects its next (a saturating counter, or one that wraps at a bound of its own)
+# TENS: Top.tens cannot be split into its children's counters: its own value selects its next
+# SHARED: Top.shared cannot be split into its children's counters: a term reads the ports of {{.*}} (an event several children share: no one child's)
+# OWN: Top.own cannot be split into its children's counters: a term reads no child instance's port
+# SW: Top.sw cannot be split into its children's counters: a value is written into it (by software or from other state)
+# DOWN: Top.down cannot be split into its children's counters: it counts down
+# FIVE: Top.five cannot be split into its children's counters: it is set to 5
+# NOTCNT: Top.notcnt cannot be split into its children's counters: it is no counter
+# NOREG: Top has no register nope
+# NOMOD: no module Leaf2
+# NEEDS: --split-counters needs --profile

@@ -15,7 +15,9 @@
 # fields, for every instance, with one copy and with nested sequencers over
 # three copies under bubbles; the frame is the frame without --profile, and
 # the models with the observers removed are the build's without (the
-# build's own check).
+# build's own check). With the leaf a class of run-time sizes (DEPTH 16, 8,
+# 4 in one image) the struct registers are split into a register per field
+# and every counting field is still exact, the dead ones kept.
 # RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_lift_struct
 # RUN: foldsim --srcs top.f --top Top --out %t/plain --static Leaf > %t/plain.log 2>&1
 # RUN: grep -o 'II = [0-9]*' %t/plain/schedule.txt | head -1 > %t/plain.ii
@@ -47,6 +49,33 @@
 # RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nest/foldsim_sim.json %t/nest/profile.hex -o %t/nest/sim.csv
 # RUN: env LC_ALL=C sort %t/nest/ref.csv | cmp - %t/nest/sim.csv
 # RUN: test -s %t/nest/sim.csv
+# Run-time sizes: the leaf a class of DEPTH 16, 8 and 4 (one image, the size
+# chosen at run time), its struct registers split by foldsim-generalize-sizes
+# into a register per field; each counting field still a field of the
+# profile, the dead ones kept (a sampled observer's element), exact against
+# the RTL at every DEPTH.
+# RUN: foldsim --srcs top.f --top Top --out %t/s8 --static --profile --lift-counters watch --models-only --define DEPTH=8 Leaf > %t/s8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s4 --static --profile --lift-counters watch --models-only --define DEPTH=4 Leaf > %t/s4.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --profile --lift-counters watch --runtime-widths --define DEPTH=16 --runtime-sizes Leaf:DEPTH=16:8=%t/s8/models.mlir,4=%t/s4/models.mlir Leaf > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=CHECKED < %t/s.log
+# RUN: %python -c "import json,sys; [print(f['label'], f['kind'], f['rtl'], f.get('rtl_field', '-'), f['rtl_lsb'], f['width']) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields']]" %t/s/foldsim_sim.json | FileCheck %s --check-prefix=SIZED
+# RUN: mkdir -p %t/d16 && %foldsim_tools/foldsim_profile.py refgen --json %t/s/foldsim_sim.json --target target -o %t/d16/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=16 '-DEXTRA_PORTS=.param_DEPTH(16),' -I%t/d16 -Mdir %t/d16/obj %S/Inputs/tb_prof_late.sv top.sv %t/s/foldsim_sim.sv > %t/d16/build.log 2>&1
+# RUN: %t/d16/obj/Vtb +verilator+rand+reset+2 +verilator+seed+16 +stall=20 +mask=1 +phase=1 +dir=%t/d16 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s/foldsim_sim.json %t/d16/profile.hex -o %t/d16/sim.csv
+# RUN: env LC_ALL=C sort %t/d16/ref.csv | cmp - %t/d16/sim.csv
+# RUN: mkdir -p %t/d8 && %foldsim_tools/foldsim_profile.py refgen --json %t/s/foldsim_sim.json --target target -o %t/d8/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 '-DEXTRA_PORTS=.param_DEPTH(8),' -I%t/d8 -Mdir %t/d8/obj %S/Inputs/tb_prof_late.sv top.sv %t/s/foldsim_sim.sv > %t/d8/build.log 2>&1
+# RUN: %t/d8/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=20 +mask=1 +phase=1 +dir=%t/d8 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s/foldsim_sim.json %t/d8/profile.hex -o %t/d8/sim.csv
+# RUN: env LC_ALL=C sort %t/d8/ref.csv | cmp - %t/d8/sim.csv
+# RUN: mkdir -p %t/d4 && %foldsim_tools/foldsim_profile.py refgen --json %t/s/foldsim_sim.json --target target -o %t/d4/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=4 '-DEXTRA_PORTS=.param_DEPTH(4),' -I%t/d4 -Mdir %t/d4/obj %S/Inputs/tb_prof_late.sv top.sv %t/s/foldsim_sim.sv > %t/d4/build.log 2>&1
+# RUN: %t/d4/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=20 +mask=1 +phase=1 +dir=%t/d4 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s/foldsim_sim.json %t/d4/profile.hex -o %t/d4/sim.csv
+# RUN: env LC_ALL=C sort %t/d4/ref.csv | cmp - %t/d4/sim.csv
+# RUN: grep ',ev.hit.n,cnt,' %t/d4/sim.csv | grep -c -v ',0$'
+# RUN: grep ',stat.writes,reg,' %t/d8/sim.csv | grep -c -v ',0$'
 # The pass alone: the struct registers keep their type; `cut` refuses by
 # name (stat's readout reaches q, which the top's counter counts).
 # RUN: foldsim-opt %t/dead/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{watch})' | FileCheck %s --check-prefix=PASS

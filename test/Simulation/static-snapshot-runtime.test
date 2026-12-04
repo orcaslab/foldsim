@@ -1,0 +1,59 @@
+# REQUIRES: verilator, profile
+# State snapshot (C10) at run-time configurations and of a profiling build,
+# read by the back door (foldsim_snapshot.py check, as static-snapshot.test).
+# Run-time counts (runtime-counts): the simulator built at the largest counts,
+# run at counts held on its count_<model> inputs (check --set), is checked
+# against the design built at them; the instances the counts leave out are
+# not in the snapshot (snapshot_map.json: "counts" and each class's
+# "counted"). Two configurations each: leaves with paged state off chip;
+# nested counts (leaves of cores).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_paged
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --bubbles --snapshot --runtime-counts Leaf:1 --page 2 --storage Leaf:pages=hbm Leaf > %t/c.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/cplain --static --bubbles --runtime-counts Leaf:1 --page 2 --storage Leaf:pages=hbm Leaf > %t/cplain.log 2>&1
+# RUN: cmp %t/c/foldsim_sim.mlir %t/cplain/foldsim_sim.mlir
+# RUN: FileCheck %s --check-prefix=COUNTS < %t/c/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/c --work %t/c/w3 --verilator %verilator --define N=3 --set count_Leaf=3 --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/c --work %t/c/w6 --verilator %verilator --define N=6 --set count_Leaf=6 --at 30,77 --window 40 --cycles 200 --seed 4 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: not python3 %foldsim_tools/foldsim_snapshot.py map --gen %t/c --sim-list %t/c/w3/sim.list --set count_Leaf=9 -o %t/c/bad.json 2>&1 | FileCheck %s --check-prefix=OUT
+# RUN: cd %S/../Driver/Inputs/count_nested_mem
+# RUN: foldsim --srcs top.f --top Top --out %t/k --static --bubbles --snapshot --nest --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/k.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/k --work %t/k/w32 --verilator %verilator --define N=3 --define C=2 --set count_Leaf=3 --set count_Core_model=2 --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/k --work %t/k/w81 --verilator %verilator --define N=8 --define C=1 --set count_Leaf=8 --set count_Core_model=1 --at 30,77 --window 40 --cycles 200 --seed 4 --stall 20 --bubble 20 top.sv | FileCheck %s
+# Run-time sizes (foldscout --param, foldsim-generalize-sizes: sizes_<model>.json):
+# at the run's value an element is the low bits of the model's word (the
+# masks), a memory its first rows; the front end's registers of an unpacked
+# array's elements past its last at that size are not in the design built at
+# it: excluded by name. Driver/Inputs/snapshot_sizes at DEPTH 3 and 8;
+# Driver/Inputs/rt_widths (PERMUTE) at N 3 and 8.
+# RUN: cd %S/../Driver/Inputs/snapshot_sizes
+# RUN: foldscout --param DEPTH=3,5,8 --runtime-widths --srcs top.f --top Top --out %t/s --snapshot --bubbles Fifo > %t/s.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/s --work %t/s/w3 --verilator %verilator --define DEPTH=3 --set param_DEPTH=3 --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s --check-prefixes=CHECK,PAST
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/s --work %t/s/w8 --verilator %verilator --define DEPTH=8 --set param_DEPTH=8 --at 30,77 --window 40 --cycles 200 --seed 4 --stall 20 --bubble 20 top.sv | FileCheck %s --check-prefixes=CHECK,ALL
+# RUN: cd %S/../Driver/Inputs/rt_widths
+# RUN: foldscout --param N=2..8 --runtime-widths --define PERMUTE --srcs top.f --top Top --out %t/w --snapshot --bubbles Unit > %t/w.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/w --work %t/w/w3 --verilator %verilator --define PERMUTE --define N=3 --set param_N=3 --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/w --work %t/w/w8 --verilator %verilator --define PERMUTE --define N=8 --set param_N=8 --at 30,77 --window 40 --cycles 200 --seed 4 --stall 20 --bubble 20 top.sv | FileCheck %s
+# A profiling build (--profile): the observers the build adds are excluded by
+# name (profiling state, not the target's); those --lift-counters made of the
+# design's registers are read under the design's names.
+# RUN: cd %S/../Driver/Inputs/prof_page
+# RUN: foldsim --srcs top.f --top Top --out %t/o --static --bubbles --profile --snapshot --state-in-ram Leaf::2 Leaf > %t/o.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/o --work %t/o/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s --check-prefixes=CHECK,OBS
+# RUN: cd %S/../Driver/Inputs/prof_lift
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --bubbles --profile --snapshot --lift-counters watch --state-in-ram Leaf::2 Leaf > %t/l.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/l --work %t/l/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s
+# COUNTS: "counted":
+# COUNTS: "counts": [
+# COUNTS: "input": "count_Leaf",
+# OUT: 9 is not a count from 1 to 8
+# PAST: EXCLUDED 10: {{.*}}tap[7]: an element past {{.*}}tap[0:2], the design's array at the run-time size: not in the design
+# ALL-NOT: EXCLUDED
+# OBS: EXCLUDED {{[0-9]+}}: {{.*}}foldsim_obs_{{.*}}: an observer the profile build adds (not in the design)
+# CHECK: at 30: STATE-MATCH
+# CHECK-NEXT: at 30: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 30: end: STATE-MATCH
+# CHECK-NEXT: at 77: STATE-MATCH
+# CHECK-NEXT: at 77: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 77: end: STATE-MATCH
+# CHECK-NOT: MISMATCH
+# CHECK-NOT: REFUSED

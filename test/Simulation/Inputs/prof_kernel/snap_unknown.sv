@@ -1,5 +1,5 @@
 // shell-snapshot-unknown.test (C10): a design with state its reset does not set, behind the control endpoint
-// (prof_kernel/kern.sv). Cell, a class of two instances: acc has a reset; free has none and counts every cycle (as a
+// (cfg_kernel/kern.sv). Cell, a class of two instances: acc has a reset; free has none and counts every cycle (as a
 // serial divider's counter: read only where the run never goes, x[7] in the reset, when x is idle), so its value
 // after a reset is what it held before it plus the cycles since; last has none but is written every cycle from what
 // the run defines (x and acc).

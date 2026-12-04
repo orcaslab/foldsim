@@ -1,0 +1,93 @@
+# REQUIRES: verilator, profile, foldscout
+# The profile registers beside FoldScout's configuration registers
+# (shell-profile.test's kernel and host, the simulator built with a run-time
+# count and --profile): both blocks on the control port's split, and a
+# configuration's apply -- a reset of the simulator side alone -- empties the
+# profile FIFO and restarts the simulator's target cycles, the sampling
+# settings kept; and applies that change the count. The first run as in
+# shell-profile.test; the second after an apply (the values as they are, the
+# target stopped: the apply needs no target step), sampling on from the simulator's reset on, so its rows equal
+# the reference's from T = 1 (only the cut the target stopped in at the end
+# may be partial). The reference counts its target cycles from the apply:
+# TCYCLES as it ends (the endpoint's count runs on across applies) is the
+# second run's cycle 0.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/pc --static --profile --env-sinks host_rsp_valid,host_rsp_data,running --runtime-counts Leaf:1 Leaf > %t/pc.log 2>&1
+# RUN: FileCheck %s --check-prefix=VH < %t/pc/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/pc -o %t/pc/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/pc -o %t/pc/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/pc -o %t/pc/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/pc/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/pc/obj -o ../host > %t/pc/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/pc/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/pc/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/pc -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/pc/ref > %t/pc/ref.log 2>&1
+# RUN: %t/pc/host %t/pc --cfg 2>&1 | FileCheck %s
+# RUN: %t/pc/ref/Vtb +run=%t/pc/run1.txt +out=%t/pc/ref1 > %t/pc/ref1.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pc/foldsim_sim.json %t/pc/profile1.bin -o %t/pc/sim1.csv
+# RUN: env LC_ALL=C sort %t/pc/ref1.csv > %t/pc/ref1.s
+# RUN: env LC_ALL=C sort %t/pc/ref1_edge.csv > %t/pc/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/pc/sim1.csv %t/pc/edge1.s | cmp %t/pc/ref1.s -
+# RUN: env LC_ALL=C sort %t/pc/ref1.csv %t/pc/ref1_edge.csv | env LC_ALL=C comm -23 %t/pc/sim1.csv - | count 0
+# RUN: test -s %t/pc/ref1.s
+# RUN: %t/pc/ref/Vtb +run=%t/pc/run2.txt +out=%t/pc/ref2 > %t/pc/ref2.log
+# RUN: FileCheck %s --check-prefix=RUN2 < %t/pc/run2.txt
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pc/foldsim_sim.json %t/pc/profile2.bin -o %t/pc/sim2.csv
+# RUN: env LC_ALL=C sort %t/pc/ref2.csv > %t/pc/ref2.s
+# RUN: env LC_ALL=C sort %t/pc/ref2_edge.csv > %t/pc/edge2.s
+# RUN: env LC_ALL=C comm -23 %t/pc/sim2.csv %t/pc/edge2.s | cmp %t/pc/ref2.s -
+# RUN: env LC_ALL=C sort %t/pc/ref2.csv %t/pc/ref2_edge.csv | env LC_ALL=C comm -23 %t/pc/sim2.csv - | count 0
+# The second run's first sample is T = 16 (every 16 from the reset on).
+# RUN: grep -q '^-,16,' %t/pc/sim2.csv
+#
+# Counts changed by applies (input 0, count_Leaf: 2, then 4, then 1): each
+# run's profile, decoded at its count (--counts Leaf=<n>), equals the RTL
+# built with n leaves (refgen --counts: the instances present at n), and no
+# row of a leaf the count leaves out arrives (decoded at a smaller count, the
+# count-4 run's stream is refused by name).
+# RUN: mkdir -p %t/cn %t/n1 %t/n2 %t/n4
+# RUN: %t/pc/host %t/cn --counts 2,4,1 2>&1 | FileCheck %s --check-prefix=COUNTS
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/pc/foldsim_sim.json --counts Leaf=2 --rename 'g_(\d+)=g[\1]' --target target -o %t/n2/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DN=2 -I%t/n2 -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/n2/ref > %t/n2/ref.log 2>&1
+# RUN: %t/n2/ref/Vtb +run=%t/cn/run1.txt +out=%t/cn/ref1 > %t/cn/ref1.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=2 --json %t/pc/foldsim_sim.json %t/cn/profile1.bin -o %t/cn/sim1.csv
+# RUN: env LC_ALL=C sort %t/cn/ref1_edge.csv > %t/cn/edge1.s
+# RUN: env LC_ALL=C sort %t/cn/ref1.csv > %t/cn/ref1.s
+# RUN: env LC_ALL=C comm -23 %t/cn/sim1.csv %t/cn/edge1.s | cmp %t/cn/ref1.s -
+# RUN: test -s %t/cn/ref1.s
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/pc/foldsim_sim.json --counts Leaf=4 --rename 'g_(\d+)=g[\1]' --target target -o %t/n4/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DN=4 -I%t/n4 -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/n4/ref > %t/n4/ref.log 2>&1
+# RUN: %t/n4/ref/Vtb +run=%t/cn/run2.txt +out=%t/cn/ref2 > %t/cn/ref2.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=4 --json %t/pc/foldsim_sim.json %t/cn/profile2.bin -o %t/cn/sim2.csv
+# RUN: env LC_ALL=C sort %t/cn/ref2_edge.csv > %t/cn/edge2.s
+# RUN: env LC_ALL=C sort %t/cn/ref2.csv > %t/cn/ref2.s
+# RUN: env LC_ALL=C comm -23 %t/cn/sim2.csv %t/cn/edge2.s | cmp %t/cn/ref2.s -
+# RUN: test -s %t/cn/ref2.s
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/pc/foldsim_sim.json --counts Leaf=1 --rename 'g_(\d+)=g[\1]' --target target -o %t/n1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DN=1 -I%t/n1 -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/n1/ref > %t/n1/ref.log 2>&1
+# RUN: %t/n1/ref/Vtb +run=%t/cn/run3.txt +out=%t/cn/ref3 > %t/cn/ref3.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=1 --json %t/pc/foldsim_sim.json %t/cn/profile3.bin -o %t/cn/sim3.csv
+# RUN: env LC_ALL=C sort %t/cn/ref3_edge.csv > %t/cn/edge3.s
+# RUN: env LC_ALL=C sort %t/cn/ref3.csv > %t/cn/ref3.s
+# RUN: env LC_ALL=C comm -23 %t/cn/sim3.csv %t/cn/edge3.s | cmp %t/cn/ref3.s -
+# RUN: test -s %t/cn/ref3.s
+# RUN: not %foldsim_tools/foldsim_profile.py decode --raw --counts Leaf=2 --json %t/pc/foldsim_sim.json %t/cn/profile2.bin 2>&1 | FileCheck %s --check-prefix=ABSENT
+#
+# VH: `define FOLDSIM_CFG_COUNT 1
+# VH: `define FOLDSIM_PROF_TICK_BITS 16
+# CHECK: profile: tick bits 16, version 2, FIFO 2^10 words, CTRL 0, MASK 0xffff, PHASE 0
+# CHECK: run 1: {{.*}}; [[W1:[0-9]+]] words ({{[1-9][0-9]*}} drained while running), PROF_WORDS [[W1]], popped [[W1]], lost 0; empty WORD_HI 0x0
+# CHECK-NEXT: before the reset: words in the FIFO some
+# CHECK-NEXT: after the apply: words in the FIFO 0, status 0x00000000, PROF_WORDS [[W1]], CTRL 1, MASK 0xf, PHASE 0
+# CHECK-NEXT: run 2: {{.*}}, PROF_WORDS {{[0-9]+}}, popped {{[0-9]+}}, lost 0; empty WORD_HI 0x0
+# CHECK-NEXT: PASSED
+# RUN2: {{^[0-9]+ [0-9]+ 15 0 -1$}}
+# COUNTS: applied input 0 = 2
+# COUNTS-NEXT: after the apply: words in the FIFO 0, status 0x00000000, PROF_WORDS 0, CTRL 1, MASK 0xf, PHASE 0
+# COUNTS-NEXT: run 1: {{.*}}, lost 0; empty WORD_HI 0x0
+# COUNTS-NEXT: applied input 0 = 4
+# COUNTS-NEXT: after the apply: words in the FIFO 0, status 0x00000000
+# COUNTS-NEXT: run 2: {{.*}}, lost 0; empty WORD_HI 0x0
+# COUNTS-NEXT: applied input 0 = 1
+# COUNTS-NEXT: after the apply: words in the FIFO 0, status 0x00000000
+# COUNTS-NEXT: run 3: {{.*}}, lost 0; empty WORD_HI 0x0
+# COUNTS-NEXT: PASSED
+# ABSENT: a row of Leaf instance core/g_2.l, which the configuration (Leaf=2) does not have

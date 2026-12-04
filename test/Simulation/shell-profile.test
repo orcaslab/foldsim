@@ -6,9 +6,9 @@
 # port), end to end in the emulated kernel (shell/emul: the kernel's top, the
 # shell and the simulator in Verilator; a host program on its control port,
 # shell/test/foldsim_prof, through shell/include/foldsim_prof.h). Plain
-# FoldSim.
+# FoldSim: no FoldScout option.
 #
-# The target is prof_kernel/kern.sv around Inputs/prof_kernel/prof_chain.sv, a
+# The target is cfg_kernel/kern.sv around Inputs/prof_kernel/prof_chain.sv, a
 # chain of four leaves with observers written by hand (an accumulator and a
 # high-water mark in each leaf, an accumulator in the top). Two runs, each
 # from the simulator's reset (the kernel's; the second after the kernel's
@@ -35,8 +35,8 @@
 # RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
 # RUN: foldsim --srcs prof_chain.f --top Kern --out %t/pk --static --profile --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/pk.log 2>&1
 # RUN: FileCheck %s --check-prefix=VH < %t/pk/foldsim_sim.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/pk -o %t/pk/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/pk -o %t/pk/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/pk -o %t/pk/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/pk -o %t/pk/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/pk -o %t/pk/kernel_srcs.f
 # RUN: FileCheck %s --check-prefix=SRCS < %t/pk/kernel_srcs.f
 # RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/pk/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/pk/obj -o ../host > %t/pk/build.log 2>&1
@@ -77,15 +77,15 @@
 # RUN: foldsim --srcs prof_chain.f --top Kern --out %t/plain --static --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/plain.log 2>&1
 # RUN: FileCheck %s --check-prefix=PLAIN < %t/plain/foldsim_sim.vh
 # RUN: not grep -q '"profile"' %t/plain/foldsim_sim.json
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/plain -o %t/plain/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/plain -o %t/plain/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/plain -o %t/plain/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/plain -o %t/plain/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/plain -o %t/plain/kernel_srcs.f
-# RUN: not grep -q 'foldsim_prof\|foldsim_axil_split' %t/plain/kernel_srcs.f
+# RUN: not grep -q 'foldsim_prof\|foldsim_cfg' %t/plain/kernel_srcs.f
 # RUN: %verilator -E -P -DSIMULATION -f %t/plain/kernel_srcs.f --top-module foldsim_afu > %t/plain/top.E
 # RUN: not grep -q 'prof_\|foldsim_axil_split\|ctl_awvalid' %t/plain/top.E
 #
 # VH: `define FOLDSIM_PROF_TICK_BITS 16
-# SRCS: foldsim_axil_split.sv
+# SRCS: foldsim_cfg.sv
 # SRCS-NEXT: foldsim_prof.sv
 # CHECK: profile: tick bits 16, version 2, FIFO 2^10 words, CTRL 0, MASK 0xffff, PHASE 0
 # CHECK-NEXT: after the kernel's reset: words in the FIFO 0, status 0x00000000, PROF_WORDS 0, CTRL 0, MASK 0xffff, PHASE 0

@@ -6,8 +6,8 @@ instance and event:
     config,target_cycle,class,copy,instance,path,label,kind,value
 `value` is the cumulative total over target cycles [0, target_cycle) for the counting kinds (acc, the bins of a
 histogram, kind hist<k>, and the simulator's own host cycles, self), and the sampled value for val, max, min, cnt
-(a design's own counter: the design clears it) and reg (a target register). `config` names the run ("-" by
-default, foldsim_profile.py decode --config); a value "absent" (an instance the run leaves out) stays absent here
+(a design's own counter: the design clears it) and reg (a target register). `config` is "-" for plain FoldSim; under
+FoldScout an instance or body that a configuration leaves out has the value "absent", which stays absent here
 (never 0).
 
 The event's RTL identity is "<instance>/<path>:<label>" (the instance path of the class instance, the path inside

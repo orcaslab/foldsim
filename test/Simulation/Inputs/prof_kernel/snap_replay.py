@@ -5,7 +5,7 @@
                    -f <design's file list>
 
 run.txt is foldsim_snap_host's: `<go cycle> <c1> <F1> <F2> ...`. The RTL's stimulus is Kern's run under the control
-endpoint (prof_kernel/kern.sv, as tb_prof_kern.sv drives it): rst the first 64 target cycles, go at the go cycle,
+endpoint (cfg_kernel/kern.sv, as tb_prof_kern.sv drives it): rst the first 64 target cycles, go at the go cycle,
 every other input 0. For each F: foldsim_snapshot.py replay of the kernel's readout at F (STATE-MATCH: the RTL's own
 state at F; REPLAY-MATCH and end STATE-MATCH over the window to the next F, or 20 cycles after the last; SIM-STATE-
 MATCH: the replay's state at the next F against the kernel's own readout there). And, as a control that the

@@ -1,0 +1,127 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE under run-time pipeline latencies and chain depths (C11). A simulator built at the longest
+# pipelines, run at a latency l (`latency_Unit_fold0`), reports at every sampled target cycle the observers of the
+# unfolded RTL elaborated at L = l, where an observer reads what follows the latency: a pipeline's ends (what enters
+# it, its last stage, as the target reads it), a valid chain's elements counted from its end (v[L-1], v[L-2]: the
+# chain keeps its elements and reads element d - j at a depth d), and a chain of the observer's own on the valid
+# chain's update (it moves with it). Where it cannot follow, the build is refused by name with the reason:
+#  - an observer that reads a stage inside a folded pipeline of a run-time latency (the folded copy keeps no inner
+#    stage as state, and its place need not follow the latency): foldsim-fold-static names the observer, the
+#    register, its bit and stage;
+#  - an observer that reads a chain element the least latency has not: the chain's own check names the element;
+#  - through FoldScout (--param L=..): an observer whose read does not follow the parameter is caught by the
+#    per-value check of the models WITH their observers; FoldScout says that the design acts as a latency without
+#    them and names the module's observers.
+# The build's one check says the models without their observers are the build's without --profile.
+#
+# A gated pipeline (Driver/Inputs/prof_latency: its valid chain follows the latency), observers at its ends.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_latency
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --profile --runtime-latencies Unit:0:3 Unit > %t/g.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/g.log
+# RUN: FileCheck %s --check-prefix=GPLAN < %t/g.log
+# RUN: mkdir -p %t/g/l3 && %foldsim_tools/foldsim_profile.py refgen --json %t/g/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/g/l3/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 '-DEXTRA_PORTS=.latency_Unit_fold0(3),' -I%t/g/l3 -Mdir %t/g/l3/obj %S/Inputs/tb_prof_late.sv top.sv %t/g/foldsim_sim.sv > %t/g/l3/build.log 2>&1
+# RUN: %t/g/l3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=3 +stall=20 +dir=%t/g/l3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/g/foldsim_sim.json %t/g/l3/profile.hex -o %t/g/l3/sim.csv
+# RUN: env LC_ALL=C sort %t/g/l3/ref.csv | cmp - %t/g/l3/sim.csv
+# RUN: test -s %t/g/l3/sim.csv
+# RUN: mkdir -p %t/g/l5 && cp %t/g/l3/ref_dump.svh %t/g/l5/
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=5 '-DEXTRA_PORTS=.latency_Unit_fold0(5),' -I%t/g/l5 -Mdir %t/g/l5/obj %S/Inputs/tb_prof_late.sv top.sv %t/g/foldsim_sim.sv > %t/g/l5/build.log 2>&1
+# RUN: %t/g/l5/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +mask=7 +phase=2 +stall=40 +dir=%t/g/l5 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/g/foldsim_sim.json %t/g/l5/profile.hex -o %t/g/l5/sim.csv
+# RUN: env LC_ALL=C sort %t/g/l5/ref.csv | cmp - %t/g/l5/sim.csv
+# RUN: test -s %t/g/l5/sim.csv
+# RUN: mkdir -p %t/g/l8 && cp %t/g/l3/ref_dump.svh %t/g/l8/
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=8 '-DEXTRA_PORTS=.latency_Unit_fold0(8),' -I%t/g/l8 -Mdir %t/g/l8/obj %S/Inputs/tb_prof_late.sv top.sv %t/g/foldsim_sim.sv > %t/g/l8/build.log 2>&1
+# RUN: %t/g/l8/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +mask=3 +stall=20 +dir=%t/g/l8 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/g/foldsim_sim.json %t/g/l8/profile.hex -o %t/g/l8/sim.csv
+# RUN: env LC_ALL=C sort %t/g/l8/ref.csv | cmp - %t/g/l8/sim.csv
+# RUN: test -s %t/g/l8/sim.csv
+# The same with bubbles; the frame is the build's without --profile.
+# RUN: foldsim --srcs top.f --top Top --out %t/gbp --static --bubbles --runtime-latencies Unit:0:3 Unit > %t/gbp.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/gb --static --profile --bubbles --runtime-latencies Unit:0:3 Unit > %t/gb.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/gbp/schedule.txt | head -1 > %t/gbp.ii
+# RUN: grep -o 'II = [0-9]*' %t/gb/schedule.txt | head -1 | cmp - %t/gbp.ii
+# RUN: mkdir -p %t/gb/l4 && %foldsim_tools/foldsim_profile.py refgen --json %t/gb/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/gb/l4/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=4 -DBUBBLES '-DEXTRA_PORTS=.latency_Unit_fold0(4),' -I%t/gb/l4 -Mdir %t/gb/l4/obj %S/Inputs/tb_prof_late.sv top.sv %t/gb/foldsim_sim.sv > %t/gb/l4/build.log 2>&1
+# RUN: %t/gb/l4/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=3 +bubble=40 +stall=20 +dir=%t/gb/l4 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/gb/foldsim_sim.json %t/gb/l4/profile.hex -o %t/gb/l4/sim.csv
+# RUN: env LC_ALL=C sort %t/gb/l4/ref.csv | cmp - %t/gb/l4/sim.csv
+# The valid chain read one before its end (OBS_ENDM1) and an observer chain of its own (OBS_CHAIN).
+# RUN: foldsim --srcs top.f --top Top --out %t/e --static --profile --define OBS_ENDM1 --define OBS_CHAIN --runtime-latencies Unit:0:3 Unit > %t/e.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/e.log
+# RUN: mkdir -p %t/e/l3 && %foldsim_tools/foldsim_profile.py refgen --json %t/e/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/e/l3/ref_dump.svh
+# RUN: grep -c 'endm1\|hiout' %t/e/l3/ref_dump.svh | FileCheck %s --check-prefix=EROWS
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 -DOBS_ENDM1 -DOBS_CHAIN '-DEXTRA_PORTS=.latency_Unit_fold0(3),' -I%t/e/l3 -Mdir %t/e/l3/obj %S/Inputs/tb_prof_late.sv top.sv %t/e/foldsim_sim.sv > %t/e/l3/build.log 2>&1
+# RUN: %t/e/l3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+13 +mask=3 +stall=20 +dir=%t/e/l3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/e/foldsim_sim.json %t/e/l3/profile.hex -o %t/e/l3/sim.csv
+# RUN: env LC_ALL=C sort %t/e/l3/ref.csv | cmp - %t/e/l3/sim.csv
+# RUN: mkdir -p %t/e/l6 && cp %t/e/l3/ref_dump.svh %t/e/l6/
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=6 -DOBS_ENDM1 -DOBS_CHAIN '-DEXTRA_PORTS=.latency_Unit_fold0(6),' -I%t/e/l6 -Mdir %t/e/l6/obj %S/Inputs/tb_prof_late.sv top.sv %t/e/foldsim_sim.sv > %t/e/l6/build.log 2>&1
+# RUN: %t/e/l6/obj/Vtb +verilator+rand+reset+2 +verilator+seed+16 +mask=3 +stall=20 +dir=%t/e/l6 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/e/foldsim_sim.json %t/e/l6/profile.hex -o %t/e/l6/sim.csv
+# RUN: env LC_ALL=C sort %t/e/l6/ref.csv | cmp - %t/e/l6/sim.csv
+# Refused: the valid chain's element v[1] (6 from its end: the least latency, 3, has it not).
+# RUN: not foldsim --srcs top.f --top Top --out %t/mid --static --profile --define OBS_MID --runtime-latencies Unit:0:3 Unit > %t/mid.log 2>&1
+# RUN: FileCheck %s --check-prefix=GMID < %t/mid.log
+# Refused: a data stage inside the gated pipeline (s[2]).
+# RUN: not foldsim --srcs top.f --top Top --out %t/dmid --static --profile --define OBS_DMID --runtime-latencies Unit:0:3 Unit > %t/dmid.log 2>&1
+# RUN: FileCheck %s --check-prefix=DMID < %t/dmid.log
+# Through FoldScout: the latency found with the observers in the models checked at every value; exact at L = 5.
+# RUN: foldscout --param L=3..8 --srcs top.f --top Top --out %t/s --profile --define OBS_ENDM1 Unit > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=SCOUT < %t/s.log
+# RUN: mkdir -p %t/s/l5 && %foldsim_tools/foldsim_profile.py refgen --json %t/s/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/s/l5/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=5 -DOBS_ENDM1 '-DEXTRA_PORTS=.latency_Unit_fold0(5),' -I%t/s/l5 -Mdir %t/s/l5/obj %S/Inputs/tb_prof_late.sv top.sv %t/s/foldsim_sim.sv > %t/s/l5/build.log 2>&1
+# RUN: %t/s/l5/obj/Vtb +verilator+rand+reset+2 +verilator+seed+25 +mask=3 +stall=20 +dir=%t/s/l5 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s/foldsim_sim.json %t/s/l5/profile.hex -o %t/s/l5/sim.csv
+# RUN: env LC_ALL=C sort %t/s/l5/ref.csv | cmp - %t/s/l5/sim.csv
+# FoldScout over L = 7, 8 with OBS_MID: v[1] is element 2 of the chain at both, 6 from its end at 8 and 5 at 7 (the
+# fold would read element d - 6): refused by the per-value check, by name.
+# RUN: not foldscout --param L=7..8 --srcs top.f --top Top --out %t/s78 --profile --define OBS_MID Unit > %t/s78.log 2>&1
+# RUN: FileCheck %s --check-prefix=SNAMED < %t/s78.log
+#
+# A pipeline of delay alone (Driver/Inputs/prof_latency_pipe, no reset: the registers start at zero), observers at
+# its ends: exact at L = 3 and 8.
+# RUN: cd %S/../Driver/Inputs/prof_latency_pipe
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --profile --runtime-latencies Unit:0:3 Unit > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/p.log
+# RUN: mkdir -p %t/p/l3 %t/p/l8 && %foldsim_tools/foldsim_profile.py refgen --json %t/p/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/p/l3/ref_dump.svh && cp %t/p/l3/ref_dump.svh %t/p/l8/
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 '-DEXTRA_PORTS=.latency_Unit_fold0(3),' -I%t/p/l3 -Mdir %t/p/l3/obj %S/Inputs/tb_prof_late.sv top.sv %t/p/foldsim_sim.sv > %t/p/l3/build.log 2>&1
+# RUN: %t/p/l3/obj/Vtb +verilator+rand+reset+0 +verilator+seed+33 +mask=3 +stall=20 +dir=%t/p/l3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/p/foldsim_sim.json %t/p/l3/profile.hex -o %t/p/l3/sim.csv
+# RUN: env LC_ALL=C sort %t/p/l3/ref.csv | cmp - %t/p/l3/sim.csv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=8 '-DEXTRA_PORTS=.latency_Unit_fold0(8),' -I%t/p/l8 -Mdir %t/p/l8/obj %S/Inputs/tb_prof_late.sv top.sv %t/p/foldsim_sim.sv > %t/p/l8/build.log 2>&1
+# RUN: %t/p/l8/obj/Vtb +verilator+rand+reset+0 +verilator+seed+38 +mask=3 +stall=20 +dir=%t/p/l8 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/p/foldsim_sim.json %t/p/l8/profile.hex -o %t/p/l8/sim.csv
+# RUN: env LC_ALL=C sort %t/p/l8/ref.csv | cmp - %t/p/l8/sim.csv
+# Refused: its stage s[2] (3 of 8) and its stage s[L-2] (7 of 8). Without the check both built, and their target
+# itself was wrong at some latencies (the observer's read changed the pipeline the fold found).
+# RUN: not foldsim --srcs top.f --top Top --out %t/pmid --static --profile --define OBS_MID --runtime-latencies Unit:0:3 Unit > %t/pmid.log 2>&1
+# RUN: FileCheck %s --check-prefix=PMID < %t/pmid.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/pend --static --profile --define OBS_ENDM1 --runtime-latencies Unit:0:3 Unit > %t/pend.log 2>&1
+# RUN: FileCheck %s --check-prefix=PEND < %t/pend.log
+# Without a run-time latency the same observers are no matter (the pipeline's latency is fixed): exact at L = 8.
+# RUN: foldsim --srcs top.f --top Top --out %t/pfix --static --profile --define OBS_MID Unit > %t/pfix.log 2>&1
+# RUN: mkdir -p %t/pfix/l8 && %foldsim_tools/foldsim_profile.py refgen --json %t/pfix/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/pfix/l8/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=8 -DOBS_MID -I%t/pfix/l8 -Mdir %t/pfix/l8/obj %S/Inputs/tb_prof_late.sv top.sv %t/pfix/foldsim_sim.sv > %t/pfix/l8/build.log 2>&1
+# RUN: %t/pfix/l8/obj/Vtb +verilator+rand+reset+0 +verilator+seed+48 +mask=3 +stall=20 +dir=%t/pfix/l8 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pfix/foldsim_sim.json %t/pfix/l8/profile.hex -o %t/pfix/l8/sim.csv
+# RUN: env LC_ALL=C sort %t/pfix/l8/ref.csv | cmp - %t/pfix/l8/sim.csv
+# Through FoldScout: refused by name (the stage the observer reads is folded away at every latency).
+# RUN: not foldscout --param L=3..8 --srcs top.f --top Top --out %t/ps --profile --define OBS_ENDM1 Unit > %t/ps.log 2>&1
+# RUN: FileCheck %s --check-prefix=PSCOUT < %t/ps.log
+
+# SAME: foldsim: profile check: observers removed, the models are the build's without --profile
+# GPLAN: runtime latency Unit fold0: 3..8
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# EROWS: {{^[1-9][0-9]*$}}
+# GMID: runtime-latencies: Unit chain 0 ('v[7]' at its end), the valid chain of fold0, (8 deep): its element 2 ('v[1]') is read, 6 from its end, which it has not at latency 3
+# DMID: profile: Unit: observer 'foldsim_obs_max__midp' reads register 's' (bit 0), stage 3 of 8 of a pipeline whose latency is a run-time input (runtime-latencies)
+# SCOUT: foldscout: Unit pipeline 0: 3..8 stages
+# SCOUT: run matrix: 6 configurations, inputs latency_Unit_fold0
+# SNAMED: foldscout: profile: L: without its observers the design acts as a latency, with them it does not: an observer of Unit ({{.*}}foldsim_obs_acc__midv) reads a stage of a pipeline or an element of a chain whose place does not follow L
+# SNAMED: L does not act as a latency: no simulator built
+# PMID: profile: Unit: observer 'foldsim_obs_acc__mid' reads register 's' (bit 32), stage 3 of 8 of a pipeline whose latency is a run-time input (runtime-latencies)
+# PEND: profile: Unit: observer 'foldsim_obs_acc__endm1' reads register 's' (bit 96), stage 7 of 8 of a pipeline whose latency is a run-time input
+# PSCOUT: foldscout: profile: L: without its observers the design acts as a latency, with them it does not: an observer of Unit ({{.*}}foldsim_obs_acc__endm1)

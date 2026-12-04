@@ -7,8 +7,8 @@ Input: profile.csv (docs/profiling.md, "The CSV"; see foldsim_profile_table.py).
                           target cycles); val, max and min show the sampled value.
   --at CYCLE|last         rows: RTL paths; columns: every event label, at one sample. Each column is scaled to
                           its own largest value, so events of different magnitudes share one picture.
-A cell an instance does not have is blank; a cell whose value is "absent" (an instance the run, the CSV's config,
-leaves out) is hatched, never drawn as 0. A file with more than one configuration needs --config.
+A cell an instance does not have is blank; a cell of an instance that the configuration leaves out (FoldScout's
+"absent") is hatched, never drawn as 0. A file with more than one configuration needs --config.
 """
 
 import argparse

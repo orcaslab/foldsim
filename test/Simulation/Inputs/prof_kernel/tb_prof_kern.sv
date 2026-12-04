@@ -1,4 +1,4 @@
-// Kern (prof_kernel/kern.sv) around prof_chain.sv as RTL, the reference of
+// Kern (cfg_kernel/kern.sv) around prof_chain.sv as RTL, the reference of
 // shell-profile.test: the target cycles of a kernel's run (foldsim_prof_host's
 // run<r>.txt, +run=<file>: `<go cycle> <c1> <mask> <phase> <enabled at>`),
 // counted from the simulator's reset: the control endpoint's 64 reset cycles,
