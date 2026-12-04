@@ -1,0 +1,28 @@
+# REQUIRES: foldscout
+# foldsim-map-input: an input that the netlist ties to a constant of each
+# instance, and to another at another value of a parameter (an identifier
+# computed from a count). The instances stay tied to the largest value's
+# constants (0 and 4 here); the model reads the input through a choice, by
+# that constant, among new run-time inputs, each listed by the parameter's
+# value on the simulator's input, and tied in the netlist to the largest
+# value's.
+# RUN: foldsim-opt %S/Inputs/map_input.mlir --pass-pipeline='builtin.module(foldsim-map-input{model=M input=id port=param_N values=0@4=0/3=0/2=0,4@4=4/3=3/2=2})' | FileCheck %s
+# Refused by name: no such input, entries of other keys, a constant twice, a
+# value of more bits than the input.
+# RUN: not foldsim-opt %S/Inputs/map_input.mlir --pass-pipeline='builtin.module(foldsim-map-input{model=M input=nope port=param_N values=0@4=0})' 2>&1 | FileCheck %s --check-prefix=NONE
+# RUN: not foldsim-opt %S/Inputs/map_input.mlir --pass-pipeline='builtin.module(foldsim-map-input{model=M input=id port=param_N values=0@4=0/3=0,4@4=4})' 2>&1 | FileCheck %s --check-prefix=KEYS
+# RUN: not foldsim-opt %S/Inputs/map_input.mlir --pass-pipeline='builtin.module(foldsim-map-input{model=M input=id port=param_N values=0@4=0,0@4=1})' 2>&1 | FileCheck %s --check-prefix=TWICE
+# RUN: not foldsim-opt %S/Inputs/map_input.mlir --pass-pipeline='builtin.module(foldsim-map-input{model=M input=id port=param_N values=4@4=99})' 2>&1 | FileCheck %s --check-prefix=BITS
+# CHECK: hw.module @M(in %clk : !seq.clock, in %id : i4, in %d : i4, in %id_at0 : i4, in %id_at4 : i4, out q : i4) attributes {foldsim.runtime_inputs = ["id_at0=param_N@4=0/3=0/2=0", "id_at4=param_N@4=4/3=3/2=2"]}
+# CHECK: [[IS4:%.+]] = comb.icmp eq %id, %c4_i4 : i4
+# CHECK: [[AT4:%.+]] = comb.mux [[IS4]], %id_at4, %id : i4
+# CHECK: [[IS0:%.+]] = comb.icmp eq %id, %c0_i4 : i4
+# CHECK: [[MAPPED:%.+]] = comb.mux [[IS0]], %id_at0, [[AT4]] : i4
+# CHECK: comb.add %d, [[MAPPED]] : i4
+# CHECK: comb.xor %r, [[MAPPED]] : i4
+# CHECK: hw.instance "a" @M(clk: %clk: !seq.clock, id: %c0_i4: i4, d: %x: i4, id_at0: [[A0:%.+]]: i4, id_at4: [[A4:%.+]]: i4)
+# CHECK: hw.instance "b" @M(clk: %clk: !seq.clock, id: %c4_i4: i4, d: %a.q: i4, id_at0: {{%c0_i4.*}}: i4, id_at4: {{%c4_i4.*}}: i4)
+# NONE: foldsim-map-input: no model 'M' with an input 'nope' of bits (and a port)
+# KEYS: foldsim-map-input: values: '4@4=4' is not <constant>@<key>=<value>/...
+# TWICE: foldsim-map-input: values: '0@4=1' is not <constant>@<key>=<value>/...
+# BITS: foldsim-map-input: values: '4@4=99' is not <constant>@<key>=<value>/..., of at most 4 bits

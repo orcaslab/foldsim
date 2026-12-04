@@ -2305,6 +2305,122 @@ def Sort : Pass<"foldsim-sort"> {
   }];
 }
 
+def SplitWiredOutputs : Pass<"foldsim-split-wired-outputs", "::mlir::ModuleOp"> {
+  let summary = "An output put together by wiring from several values: a "
+                "port a field (FoldScout)";
+  let description = [{
+    FoldScout, before foldsim-extract-models. Each named output port whose
+    bits are, through wiring alone (concat, extract, bitcast, wire, struct
+    and array fields at constant places), runs of consecutive bits of
+    several values (a word of a class's results, an array of packed structs
+    whose fields are other ports) is replaced by one port per run, a field,
+    counted from the port's low bit (`<port>_<k>`); a port of struct type
+    (a class's output its holder's netlist takes apart by wiring) is cut
+    into its leaf fields by name (`<port>_<field>`). Every instance of the
+    module is rebuilt with the old value put back together from the new
+    results. `structs`: every port of struct type of the modules named,
+    an input too (each instance gives the leaf fields of the value it gave;
+    the module puts the struct together of them): a record between two
+    models is then a port a field at every value, where one word's fields
+    are placed by the model that makes it and found by the one that reads
+    it. No logic changes. Such a word is wiring in the netlist, fixed
+    at the largest value; where its fields' widths follow a parameter at
+    different rates their offsets move, and field by field each is a port
+    whose width alone follows it. Prints `split-wired-outputs: <module>
+    <port> <fields>`.
+  }];
+  let options = [
+    Option<"ports", "ports", "std::string", "\"\"",
+           "The output ports (MODULE:PORT, comma-separated)">,
+    Option<"structs", "structs", "std::string", "\"\"",
+           "Modules (comma-separated) whose every port of struct type, input "
+           "or output, is cut into its leaf fields by name">
+  ];
+}
+
+def SplitWords : Pass<"foldsim-split-words", "::mlir::ModuleOp"> {
+  let summary = "A carried word as the fields it is put together of (FoldScout)";
+  let description = [{
+    FoldScout's run-time widths, beside foldsim-pack-arrays (SplitWords.cpp).
+    A word that the model only carries -- through muxes, reads of an array of
+    words at an index, registers and memories -- is rebuilt a field at a
+    time, its fields cut at the boundaries of the concatenations that enter
+    it: a register a field (`<name>__w<i>`), a memory a field. A field's bits
+    then start at 0 at every value of a parameter (where a field grows no
+    other moves, so foldsim-generalize-sizes needs no shift by a run-time
+    amount to place or find it). Bit for bit the same design. Within
+    foldsim-generalize-sizes only a network with the same registers,
+    memories and number of fields at every value is split, and only a field
+    nothing reads at any value is taken out. A network no
+    concatenation cuts, or with no state, and a memory with a mask of more
+    than a bit, an initial content or a read-write port are left as they
+    are. What a generalization is checked against at each value is that
+    value's model split alike.
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect",
+                           "circt::seq::SeqDialect"];
+}
+
+def WidenPorts : Pass<"foldsim-widen-ports", "::mlir::ModuleOp"> {
+  let summary = "A port of more bits at another value of a parameter than "
+                "at the largest: the most bits, along its whole link "
+                "(FoldScout)";
+  let description = [{
+    FoldScout, on the largest design before foldsim-generalize-sizes. Each
+    named port (an integer) is given the bits named, more than its own: a
+    port whose width falls as the parameter grows (a word address of a
+    channel that holds more lanes) is, in the one simulator, the widest of
+    the values listed. The width goes along the link: through netlists (an
+    instance's argument or result wired straight to another instance, to the
+    netlist's own port, or a constant) every port on it is widened alike. A
+    module with logic of its own reads the low bits it had (an extract) of
+    a widened input, named in its attribute `foldsim.widened_inputs`
+    (`<port>=<bits it had>`), and gives a widened output zero-extended: the
+    same design at the largest value, bit for bit. foldsim-generalize-sizes
+    then takes the base's read of such an input as the input, the widest as
+    its relation asks. Refused by name: a port of the design's root, a port
+    not of bits, and a link through wiring that is not a straight
+    connection (a concat or extract in a netlist). Prints `widen-ports:
+    <module> <port> <bits> -> <bits>`.
+  }];
+  let options = [
+    Option<"ports", "ports", "std::string", "\"\"",
+           "The ports and their bits (MODULE:PORT=BITS, comma-separated)">
+  ];
+}
+
+def ModelWiring : Pass<"foldsim-model-wiring", "::mlir::ModuleOp"> {
+  let summary = "A netlist's wiring into instance inputs moved into its "
+                "module's model (FoldScout)";
+  let description = [{
+    FoldScout, after foldsim-extract-models. Wiring from a module's ports
+    and instances into an instance's input that is not the same at every
+    value of a parameter (a field of $clog2(N) bits padded into a lane's
+    input; a value that is the model's output at one value and plain wiring
+    at another) has no place in the netlist the count check holds against
+    the largest design's: `inputs` names such inputs, and each becomes an
+    output `<instance>_<port>` of `<module>_model`, made there from the
+    model's own values, the inputs it has, and new inputs named for their
+    source. Prints `model-wiring: <module> <instance> <port>` for each.
+  }];
+  let options = [
+    Option<"inputs", "inputs", "std::string", "\"\"",
+           "`<module>:<class>:<port>,...`: in <module>, the input <port> of "
+           "every instance of <class>">,
+    Option<"reader", "reader", "bool", "false",
+           "The wiring made in the reader where the instance is the only one "
+           "of its module: the module takes the wiring's sources as inputs "
+           "of its own in place of the port and makes the value itself (a "
+           "netlist as its own wiring, passed on to the instances that read "
+           "it), so that the link is producer to reader with no pass of the "
+           "holder's model between; the holder's model otherwise">
+  ];
+  let dependentDialects = ["circt::comb::CombDialect", "circt::hw::HWDialect"];
+}
+
 def LaneScan : Pass<"foldsim-lane-scan", "::mlir::ModuleOp"> {
   let summary = "Fold an unfolded parent's per-child glue into a lane cell "
                 "class and its reductions into scans";
@@ -2344,6 +2460,437 @@ def LaneScan : Pass<"foldsim-lane-scan", "::mlir::ModuleOp"> {
     "circt::comb::CombDialect",
     "circt::seq::SeqDialect"
   ];
+}
+
+def GeneralizeSizes : Pass<"foldsim-generalize-sizes", "::mlir::ModuleOp"> {
+  let summary = "One model for a range of a size parameter, its constants "
+                "run-time inputs";
+  let description = [{
+    FoldScout's run-time sizes. Given a model as the design elaborates it at
+    several values of a parameter that sizes it (a queue's depth, a table's
+    entries: this module's at `value`, the others' in `variants`), rewrites
+    it as one model for all of them: the elaborations walked together from
+    the outputs (they are the same logic up to constants and widths that
+    follow the parameter, or the pass refuses with the value and the two
+    operations that differ), each node built at its widest, a narrower
+    value zero-extended, a wrapping operation masked, a field whose boundary
+    moves taken by a shift, each memory at its most rows and bits. The
+    constants that follow the parameter become inputs of the model
+    (`<param>_k<n>`), listed with their value at each value of the parameter
+    in the model's attribute `foldsim.runtime_inputs`, which
+    foldsim-fold-static feeds from the simulator's input `port`
+    (`param_<param>`); the model's instances tie them to this value's. See
+    GeneralizeSizes.cpp for the relation kept (every node the narrow value
+    zero-extended) and each operation's rule. Not a proof: check each value
+    with foldsim-bind-sizes, foldsim-narrow-widths and foldsim-same-model.
+
+    Writes to `report` a JSON object: the inputs (name, bits, values), and
+    what moves (registers' bits, memories' depth and bits, masks, shifts).
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+    Option<"param", "param", "std::string", "", "The parameter's name">,
+    Option<"value", "value", "uint64_t", "0",
+           "The parameter's value in this module">,
+    ListOption<"variants", "variants", "std::string",
+               "The other elaborations, as <value>=<file> (the models as "
+               "`foldsim --models-only` writes them)">,
+    Option<"port", "port", "std::string", "",
+           "The simulator's input (param_<param> by default)">,
+    ListOption<"ports", "ports", "std::string",
+               "Ports of the model that have another name at another value, "
+               "as <value>:<port>=<its name there> (the model of a netlist "
+               "that holds counted instances names its ports for them; two "
+               "ports may be one there). A port's bits may follow the "
+               "parameter: the model's are this value's, which must be the "
+               "most">,
+    ListOption<"absent", "absent", "std::string",
+               "With `select`: ports of the model that the elaboration at a "
+               "value does not have, as <value>:<port> (a lane's port that "
+               "the count leaves out there): no entry at that value, so that "
+               "what reads such an input is gated off there (checked by "
+               "fit-ports' `left`, which refuses a bound model that still "
+               "reads it) and such an output is no one's there">,
+    ListOption<"extra", "extra", "std::string",
+               "More values of the parameter for the inputs' lists, as "
+               "<value>:<input>=<number> (every input at each): values at "
+               "which the model was not generalized from an elaboration, "
+               "for the check to try before a simulator takes them">,
+    Option<"report", "report", "std::string", "", "A file to write to">,
+    Option<"select", "select", "bool", "false",
+           "Run-time widths: where the elaborations are not the same logic "
+           "at a place (a field of $clog2(N) bits that the import folds its "
+           "own way at each width, a reduction over N terms), the values are "
+           "split into classes of one shape there, each class's logic is "
+           "generalized on its own and a run-time flag selects the value's "
+           "(the classes' logic meets again at the state and the inputs, "
+           "which are one at every value); arrays of bits are packed into "
+           "words first (foldsim-pack-arrays), an array whose length follows "
+           "the parameter being a word whose bits do; a signed compare or "
+           "shift of bits that follow the parameter is made at the widest, "
+           "its operands sign-extended from a run-time bit">,
+    Option<"layout", "layout", "bool", "false",
+           "With `select`: words whose fields move with the parameter kept "
+           "spread, each field at one place of the model's word at every "
+           "value where its readers and writers allow (a whole-word "
+           "analysis, on a dry run of the walk), in place of low-packed: "
+           "put together, stored, switched and taken apart as wiring">,
+    Option<"indexed", "indexed-reads", "bool", "true",
+           "Reads by a run-time index built one-hot made indexed selects "
+           "(as foldsim-indexed-reads); false: left one-hot, the form the "
+           "check compares with each value's elaboration by text">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def PackArrays : Pass<"foldsim-pack-arrays", "::mlir::ModuleOp"> {
+  let summary = "A model's arrays of bits as words";
+  let description = [{
+    FoldScout's run-time widths (GeneralizeSizes.cpp, `select`): every
+    aggregate value of the model (an array; a packed struct, its fields
+    `<name>.<field>`; a union is its bits, a member read at its offset) as
+    its list of elements, and as an integer of the
+    same bits (element 0 lowest, as a bitcast has it) where something reads
+    it as bits: an array register of bits (at any depth of arrays) a
+    register an element, named `<name>[i]` (`<name>[i][j]`), an element read
+    or written at a constant index that element, at a run-time index each
+    element where the index equals its number (an OR of the reads, a mux a
+    write), a mux of arrays a mux an element. (So an element keeps its place
+    where the elements' bits follow a parameter: no shift by a run-time
+    offset to reach it.) An array or a struct on the model's port is a word
+    of its bits (each instance of the model casts at its ports: a bitcast),
+    so that an entry or a field whose bits follow a parameter is bits as an
+    integer port's are; one on an instance or an operation the pass does not
+    know stays as it is behind a bitcast.
+    An index past the array's length reads zeros and writes nothing (it is
+    undefined in the design). What the generalization is checked against at
+    each value is that value's model packed alike, and its carried words
+    split as the generalization's were (`like`, foldsim-split-words: the
+    words listed on that model, `foldsim.split_words`).
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+    Option<"like", "like", "std::string", "\"\"",
+           "The generalized models (a file): the model's carried words are "
+           "split as its model's there were">,
+      Option<"fields", "fields", "bool", "false",
+           "Keep the fields that nothing reads (which `like`'s models took "
+           "out): every piece of each split word, for foldsim-states-like">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect",
+                           "circt::seq::SeqDialect", "circt::sv::SVDialect"];
+}
+
+def BindSizes : Pass<"foldsim-bind-sizes", "::mlir::ModuleOp"> {
+  let summary = "A generalized model at one value of its size parameter";
+  let description = [{
+    FoldScout's check of a size parameter, first step: the model that
+    foldsim-generalize-sizes made, with each run-time input replaced by its
+    constant at `value` and taken off the model's ports and its instances.
+    With `inputs`, the inputs named are tied to the values given instead
+    (any model: a bound the design takes on an input, at one of its values).
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+    Option<"value", "value", "uint64_t", "0", "The parameter's value">,
+    ListOption<"inputs", "inputs", "std::string",
+               "Instead of the model's run-time inputs: inputs of it to tie, "
+               "as <input>=<value> (for the check of a bound the design "
+               "takes on an input)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::sv::SVDialect"];
+}
+
+def IndexedReads : Pass<"foldsim-indexed-reads", "::mlir::ModuleOp"> {
+  let summary = "A read by a run-time index built one-hot, an indexed select";
+  let description = [{
+    FoldScout, after the check of a model generalized with
+    `indexed-reads=false`: in the model `model`, an OR of terms
+    `mux(g AND x == c, d, 0)` over one index x and distinct constants c is
+    the element at x of an array of the entries `mux(g, d, 0)`, zeros
+    elsewhere (foldsim-generalize-sizes' indexedReads). foldsim-one-hot-reads
+    takes it back, for the check that the two are the same model.
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect", "circt::sv::SVDialect"];
+}
+
+def OneHotReads : Pass<"foldsim-one-hot-reads", "::mlir::ModuleOp"> {
+  let summary = "An element picked by a run-time index, read one-hot";
+  let description = [{
+    In the model `model`, each `hw.array_get` at x of an `hw.array_create`
+    of bits is the OR over its nonzero entries c of `mux(x == c, e_c, 0)` --
+    an entry `mux(g, d, 0)` as `mux(g AND x == c, d, 0)` -- and
+    `mux(x's high bits == 0, array_get(create, x's low bits), 0)` the same at
+    the whole x. Each step is the definition of the pick; after
+    foldsim-indexed-reads, the model compared by text with the one before.
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect", "circt::sv::SVDialect"];
+}
+
+def MapInput : Pass<"foldsim-map-input", "::mlir::ModuleOp"> {
+  let summary = "A constant of each instance that follows a parameter, mapped";
+  let description = [{
+    FoldScout's run-time form of an input that the netlist ties to a constant
+    of each instance, and to another at another value of a parameter (an
+    identifier computed from a count; GeneralizeSizes.cpp). The instances
+    stay tied to the largest value's constants. The model reads `input`
+    through a map from those to the value's: a choice, by the constant the
+    instance is tied to, among new inputs `<input>_at<constant>`, one for
+    each constant in `values`, each a run-time input listed by the
+    parameter's value on the simulator's input `port`
+    (`foldsim.runtime_inputs`, with the model's others). A constant of no
+    entry is read as it is. That each instance a value keeps is tied there
+    to what its entry lists is the caller's check (foldscout's, on the
+    netlists it elaborates).
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+    Option<"input", "input", "std::string", "", "Its input">,
+    Option<"port", "port", "std::string", "",
+           "The simulator's input that carries the parameter's value">,
+    ListOption<"values", "values", "std::string",
+               "<constant at the largest value>@<key>=<value>/...: what the "
+               "input is, at each value of the parameter, in the instances "
+               "tied to <constant> at the largest; the same keys, in the "
+               "same order, in every entry (the largest first)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect", "circt::sv::SVDialect"];
+}
+
+def UnionAlternatives : Pass<"foldsim-union-alternatives", "::mlir::ModuleOp"> {
+  let summary = "One design for every value of an enable, the value a run-time input";
+  let description = [{
+    FoldScout's run-time enables (UnionAlternatives.cpp). A parameter that
+    flips a generate condition (a unit present or absent, another body,
+    other ports) is not a bound: each value is another circuit. Given the
+    design flat but for its classes (`foldsim`'s flat.mlir) at several
+    values of `param` (this module's at `value`, the others' in
+    `variants`), builds one design that is each of them when an input
+    selects its value. A module the same at every value it is in, whose
+    classes are too, stays one. Any other module becomes one module whose
+    ports are those of every value (a port of one name has one type) and
+    an input `foldscout_<param>`, the selected value: the bodies of every
+    value side by side, each output the one of the selected value. Its
+    class instances of one name and module at several values are one
+    instance, each input the selected value's drive; any other is an
+    instance of its own value, renamed `<name>__<param>_<values>`. The
+    top's ports must be the same at every value; it takes the selected
+    value from a module `foldscout_sel_<param>` of one instance, its input
+    tied to `value`, which the fold feeds from the simulator's input
+    `param_<param>` (runtime-inputs). With the input at a value v the
+    design is the one elaborated at v, plus logic whose results only
+    another value's outputs read; foldsim-bind-alternative checks that.
+
+    Writes to `report` a JSON object: each module, shared or united, the
+    values it is in, and its instances.
+  }];
+  let options = [
+    Option<"param", "param", "std::string", "", "The parameter's name">,
+    Option<"value", "value", "uint64_t", "0",
+           "The parameter's value in this module">,
+    ListOption<"variants", "variants", "std::string",
+               "The other values' designs, as <value>=<file> (the flat.mlir "
+               "`foldsim` writes)">,
+    Option<"topName", "top", "std::string", "", "The top module">,
+    Option<"report", "report", "std::string", "", "A file to write to">,
+    ListOption<"follow", "follow", "std::string",
+               "FoldScout, an enable beside a count: what the union of the "
+               "count's largest value made, kept at this value: each module "
+               "it united (<name>) united here too, though the same at every "
+               "value here, and each it split (<name>__<param>_<values>) "
+               "split so here, though its ports agree here -- so that the "
+               "united design at any value of the count is the largest's "
+               "with instances left out">,
+    Option<"followState", "follow-state", "std::string", "",
+           "FoldScout, an enable beside a count: the report of the union at "
+           "the count's largest value. State of one name that the values "
+           "did not all share there (its `apart`: a memory whose words have "
+           "other bits at some values there) is shared here as it was "
+           "there and no further, though the values' agree here">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def UnionSchedules : Pass<"foldsim-union-schedules", "::mlir::ModuleOp"> {
+  let summary = "One simulator of every value of an enable, each value scheduled on its own";
+  let description = [{
+    FOLDSCOUT_MULTISCHED (separate schedules for run-time enables, an extension of
+    FoldScout; UnionAlternatives.cpp). Given the simulators that
+    foldsim-fold-static built with `enable-schedule` at each value of a
+    run-time enable (this module's at `value`, the others' in `variants`),
+    each exact at its value only and scheduled as that value alone needs,
+    builds one simulator that is each of them when its input `port` (the
+    enable's run-time input, `param_<param>`, a key a value) selects it:
+    as foldsim-union-alternatives unites a design's values, with the
+    simulator `sim` as the top. A module the same at every value (a class
+    copy whose model and schedule agree) stays one, its instances shared,
+    each input the selected value's drive; any other is united, the values'
+    registers and memories of one name shared; each value's sequencer and
+    links side by side in the simulator, its outputs the selected value's
+    (an output of other widths at other values zero-extended). A switch of
+    value is made in reset (hostReset), as the enable's is.
+
+    One sequencer: the values' sequencers and link control are one state. Registers of one name are
+    one wherever their clock and reset signal agree, whatever their presets
+    (a run starts in reset), the sharing repeated until the values' reset
+    replicas are one too; then registers of one function at disjoint values
+    are one, and a select between values of two like operations is a select
+    of their differing operands (a table read at (value, position) in place
+    of each value's table and a select of the results).
+  }];
+  let options = [
+    Option<"param", "param", "std::string", "", "The parameter's name">,
+    Option<"value", "value", "uint64_t", "0",
+           "The key of the value of this module's simulator">,
+    ListOption<"variants", "variants", "std::string",
+               "The other values' simulators, as <key>=<file>">,
+    Option<"sim", "sim", "std::string", "\"foldsim_sim\"", "The simulator module">,
+    Option<"port", "port", "std::string", "",
+           "The simulator's input that selects the value (its keys)">,
+    Option<"select", "select", "std::string", "",
+           "Schedules a group of keys (foldsim-fold-static `schedule-keys`): "
+           "the values are groups of the keys of `port`, as "
+           "<key>=<value>/...: the value selected is the one listed for the "
+           "port's key (a key not listed: this module's)">,
+    Option<"report", "report", "std::string", "", "A file to write to">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def BindAlternative : Pass<"foldsim-bind-alternative", "::mlir::ModuleOp"> {
+  let summary = "The design foldsim-union-alternatives made, at one value";
+  let description = [{
+    FoldScout's check of an enable: the united design with its selected
+    value `value` a constant, each instance and port of another value taken
+    off (what read them is the other values' logic, which the canonicalizer
+    and foldsim-remove-dead-state then remove; a placeholder that no
+    canonicalization removes stands for them meanwhile, so a read that
+    survives shows), the instances' names restored, the modules of no
+    instance at `value` and the selector removed. With `strip-syms`, every
+    inner symbol, every wire and every name but an instance's is dropped (in both designs
+    compared: the united design renames symbols two values share, and the
+    canonicalizer may keep a value under another body's name). After the
+    canonicalizer, the result must print as the design elaborated at `value`
+    does.
+  }];
+  let options = [
+    Option<"param", "param", "std::string", "", "The parameter's name">,
+    Option<"value", "value", "uint64_t", "0", "The value">,
+    Option<"stripSyms", "strip-syms", "bool", "false", "Drop inner symbols and names">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def TieSelector : Pass<"foldsim-tie-selector", "::mlir::ModuleOp"> {
+  let summary = "The selected value of an enable a run-time input of the models that read it";
+  let description = [{
+    FoldScout's run-time enables, once the models are cut: the class
+    `foldscout_sel_<param>` that foldsim-union-alternatives gives the top's own
+    logic the selected value from is taken out; each model input it fed is
+    tied to its value in the netlist and listed as a run-time input of that
+    model on `param_<param>` (`foldsim.runtime_inputs`). A link from a class
+    is read where the class has passed; a run-time input is there from before
+    the target's reset, so the logic that selects by it is no later than the
+    design's own.
+  }];
+  let options = [
+    Option<"param", "param", "std::string", "", "The parameter's name">,
+    Option<"reserve", "reserve", "std::string", "",
+           "FOLDSCOUT_PR --reserve-values: values of no backend yet, listed in the key table all the same (comma separated)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::sv::SVDialect"];
+}
+
+def ShareAlternatives : Pass<"foldsim-share-alternatives", "::mlir::ModuleOp"> {
+  let summary = "The logic that an enable's values compute alike, built once";
+  let description = [{
+    FoldScout's run-time enables, after foldsim-union-alternatives
+    (ShareAlternatives.cpp). In each module, a select by the selected value of
+    `param` (the input `foldscout_<param>`, the selector class's result) of
+    two results of the same operation is that operation of its operands'
+    selects, `mux(s, op(a..), op(b..)) = op(mux(s, a, b)..)`, an operand both
+    sides share taken as it is; and so on down through the operands, to where
+    the values' bodies differ. Applied to operations without state, where
+    both operations are read by nothing else and the selects at the operands
+    cost less than the operation and the select saved. A canonicalization
+    after it removes what is no longer read.
+  }];
+  let options = [
+    Option<"param", "param", "std::string", "", "The parameter's name">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect"];
+}
+
+def CollapsePipelines : Pass<"foldsim-collapse-pipelines", "::mlir::ModuleOp"> {
+  let summary = "Take the latency out of each model's fixed-latency pipelines";
+  let description = [{
+    FoldScout's check of a latency parameter. In each model (a module with
+    registers that is not a netlist), every register bit of a fixed-latency
+    pipeline (`foldsim-find-pipelines`) is replaced by its next value: a
+    pipeline of L layers becomes the function of its inputs it computes. A
+    pipeline is feed forward and written on one enable, so two models that
+    differ only in a pipeline's layers, and in where its logic sits among
+    them, become the same module once canonicalized (after
+    `hw-aggregate-to-comb` and `hw-convert-bitcasts`): one is then the other
+    with stages of delay alone added. A gated pipeline is collapsed but for
+    its last layer, which stays a register written on its enable and gate,
+    where the gate is an element of a reset shift chain; one whose gate is
+    not, and one with black boxes, are left as they are. Every reset shift
+    chain (a valid bit and the tags beside it, `runtime-chains`) then becomes
+    its elements that are read, from the farthest from its end on, the first
+    taking the chain's input: two models whose chains differ only in depth,
+    read as far from their ends, collapse to the same module.
+
+    Writes to `report` (or prints) a line per pipeline: `<model> <k> <layers>
+    <stored|kept> <collapsed|gated|left-gated|boxes>`; for each gated one
+    collapsed, `gate <model> <k> <c>` (chain group c is its valid chain); and
+    a line per chain, in the order of the static fold's analysis: `chain
+    <model> <i> <c> <depth> <farthest element read from its end, or -> <the
+    register of its last element>`. Not a step of building a simulator: the
+    result has no latency.
+  }];
+  let options = [
+    Option<"report", "report", "std::string", "",
+           "A file to write the pipelines to">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect",
+    "circt::comb::CombDialect",
+    "circt::seq::SeqDialect"
+  ];
+}
+
+def CanonicalOrder : Pass<"foldsim-canonical-order", "::mlir::ModuleOp"> {
+  let summary = "Order each model's ops as a walk from its outputs finds them";
+  let description = [{
+    FoldScout's check of a latency parameter, after
+    `foldsim-collapse-pipelines` and the canonicalizer: the ops of each
+    module that is not a netlist in the order a depth-first walk from its
+    outputs (in their order, each op's operands in theirs, an op once, after
+    its operands) finds them, then from its ops of no result (a memory's
+    writes) in the body's order, then from what the walks do not reach, in
+    the body's order. Two modules that are the same graph then print the same,
+    whatever order their ops were in; the text describes the graph, so two
+    that print the same are the same.
+  }];
 }
 
 def FindPipelines : Pass<"foldsim-find-pipelines", "::mlir::ModuleOp"> {
