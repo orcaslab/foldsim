@@ -175,6 +175,77 @@ enum {
 #define FOLDSIM_RST_STATUS_CTL_LOST  (1u << 13)  // a control-endpoint access timed out (answered here)
 #define FOLDSIM_RST_STATUS_COUNT(s)  ((s) >> 16)
 
+// The profile stream's registers (shell/rtl/foldsim_prof.sv), in a kernel whose simulator was built with --profile
+// (FOLDSIM_PROFILE; foldsim_sim.json `profile`). From FOLDSIM_REG_PROF_BASE of the control port. A kernel without
+// them: PROF_INFO aliases FOLDSIM_REG_ID; FOLDSIM_PROF_PRESENT tells. The stream is the simulator's 64-bit words (a
+// record a header word and its payload words: tools/foldsim/foldsim_profile.py), kept in a FIFO the host pops by
+// MMIO (shell/include/foldsim_prof.h).
+//
+// Sampling: a row of every instance at each target cycle T with ((T ^ PHASE) & MASK) == 0, T counted from the
+// simulator's reset (the kernel's). Set MASK, PHASE and CTRL enable while the target takes no step (stopped:
+// FOLDSIM_REG_CTRL 0). The cut of the cycle the target stopped in
+// (T = TCYCLES + 1, TCYCLES as it stopped) may then lack instances that took their state pass of it before they
+// waited for the control endpoint's tokens; every row is exact all the same, and counters are cumulative. The
+// simulator never stalls for the stream: with the FIFO full, rows are dropped and counted (LOST).
+#define FOLDSIM_REG_PROF_BASE     0x2000u
+#define FOLDSIM_REG_PROF_INFO     0x2000u  // read: [7:0] tick bits, [15:8] version, [23:16] log2 FIFO words, [31:24] magic
+#define FOLDSIM_REG_PROF_CTRL     0x2004u  // [0] enable sampling, [1] trace records
+#define FOLDSIM_REG_PROF_MASK     0x2008u  // prof_mask (low tick bits); reset: all ones
+#define FOLDSIM_REG_PROF_PHASE    0x200Cu  // prof_phase (low tick bits); reset: 0
+#define FOLDSIM_REG_PROF_STATUS   0x2010u  // read: FOLDSIM_PROF_STATUS_*
+#define FOLDSIM_REG_PROF_LOST     0x2014u  // read: rows dropped since the simulator's reset
+#define FOLDSIM_REG_PROF_WORD_LO  0x2018u  // read: the head word's low half
+#define FOLDSIM_REG_PROF_WORD_HI  0x201Cu  // read: its high half (0 when empty); no read pops (version 2)
+#define FOLDSIM_REG_PROF_WORDS    0x2020u  // read: words popped since the kernel's reset; write that + 1: pop the head
+#define FOLDSIM_PROF_MAGIC        0x50u
+#define FOLDSIM_PROF_PRESENT(info)    (((info) >> 24) == FOLDSIM_PROF_MAGIC)
+#define FOLDSIM_PROF_TICK_BITS(info)  ((info) & 0xffu)
+#define FOLDSIM_PROF_VERSION(info)    (((info) >> 8) & 0xffu)
+#define FOLDSIM_PROF_POP_VERSION      2u  // from it, no read pops: a write of PROF_WORDS (pops + 1) does
+#define FOLDSIM_PROF_DEPTH_LOG2(info) (((info) >> 16) & 0xffu)
+#define FOLDSIM_PROF_CTRL_ENABLE      0x1u
+#define FOLDSIM_PROF_CTRL_TRACE       0x2u  // C6: trace records (trace_enable)
+// C6: the ring in device memory (foldsim_prof_ring.sv, a kernel with FOLDSIM_PROF_RING): see foldsim_regs.vh.
+#define FOLDSIM_REG_PROF_RING_CTRL    0x2030u  // [0] on (zeroes WP, RP), read [1] the kernel has a ring
+#define FOLDSIM_REG_PROF_RING_BASE_LO 0x2034u
+#define FOLDSIM_REG_PROF_RING_BASE_HI 0x2038u
+#define FOLDSIM_REG_PROF_RING_LOG2    0x203Cu  // log2 of its 64-bit words, 9 to 30
+#define FOLDSIM_REG_PROF_RING_WP      0x2040u  // (read) words written and acknowledged, mod 2^32
+#define FOLDSIM_REG_PROF_RING_RP      0x2044u  // (host) words read, mod 2^32
+#define FOLDSIM_PROF_RING_ON          0x1u
+#define FOLDSIM_PROF_RING_PRESENT     0x2u
+// C10: a held simulator's state (a simulator built with --hold-at; its readout, --snapshot-port, on the stream as
+// records of kind 6: foldsim_profile.py snapshot). See foldsim_regs.vh.
+#define FOLDSIM_REG_PROF_HOLD_CTRL    0x2048u  // [0] hold at HOLD_AT frames; read [1] held, [2] present
+#define FOLDSIM_REG_PROF_HOLD_AT_LO   0x204Cu  // the frames (target cycles) to hold after, 64 bits
+#define FOLDSIM_REG_PROF_HOLD_AT_HI   0x2050u
+#define FOLDSIM_REG_PROF_FRAMES_LO    0x2054u  // (read) frames started since the simulator's reset
+#define FOLDSIM_REG_PROF_FRAMES_HI    0x2058u
+#define FOLDSIM_REG_PROF_SNAP_CTRL    0x205Cu  // write [0] start the readout (held only); read [0] done, [2] present
+// C7 host values (a simulator with a host window: its input prof_hin) and C9 assert state (--profile-assert-stop):
+// see foldsim_regs.vh. No read has a side effect; APPLY written twice applies the same staged value.
+#define FOLDSIM_REG_PROF_HIN_INFO     0x2060u  // read: [15:0] prof_hin's bits (0: none), [16] LATE (sticky)
+#define FOLDSIM_REG_PROF_HIN_CTRL     0x2064u  // write [0] apply the staged words; read [0] staged == applied
+#define FOLDSIM_REG_PROF_ASSERT       0x2068u  // read: [0] an assert failed (sticky), [1] present
+#define FOLDSIM_REG_PROF_HIN_WORD(i)  (0x2080u + 4u * (i))  // the staged value's word i, i < 32
+#define FOLDSIM_PROF_HIN_MAX_WORDS    32u
+#define FOLDSIM_PROF_HIN_BITS(info)   ((info) & 0xffffu)
+#define FOLDSIM_PROF_HIN_LATE         0x10000u
+#define FOLDSIM_PROF_HIN_APPLY        0x1u
+#define FOLDSIM_PROF_HIN_APPLIED      0x1u
+#define FOLDSIM_PROF_ASSERT_FAILED    0x1u
+#define FOLDSIM_PROF_ASSERT_PRESENT   0x2u
+#define FOLDSIM_PROF_HOLD_ENABLE      0x1u
+#define FOLDSIM_PROF_HOLD_HELD        0x2u
+#define FOLDSIM_PROF_HOLD_PRESENT     0x4u
+#define FOLDSIM_PROF_SNAP_START       0x1u
+#define FOLDSIM_PROF_SNAP_DONE        0x1u
+#define FOLDSIM_PROF_SNAP_PRESENT     0x4u
+#define FOLDSIM_PROF_STATUS_AVAIL     0x1u  // a word is in the FIFO
+#define FOLDSIM_PROF_STATUS_LOST      0x2u  // a row was dropped since the simulator's reset
+#define FOLDSIM_PROF_STATUS_WORDS(s)  ((s) >> 8)  // the words in the FIFO
+
+
 #define FOLDSIM_STATUS_BUSY     0x1u  // queued, running, or memory in flight
 #define FOLDSIM_STATUS_FULL     0x2u  // the command queue is full
 #define FOLDSIM_STATUS_RSP      0x4u  // a DCR read has its response

@@ -29,6 +29,9 @@ public:
   ~foldsim_emul();
 
   int init();
+  // The kernel's reset again (ap_rst_n, as at init), with no transaction of
+  // its memory ports in flight.
+  int reset();
 
   int reg_write(uint32_t offset, uint32_t value);
   int reg_read(uint32_t offset, uint32_t* value);

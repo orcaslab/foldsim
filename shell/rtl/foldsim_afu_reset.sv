@@ -74,6 +74,10 @@
 // when the kernel is configured.
 module foldsim_afu_reset #(
     parameter ADDR_W        = 16,
+    // The address bits passed on (c_awaddr, c_araddr): the endpoint's 12, or
+    // more where another block sits behind here beside it (the profile
+    // stream's registers, FOLDSIM_PROFILE; foldsim_axil_split).
+    parameter C_ADDR_W      = 12,
     parameter GATES         = 1,
     parameter TIMEOUT       = 1 << 20,
     parameter SETTLE_CYCLES = 1 << 20,
@@ -101,7 +105,7 @@ module foldsim_afu_reset #(
     // The control endpoint's.
     output reg               c_awvalid,
     input  wire              c_awready,
-    output reg  [11:0]       c_awaddr,
+    output reg  [C_ADDR_W-1:0] c_awaddr,
     output reg               c_wvalid,
     input  wire              c_wready,
     output reg  [31:0]       c_wdata,
@@ -109,7 +113,7 @@ module foldsim_afu_reset #(
     output wire              c_bready,
     output reg               c_arvalid,
     input  wire              c_arready,
-    output reg  [11:0]       c_araddr,
+    output reg  [C_ADDR_W-1:0] c_araddr,
     input  wire              c_rvalid,
     output wire              c_rready,
     input  wire [31:0]       c_rdata,
@@ -196,7 +200,7 @@ module foldsim_afu_reset #(
             wr_act    <= 1'b1;
             c_awvalid <= 1'b1;
             c_wvalid  <= 1'b1;
-            c_awaddr  <= aw_addr[11:0];
+            c_awaddr  <= aw_addr[C_ADDR_W-1:0];
             c_wdata   <= w_data;
             c_aw_done <= 1'b0;
             c_w_done  <= 1'b0;
@@ -237,7 +241,7 @@ module foldsim_afu_reset #(
         end else if (rd_go && to_ctrl) begin
             rd_act    <= 1'b1;
             c_arvalid <= 1'b1;
-            c_araddr  <= ar_addr[11:0];
+            c_araddr  <= ar_addr[C_ADDR_W-1:0];
         end
         if (rd_act) begin
             if (c_arvalid & c_arready)

@@ -125,6 +125,111 @@
 `define FOLDSIM_REG_RST_REFUSED  16'h1018
 `define FOLDSIM_REG_RST_CYCLES   16'h101C
 
+// The profile stream's registers (foldsim_prof.sv, FOLDSIM_PROFILE): in a
+// kernel whose simulator was built with --profile (foldsim_sim.vh
+// FOLDSIM_PROF_TICK_BITS), from FOLDSIM_REG_PROF_BASE of the control port (a
+// kernel without them aliases these offsets onto the first 4 KiB:
+// PROF_INFO then reads FOLDSIM_ID, not FOLDSIM_PROF_MAGIC in its top byte). The stream is the simulator's prof_* words (64 bits; a record a
+// header word and its payload words), held in a FIFO of words the host pops.
+//   PROF_INFO    (read) [7:0] the simulator's tick bits (Wt), [15:8] the
+//                block's version (2: the pop by a write), [23:16] log2 of
+//                the FIFO's words,
+//                [31:24] FOLDSIM_PROF_MAGIC.
+//   PROF_CTRL    [0] enable: the simulator samples rows (prof_enable).
+//                [1] trace: the simulator sends its trace records (C6,
+//                trace_enable; a simulator with records: FOLDSIM_PROF_TRACE).
+//   PROF_MASK    prof_mask, PROF_PHASE prof_phase (their low Wt bits): a row
+//                is sampled at target cycle T when ((T ^ phase) & mask) == 0.
+//                The three are meant to change only while the target takes
+//                no step (foldsim_prof.sv: what a change at a stop gives).
+//                Reset values: enable 0, mask all ones, phase 0.
+//   PROF_STATUS  (read) [0] a word is in the FIFO, [1] LOST (the simulator's
+//                prof_lost: a row was dropped since the simulator's reset),
+//                [31:8] the words in the FIFO.
+//   PROF_LOST    (read) the rows dropped (prof_lost_count).
+//   PROF_WORD_LO (read) the FIFO's head word's low half; PROF_WORD_HI its
+//                high half (0 while the FIFO is empty). No read has a side
+//                effect: the card's control path reads more than the
+//                register asked for.
+//   PROF_WORDS   (read) the words popped since the kernel's reset; (write)
+//                that count plus one pops the head (any other value, as a
+//                write the path repeats, pops nothing).
+// The kernel's reset resets all of it.
+`define FOLDSIM_REG_PROF_BASE    16'h2000
+`define FOLDSIM_REG_PROF_INFO    16'h2000
+`define FOLDSIM_REG_PROF_CTRL    16'h2004
+`define FOLDSIM_REG_PROF_MASK    16'h2008
+`define FOLDSIM_REG_PROF_PHASE   16'h200C
+`define FOLDSIM_REG_PROF_STATUS  16'h2010
+`define FOLDSIM_REG_PROF_LOST    16'h2014
+`define FOLDSIM_REG_PROF_WORD_LO 16'h2018
+`define FOLDSIM_REG_PROF_WORD_HI 16'h201C
+`define FOLDSIM_REG_PROF_WORDS   16'h2020
+`define FOLDSIM_PROF_MAGIC       8'h50
+// C6, the ring in device memory (foldsim_prof_ring.sv; a kernel built with
+// FOLDSIM_PROF_RING): RING_CTRL [0] on (zeroes WP and RP; set while the target
+// takes no step and the FIFO is empty), read [1] the kernel has a ring;
+// RING_BASE_LO/HI its device address (4 KiB aligned); RING_LOG2 its 64-bit
+// words, log2 (9 to 30); RING_WP (read) words written and acknowledged since
+// it was turned on (mod 2^32); RING_RP (host) words the host has read.
+`define FOLDSIM_REG_PROF_RING_CTRL    16'h2030
+`define FOLDSIM_REG_PROF_RING_BASE_LO 16'h2034
+`define FOLDSIM_REG_PROF_RING_BASE_HI 16'h2038
+`define FOLDSIM_REG_PROF_RING_LOG2    16'h203C
+`define FOLDSIM_REG_PROF_RING_WP      16'h2040
+`define FOLDSIM_REG_PROF_RING_RP      16'h2044
+// C10, a held simulator's state (FOLDSIM_PROF_HOLD_AT: a simulator built with
+// --hold-at; FOLDSIM_PROF_SNAP: with --snapshot-port, its readout on the
+// stream as records of kind 6). Without them each reads 0 and a write does
+// nothing.
+//   PROF_HOLD_CTRL     [0] enable: the simulator holds itself once it has
+//                      started HOLD_AT frames (target cycles since its reset),
+//                      at that frame boundary (hold_at_enable); read [1] held
+//                      now (hold_at_held), [2] PRESENT (FOLDSIM_PROF_HOLD_AT).
+//                      Clearing enable lets it go on. Reset: 0.
+//   PROF_HOLD_AT_LO/HI the frame count to hold at (hold_at_cycle, 64 bits);
+//                      at or below FRAMES: held at the next boundary. Set
+//                      before enable (or while it is clear). Reset: 0.
+//   PROF_FRAMES_LO/HI  (read) the frames the simulator has started since its
+//                      reset (hold_at_frames; LO then HI while it is held).
+//   PROF_SNAP_CTRL     write [0] 1: the readout starts (snap_start, a host
+//                      cycle; only while held: it takes the stores' read
+//                      ports); read [0] the last readout is done (snap_done),
+//                      [2] PRESENT (FOLDSIM_PROF_SNAP). Its words come on the
+//                      stream (FIFO or ring) as records of kind 6.
+`define FOLDSIM_REG_PROF_HOLD_CTRL    16'h2048
+`define FOLDSIM_REG_PROF_HOLD_AT_LO   16'h204C
+`define FOLDSIM_REG_PROF_HOLD_AT_HI   16'h2050
+`define FOLDSIM_REG_PROF_FRAMES_LO    16'h2054
+`define FOLDSIM_REG_PROF_FRAMES_HI    16'h2058
+`define FOLDSIM_REG_PROF_SNAP_CTRL    16'h205C
+// C7, host values (FOLDSIM_PROF_HIN_BITS: a simulator with a window the host
+// sets, foldsim_cycles = "host"; its input prof_hin, the names' bounds packed
+// as foldsim_sim.json profile.host_inputs gives them), and C9 (FOLDSIM_PROF_ASSERT:
+// a simulator built with --profile-assert-stop). Without them each reads 0 and
+// a write does nothing. No read has a side effect; a write repeated by the
+// card's control path does what it did once.
+//   PROF_HIN_INFO      (read) [15:0] prof_hin's bits (0: none), [16] LATE: the
+//                      simulator's prof_hin_late, sticky until its reset (a
+//                      value applied after an instance had reached a cycle it
+//                      moved in or out of a window: the counts of that window
+//                      are then not exact).
+//   PROF_HIN_CTRL      write [0] 1: APPLY: prof_hin takes the staged words, all
+//                      in one host cycle (a value of several words never
+//                      reaches the simulator in part); read [0] the staged
+//                      words are the value applied.
+//   PROF_ASSERT        (read) [0] FAILED: the simulator's prof_assert, sticky
+//                      until its reset (an assert failed; the simulator holds
+//                      itself, prof_hold), [1] PRESENT (FOLDSIM_PROF_ASSERT).
+//   PROF_HIN_WORD(i)   the staged value's word i (bits 32i+31 .. 32i), i < 32;
+//                      applied by PROF_HIN_CTRL. Reads give the staged word.
+// The kernel's reset sets the staged and applied value to 0; the simulator
+// side's reset keeps them (the host's, as the settings above).
+`define FOLDSIM_REG_PROF_HIN_INFO     16'h2060
+`define FOLDSIM_REG_PROF_HIN_CTRL     16'h2064
+`define FOLDSIM_REG_PROF_ASSERT       16'h2068
+`define FOLDSIM_REG_PROF_HIN_WORD(i)  (16'h2080 + 16'(4 * (i)))
+
 `define FOLDSIM_CMD_NONE        3'd0
 `define FOLDSIM_CMD_DCR_WRITE   3'd1
 `define FOLDSIM_CMD_DCR_READ    3'd2

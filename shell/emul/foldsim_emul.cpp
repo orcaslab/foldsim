@@ -60,7 +60,11 @@ constexpr uint32_t kBeat = 64;
 #ifndef FOLDSIM_VMEM_MASTERS
 #define FOLDSIM_VMEM_MASTERS FOLDSIM_VMEM_COUNT
 #endif
-#define FOLDSIM_AXI_PORTS (FOLDSIM_MEM_MASTERS + FOLDSIM_VMEM_MASTERS)
+// C6: the profile stream's ring (foldsim --profile-ring) on a master after every other.
+#ifndef FOLDSIM_PROF_RING_MASTERS
+#define FOLDSIM_PROF_RING_MASTERS 0
+#endif
+#define FOLDSIM_AXI_PORTS (FOLDSIM_MEM_MASTERS + FOLDSIM_VMEM_MASTERS + FOLDSIM_PROF_RING_MASTERS)
 static_assert(FOLDSIM_MEM_MASTERS >= 1 && FOLDSIM_MEM_MASTERS <= 32, "the kernel has 1 to 32 memory-port masters");
 static_assert(FOLDSIM_AXI_PORTS <= 32, "the kernel has at most 32 device-memory masters");
 
@@ -149,6 +153,16 @@ public:
       vcd_->open(path);
     }
 #endif
+    return reset();
+  }
+
+  int reset_locked() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reset();
+  }
+
+  // The kernel's reset (ap_rst_n), 16 kernel cycles, as at init.
+  int reset() {
     top_->ap_rst_n = 0;
     idle_master();
     for (int i = 0; i < 16; ++i)
@@ -590,6 +604,8 @@ foldsim_emul::foldsim_emul() : impl_(new Impl()) {}
 foldsim_emul::~foldsim_emul() { delete impl_; }
 
 int foldsim_emul::init() { return impl_->init(); }
+
+int foldsim_emul::reset() { return impl_->reset_locked(); }
 
 int foldsim_emul::reg_write(uint32_t offset, uint32_t value) {
   return impl_->reg_write(offset, value);
