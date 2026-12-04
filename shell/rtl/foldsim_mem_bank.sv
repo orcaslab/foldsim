@@ -126,6 +126,10 @@ module foldsim_mem_bank #(
     // The ready queue's first four slots, the next cycle's candidates by
     // R's fire.
     output wire [4*SW-1:0]       c_slot_n,
+    // Whether each of the next cycle's candidates is valid, as the cycle
+    // ends (a function of the model's registers; high where the port is not
+    // active yet, which a candidate then is not).
+    output wire [3:0]            c_valid_n,
     output wire [4*ID_W-1:0]     c_id,
     output wire [1:0]            c_room,
     output wire [3:0]            c_sf,
@@ -603,12 +607,16 @@ module foldsim_mem_bank #(
         ended <= finish;
     wire             res_go     = (a_state == A_RES) & rr_peek_valid & ~ended;
     wire             res_take   = res_go & ar_pend_f[res_f1];
+    // (The ready reads left as the cycle ends: R's fire of two cycles before
+    // leaves the queue.)
+    wire [SW:0]      rdy_n      = rf_ready - (SW+1)'(fire_p);
     for (genvar x = 0; x < 4; ++x) begin : g_cand
         assign c_valid[x]               = cv[x];
         assign c_slot[x*SW +: SW]       = cs[x];
         assign c_id[x*ID_W +: ID_W]     = ci[x];
         assign c_sf[x]                  = csf[x];
         assign c_slot_n[x*SW +: SW]     = rq_s[x];
+        assign c_valid_n[x]             = (32'((x >> 1) + (x & 1)) < 32'(rdy_n));
     end
     assign c_room       = {croom[1], croom[0]};
     assign ar_take      = (SPEC == 2) & ((finish & ~treset & active & sp2_take) | res_take);
@@ -918,6 +926,13 @@ module foldsim_mem_bank #(
     // The DRAM clocks' credit less one clock's, and less two.
     reg  signed [33:0] cr1, cr2;
     wire               f_clock = ~cr1[33] & cr2[33] & ~a_wait_lag & ~f_wait_room;
+    // The cycle's one DRAM clock held by the reservations' lag alone: the
+    // fast path waits for them where it is, the cycle's requests still
+    // staged, and runs the clock once they are close enough behind (or
+    // leaves it to the clocks' walk if room then holds it). The slow path
+    // costs four host cycles more than the wait; a short frame has none to
+    // spare (a frame of 2: two reads close together reach the lag's bound).
+    wire               f_hold  = ~cr1[33] & cr2[33] & a_wait_lag;
     // The clock's departing read, and the reads ready by the next target
     // cycle: the ready queue's first unwalked entries, then that departure
     // (ready with it when the latency is none).
@@ -1139,9 +1154,9 @@ module foldsim_mem_bank #(
         took = f_clock & f_move & ~fv_q;
         pop  = (fast_mv & fv_q) | tick_mv;
         h    = iq_head + IQW'(pop);
-        if ((a_state == A_FAST) & p0v & (iq_tail == h))
+        if ((a_state == A_FAST) & ~f_hold & p0v & (iq_tail == h))
             ih_w <= ~(took & p1v) & st_w_valid;
-        else if ((a_state == A_FAST) & p1v & (IQW'(iq_tail + 1'b1) == h))
+        else if ((a_state == A_FAST) & ~f_hold & p1v & (IQW'(iq_tail + 1'b1) == h))
             ih_w <= 1'b0;
         else if ((a_state == A_PUSH) & p0v & (iq_tail == h))
             ih_w <= st_w_valid;
@@ -1243,7 +1258,7 @@ module foldsim_mem_bank #(
                 a_state <= A_FAST;
             end
         end
-        A_FAST: begin
+        A_FAST: if (~f_hold) begin
             begin : fast_
                 // The staged requests in order, the write first; with the
                 // clock, a head taken from them is not appended.
@@ -1492,7 +1507,24 @@ module foldsim_mem_bank #(
             r_colr  <= bt_fresh[op_bank] ? -16'sd1 : rel(bt_colr_op, e);
             r_prer  <= bt_fresh[op_bank] ? -16'sd1 : rel(bt_prer_op, e);
             kind    <= hit ? K_C0 : (open ? K_PRE : K_ACT);
-            state   <= S_SETUP;
+            // A row hit has one search, its first column's, from the later
+            // of the channel's floor and the bank's column time (lower_'s
+            // K_C0 with op_hit, of r_floor and what r_colr takes now): its
+            // bound is set here and the search starts in the next host
+            // cycle, one sooner than through S_SETUP. (On the ring, e plus a
+            // time relative to e is that time.)
+            begin : hit_bound_
+                reg signed [15:0] colr;
+                reg               fl, neg;
+                colr = bt_fresh[op_bank] ? -16'sd1 : rel(bt_colr_op, e);
+                fl   = (r_floor > colr);
+                neg  = fl ? (r_floor <= 0) : (colr <= 0);
+                if (hit) begin
+                    s_lbr <= neg ? 16'sd0 : (fl ? r_floor : colr);
+                    s_lpr <= neg ? base : (fl ? base + HLOG2'(r_floor) : HLOG2'(bt_colr_op));
+                end
+            end
+            state   <= hit ? S_START : S_SETUP;
         end
         S_SETUP: begin
             s_lbr <= s_lb;

@@ -84,7 +84,8 @@
 # (11-14): the level registers a group reads (the sequencer's
 # positions, the token counters, a link's held bit) replicated into the group
 # with their next-value cones. foldsim_locality.py: without it the level's
-# pos0 / token counters fan out over the SLRs through logic (L3 REFUSE); with
+# token counters fan out over the SLRs through logic (L3 REFUSE; pos0 too
+# until an output queue's room stopped reading the push of its host cycle); with
 # it no level register spans the groups (the kernel beside group 2). The same
 # MATCH and host cycles.
 # RUN: foldsim --srcs top.f --top Top --out %t/own --static --nest --bubbles --copies Leaf:3 --zero-latency-links --zero-latency-chains --slr-groups --slr-region v80 --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:1,Top_model:2 --slr-group-control --slr-group-reset --slr-level 2 --slr-group-local 1000 --slr-group-own 1000 Leaf > %t/own.log 2>&1
@@ -93,7 +94,7 @@
 # RUN: foldsim --srcs top.f --top Top --out %t/own0 --static --nest --bubbles --copies Leaf:3 --zero-latency-links --zero-latency-chains --slr-groups --slr-region v80 --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:1,Top_model:2 --slr-group-control --slr-group-reset --slr-level 2 --slr-group-local 1000 Leaf > /dev/null 2>&1
 # RUN: not python3 %foldsim_tools/foldsim_locality.py %t/own0 --out %t/own0/l --kernel-slr SLR0 > /dev/null
 # RUN: FileCheck %s --check-prefix=OWN0 < %t/own0/l/locality.txt
-# OWN0: REFUSE control   %pos0
+# OWN0: REFUSE env/token {{.*}}_count
 # RUN: python3 %foldsim_tools/foldsim_locality.py %t/own --out %t/own/l --kernel-slr SLR0 > /dev/null
 # RUN: FileCheck %s --check-prefix=OWN < %t/own/l/locality.txt
 # Past the limit (--slr-group-own 2): the closures stay in the level, said

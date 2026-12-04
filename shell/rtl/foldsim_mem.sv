@@ -97,6 +97,15 @@ module foldsim_mem #(
     output reg                   error,
     // A host cycle a target cycle waits for memory.
     output wire                  stall,
+    // foldsim --announced-env (every `<channel>_soon` of this endpoint's
+    // channels into the simulator): high in the host cycle a target cycle
+    // finishes when the next cycle's tokens are offered in the host cycle
+    // after -- R's candidates of the next cycle all have their data. Told
+    // from the endpoint's registers and the cycle's finish; low where it is
+    // not known by then (data arriving in this very host cycle, a reset
+    // cycle; with SPEC 0 and 1, any read out at memory), which is always
+    // allowed.
+    output wire                  soon,
     // Why a target cycle has not finished, as of the host cycle before (telemetry): [0] R's data is in for every
     // candidate offered, [1] the bank model's DRAM clocks are done, [2] every input token is in, [3] every output
     // token is taken, [4] a write waits for memory's room, [5] a reset cycle waits for memory, [6] R's ready for
@@ -270,6 +279,7 @@ module foldsim_mem #(
     /* verilator lint_off UNUSEDSIGNAL */
     wire [3:0]    bk_c_valid, bk_c_sf;
     wire [4*SW-1:0] bk_c_slot, bk_c_slot_n;
+    wire [3:0]    bk_c_valid_n;
     wire [4*ID_W-1:0] bk_c_id;
     wire [1:0]    bk_c_room;
     wire          bk_ar_take;
@@ -558,6 +568,33 @@ module foldsim_mem #(
         assign q_arr[k] = arrived[q] | (rd_push & (arq_slot[rs_head] == q));
     end
 
+    // announced-env: the next cycle's R candidates as c_arr takes them at the
+    // cycle's end (below), each not valid or its data in memory's answers
+    // already (not one answered in this host cycle: `soon` stays off the
+    // device memory's R channel).
+    wire [3:0] soon_arr;
+    for (genvar x = 0; x < 4; ++x) begin : g_soon
+        wire [1:0]    n = 2'((x >> 1) + (x & 1)) + 2'(bk_fire_prev);
+        wire [SW-1:0] q = bk_c_slot_n[n*SW +: SW];
+        assign soon_arr[x] = ~bk_c_valid_n[x] | arrived[q];
+    end
+    // SPEC 0 and 1: R's candidates are reads the endpoint has taken, and a
+    // taken read's data is in once memory has answered every read sent: with
+    // none out as the cycle ends (and none taken by it), all are.
+    wire soon_none = (rd_out == 0) & ~arq_push;
+    assign soon = take & ((SPEC == 2) ? (&soon_arr) : soon_none);
+`ifndef SYNTHESIS
+    // What was announced is offered: every output channel's valid, the host
+    // cycle after.
+    reg soon_q;
+    always @(posedge clk) begin
+        soon_q <= soon & ~reset;
+        if (soon_q & ~reset & ~(ok & (&{awready_valid, wready_valid, arready_valid, rvalid_valid, rdata_valid,
+                                         rlast_valid, rid_valid, rresp_valid, bvalid_valid, bresp_valid, bid_valid})))
+            $error("foldsim_mem: tokens announced (soon) are not offered");
+    end
+`endif
+
     // A request waits while a write of its block is unacknowledged: a read
     // for every whole write before it (memory answers reads and writes apart),
     // a write for those memory has taken (same-id writes complete in order,
@@ -841,6 +878,7 @@ module foldsim_mem #(
         .c_valid        (bk_c_valid),
         .c_slot         (bk_c_slot),
         .c_slot_n       (bk_c_slot_n),
+        .c_valid_n      (bk_c_valid_n),
         .c_id           (bk_c_id),
         .c_room         (bk_c_room),
         .c_sf           (bk_c_sf),

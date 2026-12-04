@@ -759,6 +759,10 @@ bool LogicAbsorber::match(Value a, Value b, DenseMap<Value, Value> &leafMap,
                           DenseMap<Value, Value> &matched,
                           DenseSet<Value> *differing) {
   if (auto it = leafMap.find(a); it != leafMap.end()) {
+    // (A leaf of another type is other logic: an extract of one bit of a
+    // narrower value is the same op with the same result.)
+    if (a.getType() != b.getType())
+      return false;
     if (!it->second)
       return (it->second = b), true;
     return it->second == b;

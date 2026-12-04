@@ -463,6 +463,12 @@ module foldsim_afu #(
     wire         mem_``name``_ready [PORTS]; \
     wire [w-1:0] mem_``name``_bits  [PORTS];
 
+    // Each endpoint's announcement of its next tokens (foldsim_mem `soon`).
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [PORTS-1:0] mem_soon;
+    wire             ctl_soon;
+    /* verilator lint_on UNUSEDSIGNAL */
+
     `FOLDSIM_MCH(awready, NW)
     `FOLDSIM_MCH(wready, NW)
     `FOLDSIM_MCH(arready, NC)
@@ -545,10 +551,18 @@ module foldsim_afu #(
     .m_axi_mem_``i``_``name``_valid (mem_``name``_valid[i]), \
     .m_axi_mem_``i``_``name``_ready (mem_``name``_ready[i]), \
     .m_axi_mem_``i``_``name``_bits  (mem_``name``_bits[i])
+// (foldsim --announced-env, FOLDSIM_ANNOUNCED: each channel into the
+// simulator has a `_soon`; a memory endpoint's channels all take its `soon`.)
+`ifdef FOLDSIM_ANNOUNCED
+`define FOLDSIM_MINA(i, name) \
+    `FOLDSIM_MIN(i, name), .m_axi_mem_``i``_``name``_soon (mem_soon[i])
+`else
+`define FOLDSIM_MINA(i, name) `FOLDSIM_MIN(i, name)
+`endif
 `define FOLDSIM_SIM_MEM(i) \
-    `FOLDSIM_MIN(i, awready), `FOLDSIM_MIN(i, wready), `FOLDSIM_MIN(i, arready), \
-    `FOLDSIM_MIN(i, rvalid), `FOLDSIM_MIN(i, rdata), `FOLDSIM_MIN(i, rlast), `FOLDSIM_MIN(i, rid), \
-    `FOLDSIM_MIN(i, rresp), `FOLDSIM_MIN(i, bvalid), `FOLDSIM_MIN(i, bresp), `FOLDSIM_MIN(i, bid), \
+    `FOLDSIM_MINA(i, awready), `FOLDSIM_MINA(i, wready), `FOLDSIM_MINA(i, arready), \
+    `FOLDSIM_MINA(i, rvalid), `FOLDSIM_MINA(i, rdata), `FOLDSIM_MINA(i, rlast), `FOLDSIM_MINA(i, rid), \
+    `FOLDSIM_MINA(i, rresp), `FOLDSIM_MINA(i, bvalid), `FOLDSIM_MINA(i, bresp), `FOLDSIM_MINA(i, bid), \
     `FOLDSIM_MIN(i, awvalid), `FOLDSIM_MIN(i, awaddr), `FOLDSIM_MIN(i, awid), `FOLDSIM_MIN(i, awlen), \
     `FOLDSIM_MIN(i, wvalid), `FOLDSIM_MIN(i, wdata), `FOLDSIM_MIN(i, wstrb), `FOLDSIM_MIN(i, wlast), \
     `FOLDSIM_MIN(i, arvalid), `FOLDSIM_MIN(i, araddr), `FOLDSIM_MIN(i, arid), `FOLDSIM_MIN(i, arlen), \
@@ -2084,6 +2098,7 @@ module foldsim_afu #(
 @CONTROL_SIM@
     );
 `undef FOLDSIM_SIM_MEM
+`undef FOLDSIM_MINA
 `undef FOLDSIM_MIN
 
     // Each memory endpoint's bank model: read slots, and a ring of 2^9 DRAM
@@ -2295,6 +2310,7 @@ module foldsim_afu #(
             .idle          (mem_idle[p]),
             .error         (mem_error[p]),
             .stall         (mem_stall[p]),
+            .soon          (mem_soon[p]),
             .treset_valid  (mem_reset_valid[p]),
             .treset_ready  (mem_reset_ready[p]),
             .treset_bits   (mem_reset_bits[p]),
@@ -2413,10 +2429,14 @@ module foldsim_afu #(
         // only turns them on.)
         .VMEM_BYTES  (64'd4096),
 `endif
+`ifdef FOLDSIM_ANNOUNCED
+        .ANNOUNCED   (1),
+`endif
         .BUBBLES     (BUBBLES)
     ) ctrl (
         .clk               (ap_clk),
         .reset             (reset),
+        .soon              (ctl_soon),
         .s_awvalid         (c_awvalid),
         .s_awready         (c_awready),
         .s_awaddr          (c_awaddr),

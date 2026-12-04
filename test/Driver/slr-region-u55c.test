@@ -1,0 +1,21 @@
+# The Alveo U55C's dynamic region (foldsim_u55c_slr.json): one SLR group per SLR, SLR0 (the device memory's, below
+# which HBM sits) first, each group assigned to its SLR by name; --slr-level auto puts the simulator level with group 0
+# (no noc section names another), SLR0.
+# RUN: rm -rf %t && cd %S/Inputs/source-list
+# RUN: foldsim --srcs top.f --top Top --out %t/u --static --copies Leaf:2 --slr-groups --slr-level auto --slr-region %foldsim_tools/foldsim_u55c_slr.json Leaf 2>&1 | FileCheck %s
+# RUN: FileCheck %s --check-prefix=PLAN < %t/u/foldsim_floorplan.tcl
+# CHECK: foldsim: 3 SLR groups of at most SLR0 {{[0-9]+}}, SLR1 {{[0-9]+}}, SLR2 {{[0-9]+}} LUT sites
+# PLAN: set c [get_cells -quiet -hierarchical foldsim_slr0]
+# PLAN-NEXT: set_property USER_SLR_ASSIGNMENT SLR0 $c
+# PLAN: The simulator level and its environment with group 0
+# PLAN: set_property USER_SLR_ASSIGNMENT SLR0 $c
+
+# foldsim_flow.py xrt-cfg: the v++ link options of an XRT image: the placement hook before opt_design, global
+# retiming in the kernels' synthesis, post-route phys_opt (AggressiveExplore) and the incremental route after it.
+# RUN: python3 %foldsim_tools/foldsim_flow.py xrt-cfg | FileCheck %s --check-prefix=CFG
+# CFG: [vivado]
+# CFG-NEXT: prop=run.impl_1.STEPS.OPT_DESIGN.TCL.PRE={{.*}}/flow/xrt/pre_opt_hook.tcl
+# CFG-NEXT: prop=run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED=true
+# CFG-NEXT: prop=run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE=AggressiveExplore
+# CFG-NEXT: prop=run.impl_1.STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST={{.*}}/flow/xrt/post_route_phys_opt_hook.tcl
+# CFG-NEXT: prop=run.ulp_foldsim_afu_1_0_synth_1.STEPS.SYNTH_DESIGN.ARGS.GLOBAL_RETIMING=on

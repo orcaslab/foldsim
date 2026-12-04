@@ -75,6 +75,31 @@ import foldsim_storage  # noqa: E402
 import foldsim_manifest  # noqa: E402
 
 
+# One argument longer than the kernel lets an argument be (a large design's port lists in a pass pipeline)
+# goes to foldsim-opt in a response file, whichever call here runs it. FOLDSIM_LONG_ARGUMENT: the length
+# from which it does (default 100,000; smaller for a test on a small design).
+_spawn = subprocess.run
+LONG_ARG = int(os.environ.get('FOLDSIM_LONG_ARGUMENT', 100000))
+
+
+def _spawn_long(cmd, *args, **kw):
+    _spawn = kw.pop('spawn', globals()['_spawn'])
+    if isinstance(cmd, (list, tuple)) and os.path.basename(str(cmd[0])).startswith('foldsim-opt') \
+            and any(isinstance(x, str) and len(x) > LONG_ARG for x in cmd):
+        import tempfile
+        fd, rsp = tempfile.mkstemp(suffix='.args')
+        with os.fdopen(fd, 'w') as f:
+            f.write('\n'.join('"' + x.replace('\\', '\\\\').replace('"', '\\"') + '"' for x in cmd[1:]) + '\n')
+        try:
+            return _spawn([cmd[0], '@' + rsp], *args, **kw)
+        finally:
+            os.remove(rsp)
+    return _spawn(cmd, *args, **kw)
+
+
+subprocess.run = _spawn_long
+
+
 def run(cmd, check=True, **kw):
     print('+', ' '.join(cmd), file=sys.stderr)
     return subprocess.run(cmd, check=check, text=True, **kw)
@@ -561,6 +586,8 @@ def frame_options(a):
             fold += ' vmem-ring-class-control=true'
     if a.unstaged_env:
         fold += ' staged-env=false'
+    if getattr(a, 'announced_env', False):
+        fold += ' announced-env'
     if getattr(a, 'register_state_entries', None) is not None:
         fold += f' register-state-entries={a.register_state_entries}'
     if getattr(a, 'ready_levels', 'auto') != 'auto':
@@ -2776,7 +2803,8 @@ def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None, entries=None):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    # (`@FILE`: arguments read from FILE, one a line -- lists longer than one argument may be.)
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0], fromfile_prefix_chars='@')
     ap.add_argument('--manifest', default='', metavar='FILE',
                     help="the design's target manifest (foldsim_manifest.py): its options are "
                          "the defaults, each overridden by the command line's")
@@ -3867,6 +3895,12 @@ def build_parser():
     ap.add_argument('--unstaged-env', action='store_true',
                     help="with --static: the endpoints take a token in the host cycle it is offered "
                          "(the kernel's memory endpoints unstaged)")
+    ap.add_argument('--announced-env', action='store_true',
+                    help="with --static: every input channel has a <name>_soon beside its valid, on which an "
+                         "endpoint says a host cycle ahead that it offers the channel's next token (the kernel's "
+                         "memory endpoints do in the host cycle they finish a target cycle); the frame starts on "
+                         "it, so the environment's round trip is a host cycle shorter. An endpoint that leaves "
+                         "_soon low is still exact (foldsim-fold-static announced-env)")
     ap.add_argument('--lane-scan', action='store_true',
                     help='fold the top\'s per-child glue: the instances of each class with at least '
                          '--lane-scan-min instances in the top (or of --lane-scan-modules) are lanes; '
@@ -4145,6 +4179,9 @@ def main():
             with open(design, 'w') as f:
                 f.write(text)
             a.classes = a.classes + new
+    # A class named twice (in the list and by another option's argument) is
+    # one class.
+    a.classes = list(dict.fromkeys(a.classes))
     groups = [c.split('+') for c in a.classes if '+' in c]
     if any(len(g) != 2 for g in groups):
         sys.exit('a fused class is two modules, A+B')
@@ -4716,6 +4753,10 @@ def main():
                 f'`define FOLDSIM_NUM_CLASSES {len(info["threads"])}\n')
         if any(p['name'] == 'advance' for p in info['ports']):
             f.write('`define FOLDSIM_ADVANCE\n')
+        # (--announced-env: each input channel has a `_soon`.)
+        names = {p['name'] for p in info['ports']}
+        if any(p['name'].endswith('_soon') and p['name'][:-5] + '_valid' in names for p in info['ports']):
+            f.write('`define FOLDSIM_ANNOUNCED\n')
         if 'port_bundles' in info:
             pf = info['port_bundles']
             f.write(f'`define FOLDSIM_PORTS {pf["count"]}\n')

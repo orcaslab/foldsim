@@ -1,0 +1,17 @@
+# REQUIRES: verilator
+# foldsim_ctrl's `soon` (ANNOUNCED; foldsim --announced-env): the control endpoint announces its next tokens in the
+# host cycle it finishes a target cycle and offers them in the one after, with the simulator's readies open and
+# closed at random and the host stopping and restarting the endpoint (CTRL's run) at any host cycle: a stop takes
+# hold after the target cycle announced. Without ANNOUNCED: no announcement.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint -DSIMULATION --top-module tb -I%S/../../shell/rtl -Mdir %t/an %S/Inputs/tb_ctrl_soon.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_ctrl.sv > %t/an.log 2>&1
+# RUN: %t/an/Vtb +verilator+seed+1 | FileCheck %s
+# RUN: %t/an/Vtb +verilator+seed+2 +close=30 | FileCheck %s
+# RUN: %t/an/Vtb +verilator+seed+3 +close=60 | FileCheck %s
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint -DSIMULATION --top-module tb -GANNOUNCED=0 -I%S/../../shell/rtl -Mdir %t/no %S/Inputs/tb_ctrl_soon.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_ctrl.sv > %t/no.log 2>&1
+# RUN: %t/no/Vtb +verilator+seed+4 +close=30 | FileCheck %s --check-prefix=NO
+# CHECK-NOT: FAIL
+# CHECK-NOT: Error
+# CHECK: PASS {{[0-9]+}} cycles, {{[1-9][0-9]+}} announced
+# NO-NOT: FAIL
+# NO: PASS {{[0-9]+}} cycles, 0 announced

@@ -94,6 +94,9 @@ install(FILES foldsim_v80_route.csv DESTINATION bin)
 # The V80 compute shell's dynamic region per SLR (foldsim --slr-region v80).
 configure_file(foldsim_v80_slr.json ${CMAKE_BINARY_DIR}/bin/foldsim_v80_slr.json COPYONLY)
 install(FILES foldsim_v80_slr.json DESTINATION bin)
+# The Alveo U55C's dynamic region per SLR (--slr-groups --slr-region, the SLR check's --region).
+configure_file(foldsim_u55c_slr.json ${CMAKE_BINARY_DIR}/bin/foldsim_u55c_slr.json COPYONLY)
+install(FILES foldsim_u55c_slr.json DESTINATION bin)
 configure_file(foldsim_v80_asl9_slr.json ${CMAKE_BINARY_DIR}/bin/foldsim_v80_asl9_slr.json COPYONLY)
 install(FILES foldsim_v80_asl9_slr.json DESTINATION bin)
 # Interface boundary lifting: plain-port wrappers that let interface-port units

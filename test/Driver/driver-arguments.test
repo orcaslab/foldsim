@@ -1,0 +1,17 @@
+# The driver's command line and its foldsim-opt calls.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/three
+#
+# An argument longer than FOLDSIM_LONG_ARGUMENT (100,000 by default; the
+# kernel limits one argument to about 128 KiB) goes to foldsim-opt in a
+# response file: here every pass pipeline does, and the schedule is the same.
+# RUN: env FOLDSIM_LONG_ARGUMENT=40 foldsim --srcs top.f --top Top --out %t/long --static --schedule-only Leaf 2>&1 | FileCheck %s
+# RUN: FileCheck %s < %t/long/schedule.txt
+#
+# Arguments read from a file (@FILE), one a line.
+# RUN: printf -- '--srcs\ntop.f\n--top\nTop\n--static\n' > %t/args
+# RUN: foldsim @%t/args --out %t/file --schedule-only Leaf 2>&1 | FileCheck %s
+#
+# A class named twice is one class.
+# RUN: foldsim --srcs top.f --top Top --out %t/twice --static --schedule-only Leaf Leaf 2>&1 | FileCheck %s
+# CHECK: II = {{[0-9]+}}
+# CHECK: Leaf x3

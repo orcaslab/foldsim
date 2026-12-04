@@ -2,8 +2,9 @@
 # open synthesized design: each threaded copy kept whole in one SLR. A copy
 # split over an SLR boundary pays a crossing on paths wholly inside it.
 # Sourced before opt_design by ooc.tcl and by the image's implementation
-# (pre_opt_hook.tcl); the Makefile sets the variable when FOLDSIM_FLAGS has
-# --slr-groups. The assignments land in floorplan.txt.
+# (pre_opt_hook.tcl; an XRT image's: flow/xrt/pre_opt_hook.tcl); the Makefile
+# sets the variable when FOLDSIM_FLAGS has --slr-groups. The assignments land
+# in floorplan.txt.
 #
 # The floorplan names either a group (fs_slr<g>: the placer picks the SLR) or,
 # with foldsim --slr-region, the physical SLR each group was sized for (SLR<n>).
