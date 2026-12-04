@@ -22,7 +22,9 @@
 #include "FAME5.h"
 #include "PassSplit.h"
 #include "Pipelines.h"
+#include "Chains.h"
 #include "VmemRings.h"
+#include "RuntimeStarts.h"
 #include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/SV/SVAttributes.h"
@@ -111,6 +113,23 @@ struct Piece {
   int producer = -1;
   unsigned inst = 0, low = 0, width = 0;
   APInt constant;
+  /// `runtime-counts`: not bits of the port, but what a count gives the
+  /// consumer in place of one of its pieces that moves with the count
+  /// (StaticFolder::moveReads): the producer and instance, of no width,
+  /// after the port's pieces. The analyses that ask what an instance may
+  /// read see it as any piece; what cuts the port by its pieces' bits never
+  /// reaches it.
+  bool alternative = false;
+  /// `runtime-counts`: a read of a lane's own port by logic between the
+  /// lanes (a model input that foldsim-generalize-sizes gates off where the
+  /// lane is left out: `foldsim.absent_inputs`): instance k at every count
+  /// that keeps it, never moved to the last instance kept; at a count that
+  /// leaves it out, any value (its stale link) will do.
+  bool ownLane = false;
+  /// `count-read-first`: a read by the instance that stands for the last
+  /// one (number 1) of its own model: taken as a reader outside the model
+  /// takes it, from the last instance kept (StaticFolder::moveReads).
+  bool fromEnd = false;
 };
 using Pieces = SmallVector<Piece>;
 
@@ -139,11 +158,21 @@ struct Fold {
   Value landingCnt;
   seq::FirMemOp landing;
   unsigned depth = 0, outAt = 0;
+  /// `runtime-latencies`: the last slot the store takes (its slots in turn
+  /// less one), set when the copy is built from an input of it; the slots
+  /// are the netlist's at most (`depth`).
+  std::optional<Backedge> lastSlot;
+  /// The fewest slots it takes in turn: `depth`, or with `lastSlot` the
+  /// least latency's (set when the copy is built).
+  unsigned least = 0;
   /// `fold-stage-levels`: the host cycles its stage registers add to the
   /// copy (in `outAt`), checked against the schedule when the copy is built.
   unsigned staged = 0;
   Value valid1, slot1, thread1;
   std::optional<Backedge> slotNow;
+  /// A gated pipeline's: the enables of its last layer's registers, which
+  /// stay (FoldScout: the valid chain a run-time latency moves).
+  SmallVector<Value> gates;
 };
 struct Folding {
   /// The unthreaded copies' ops: on the host clock, not target state.
@@ -174,10 +203,15 @@ struct Class {
   bool stateless = false;
   /// The class it was split from by copies, or -1.
   int splitFrom = -1;
+  /// Split into copies (the class and each copy): each instance's number
+  /// among the model's before the split.
+  SmallVector<unsigned> splitIndex;
   /// Nested folding: the class of its instances' parents (-1 for a root),
   /// and its depth in the class tree.
   int parent = -1;
   unsigned depth = 0;
+  /// Nested folding, under a parent: each instance's parent's number.
+  SmallVector<unsigned> parentInst;
   /// Per input: driven by constants alone in every instance.
   SmallVector<bool> staticInput;
   /// Per output: late (depends on an input, a memory's read data or a black
@@ -194,6 +228,10 @@ struct Class {
   /// Host cycles from an instance's state pass to its next evaluation's
   /// first, the fewest over its instances: what the state bypass must cover.
   int stateGap = 0;
+  /// runtime-counts / runtime-enable: its registers a ring that turns once
+  /// more, in the host cycles after a state pass, for each instance after
+  /// that pass's the counts leave out (`turn3`; StaticFolder::countTurnsFit).
+  bool ringTurns = false;
   /// Staged evaluation (`stage-levels`): the stage registers its logic is
   /// cut by. Its state and inputs are read this many positions before its
   /// state pass, whose writes are as without stages; its state gap counts
@@ -494,6 +532,8 @@ struct Class {
   }
   /// Its folded pipelines, if any.
   std::unique_ptr<Folding> folding;
+  /// FoldScout: its reset shift chains of a run-time depth, if any.
+  std::unique_ptr<foldsim::ChainTaps> chains;
   /// Built: the copy and its instance in the simulator.
   hw::HWModuleOp copy;
   unsigned threads() const { return instances.size(); }
@@ -630,6 +670,20 @@ public:
   /// The modulo search's periods tried one at a time before it skips ahead
   /// (pass option modulo-linear).
   unsigned moduloLinear = 16;
+  /// `runtime-counts`: <model>:<min> (parseRuntimeCounts).
+  SmallVector<std::string> runtimeCountSpecs;
+  /// `count-read-first`: counted models whose last instance is numbered
+  /// second (orderCountedInstances) and stands for instance n - 1.
+  SmallVector<std::string> countReadFirstSpecs;
+  /// `runtime-latencies`: <model>:<k>:<min> (runtimeLatencyOf).
+  SmallVector<std::string> runtimeLatencySpecs;
+  /// `runtime-inputs`: <model>:<input>[=<port>][@<key>=<value>/...]
+  /// (resolveRuntimeInputs).
+  SmallVector<std::string> runtimeInputSpecs;
+  /// `runtime-enable`: the port that selects the enable's value.
+  std::string runtimeEnablePort;
+  /// `runtime-chains`: <model>:<c>:<min> (moveChainsOf).
+  SmallVector<std::string> runtimeChainSpecs;
   /// `pass-split`: <glob>:<passes>.
   SmallVector<std::string> passSplitSpecs;
   /// `state-in-ram` / `state-in-ram-read-bits` (planStateInRam).
@@ -646,6 +700,8 @@ public:
   /// observer is kept in a store (swept at the reset as those memories are).
   bool profile = false;
   std::string profileReport;
+  /// FOLDSCOUT_PR spare lanes (`profile-spare`, `profile-layout`).
+  std::string profileSpare, profileLayout;
   /// `profile-row-store` (C2 cost cut (c)): GLOB[:block|ultra] specs. The
   /// observers of a class whose model matches are packed into one row an
   /// instance of one memory (block RAM unless `ultra` is given), instead of
@@ -682,11 +738,12 @@ public:
   bool traceCompact = false;
   unsigned traceBatch = 16, traceDeltaBits = 8;
   bool profileSelf = false;
-  /// (C15 v2: also the bubble input as the kernel gives it (null: none)
-  /// and the virtual memories' readiness (null: none).)
+  /// (C15 v2: also the bubble input as the kernel gives it (null: none),
+  /// the virtual memories' readiness (null: none) and the configuration's
+  /// index (countAt; null: one configuration).)
   struct {
     mlir::Value idle, starting, advance, allIn, allRoom;
-    mlir::Value advanceIn, memoryReady;
+    mlir::Value advanceIn, memoryReady, config;
     /// (C10 hold-at: the decision's position is at the frame's boundary:
     /// its last position or idle.)
     mlir::Value boundary;
@@ -694,6 +751,12 @@ public:
   /// `profile-self` with no observer in any model: the bits of the self
   /// record's frame count (`profile-tick-bits`).
   unsigned profileSelfTickBits = 16;
+  /// FOLDSCOUT_MULTISCHED `profile-schedule`: this schedule's number in the
+  /// united simulator (-1: one schedule). The self record then carries it
+  /// (field `schedule`) and always its `config` and `changes` fields: every
+  /// schedule's record is of one layout, and the united simulator's (its
+  /// outputs the selected schedule's simulator's) says whose it is.
+  int64_t profileSchedule = -1;
   bool observerStores = false;
   /// Some copy holds observers: the simulator is held in its reset for a few
   /// host cycles after the input's (clearMemories), until every copy's slot
@@ -711,7 +774,7 @@ public:
   LogicalResult buildProfileDrain(hw::HWModuleOp sim, ArrayRef<hw::InstanceOp> copies);
   /// `profile-self`: the JSON's `self` (the record's fields, and what the
   /// host derives each copy's host cycles from).
-  std::string selfReport(unsigned id, ArrayRef<std::string> fields,
+  std::string selfReport(unsigned id, ArrayRef<std::string> fields, bool config,
                          llvm::function_ref<std::string(StringRef)> quoted);
   std::map<std::pair<Operation *, unsigned>, int> mappedDepth;
   /// The models whose stage count stage-levels-mapped timed (soonest cut).
@@ -1017,13 +1080,29 @@ public:
   /// The slots an evaluation takes: its class's copy, or a ready-cone lane.
   unsigned resourceOf(const Node &node) const {
     unsigned c = node.cls;
+    // (An instance never run takes no slot of its copy: findNeverRun.)
+    if (c < neverRun.size() && neverRun[c][node.inst] >= 0)
+      return std::max<unsigned>(numResources, classes.size()) + unsigned(neverRun[c][node.inst]);
     if (node.pass == kReady && c < readyLanes.size() && readyLanes[c])
       return laneBase[c] + node.inst % readyLanes[c];
     return c;
   }
   unsigned resources() const {
-    return std::max<unsigned>(numResources, classes.size());
+    return std::max<unsigned>(numResources, classes.size()) + neverRunCount;
   }
+  /// FOLDSCOUT_MULTISCHED, a schedule a group of keys (`schedule-keys`): the
+  /// instances that no combination of the counts and the enable's values
+  /// this simulator is scheduled for evaluates -- those past the most of
+  /// the group's counts, and what they hold. Each has a number (-1: an
+  /// instance some combination has); such an instance stays in its class,
+  /// so that the copy is every key's, but is no part of the frame: the
+  /// search places it as a resource of its own (resourceOf), and the
+  /// schedule found, of the group's instances alone, then gives it
+  /// positions nothing else is at (padNeverRun), which every combination
+  /// leaves out (planRuntimeCounts).
+  std::vector<SmallVector<int>> neverRun;
+  unsigned neverRunCount = 0;
+  void findNeverRun();
   /// The slots a pass of class `c` keeps its link port: its paged links'
   /// page, or its mailbox read port's.
   unsigned linkSpacing(unsigned c) const {
@@ -1243,11 +1322,6 @@ public:
   llvm::json::Array snapshotClasses;
   std::map<std::string, llvm::json::Array> snapshotState;
   void writeSnapshotMap();
-#ifdef FOLDSIM_PROFILE
-  /// The simulator held after its reset while a copy has observers, their
-  /// stores swept to zero meanwhile.
-  LogicalResult clearMemories();
-#endif
   /// `vmem-members-out`: the member records' JSON file (report only).
   std::string vmemMembersOut;
   /// A memory of `depth` x `width` in a class of `threads` instances is a
@@ -1537,6 +1611,18 @@ private:
   LogicalResult collect();
   void propagateConstants();
   void zeroStartOutputs();
+  /// zeroStartOutputs with run-time inputs, counts or a run-time enable:
+  /// each output's first value where a reader takes it -- at the
+  /// combinations of the counts at which the reader is evaluated, from the
+  /// instance the counts give it -- and one mask per reader, the netlist's
+  /// outputs among them (`zeroStartEnv`).
+  void zeroStartByReads(
+      llvm::function_ref<Attribute(Value, DenseMap<Value, Attribute> &)> initial,
+      llvm::function_ref<Value(OpBuilder &, Location, Value, const APInt &)> xorWith);
+  /// zeroStartByReads: by netlist output, the first value of its early
+  /// pieces written XOR their initial value -- its first token's, and XORed
+  /// back into each token pushed.
+  llvm::StringMap<APInt> zeroStartEnv;
   LogicalResult resolveEnvironment();
   /// `fold-ports`: the netlist's port bundles. A bundle's outputs of a
   /// target cycle leave as one request record and its inputs come as one
@@ -1570,6 +1656,8 @@ private:
   int envSlackOf(unsigned k, bool late, int period) const;
   LogicalResult splitCopies();
   LogicalResult nestInstances();
+  LogicalResult orderCountedInstances();
+  bool lastReadsLate(const Class &cls) const;
   LogicalResult decompose(Value value, unsigned low, unsigned width,
                           Pieces &pieces);
   LogicalResult analyze(Class &cls);
@@ -1588,12 +1676,395 @@ private:
     unsigned lower = 0, tried = 0;
   };
   Choice searchReady();
+  /// (findNeverRun.)
+  void padNeverRun(Choice &best);
+  /// `runtime-counts`: a model whose instance count n is a run-time input of
+  /// the simulator, from `min` to its instances in the netlist (`max`). The
+  /// schedule is the netlist's; at count n the instances at or past n are
+  /// never evaluated and the sequencer steps over the positions that
+  /// evaluate such instances alone.
+  /// The model's instances are numbered in the netlist's order, whatever
+  /// copies they are split over (`classes`: the model's class and its
+  /// copies). Nested (`nest`) under a class of several instances, the count
+  /// is of each parent's children: the model has `groups` parents of `max`
+  /// children each, child r of parent g is instance g * max + r, and count
+  /// n keeps the first n children of every parent.
+  struct RuntimeCount {
+    unsigned cls = 0, max = 0, min = 1;
+    SmallVector<unsigned> classes;
+    unsigned groups = 1;
+    /// The class of the parents (-1: none), and its own count among
+    /// `runtimeCounts` if it is counted (-1: not): a child is then kept
+    /// only with its parent.
+    int parent = -1, parentCount = -1;
+    /// Each instance, in the model's order: its class and its number there.
+    SmallVector<std::pair<unsigned, unsigned>> where;
+    /// Its field of the index of a combination of counts (`countIndex`).
+    unsigned shift = 0, bits = 0;
+    /// `<model>+<model>...:<min>`: models that move in lock step, on one
+    /// count input (the first one's). The first of the group among
+    /// `runtimeCounts` for the others (-1: the first, or a model alone): they
+    /// have its count at every combination and no field of their own, and a
+    /// read between instances of the group's models is a read within one
+    /// model -- it stays at its instance, where a reader outside the group
+    /// reads the moving end.
+    int with = -1;
+    /// `<model>:<min>=<port>@<key>=<count>/...`: the count is not an input
+    /// of its own but the one listed for the key that the simulator's input
+    /// `from` carries (a design parameter's value, which the model's
+    /// run-time inputs follow too: one input, so that the count and the
+    /// constants cannot disagree).
+    std::string from;
+    std::vector<std::pair<uint64_t, unsigned>> table;
+    /// Its port's among `countKeys` (-1: none, or in lock step).
+    int key = -1;
+  };
+  SmallVector<RuntimeCount> runtimeCounts;
+  /// A port that counts are listed for (`RuntimeCount::from`): only the
+  /// combinations its keys list are taken, so the counts on it have one
+  /// field of the index together, the rank of their combination among
+  /// `rows` (the order the keys first list them), not a field each: the
+  /// combinations are as many as the keys, whatever the counts' ranges.
+  struct CountKey {
+    std::string port;
+    /// The counts on it (`runtimeCounts`' order), and their combinations.
+    SmallVector<unsigned, 2> counts;
+    std::vector<SmallVector<unsigned, 2>> rows;
+    /// Each key's row (a value not listed: `fallback`, the counts' last
+    /// listed, which starts no frame).
+    std::vector<std::pair<uint64_t, unsigned>> rank;
+    unsigned fallback = 0, shift = 0, bits = 0;
+  };
+  SmallVector<CountKey> countKeys;
+  /// Per class: the count of its model among `runtimeCounts` (-1: none),
+  /// and each instance's number in the model's order.
+  SmallVector<int> countedBy;
+  SmallVector<SmallVector<unsigned>> countNumber;
+  /// Per class nested under a counted one and not counted itself: each
+  /// instance's number among its parent's children, and the instance of
+  /// each (parent, number).
+  SmallVector<SmallVector<unsigned>> countChild;
+  std::vector<std::map<std::pair<unsigned, unsigned>, std::pair<unsigned, unsigned>>>
+      countChildAt;
+  /// Per model (the class its copies are split from), by the number an
+  /// instance had before the split (a child's `parentInst` names its parent
+  /// by it, whatever copy holds the parent): the class and the instance
+  /// there.
+  std::vector<SmallVector<std::pair<unsigned, unsigned>, 0>> countWhere;
+  unsigned countBase(unsigned c) const {
+    return classes[c].splitFrom >= 0 ? unsigned(classes[c].splitFrom) : c;
+  }
+  unsigned countOrig(unsigned c, unsigned inst) const {
+    return classes[c].splitIndex.empty() ? inst : classes[c].splitIndex[inst];
+  }
+  /// The parent of instance `inst` of class `c`: its class (a copy) and its
+  /// instance there.
+  std::pair<unsigned, unsigned> countParent(unsigned c, unsigned inst) const {
+    return countWhere[unsigned(classes[c].parent)][classes[c].parentInst[inst]];
+  }
+  /// Per class: the counted class its instances' activity follows where it
+  /// is not counted itself: its nearest counted ancestor (-1: none).
+  SmallVector<int> countedUnder;
+  const RuntimeCount *runtimeCountOf(int c) const {
+    return c >= 0 && size_t(c) < countedBy.size() && countedBy[c] >= 0
+               ? &runtimeCounts[countedBy[c]]
+               : nullptr;
+  }
+  /// runtime-counts: the order the placer takes evaluations of one height
+  /// in (by evaluation; the netlist's without a count). Of a counted
+  /// model's instances in a copy, a parent's children (three or more), the
+  /// first is taken after the others, and what is nested under it with it:
+  /// where nothing orders the instances among themselves it is placed last,
+  /// so the frame's last position, which every count keeps, evaluates an
+  /// instance that every count has, and a count's frame has no idle
+  /// position for it (the positions left out stay one run a group). Only
+  /// the order among evaluations the placer was free to take in any order
+  /// changes: what the links order (a chain of same-cycle links) stays.
+  SmallVector<unsigned> countPlaceOrder(ArrayRef<Node> nodes) const;
+  /// Whether the placer takes that order (`countPlaceOrder`), chosen once
+  /// by the frames (schedule): the frame is scheduled and the counts
+  /// planned in the netlist's order, then (`countOrderTrial`: a trial, which
+  /// ends with its counts planned and changes nothing a later schedule
+  /// keeps) with the first instance last, which is taken only where the
+  /// schedule's frame and every count's are no longer and one is shorter.
+  bool countFirstLast = false, countOrderChosen = false;
+  unsigned countOrderTrial = 0;
+  /// Whether a count may leave instances of class `c` out: a counted
+  /// model's, or a class's nested under one.
+  bool countMasked(int c) const {
+    return c >= 0 && size_t(c) < countedBy.size() &&
+           (countedBy[c] >= 0 || countedUnder[c] >= 0);
+  }
+  /// FoldScout's run-time enable (foldsim-union-alternatives): every value's
+  /// design united, the selected value a run-time input (`port`, a key a
+  /// value: `runtime-enable`). An instance of the united
+  /// design is of the values that have it (`foldscout.values`, its own and
+  /// its containers'): by class and instance, a bit a key (`of`). A selected
+  /// value is a run-time input as a count is: one more field of a
+  /// combination's index (the key's number), and one more element of each
+  /// of `countCombinations`, after the counts. At a value, the positions
+  /// that evaluate only instances of other values are left out, the
+  /// distances the schedule relied on checked as at a combination of counts
+  /// (planRuntimeCounts), and an instance of other values has no pass (as a
+  /// count masks one it leaves out). Off (`on` false) where every instance
+  /// is of every value.
+  struct RuntimeEnable {
+    bool on = false;
+    std::string port;
+    SmallVector<uint64_t> keys;
+    unsigned shift = 0, bits = 0;
+    SmallVector<SmallVector<uint64_t>> of;
+  } enable;
+  LogicalResult resolveRuntimeEnable();
 #ifdef FOLDSIM_PROFILE
   /// The copy's observer row (`got`, by name, in the state's order) laid out:
-  /// `placed` each field's bits by its lsb; cls.obsFields and obsRowBits.
   LogicalResult layoutRow(Class &cls, ArrayRef<std::pair<std::string, Value>> got,
                           std::map<unsigned, Value> &placed);
 #endif
+  /// Whether `counts` holds a selected value (its key's number, last).
+  bool withEnable(ArrayRef<unsigned> counts) const {
+    return enable.on && counts.size() > runtimeCounts.size();
+  }
+  bool enableHas(unsigned c, unsigned inst, unsigned k) const {
+    return !enable.on || c >= enable.of.size() || inst >= enable.of[c].size() ||
+           (enable.of[c][inst] >> k) & 1;
+  }
+  /// Whether an instance of class `c` is not of every value.
+  bool enableMasked(int c) const {
+    if (!enable.on || c < 0 || size_t(c) >= enable.of.size())
+      return false;
+    uint64_t all = enable.keys.size() >= 64 ? ~uint64_t(0)
+                                            : (uint64_t(1) << enable.keys.size()) - 1;
+    return llvm::any_of(enable.of[c], [&](uint64_t m) { return m != all; });
+  }
+  /// Whether a class's passes are masked by the counts or the value.
+  bool activityMasked(int c) const { return countMasked(c) || enableMasked(c); }
+  /// Whether a copy's registers can be a ring of flops (buildCopy): so few
+  /// instances, passed in a ring order.
+  bool ringEligible(const Class &cls) const;
+  /// The combinations of counts the simulator takes, each a count a model
+  /// (`runtimeCounts`' order): numbered by `countIndex`, a field of bits a
+  /// model on its own input (its count less its least) and one a port its
+  /// counts are listed for (their combination's rank there, `countKeys`);
+  /// `countCombinations` lists them.
+  unsigned countIndexBits = 0;
+  unsigned countIndex(ArrayRef<unsigned> counts) const {
+    unsigned index = 0;
+    for (auto [k, rc] : llvm::enumerate(runtimeCounts))
+      if (rc.with < 0 && rc.key < 0)
+        index |= (counts[k] - rc.min) << rc.shift;
+    for (auto &key : countKeys) {
+      unsigned row = 0;
+      for (; row < key.rows.size(); ++row)
+        if (llvm::all_of(llvm::enumerate(key.counts), [&](auto e) {
+              return counts[e.value()] == key.rows[row][e.index()];
+            }))
+          break;
+      assert(row < key.rows.size() && "counts no key of the port lists");
+      index |= row << key.shift;
+    }
+    if (withEnable(counts))
+      index |= counts.back() << enable.shift;
+    return index;
+  }
+  std::vector<SmallVector<unsigned, 2>> countCombinations;
+  /// Whether instance `inst` of class `c` is evaluated at the counts.
+  bool countActive(unsigned c, unsigned inst, ArrayRef<unsigned> counts) const;
+  /// Whether a reader of class `c` (-1: a netlist output) takes `piece`
+  /// from another instance at some counts: a reader outside a counted model
+  /// reads a child its parent's least count does not have as far from the
+  /// parent's last active child as the netlist's is from its last (child
+  /// r - max + n), in the copy that holds it.
+  bool moves(int c, const Piece &piece) const;
+  /// The one instance of a consumer whose pieces move with a count, where
+  /// one alone does (-1: none, or several).
+  int movingInstance(const Consumer &consumer) const;
+  /// The piece such a reader takes at the counts; none where the counts
+  /// leave no such instance.
+  std::optional<Piece> movedPiece(int c, const Piece &piece,
+                                  ArrayRef<unsigned> counts) const;
+  bool movedInstanceOf(int reader, unsigned &c, unsigned &inst,
+                       ArrayRef<unsigned> counts, bool &moving,
+                       bool fromEnd = false) const;
+  /// The counts, for a message: "count 3", or "counts A 3, B 2".
+  std::string countsName(ArrayRef<unsigned> counts) const;
+  /// The reads that move, as (producer class, reader class, instance): the
+  /// netlist's and every count's. A read of such a row by that reader may
+  /// be of any instance of the class (needsForward, takesNow,
+  /// hitsOnlyTakes).
+  std::set<std::tuple<int, int, uint64_t>> movingRows;
+  bool countRelative(int p, int c, uint64_t row) const {
+    return !movingRows.empty() && movingRows.count({p, c, row});
+  }
+  /// Whether any read of class `p` by class `c` moves with a count.
+  bool countMoves(int p, int c) const {
+    auto it = movingRows.lower_bound({p, c, 0});
+    return it != movingRows.end() && std::get<0>(*it) == p && std::get<1>(*it) == c;
+  }
+  /// The simulator's inputs that are run-time parameters (counts, latencies,
+  /// chain depths, runtime-inputs' ports), by input index, once built: each
+  /// held from before the target's reset.
+  SmallVector<unsigned> heldInputs;
+  /// The counted models, their classes and instances (in `collect`, once
+  /// the copies are split); then, once the consumers are known, the reads
+  /// that move, each with its alternatives (`Piece::alternative`).
+  LogicalResult resolveRuntimeCounts();
+  LogicalResult moveReads();
+  /// An output that is a constant of each instance and that a moving read
+  /// takes (propagateConstants): refused.
+  std::string countConstant;
+  LogicalResult parseRuntimeCounts();
+  /// `runtime-latencies`: a model's folded pipeline whose latency (its
+  /// layers, in target cycles) is a run-time input of the simulator, from
+  /// `min` to the netlist's (`max`); `stored`: whether the store holds the
+  /// last layer too (then a slot a layer, else one fewer).
+  struct RuntimeLatency {
+    std::string model;
+    unsigned fold = 0, max = 0, min = 0;
+    bool stored = false, found = false;
+  };
+  SmallVector<RuntimeLatency> runtimeLatencies;
+  /// The model of a class (its own name, or of the one its copy is of).
+  StringRef modelOf(const Class &cls) const;
+  /// The entry of pipeline `fold` of class `cls`'s model, or null.
+  RuntimeLatency *runtimeLatencyOf(const Class &cls, unsigned fold);
+  LogicalResult parseRuntimeLatencies();
+  /// `runtime-chains`: a model's reset shift chains (a group of them, as
+  /// ChainAnalysis finds them) whose depth is a run-time input, from `min`
+  /// to the netlist's (`max`).
+  struct RuntimeChain {
+    std::string model;
+    unsigned chain = 0, max = 0, min = 0;
+    bool found = false;
+  };
+  SmallVector<RuntimeChain> runtimeChains;
+  /// Whether FoldScout may move chains of class `cls`'s model.
+  bool movesChains(const Class &cls) const;
+  /// The groups of chains of `cls`'s model that move (runtime-chains, and
+  /// the valid chains of its pipelines of a run-time latency), at their
+  /// depth with a run-time tap; `before`: the chains' signature before the
+  /// pipelines were folded, which they must still be.
+  LogicalResult moveChainsOf(Class &cls, StringRef before);
+  LogicalResult planRuntimeCounts(const Choice &best, llvm::raw_ostream &os);
+  /// `runtime-inputs`: an input of a model that an input `port` of the
+  /// simulator feeds, in every instance, in place of the constants the
+  /// netlist ties it to. With a `table`, the port carries a key (a design
+  /// parameter's value) and the input takes the value listed for it;
+  /// without, the port is the input's value. Held from before the target's
+  /// reset, so it is static as a constant is (it makes no output late), but
+  /// its value is not the compiler's: nothing is folded through it.
+  struct RuntimeInput {
+    std::string model, input, port;
+    unsigned width = 0;
+    SmallVector<std::pair<uint64_t, APInt>> table;
+    /// The simulator's input (the first entry's of that port).
+    unsigned arg = 0;
+    /// The constant the netlist ties the input to (the design as
+    /// elaborated: the input's value at the simulator's reset default).
+    APInt tied;
+  };
+  SmallVector<RuntimeInput> runtimeInputs;
+  /// By (class, input): its entry in runtimeInputs.
+  DenseMap<std::pair<unsigned, unsigned>, unsigned> runtimeInputAt;
+  const RuntimeInput *runtimeInputOf(unsigned c, unsigned i) const {
+    auto it = runtimeInputAt.find({c, i});
+    return it == runtimeInputAt.end() ? nullptr : &runtimeInputs[it->second];
+  }
+  /// The run-time inputs of class `c` whose values the compiler can list:
+  /// every one a table, those of one port on the same keys (false: one is
+  /// the port's own value, or two tables of a port differ in their keys).
+  /// `rows`: the combinations of the ports' keys -- the tables of several
+  /// ports (a count's and an alternative's selector) meet at every
+  /// combination, of which the run matrix has some. `ports`: each port's
+  /// (stride, keys): its table's row at combination r is (r / stride) % keys.
+  bool runtimeRows(unsigned c, unsigned &rows,
+                   llvm::StringMap<std::pair<unsigned, unsigned>> &ports) const;
+  /// Whether `root`, in class `c`'s model, reads a run-time input through
+  /// logic alone.
+  bool readsRuntimeInput(unsigned c, Value root) const;
+  LogicalResult resolveRuntimeInputs();
+  /// The shortest frame of any count (`ii` without counts), and by netlist
+  /// output the most pushes due at once over the counts (empty without).
+  unsigned shortestFrame = 0;
+  SmallVector<unsigned> countDueMax;
+  /// Each combination of counts with its frame, as planRuntimeCounts
+  /// reports them (`foldsim.runtime_frames`).
+  std::vector<std::pair<SmallVector<unsigned, 2>, unsigned>> countFrames;
+  /// By combination of counts (`countIndex`): the runs of positions left
+  /// out, each [first, past), in order.
+  std::vector<SmallVector<std::pair<unsigned, unsigned>, 2>> countSkips;
+  /// By position: where the position after it is left out at some counts,
+  /// the positions the sequencer then steps to.
+  std::vector<SmallVector<unsigned, 1>> skipAfter;
+  /// runtime-counts with vmem-rings: each class's ring as planRuntimeCounts
+  /// planned it (the positions it kept and the distances it checked at each
+  /// combination of counts are that plan's); `countRingsDiffer` where a
+  /// class's ring, as built, is another (then every position is kept).
+  std::map<unsigned, foldsim::RingPlan> countRings;
+  bool countRingsPlanned = false, countRingsDiffer = false;
+  /// By class: whether, at every combination of counts, each instance the
+  /// counts have is first passed more host cycles after the state pass of
+  /// the one they have before it than they leave out instances between the
+  /// two (in the order of the state passes): a ring of the copy's registers
+  /// then turns once for each instance left out, a host cycle each, before
+  /// the next reads its head (`Class::ringTurns`). Empty: not planned.
+  std::vector<char> countTurnsFit;
+  /// Each combination's line of the report, as `countFrames` lists them.
+  std::vector<std::string> countLines;
+  /// runtime-counts with page engines that carry class memories alone
+  /// (vmem-on-engines): the counts' frames leave positions out, and each is
+  /// checked against the engines as assigned (checkCountEngines).
+  bool countEngines = false;
+  void checkCountEngines();
+  /// runtime-counts with page engines that carry page columns or HBM link
+  /// streams: their requests and writes move to positions the engines leave
+  /// free (assignPageEngines, once the copies are built), so the counts are
+  /// planned again then from the tables as placed, keeping more positions
+  /// only (`countEnginesPlaced`: that plan's; the frames first planned the
+  /// bounds the copies were built for).
+  bool countEnginesPlaced = false;
+  LogicalResult replanCountEngines();
+  /// runtime-counts with pages off chip, fetched directly on their own
+  /// controllers: a count's frame keeps each instance's positions from its
+  /// fetch to its write-back, and the simulator has no fetch and no
+  /// write-back of an instance left out.
+  bool countPages = false;
+  /// runtime-counts with HBM link streams, each on its own controller (rows
+  /// of one beat, no page engine, no mailbox): the streams are planned with
+  /// the schedule (planStreams), a count's frame keeps each landing of a
+  /// reader instance it has (its request, its positions to its pass, the
+  /// lead, the write before, its slot's last landing), and the simulator has
+  /// no request and no landing of a reader instance left out.
+  bool countStreams = false;
+  /// runtime-counts with state rows off chip (state-in-ram-pp in HBM, rows
+  /// of whole rows on their own controllers): the streamed instances and
+  /// their window slots are chosen after the schedule (chooseStreamWindows),
+  /// so the counts are planned again then (replanRuntimeCounts, from the
+  /// schedule's choice): a count's frame keeps each streamed instance's
+  /// positions from its prefetch to its state pass, and the simulator has no
+  /// prefetch of an instance left out.
+  bool countRowsOffChip = false, streamWindowsChosen = false;
+  std::optional<Choice> countChoice;
+  LogicalResult replanRuntimeCounts();
+  /// What a class's ring is planned from (planClassRing): its instances'
+  /// issues and uses; false with `why` where the class keeps its buffers.
+  bool ringInstances(const Class &cls, unsigned staggerMax,
+                     SmallVectorImpl<foldsim::RingInstance> &insts,
+                     std::string &why) const;
+  /// `vmem-stagger`: the most positions a request of the class may leave
+  /// after its pass (Class::staggerMax).
+  unsigned classStagger(const Class &cls) const;
+  /// vmem-fixed: a class's ring entries at their ceiling (0: not fixed).
+  unsigned ringFixedEntries(const Class &cls) const;
+  /// runtime-counts: the combination `index` keeps every position after all
+  /// (a rule found broken once the simulator's parts are placed): the
+  /// schedule's frame, and its line of the report.
+  void keepEveryPosition(unsigned index, const Twine &why);
+  /// The positions a host cycle after `pos` may hold, each with the frames
+  /// it is past `frames`: the next, at a frame's end the next frame's first
+  /// or idle (`ii`), and where a count leaves positions out, the one after.
+  void nextPositions(unsigned pos, int frames,
+                     SmallVectorImpl<std::pair<unsigned, int>> &next) const;
   /// Assigns the classes to SLR groups (`slrOf`): within the capacity, the
   /// shortest frame, then the fewest link bits between groups.
   LogicalResult chooseGroups();
@@ -1649,6 +2120,12 @@ private:
   SmallVector<bool> sllVm;
   SmallVector<unsigned> sllVmCount;
   std::array<unsigned, 3> sllVmW = {4, 1, 1};
+  /// FoldScout: the memories cleared at every apply (`foldsim.cleared`,
+  /// foldsim-generalize-sizes), each swept to zero after the simulator's
+  /// reset, before its first frame (clearMemories); the models' memories
+  /// that are, by name, for the check that each one was.
+  llvm::StringSet<> clearedModelMemories, virtualMemoryNames;
+  LogicalResult clearMemories();
   /// physical-domains: moves each class's tagged ops of `mod` (the
   /// simulator or an SLR group's module) into a module of its own, nested as
   /// the class tree.
@@ -1807,6 +2284,8 @@ private:
   /// ready passes and the error.
   std::string lastCycle;
   SmallVector<Node> lastCycleNodes;
+  /// The ready passes of a `ready-choice` that did not place, for the error.
+  SmallVector<bool> givenReady;
   /// The search for ready passes: the choices placed, and those not placed
   /// as no shorter than the best frame by their bound.
   unsigned searchPlaced = 0, searchPruned = 0;
@@ -2098,6 +2577,10 @@ private:
     unsigned port = 0, sources = 0;
     /// The first bit of the reader's input it is.
     unsigned at = 0;
+    /// runtime-counts: a reader instance takes these bits at some
+    /// combinations of counts and another producer instance's, or another
+    /// source's, at others (a read of the moving end).
+    bool moving = false;
   };
   /// `staged-links`: an early link of one producer instance kept in two
   /// registers, written at the producer's pass and copied to the one its
@@ -2111,6 +2594,27 @@ private:
   std::optional<std::pair<int, int>>
   stagedWindow(unsigned p, unsigned inst, unsigned reader,
                ArrayRef<unsigned> readers) const;
+  /// runtime-counts: a staged link of a class a count may leave instances
+  /// out of. A count's frame leaves positions out, so the host cycles between
+  /// the copy and the reads are each combination's own: the link is staged
+  /// where a position of the schedule's window (which holds at every
+  /// combination in the positions' order: a combination has fewer readers,
+  /// never others) is one that every combination with a reader instance of
+  /// the link keeps, the copy there landing in time for that combination's
+  /// first read and after the write and the reads of the frame before, in
+  /// that combination's host cycles (`countStagedAt`: the last such position,
+  /// or none). The frames are as planned without it: no position is kept for
+  /// a copy. Decided once the counts are planned (`countStagedPlanned`; none
+  /// before) and kept (`countStaged`, by producer, its instance, the reader
+  /// and its instances): planned again, the counts keep each decided copy's
+  /// position and its distance to the reads (planRuntimeCounts).
+  std::optional<int> countStagedAt(unsigned p, unsigned inst, unsigned reader,
+                                   ArrayRef<unsigned> readers, int low,
+                                   int high) const;
+  mutable std::map<std::tuple<unsigned, unsigned, unsigned, std::vector<unsigned>>,
+                   std::optional<int>>
+      countStaged;
+  bool countStagedPlanned = false;
   /// `staged-link-memories`: the staged links of one producer port's bits
   /// (producer, low, width) to one reader class, two or more, keep their
   /// first registers as one memory, an entry per producer instance they take
@@ -2258,6 +2762,11 @@ private:
     /// Per position (ii + 1): a write of a page of the pass before (its
     /// valid and page), `pages` positions after each producer pass.
     SmallVector<uint64_t> writeValid, writePage;
+    /// The tables' requests (a landing's each, in `landings`' order) and
+    /// writes (each producer pass's pages in turn), by position of the
+    /// stream, as setStreamTables last took them (runtime-counts: as an
+    /// engine placed them).
+    SmallVector<int> placedReq, placedWrite;
     /// Positions from a request to its landing: kLinkHbmLead, or less where
     /// the kept links' writes come later.
     unsigned lead = 0;
@@ -2643,7 +3152,12 @@ private:
   /// positions the engines' assignment chose (offChipRows' rows).
   struct PageRows {
     SmallVector<uint64_t> read, inst, page, write, wpage;
+    /// runtime-counts: each write's instance (empty: offChipWriteInst's).
+    SmallVector<uint64_t> winst;
   };
+  /// Off chip: each position's page write's instance (ii + 1 entries), as
+  /// offChipRows' write rows have them.
+  void offChipWriteInst(const Class &cls, SmallVectorImpl<uint64_t> &winstRow) const;
   std::map<unsigned, PageRows> pageRowsOf;
   /// Each carried column's engine and member index.
   std::map<std::pair<unsigned, unsigned>, std::pair<unsigned, unsigned>>
@@ -2779,9 +3293,14 @@ private:
   bool hitsOnlyTakes(unsigned p, unsigned c, ArrayRef<bool> takes,
                      ArrayRef<uint64_t> from) const;
   /// Whether a link of producer `p` whose reader takes `rows` is compacted.
-  bool compacted(unsigned p, size_t rows) const {
+  bool compacted(unsigned p, size_t rows, int reader) const {
     unsigned threads = classes[producers[p].cls].threads();
-    return compactLinks && threads > 1 && rows < threads;
+    // (runtime-counts: where a reader of the class takes an entry that
+    // moves with a count, the link keeps an entry an instance, which the
+    // reader's address reaches by count; where every reader instance's entry
+    // is the netlist's at every count, the entries taken, as without counts.)
+    return compactLinks && threads > 1 && rows < threads &&
+           !(countMasked(producers[p].cls) && countMoves(producers[p].cls, reader));
   }
   std::set<std::tuple<unsigned, unsigned, unsigned>> cutLinks;
   /// Counts, instance by instance, the zero-latency links on the paths into
@@ -2911,6 +3430,16 @@ void StaticFolder::inlineNetlists() {
             logicInstances.insert(inner);
           inner.setInstanceNameAttr(builder.getStringAttr(
               instance.getInstanceName() + "_" + inner.getInstanceName()));
+          // (FoldScout: an instance is of the values of an enable that its
+          // container is of too.)
+          if (auto outer = instance->getAttrOfType<ArrayAttr>("foldscout.values")) {
+            auto own = inner->getAttrOfType<ArrayAttr>("foldscout.values");
+            SmallVector<Attribute> both;
+            for (auto key : outer)
+              if (!own || llvm::is_contained(own, key))
+                both.push_back(key);
+            inner->setAttr("foldscout.values", builder.getArrayAttr(both));
+          }
         }
         clones.push_back(clone);
       }
@@ -3174,9 +3703,13 @@ LogicalResult StaticFolder::collect() {
     instanceOf[instance] = {it->second, cls.instances.size()};
     cls.instances.push_back(instance);
   }
+  if (failed(orderCountedInstances()))
+    return failure();
   if (nest && failed(nestInstances()))
     return failure();
   if (failed(splitCopies()))
+    return failure();
+  if (failed(resolveRuntimeCounts()))
     return failure();
 
   // The producers: the netlist's inputs, and the models' outputs.
@@ -3365,7 +3898,15 @@ LogicalResult StaticFolder::collect() {
                          consumer.pieces.emplace_back())))
       return failure();
   }
+  if (failed(resolveRuntimeInputs()) || failed(moveReads()) ||
+      failed(resolveRuntimeEnable()))
+    return failure();
   propagateConstants();
+  if (!countConstant.empty())
+    return netlist.emitError("runtime-counts: ")
+           << countConstant
+           << " is a constant of each instance, and a reader takes it from the "
+              "instance its count gives (not supported yet)";
   zeroStartOutputs();
   // Outputs of a model driven by the same value (a bus broadcast to several
   // children: a crossbar's data to each of its port arbiters) are one
@@ -3503,7 +4044,9 @@ void StaticFolder::propagateConstants() {
           cls.threads(), SmallVector<std::optional<APInt>>(numInputs));
       for (unsigned i = 0; i < numInputs; ++i) {
         int k = cls.consumerOf[i];
-        if (k < 0 || !isa<IntegerType>(cls.inputTypes[i]))
+        // (A run-time input's value is not the netlist's constant.)
+        if (k < 0 || !isa<IntegerType>(cls.inputTypes[i]) ||
+            runtimeInputOf(unsigned(c), i))
           continue;
         SmallVector<std::optional<APInt>> each;
         for (auto &pieces : consumers[k].pieces)
@@ -3540,6 +4083,14 @@ void StaticFolder::propagateConstants() {
             Pieces rebuilt;
             for (auto &q : pieces) {
               Piece piece = q;
+              // (runtime-counts: a read that moves with a count would take
+              // another instance's constant at each: refused by `collect`.)
+              if (q.producer == int(p) && countConstant.empty() &&
+                  (q.alternative || moves(consumer.cls, q)))
+                countConstant = "output '" + producers[p].name + "', which '" +
+                                consumer.name + "' reads,";
+              if (q.producer == int(p) && q.alternative)
+                continue;
               if (q.producer == int(p))
                 piece = Piece{-1, 0, 0, q.width,
                               each[q.inst].extractBits(q.width, q.low)};
@@ -3671,6 +4222,12 @@ void StaticFolder::zeroStartOutputs() {
     xored[key] = out;
     return out;
   };
+  // (With run-time inputs, counts or a run-time enable: by what each reader
+  // takes at each combination.)
+  if (!runtimeInputs.empty() || !runtimeCounts.empty() || enable.on) {
+    zeroStartByReads(initial, xorWith);
+    return;
+  }
   for (auto [c, cls] : llvm::enumerate(classes)) {
     auto *body = cls.model.getBodyBlock();
     unsigned numInputs = cls.inputNames.size();
@@ -3679,7 +4236,8 @@ void StaticFolder::zeroStartOutputs() {
         cls.threads(), SmallVector<std::optional<APInt>>(numInputs));
     for (unsigned i = 0; i < numInputs; ++i) {
       int k = cls.consumerOf[i];
-      if (k < 0 || !isa<IntegerType>(cls.inputTypes[i]))
+      if (k < 0 || !isa<IntegerType>(cls.inputTypes[i]) ||
+          runtimeInputOf(unsigned(c), i))
         continue;
       SmallVector<std::optional<APInt>> each;
       for (auto &pieces : consumers[k].pieces)
@@ -3695,15 +4253,32 @@ void StaticFolder::zeroStartOutputs() {
       int64_t width = hw::getBitWidth(value.getType());
       if (width <= 0)
         continue;
-      // The output's initial value in every instance.
+      // The output's initial value in every instance (runtime-inputs: and
+      // at every value its run-time inputs are listed to take -- every
+      // combination of their ports' values, where they are several ports';
+      // one that reads a run-time input and has not the same value at all
+      // of them, or reads one of no list, is written late).
       std::optional<APInt> start;
       bool uniform = true, known = true;
-      for (unsigned inst = 0; inst < cls.threads() && known; ++inst) {
+      unsigned rows = 1;
+      llvm::StringMap<std::pair<unsigned, unsigned>> rowPorts;
+      bool listed = runtimeRows(unsigned(c), rows, rowPorts), startMoves = false;
+      if (!listed)
+        rows = 1;
+      SmallVector<APInt> first;
+      for (unsigned at = 0; at < cls.threads() * rows && known; ++at) {
+        unsigned inst = at % cls.threads();
         DenseMap<Value, Attribute> values;
         for (unsigned i = 0; i < numInputs; ++i)
           if (statics[inst][i])
             values[body->getArgument(i)] =
                 IntegerAttr::get(cls.inputTypes[i], *statics[inst][i]);
+          else if (auto *ri = runtimeInputOf(unsigned(c), i); ri && listed) {
+            auto [stride, keys] = rowPorts.lookup(ri->port);
+            values[body->getArgument(i)] = IntegerAttr::get(
+                cls.inputTypes[i],
+                ri->table[(at / cls.threads() / stride) % keys].second);
+          }
         Value bits = value;
         if (!isa<IntegerType>(value.getType())) {
           auto cast = value.getDefiningOp<hw::BitcastOp>();
@@ -3722,6 +4297,15 @@ void StaticFolder::zeroStartOutputs() {
         if (start && *start != v)
           uniform = false;
         start = v;
+        if (at < cls.threads())
+          first.push_back(v);
+        else
+          startMoves |= first[inst] != v;
+      }
+      if (known ? startMoves : !listed && readsRuntimeInput(unsigned(c), value)) {
+        startLate.insert({cls.model.getOperation(), o});
+        ++zeroStartLate;
+        continue;
       }
       if (!known || !start || start->isZero())
         continue;
@@ -3737,14 +4321,20 @@ void StaticFolder::zeroStartOutputs() {
           APInt m = APInt::getZero(consumer.width);
           bool reads = false;
           unsigned at = 0;
+          // (runtime-counts: a read that moves with a count takes the
+          // output or another class's by the count: no one mask.)
+          bool moving = false;
           for (auto &piece : pieces) {
             if (piece.producer == int(p)) {
               reads = true;
-              m.insertBits(start->extractBits(piece.width, piece.low), at);
+              if (piece.alternative || moves(consumer.cls, piece))
+                moving = true;
+              else
+                m.insertBits(start->extractBits(piece.width, piece.low), at);
             }
             at += piece.width;
           }
-          if (reads && consumer.cls < 0) {
+              if (reads && (consumer.cls < 0 || moving)) {
             ok = false;  // the environment reads it
             break;
           }
@@ -3790,6 +4380,327 @@ void StaticFolder::zeroStartOutputs() {
                  << zeroStartLate << " written late (in their own frame)\n";
 }
 
+/// zeroStartOutputs where a model's constants, the instances kept or the
+/// logic selected are run-time values. An output's first value is asked
+/// where it is read alone: by a reader evaluated at a combination of the
+/// counts and the enable's value, from the instance the counts give it
+/// there (a read that moves with a count), at the values the model's
+/// run-time inputs take with that combination. Where every such first value
+/// of an output is the same, it is the output's mask; a reader's mask is its
+/// pieces' masks, and must be the same in each of its instances at every
+/// combination (whichever outputs and instances it then reads: a count's
+/// moving read of instances that start alike has one mask). An output of the
+/// netlist is a reader as any (`zeroStartEnv`: its first token the mask,
+/// each token pushed XORed back), but a folded bundle's field and a spec
+/// group's select, whose first tokens are built as zero. An output with no
+/// one first value, or under a reader with no one mask, is written late.
+void StaticFolder::zeroStartByReads(
+    llvm::function_ref<Attribute(Value, DenseMap<Value, Attribute> &)> initial,
+    llvm::function_ref<Value(OpBuilder &, Location, Value, const APInt &)> xorWith) {
+  // The combinations (with neither counts nor an enable: one, of none).
+  std::vector<SmallVector<unsigned, 2>> combos = countCombinations;
+  if (combos.empty())
+    combos.push_back({});
+  auto active = [&](int c, unsigned inst, ArrayRef<unsigned> counts) {
+    if (c < 0)
+      return true;
+    if (withEnable(counts) && !enableHas(unsigned(c), inst, counts.back()))
+      return false;
+    return runtimeCounts.empty() || countActive(unsigned(c), inst, counts);
+  };
+  auto constantOf = [](const Pieces &pieces) -> std::optional<APInt> {
+    std::optional<APInt> value;
+    for (auto &piece : pieces) {
+      if (piece.producer >= 0)
+        return std::nullopt;
+      value = value ? piece.constant.concat(*value) : piece.constant;
+    }
+    return value;
+  };
+  // By producer (a class's output): its first value in each instance at each
+  // row of its model's run-time inputs' values (row * instances + instance),
+  // and what is made of it.
+  struct Start {
+    bool output = false, known = false, late = false, read = false, differs = false;
+    unsigned cls = 0, index = 0;
+    SmallVector<APInt> at;
+    /// The one first value where it is read.
+    std::optional<APInt> mask;
+    bool masked() const { return !late && mask && !mask->isZero(); }
+  };
+  std::vector<Start> starts(producers.size());
+  // By class, by row: the combinations at which the model's run-time inputs
+  // take the row's values (a port that is neither a count's key nor the
+  // enable's: at every one).
+  std::vector<SmallVector<llvm::BitVector>> rowCombos(classes.size());
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    auto *body = cls.model.getBodyBlock();
+    unsigned numInputs = cls.inputNames.size();
+    // Each instance's static inputs' values (as propagateConstants takes them).
+    SmallVector<SmallVector<std::optional<APInt>>> statics(
+        cls.threads(), SmallVector<std::optional<APInt>>(numInputs));
+    for (unsigned i = 0; i < numInputs; ++i) {
+      int k = cls.consumerOf[i];
+      if (k < 0 || !isa<IntegerType>(cls.inputTypes[i]) ||
+          runtimeInputOf(unsigned(c), i))
+        continue;
+      SmallVector<std::optional<APInt>> each;
+      for (auto &pieces : consumers[k].pieces)
+        each.push_back(constantOf(pieces));
+      if (llvm::all_of(each, [](auto &v) { return v.has_value(); }))
+        for (auto [inst, v] : llvm::enumerate(each))
+          statics[inst][i] = v;
+    }
+    unsigned rows = 1;
+    llvm::StringMap<std::pair<unsigned, unsigned>> rowPorts;
+    bool listed = runtimeRows(unsigned(c), rows, rowPorts);
+    if (!listed)
+      rows = 1;
+    rowCombos[c].assign(rows, llvm::BitVector(combos.size(), true));
+    if (listed)
+      for (auto &entry : rowPorts) {
+        StringRef port = entry.getKey();
+        auto [stride, keys] = entry.getValue();
+        const RuntimeInput *ri = nullptr;
+        for (auto &[at, j] : runtimeInputAt)
+          if (at.first == c && runtimeInputs[j].port == port)
+            ri = &runtimeInputs[j];
+        for (unsigned row = 0; ri && row < rows; ++row) {
+          uint64_t key = ri->table[(row / stride) % keys].first;
+          for (auto [ci, counts] : llvm::enumerate(combos)) {
+            bool fits = true;
+            if (enable.on && enable.port == port && withEnable(counts))
+              if (auto it = llvm::find(enable.keys, key); it != enable.keys.end())
+                fits &= unsigned(it - enable.keys.begin()) == counts.back();
+            for (auto &ck : countKeys) {
+              if (ck.port != port)
+                continue;
+              for (auto &[value, r] : ck.rank)
+                if (value == key)
+                  for (auto [j, count] : llvm::enumerate(ck.counts))
+                    fits &= counts[count] == ck.rows[r][j];
+            }
+            if (!fits)
+              rowCombos[c][row].reset(ci);
+          }
+        }
+      }
+    auto *output = body->getTerminator();
+    for (unsigned o = 0; o < output->getNumOperands(); ++o) {
+      Value value = output->getOperand(o);
+      if (hw::getBitWidth(value.getType()) <= 0 || cls.producerOf[o] < 0)
+        continue;
+      auto &start = starts[cls.producerOf[o]];
+      start.output = true;
+      start.cls = c;
+      start.index = o;
+      start.known = true;
+      Value bits = value;
+      if (!isa<IntegerType>(value.getType())) {
+        auto cast = value.getDefiningOp<hw::BitcastOp>();
+        if (cast && isa<IntegerType>(cast.getInput().getType()))
+          bits = cast.getInput();
+        else
+          start.known = false;
+      }
+      for (unsigned at = 0; at < cls.threads() * rows && start.known; ++at) {
+        unsigned inst = at % cls.threads();
+        DenseMap<Value, Attribute> values;
+        for (unsigned i = 0; i < numInputs; ++i)
+          if (statics[inst][i])
+            values[body->getArgument(i)] =
+                IntegerAttr::get(cls.inputTypes[i], *statics[inst][i]);
+          else if (auto *ri = runtimeInputOf(unsigned(c), i); ri && listed) {
+            auto [stride, keys] = rowPorts.lookup(ri->port);
+            values[body->getArgument(i)] = IntegerAttr::get(
+                cls.inputTypes[i],
+                ri->table[(at / cls.threads() / stride) % keys].second);
+          }
+        if (auto attr = initial(bits, values))
+          start.at.push_back(cast<IntegerAttr>(attr).getValue());
+        else
+          start.known = false;
+      }
+      // (One that reads a run-time input of no list: any first value.)
+      if (!start.known && !listed && readsRuntimeInput(unsigned(c), value))
+        start.late = true;
+    }
+  }
+  // A netlist output whose tokens can take a mask.
+  auto maskable = [&](const Consumer &consumer) {
+    if (!foldPortsSpec.empty())
+      return false;
+    return llvm::none_of(specGroupSpecs, [&](const std::string &spec) {
+      return StringRef(spec).split('=').first == consumer.name;
+    });
+  };
+  // Every read of a consumer: fn(instance, combination, low bit in the
+  // consumer, the piece read (none: bits of a constant or of a netlist
+  // input)). A read of no instance at the counts is of any value: no read.
+  auto reads = [&](const Consumer &consumer,
+                   llvm::function_ref<void(unsigned, unsigned, unsigned, unsigned,
+                                           const Piece *)> fn) {
+    for (auto [inst, pieces] : llvm::enumerate(consumer.pieces))
+      for (auto [ci, counts] : llvm::enumerate(combos)) {
+        if (!active(consumer.cls, inst, counts))
+          continue;
+        unsigned at = 0;
+        for (auto &piece : pieces) {
+          if (piece.alternative)
+            continue;
+          if (piece.producer < 0 || producers[piece.producer].cls < 0) {
+            fn(inst, ci, at, piece.width, nullptr);
+          } else if (auto moved = movedPiece(consumer.cls, piece, counts)) {
+            Piece taken = *moved;
+            fn(inst, ci, at, piece.width, &taken);
+          }
+          at += piece.width;
+        }
+      }
+  };
+  // Each output's first values where it is read.
+  for (auto &consumer : consumers)
+    reads(consumer, [&](unsigned, unsigned ci, unsigned, unsigned, const Piece *piece) {
+      if (!piece)
+        return;
+      auto &start = starts[piece->producer];
+      if (!start.output || !start.known)
+        return;
+      start.read = true;
+      unsigned threads = classes[start.cls].threads();
+      bool any = false;
+      for (auto [row, at] : llvm::enumerate(rowCombos[start.cls])) {
+        if (!at.test(ci))
+          continue;
+        any = true;
+        const APInt &v = start.at[row * threads + piece->inst];
+        if (start.mask && *start.mask != v)
+          start.differs = true;
+        start.mask = v;
+      }
+      // (Read at a combination none of the model's rows is of: no value
+      // listed for it there.)
+      if (!any)
+        start.differs = true;
+    });
+  for (auto &start : starts)
+    if (start.output && start.known && start.differs)
+      start.late = true;
+  // The readers' masks: those of an element input and its ghosts, built by
+  // index, and of a netlist output that takes none, zero. An output under a
+  // reader's bits of no one mask is written late, until every reader has one.
+  std::vector<APInt> masks(consumers.size());
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto [k, consumer] : llvm::enumerate(consumers)) {
+      APInt mask = APInt::getZero(consumer.width), set = mask, bad = mask;
+      bool plain = consumer.ghostOf < 0 && consumer.indexOutput < 0 &&
+                   consumer.instElements.empty() && consumer.elements.empty() &&
+                   (consumer.cls >= 0 || maskable(consumer));
+      reads(consumer, [&](unsigned, unsigned, unsigned at, unsigned width,
+                          const Piece *piece) {
+        if (!width || at + width > consumer.width)
+          return;
+        APInt bits = APInt::getZero(width);
+        if (piece && starts[piece->producer].masked())
+          bits = starts[piece->producer].mask->extractBits(width, piece->low);
+        APInt here = APInt::getBitsSet(consumer.width, at, at + width);
+        APInt wide = bits.zext(consumer.width).shl(at);
+        bad |= (mask ^ wide) & set & here;
+        if (!plain)
+          bad |= wide;
+        mask = (mask & ~(here & ~set)) | (wide & ~set);
+        set |= here;
+      });
+      // (An element input's elements, read by index: no mask.)
+      auto unmasked = [&](const Pieces &pieces) {
+        for (auto &piece : pieces)
+          if (piece.producer >= 0 && starts[piece.producer].masked()) {
+            starts[piece.producer].late = true;
+            changed = true;
+          }
+      };
+      for (auto &pieces : consumer.elements)
+        unmasked(pieces);
+      for (auto &elements : consumer.instElements)
+        for (auto &pieces : elements)
+          unmasked(pieces);
+      if (!bad.isZero())
+        reads(consumer, [&](unsigned, unsigned, unsigned at, unsigned width,
+                            const Piece *piece) {
+          if (!piece || !width || at + width > consumer.width ||
+              !starts[piece->producer].masked() ||
+              !bad.intersects(APInt::getBitsSet(consumer.width, at, at + width)))
+            return;
+          starts[piece->producer].late = true;
+          changed = true;
+        });
+      masks[k] = mask;
+    }
+  }
+  for (auto [p, start] : llvm::enumerate(starts)) {
+    if (!start.output)
+      continue;
+    auto &cls = classes[start.cls];
+    if (start.late) {
+      startLate.insert({cls.model.getOperation(), start.index});
+      ++zeroStartLate;
+      if (getenv("FOLDSIM_START_LOG"))
+        llvm::errs() << "zero-start late: " << cls.name << " "
+                     << cls.outputNames[start.index] << " known " << start.known
+                     << " read " << start.read << " differs " << start.differs
+                     << " values " << start.at.size() << "\n";
+      continue;
+    }
+    // (Read at its zero bits alone, or by no one: as it is.)
+    bool taken = false;
+    if (start.masked())
+      for (auto [k, consumer] : llvm::enumerate(consumers)) {
+        if (masks[k].isZero())
+          continue;
+        reads(consumer, [&](unsigned, unsigned, unsigned, unsigned width,
+                            const Piece *piece) {
+          taken |= piece && piece->producer == int(p) &&
+                   !start.mask->extractBits(width, piece->low).isZero();
+        });
+        if (taken)
+          break;
+      }
+    if (!taken)
+      continue;
+    // The producer writes it XOR its initial value...
+    auto *output = cls.model.getBodyBlock()->getTerminator();
+    OpBuilder b(output);
+    output->setOperand(start.index, xorWith(b, output->getLoc(),
+                                            output->getOperand(start.index),
+                                            *start.mask));
+    ++zeroStarted;
+  }
+  // ... and each reader XORs it back at its input; a netlist output, in its
+  // tokens.
+  for (auto [k, consumer] : llvm::enumerate(consumers)) {
+    if (masks[k].isZero())
+      continue;
+    if (consumer.cls < 0) {
+      zeroStartEnv[consumer.name] = masks[k];
+      continue;
+    }
+    auto *rbody = classes[consumer.cls].model.getBodyBlock();
+    Value arg = rbody->getArgument(consumer.port);
+    OpBuilder rb = OpBuilder::atBlockBegin(rbody);
+    SmallVector<OpOperand *> uses;
+    for (auto &use : arg.getUses())
+      uses.push_back(&use);
+    Value fixed = xorWith(rb, arg.getLoc(), arg, masks[k]);
+    for (auto *use : uses)
+      use->set(fixed);
+  }
+  if (zeroStarted || zeroStartLate)
+    llvm::errs() << "foldsim-fold-static: zero-start: " << zeroStarted
+                 << " early outputs written XOR their initial value, "
+                 << zeroStartLate << " written late (in their own frame)\n";
+}
+
 LogicalResult StaticFolder::splitCopies() {
   llvm::StringMap<unsigned> copiesOf;
   for (auto &entry : copies) {
@@ -3828,9 +4739,17 @@ LogicalResult StaticFolder::splitCopies() {
     auto pick = [&](unsigned j, unsigned t) {
       return instances[interleaveCopies ? t * k + j : start(j) + t];
     };
+    auto index = [&](unsigned j, unsigned t) {
+      return interleaveCopies ? t * k + j : start(j) + t;
+    };
+    auto parents = classes[c].parentInst;
     classes[c].instances.clear();
+    classes[c].parentInst.clear();
     for (unsigned t = 0; t < count(0); ++t) {
       classes[c].instances.push_back(pick(0, t));
+      classes[c].splitIndex.push_back(index(0, t));
+      if (!parents.empty())
+        classes[c].parentInst.push_back(parents[index(0, t)]);
       instanceOf[pick(0, t)] = {c, t};
     }
     for (unsigned j = 1; j < k; ++j) {
@@ -3853,16 +4772,138 @@ LogicalResult StaticFolder::splitCopies() {
       copy.splitFrom = c;
       copy.parent = classes[c].parent;
       copy.depth = classes[c].depth;
-      unsigned index = classes.size();
+      unsigned classIndex = classes.size();
       for (unsigned t = 0; t < count(j); ++t) {
         auto instance = pick(j, t);
         copy.instances.push_back(instance);
-        instanceOf[instance] = {index, t};
+        copy.splitIndex.push_back(index(j, t));
+        if (!parents.empty())
+          copy.parentInst.push_back(parents[index(j, t)]);
+        instanceOf[instance] = {classIndex, t};
       }
       classes.push_back(std::move(copy));
     }
   }
   return success();
+}
+
+/// `runtime-counts`: a counted model's instances in the order of their
+/// names, a run of digits compared as a number (a generate loop's index:
+/// h_2 before h_10), the elaboration's order. The netlist's op order is
+/// not: foldsim-sort takes an instance once its inputs are, so instances
+/// reading other producers (reader i of unit i mod 8) come grouped by what
+/// they read, and "the first n" would not be the instances the design keeps
+/// at n. (Elsewhere the order is free: no model's instances move.)
+LogicalResult StaticFolder::orderCountedInstances() {
+  // (FOLDSIM_COUNT_NETLIST_ORDER: in the netlist's op order, for a test that
+  // the bench sees the difference.)
+  if (runtimeCountSpecs.empty() ||
+      (getenv("FOLDSIM_COUNT_NETLIST_ORDER") && countReadFirstSpecs.empty()))
+    return success();
+  std::set<std::string> counted;
+  for (auto &spec : runtimeCountSpecs) {
+    SmallVector<StringRef> group;
+    StringRef(spec).split('=').first.split(':').first.split(group, '+');
+    for (auto name : group)
+      counted.insert(name.str());
+  }
+  // (Runs of digits as numbers, the rest as text.)
+  auto key = [](StringRef name) {
+    SmallVector<std::pair<uint64_t, StringRef>> parts;
+    while (!name.empty()) {
+      size_t n = name.find_first_of("0123456789");
+      if (n) {
+        n = std::min(n, name.size());
+        parts.push_back({0, name.take_front(n)});
+        name = name.drop_front(n);
+        continue;
+      }
+      n = std::min(name.find_first_not_of("0123456789"), name.size());
+      uint64_t v = 0;
+      if (name.take_front(n).getAsInteger(10, v))
+        v = std::numeric_limits<uint64_t>::max();
+      parts.push_back({v + 1, StringRef()});
+      name = name.drop_front(n);
+    }
+    return parts;
+  };
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    if (!counted.count(cls.name))
+      continue;
+    llvm::stable_sort(cls.instances, [&](hw::InstanceOp x, hw::InstanceOp y) {
+      return key(x.getInstanceName()) < key(y.getInstanceName());
+    });
+    // count-read-first: the last instance numbered second, which every
+    // count keeps (it stands for instance n - 1: movedInstanceOf). Not
+    // where it reads the others through a late output (a chain of late
+    // links): it follows them all whatever its number, so nothing is read
+    // earlier, and the order would only part the chain's neighbours.
+    if (llvm::is_contained(countReadFirstSpecs, cls.name) && cls.instances.size() > 2) {
+      if (lastReadsLate(cls))
+        llvm::errs() << "foldsim-fold-static: count-read-first: '" << cls.name
+                     << "': its last instance reads the others through a late output; "
+                        "kept in order\n";
+      else
+        std::rotate(cls.instances.begin() + 1, cls.instances.end() - 1, cls.instances.end());
+    }
+    for (auto [t, instance] : llvm::enumerate(cls.instances))
+      instanceOf[instance] = {unsigned(c), unsigned(t)};
+  }
+  return success();
+}
+
+/// count-read-first: whether the last of a model's instances reads another
+/// of them through an output that may be late (combinational from an input,
+/// a memory read in the same cycle or an inner instance; registers,
+/// registered reads and constants stop it: conservatively, as analyze).
+bool StaticFolder::lastReadsLate(const Class &cls) const {
+  auto mayBeLate = [&](unsigned o) {
+    auto *body = hw::HWModuleOp(cls.model).getBodyBlock();
+    SmallVector<Value> stack{body->getTerminator()->getOperand(o)};
+    DenseSet<Value> seen;
+    while (!stack.empty()) {
+      Value v = stack.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (isa<BlockArgument>(v)) {
+        if (!isa<seq::ClockType>(v.getType()))
+          return true;
+        continue;
+      }
+      auto *op = v.getDefiningOp();
+      if (isa<seq::FirRegOp, hw::ConstantOp, hw::AggregateConstantOp>(op))
+        continue;
+      if (auto read = dyn_cast<seq::FirMemReadOp>(op)) {
+        auto memory = read.getMemory().getDefiningOp<seq::FirMemOp>();
+        if (memory && memory.getReadLatency() > 0)
+          continue;
+        return true;
+      }
+      if (isa<hw::InstanceOp>(op))
+        return true;
+      stack.append(op->operand_begin(), op->operand_end());
+    }
+    return false;
+  };
+  auto last = cls.instances.back();
+  SmallVector<Value> stack(last->operand_begin(), last->operand_end());
+  DenseSet<Value> seen;
+  while (!stack.empty()) {
+    Value v = stack.pop_back_val();
+    if (!seen.insert(v).second || isa<BlockArgument>(v))
+      continue;
+    auto *op = v.getDefiningOp();
+    if (auto from = dyn_cast<hw::InstanceOp>(op)) {
+      if (from.getModuleNameAttr().getAttr() == last.getModuleNameAttr().getAttr() &&
+          mayBeLate(cast<OpResult>(v).getResultNumber()))
+        return true;
+      continue;
+    }
+    // (Through the netlist's wiring.)
+    if (isa<comb::ExtractOp, comb::ConcatOp, comb::ReplicateOp, hw::BitcastOp>(op))
+      stack.append(op->operand_begin(), op->operand_end());
+  }
+  return false;
 }
 
 LogicalResult StaticFolder::nestInstances() {
@@ -3924,6 +4965,10 @@ LogicalResult StaticFolder::nestInstances() {
     for (auto [t, instance] : llvm::enumerate(cls.instances))
       instanceOf[instance] = {unsigned(c), unsigned(t)};
   }
+  for (auto &cls : classes)
+    if (cls.parent >= 0)
+      for (auto instance : cls.instances)
+        cls.parentInst.push_back(instanceOf.lookup(parentOf.lookup(instance)).second);
   return success();
 }
 
@@ -6147,7 +7192,20 @@ void StaticFolder::keepStreamMembers(const std::vector<LinkUse> &uses,
   // room of all but the tenth of its instances with the least (at least
   // linkHbmMinLead()).
   std::map<unsigned, SmallVector<int>> instRooms;
+  // runtime-counts: a member a reader instance takes at some counts only (a
+  // read of the moving end: another producer instance's row at another
+  // count) is not kept: a stream's requests and landings are of the rows the
+  // schedule's positions give, the same at every count, so the stream would
+  // land the row of the instance the most has, left out at a count below it.
+  // Its link is built as the rule's fallback, on chip, where the read is
+  // chosen by the counts.
+  // (FOLDSIM_COUNT_MOVING_STREAMS: kept as before, for a test that a count
+  // then fails.)
+  static const bool movingStreams = getenv("FOLDSIM_COUNT_MOVING_STREAMS");
+  auto movingUse = [&](const StreamRoom &r) { return r.use->moving && !movingStreams; };
   for (auto &r : rooms) {
+    if (movingUse(r))
+      continue;
     auto &st = linkStreams[r.member->second.stream];
     if (!st.twoSets) {
       if (r.most >= int(linkHbmMinLead()) && r.least <= r.most && r.late <= 0)
@@ -6211,14 +7269,16 @@ void StaticFolder::keepStreamMembers(const std::vector<LinkUse> &uses,
       }
       for (auto [x, i] : llvm::enumerate(r.use->readers))
         if (r.imost[x] >= int(st.lead) && r.ileast[x] <= int(st.lead) &&
-            r.ilate[x] <= 0 && st.lead >= linkHbmMinLead() && !st.excluded)
+            r.ilate[x] <= 0 && st.lead >= linkHbmMinLead() && !st.excluded &&
+            !movingUse(r))
           keep[i] = true;
         else
           no[i] = true;
       continue;
     }
     bool ok = r.most >= int(st.lead) && r.least <= int(st.lead) &&
-              r.late <= 0 && st.lead >= linkHbmMinLead() && !st.excluded;
+              r.late <= 0 && st.lead >= linkHbmMinLead() && !st.excluded &&
+              !movingUse(r);
     if (!ok)
       r.member->second.kept = false;
   }
@@ -6543,6 +7603,8 @@ void StaticFolder::setStreamTables(LinkStream &st, ArrayRef<int> requests,
                   &st.reqValid, &st.reqRow, &st.reqPage, &st.reqFlip,
                   &st.writeValid, &st.writePage})
     v->assign(ii + 1, 0);
+  st.placedReq.assign(requests.begin(), requests.end());
+  st.placedWrite.assign(writes.begin(), writes.end());
   st.shift = 0;
   // (With beats: a landing's beat b requested beats - 1 - b positions
   // before its request position, the last there; a page's beat b written
@@ -6742,6 +7804,23 @@ void StaticFolder::offChipRows(const Class &cls,
       wpageRow[wpos] = j;
     }
   }
+}
+
+void StaticFolder::offChipWriteInst(const Class &cls,
+                                    SmallVectorImpl<uint64_t> &winstRow) const {
+  if (auto it = pageRowsOf.find(unsigned(&cls - &classes[0]));
+      it != pageRowsOf.end() && !it->second.winst.empty()) {
+    winstRow.assign(it->second.winst.begin(), it->second.winst.end());
+    return;
+  }
+  // (Page j of each state pass's instance written at the j-th position after
+  // it, deferSpan on: offChipRows'.)
+  winstRow.assign(ii + 1, 0);
+  for (unsigned i = 0; i < cls.threads(); ++i)
+    for (unsigned j = 0; j < cls.page; ++j)
+      winstRow[unsigned(((cls.slot[kState][i] + 1 + int(cls.deferSpan) + int(j)) % int(ii) +
+                         int(ii)) %
+                        int(ii))] = i;
 }
 
 LogicalResult StaticFolder::assignPageEngines() {
@@ -7360,7 +8439,8 @@ LogicalResult StaticFolder::assignPageEngines() {
         rows = fixed;
         break;
       }
-      for (auto *row : {&rows.read, &rows.inst, &rows.page, &rows.write, &rows.wpage})
+      for (auto *row : {&rows.read, &rows.inst, &rows.page, &rows.write, &rows.wpage,
+                        &rows.winst})
         row->assign(ii + 1, 0);
       bool fits = true;
       // Writes first (each read must follow the frame before's write).
@@ -7381,6 +8461,7 @@ LogicalResult StaticFolder::assignPageEngines() {
           writes[wrap(q)] = 1;
           rows.write[wrap(q)] = 1;
           rows.wpage[wrap(q)] = j;
+          rows.winst[wrap(q)] = i;
           writeAt[i][j] = q;
           lastWrite = q;
         }
@@ -8375,6 +9456,8 @@ void StaticFolder::linkUses(std::vector<LinkUse> &uses) const {
       // Every source as buildSim keys them: a producer's bits, or one key
       // for all constants.
       std::set<std::pair<int, unsigned>> keys;
+      // (Those an instance takes at some counts only: `LinkUse::moving`.)
+      std::set<std::pair<unsigned, unsigned>> movingKeys;
       for (unsigned i = 0; i < threads; ++i) {
         unsigned base = 0;
         for (auto &piece : consumer.pieces[i]) {
@@ -8388,6 +9471,24 @@ void StaticFolder::linkUses(std::vector<LinkUse> &uses) const {
                 source.readers.push_back(i);
                 source.readerRows.push_back(piece.inst);
               }
+              // (runtime-counts: what each combination of counts gives in
+              // its place, another entry or another copy's output: a source.)
+              if (moves(consumer.cls, piece))
+                for (auto &counts : countCombinations) {
+                  auto moved = movedPiece(consumer.cls, piece, counts);
+                  if (!moved || (moved->producer == piece.producer &&
+                                 moved->inst == piece.inst))
+                    continue;
+                  keys.insert({moved->producer, moved->low + at - base});
+                  movingKeys.insert({unsigned(piece.producer), piece.low + at - base});
+                  movingKeys.insert({unsigned(moved->producer), moved->low + at - base});
+                  auto &source =
+                      sources[{unsigned(moved->producer), moved->low + at - base}];
+                  if (source.rows.insert(moved->inst).second) {
+                    source.readers.push_back(i);
+                    source.readerRows.push_back(moved->inst);
+                  }
+                }
             } else {
               keys.insert({-1, 0});
             }
@@ -8405,6 +9506,7 @@ void StaticFolder::linkUses(std::vector<LinkUse> &uses) const {
         use.port = consumer.port;
         use.sources = keys.size();
         use.at = at;
+        use.moving = movingKeys.count(key) != 0;
         uses.push_back(std::move(use));
       }
       at = end;
@@ -8501,6 +9603,24 @@ StaticFolder::stagedWindow(unsigned p, unsigned inst, unsigned reader,
   // registered at its producer's group and read into its reader's.
   if (!slrOf.empty() && slrOf[producer.cls] != slrOf[reader])
     return std::nullopt;
+  // (runtime-counts: a link of a class a count may leave instances out of
+  // is staged where every combination of counts keeps the copy, below; not
+  // one whose reads move with the count.)
+  bool masked = countMasked(producer.cls) || countMasked(int(reader));
+  std::tuple<unsigned, unsigned, unsigned, std::vector<unsigned>> countKey;
+  if (masked) {
+    if (countMoves(producer.cls, int(reader)))
+      return std::nullopt;
+    countKey = {p, inst, reader, std::vector<unsigned>(readers.begin(), readers.end())};
+    auto it = countStaged.find(countKey);
+    if (it != countStaged.end()) {
+      if (!it->second)
+        return std::nullopt;
+      return std::make_pair(*it->second, *it->second);
+    }
+    if (!countStagedPlanned)
+      return std::nullopt;
+  }
   auto &pcls = classes[producer.cls];
   // The producer's write: at the end of its pass's slot, visible after it.
   int written = producer.atReady
@@ -8532,9 +9652,95 @@ StaticFolder::stagedWindow(unsigned p, unsigned inst, unsigned reader,
   int shift = stagedDirect(reader) ? 1 : 0;
   int low = std::max(written + 1, last - 1 + shift) - int(ii);
   int high = std::min(written, first - 2 + shift);
+  if (masked) {
+    auto at = low > high ? std::nullopt
+                         : countStagedAt(p, inst, reader, readers, low, high);
+    countStaged[countKey] = at;
+    if (!at)
+      return std::nullopt;
+    return std::make_pair(*at, *at);
+  }
   if (low > high)
     return std::nullopt;
   return std::make_pair(low, high);
+}
+
+std::optional<int> StaticFolder::countStagedAt(unsigned p, unsigned inst,
+                                               unsigned reader,
+                                               ArrayRef<unsigned> readers, int low,
+                                               int high) const {
+  auto &producer = producers[p];
+  auto &pcls = classes[producer.cls];
+  auto &rcls = classes[reader];
+  int frame = int(ii);
+  int written = producer.atReady ? pcls.readySlots(producer.readyLevel)[inst]
+                                 : pcls.slot[kState][inst];
+  int shift = stagedDirect(reader) ? 1 : 0;
+  auto wrapPos = [&](int x) { return ((x % frame) + frame) % frame; };
+  auto frameOf = [&](int x) {
+    return x >= 0 ? x / frame : -((-x + frame - 1) / frame);
+  };
+  // Each combination with a reader instance of the link: the host cycle of
+  // each position there, its reads, and whether it has the producer.
+  struct At {
+    SmallVector<int> at;
+    SmallVector<int, 4> reads;
+    bool writes;
+  };
+  std::vector<At> combinations;
+  for (auto &counts : countCombinations) {
+    At c;
+    for (unsigned i : readers) {
+      if (!countActive(reader, i, counts))
+        continue;
+      c.reads.push_back(rcls.readSlot(kState, 0, i));
+      for (unsigned l = 0; l < rcls.readyLevels; ++l)
+        c.reads.push_back(rcls.readSlot(kReady, l, i));
+    }
+    if (c.reads.empty())
+      continue;
+    c.writes = countActive(unsigned(producer.cls), inst, counts);
+    unsigned index = countIndex(counts);
+    if (index >= countSkips.size())
+      return std::nullopt;
+    llvm::BitVector out(ii);
+    for (auto [from, to] : countSkips[index])
+      out.set(from, to);
+    c.at.assign(ii + 1, 0);
+    for (unsigned q = 0; q < ii; ++q)
+      c.at[q + 1] = c.at[q] + (out.test(q) ? 0 : 1);
+    // (The copy's position itself kept: marked by a host cycle of -1.)
+    for (unsigned q = 0; q < ii; ++q)
+      if (out.test(q))
+        c.at[q] = -1 - c.at[q];
+    combinations.push_back(std::move(c));
+  }
+  for (int t = high; t >= low && t > high - frame; --t) {
+    bool holds = true;
+    for (auto &c : combinations) {
+      int length = c.at[ii];
+      auto kept = [&](int x) { return c.at[wrapPos(x)] >= 0; };
+      auto time = [&](int x) {
+        int a = c.at[wrapPos(x)];
+        return frameOf(x) * length + (a >= 0 ? a : -1 - a);
+      };
+      // The copy made; in time for each read of the frame; after each read
+      // of the frame before (its read register loaded a host cycle before
+      // it); after the write it takes has landed, no later than the next.
+      holds = kept(t);
+      for (int r : c.reads)
+        holds = holds && time(r) - time(t) >= 2 - shift &&
+                time(t) - time(r - frame) >= shift - 1;
+      if (c.writes)
+        holds = holds && time(t) - time(written - frame) >= 1 &&
+                time(t) <= time(written);
+      if (!holds)
+        break;
+    }
+    if (holds)
+      return t;
+  }
+  return std::nullopt;
 }
 
 void StaticFolder::planStagedMemories() {
@@ -8563,7 +9769,7 @@ void StaticFolder::planStagedMemories() {
     if (producer.late)
       continue;
     unsigned threads = classes[producer.cls].threads();
-    bool compact = compacted(use.producer, use.rows.size());
+    bool compact = compacted(use.producer, use.rows.size(), int(use.reader));
     unsigned entries = compact ? use.rows.size() : threads;
     if (entries != 1)
       continue;
@@ -9111,6 +10317,98 @@ static void takeSlot(llvm::BitVector &taken, int at, unsigned period) {
   taken.set(bit);
 }
 
+SmallVector<unsigned> StaticFolder::countPlaceOrder(ArrayRef<Node> nodes) const {
+  SmallVector<unsigned> order(nodes.size());
+  for (unsigned n = 0; n < nodes.size(); ++n)
+    order[n] = n;
+  if (!countFirstLast || runtimeCounts.empty() || countedBy.size() != classes.size())
+    return order;
+  // Each instance's key, from its outermost counted ancestor down: of a
+  // counted class its parent's group, whether it is the one taken last
+  // (`held`), and its number in the model; of a class nested under one, its
+  // own number. The instances in the order of their keys take the places of
+  // the same instances ordered with none held.
+  using Key = SmallVector<unsigned, 8>;
+  SmallVector<llvm::BitVector> held(classes.size());
+  bool any = false;
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    if (countedBy[c] < 0)
+      continue;
+    auto &rc = runtimeCounts[countedBy[c]];
+    held[c].resize(cls.threads());
+    std::map<unsigned, SmallVector<unsigned>> groups;
+    for (unsigned i = 0; i < cls.threads(); ++i)
+      groups[countNumber[c][i] / rc.max].push_back(i);
+    for (auto &[g, insts] : groups) {
+      if (insts.size() < 3)
+        continue;
+      llvm::sort(insts, [&, c = c](unsigned x, unsigned y) {
+        return countNumber[c][x] < countNumber[c][y];
+      });
+      held[c].set(insts[0]);
+      any = true;
+    }
+  }
+  if (!any)
+    return order;
+  std::function<void(unsigned, unsigned, bool, Key &)> keyOf =
+      [&](unsigned c, unsigned i, bool withHeld, Key &key) {
+        auto &cls = classes[c];
+        if (cls.parent >= 0 && !cls.parentInst.empty()) {
+          auto [pc, pi] = countParent(c, i);
+          if (countMasked(int(pc)))
+            keyOf(pc, pi, withHeld, key);
+        }
+        if (countedBy[c] >= 0) {
+          auto &rc = runtimeCounts[countedBy[c]];
+          key.push_back(countNumber[c][i] / rc.max);
+          key.push_back(withHeld && held[c].test(i));
+          key.push_back(countNumber[c][i]);
+        } else {
+          key.push_back(0);
+          key.push_back(0);
+          key.push_back(i);
+        }
+      };
+  std::map<std::tuple<unsigned, unsigned, unsigned, unsigned>, unsigned> nodeOf;
+  for (auto [n, node] : llvm::enumerate(nodes))
+    nodeOf[{node.cls, unsigned(node.pass), node.level, node.inst}] = unsigned(n);
+  // (Each class's instance: the one whose place it takes.)
+  std::vector<SmallVector<unsigned>> takes(classes.size());
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    if (!countMasked(int(c)))
+      continue;
+    auto sorted = [&, c = c](bool withHeld) {
+      std::vector<Key> key(cls.threads());
+      SmallVector<unsigned> insts;
+      for (unsigned i = 0; i < cls.threads(); ++i) {
+        keyOf(unsigned(c), i, withHeld, key[i]);
+        insts.push_back(i);
+      }
+      llvm::stable_sort(insts, [&](unsigned x, unsigned y) { return key[x] < key[y]; });
+      return insts;
+    };
+    auto plain = sorted(false), moved = sorted(true);
+    takes[c].assign(cls.threads(), 0);
+    for (unsigned k = 0; k < cls.threads(); ++k)
+      takes[c][moved[k]] = plain[k];
+  }
+  for (auto [n, node] : llvm::enumerate(nodes)) {
+    if (takes[node.cls].empty())
+      continue;
+    auto it = nodeOf.find({node.cls, unsigned(node.pass), node.level,
+                           takes[node.cls][node.inst]});
+    // (An evaluation only some instances have: the netlist's order.)
+    if (it == nodeOf.end()) {
+      for (unsigned m = 0; m < nodes.size(); ++m)
+        order[m] = m;
+      return order;
+    }
+    order[n] = it->second;
+  }
+  return order;
+}
+
 unsigned StaticFolder::place(ArrayRef<bool> ready,
                              SmallVectorImpl<SmallVector<int>> &slots,
                              ReadyWrites &writes, unsigned below) {
@@ -9175,10 +10473,11 @@ unsigned StaticFolder::place(ArrayRef<bool> ready,
   SmallVector<unsigned> waiting(nodes.size(), 0);
   for (unsigned n = 0; n < nodes.size(); ++n)
     waiting[n] = preds[n].size();
+  auto order = countPlaceOrder(nodes);
   auto cmp = [&](unsigned a, unsigned b) {
     if (height[a] != height[b])
       return height[a] < height[b];
-    return a > b;
+    return order[a] > order[b];
   };
   std::vector<unsigned> heap;
   for (unsigned n = 0; n < nodes.size(); ++n)
@@ -9517,10 +10816,11 @@ unsigned StaticFolder::placeModulo(
   if (getenv("FOLDSIM_SEARCH_LOG"))
     llvm::errs() << "foldsim-fold-static: modulo lower bound " << lower
                  << " set by " << lowerWhy << "\n";
+  auto order = countPlaceOrder(nodes);
   auto cmp = [&](unsigned a, unsigned b) {
     if (height[a] != height[b])
       return height[a] < height[b];
-    return a > b;
+    return order[a] > order[b];
   };
   SmallVector<bool> feedsOutput(producers.size(), false);
   // The netlist outputs each producer feeds, for its slack.
@@ -10587,8 +11887,13 @@ StaticFolder::Choice StaticFolder::searchReady() {
   // it, and is not placed (the result is the same; the search is not).
   auto bound = [&](const SmallVector<bool> &ready) {
     unsigned b = 0;
-    for (auto [c, cls] : llvm::enumerate(classes))
-      b = std::max(b, cls.threads() * (ready[c] ? 2u : 1u));
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      unsigned run = cls.threads();
+      // (The instances never run take no slot: findNeverRun.)
+      if (c < neverRun.size())
+        run -= unsigned(llvm::count_if(neverRun[c], [](int n) { return n >= 0; }));
+      b = std::max(b, run * (ready[c] ? 2u : 1u));
+    }
     return b;
   };
   auto tryReady = [&](const SmallVector<bool> &ready, bool orEqual = false) {
@@ -10775,6 +12080,9 @@ StaticFolder::Choice StaticFolder::searchReady() {
     tryReady(ready);
     splitReady = before;
     stateOnly = best.moved;
+    // (A choice given that does not place: its own cycle is the one named.)
+    if (!best.length)
+      givenReady.assign(ready.begin(), ready.end());
     return best;
   }
   // Where no choice of one ready pass per class places: outputs moved out of
@@ -13087,7 +14395,7 @@ void StaticFolder::exportTransfers() {
     StringRef timing =
         !producer.late ? "early"
         : zeroLink(use.producer, use.reader, use.port) ? "zero" : "late";
-    bool compact = compacted(use.producer, use.rows.size());
+    bool compact = compacted(use.producer, use.rows.size(), int(use.reader));
     unsigned entries = compact ? use.rows.size() : pcls.threads();
     bool banked = !producer.late;
     StringRef kind =
@@ -13309,7 +14617,7 @@ void StaticFolder::reportLinks(raw_ostream &os) {
     auto &producer = producers[use.producer];
     bool banked = !producer.late;
     unsigned threads = classes[producer.cls].threads();
-    bool compact = compacted(use.producer, use.rows.size());
+    bool compact = compacted(use.producer, use.rows.size(), int(use.reader));
     unsigned entries = compact ? use.rows.size() : threads;
     uint64_t full = linkDepth(threads, banked);
     StringRef kind;
@@ -13679,6 +14987,10 @@ SmallVector<unsigned> StaticFolder::undecodedClasses() {
 }
 
 LogicalResult StaticFolder::schedule() {
+  // (The search's counts as this schedule found them: a schedule made again
+  // for the counts' order, below, reports its own search alone.)
+  unsigned placedBefore = searchPlaced, prunedBefore = searchPruned,
+           triedBefore = moduloTotal;
   chainCuts();
   auto late = [](const Class &cls) {
     return llvm::any_of(cls.late, [](bool late) { return late; });
@@ -13715,6 +15027,8 @@ LogicalResult StaticFolder::schedule() {
     SmallVector<bool> ready(classes.size(), false);
     for (auto [c, cls] : llvm::enumerate(classes))
       ready[c] = late(cls);
+    if (!givenReady.empty())
+      ready = givenReady;
     auto diag = netlist.emitError("the evaluations of a frame depend on each "
                                   "other in a cycle for every choice of ready "
                                   "passes");
@@ -13750,6 +15064,9 @@ LogicalResult StaticFolder::schedule() {
   bool unpaged = false;
   for (auto &cls : classes)
     if (cls.page && !pagesAny(cls)) {
+      // (A trial of the counts' order changes nothing: not taken.)
+      if (countOrderTrial)
+        return failure();
       llvm::errs() << "foldsim-fold-static: " << cls.name
                    << " has no register to page (its ready passes read them "
                       "all); not paged\n";
@@ -13773,11 +15090,24 @@ LogicalResult StaticFolder::schedule() {
     linkUses(uses);
     keepStreamMembers(uses, rooms);
     bool excluded = false;
+    // (runtime-counts: the streams with a member read at the moving end of
+    // a count, which keepStreamMembers leaves on chip: named.)
+    std::set<unsigned> movingStreams;
+    for (auto &r : rooms)
+      if (r.use->moving)
+        movingStreams.insert(r.member->second.stream);
     for (auto [k, st] : llvm::enumerate(linkStreams))
       if (!st.excluded && !st.kept) {
+        if (countOrderTrial)
+          return failure();
         llvm::errs() << "foldsim-fold-static: link stream " << modelOf(st.pcls)
                      << " -> " << modelOf(st.rcls) << " keeps no member at II "
-                     << ii << "; scheduled again without its spacing\n";
+                     << ii
+                     << (movingStreams.count(unsigned(k))
+                             ? " (runtime-counts: a member read at the moving end of a "
+                               "count is kept on chip)"
+                             : "")
+                     << "; scheduled again without its spacing\n";
         laidOutStreams[k].excluded = true;
         excluded = true;
       }
@@ -13790,11 +15120,16 @@ LogicalResult StaticFolder::schedule() {
   // scheduled again (until none is left, at most 4 rounds: each round's
   // schedule may leave another class irregular).
   if (affineAuto && affineAutoRounds < 4 && !affineSlots) {
-    ++affineAutoRounds;
     auto undecoded = undecodedClasses();
     // (A class already affine whose tables still do not decode is not
     // marked again: another round would not change it.)
     llvm::erase_if(undecoded, [&](unsigned c) { return affineOf(c); });
+    if (countOrderTrial) {
+      if (!undecoded.empty())
+        return failure();
+    } else {
+      ++affineAutoRounds;
+    }
     // A class whose affine placement would bound the frame past this II
     // (its evaluations at one stride, the largest of its pass, link and
     // serial spacings: an affine group's slots) stays as scheduled, its
@@ -13984,6 +15319,70 @@ LogicalResult StaticFolder::schedule() {
                                  : std::string())
              << "\n";
   }
+  if (failed(planRuntimeCounts(best, os)))
+    return failure();
+  if (countOrderTrial)
+    return success();
+  if (countFirstLast)
+    os << "  runtime counts placed with each group's first instance last (no frame "
+          "longer, one shorter)\n";
+  // runtime-counts: the order the placer takes the counted instances in,
+  // chosen by the frames. This schedule is the netlist's order's; the frame
+  // is scheduled and the counts planned once more with each group's first
+  // instance last (countPlaceOrder; a trial: its errors are not reported,
+  // and it is not taken where it would change what a later schedule keeps),
+  // and that order stays only where no frame is longer -- the schedule's and
+  // every count's -- and one is shorter. Either way the frame is then
+  // scheduled as if for the first time, in the order chosen.
+  if (!countOrderChosen && !runtimeCounts.empty() &&
+      llvm::any_of(runtimeCounts, [](const RuntimeCount &rc) { return rc.max >= 3; })) {
+    countOrderChosen = true;
+    unsigned frame = ii;
+    auto frames = countFrames;
+    ++countOrderTrial;
+    countFirstLast = true;
+    bool placed;
+    {
+      ScopedDiagnosticHandler quiet(netlist.getContext(),
+                                    [](Diagnostic &) { return success(); });
+      placed = succeeded(schedule());
+    }
+    --countOrderTrial;
+    bool shorter = false;
+    placed = placed && ii <= frame && countFrames.size() == frames.size();
+    for (size_t k = 0; placed && k < frames.size(); ++k) {
+      placed = countFrames[k].first == frames[k].first &&
+               countFrames[k].second <= frames[k].second;
+      shorter |= countFrames[k].second < frames[k].second;
+    }
+    countFirstLast = placed && (shorter || ii < frame);
+    searchPlaced = placedBefore;
+    searchPruned = prunedBefore;
+    moduloTotal = triedBefore;
+    return schedule();
+  }
+  for (auto &ri : runtimeInputs) {
+    os << "  runtime input " << ri.model << ":" << ri.input << " (" << ri.width
+       << " bits): " << ri.port;
+    for (auto [k, row] : llvm::enumerate(ri.table))
+      os << (k ? ", " : " = ") << row.first << ": " << llvm::toString(row.second, 10, false);
+    os << "\n";
+  }
+  // (A key that is none of a port's listed values starts no frame.)
+  SmallVector<StringRef> keyed;
+  for (auto &ri : runtimeInputs)
+    if (!ri.table.empty() && !llvm::is_contained(keyed, ri.port)) {
+      keyed.push_back(ri.port);
+      os << "  runtime port " << ri.port << ": a value not listed starts no frame, "
+         << ri.port << "_unlisted high\n";
+    }
+  // (A port that lists counts alone, likewise.)
+  for (auto &rc : runtimeCounts)
+    if (!rc.from.empty() && !llvm::is_contained(keyed, StringRef(rc.from))) {
+      keyed.push_back(rc.from);
+      os << "  runtime port " << rc.from << ": a value not listed starts no frame, "
+         << rc.from << "_unlisted high\n";
+    }
   for (auto &cls : classes) {
     os << "  " << cls.name << " x" << cls.threads()
        << (cls.readyLevels > 1
@@ -14123,12 +15522,61 @@ static void addBit(SmallVectorImpl<std::tuple<Value, unsigned, unsigned>> &runs,
   runs.push_back({value, bit, 1});
 }
 
+/// Bit `bit` of `value` followed back through wiring alone (extracts,
+/// concatenations, bit casts, array slices, gets and creations at constant
+/// indices): the value and bit it is a copy of.
+static std::pair<Value, unsigned> wireOf(Value value, unsigned bit) {
+  for (;;) {
+    auto *op = value.getDefiningOp();
+    if (!op)
+      return {value, bit};
+    if (auto extract = dyn_cast<comb::ExtractOp>(op)) {
+      value = extract.getInput();
+      bit += extract.getLowBit();
+    } else if (auto cast = dyn_cast<hw::BitcastOp>(op)) {
+      value = cast.getInput();
+    } else if (isa<comb::ConcatOp, hw::ArrayCreateOp, hw::ArrayConcatOp>(op)) {
+      // (Operands high first.)
+      bool found = false;
+      for (unsigned i = op->getNumOperands(); i-- > 0;) {
+        unsigned w = unsigned(hw::getBitWidth(op->getOperand(i).getType()));
+        if (bit < w) {
+          value = op->getOperand(i);
+          found = true;
+          break;
+        }
+        bit -= w;
+      }
+      if (!found)
+        return {value, bit};
+    } else if (auto slice = dyn_cast<hw::ArraySliceOp>(op)) {
+      auto index = slice.getLowIndex().getDefiningOp<hw::ConstantOp>();
+      if (!index)
+        return {value, bit};
+      unsigned w = unsigned(hw::getBitWidth(
+          hw::type_cast<hw::ArrayType>(slice.getInput().getType()).getElementType()));
+      value = slice.getInput();
+      bit += unsigned(index.getValue().getZExtValue()) * w;
+    } else if (auto get = dyn_cast<hw::ArrayGetOp>(op)) {
+      auto index = get.getIndex().getDefiningOp<hw::ConstantOp>();
+      if (!index)
+        return {value, bit};
+      unsigned w = unsigned(hw::getBitWidth(get.getType()));
+      value = get.getInput();
+      bit += unsigned(index.getValue().getZExtValue()) * w;
+    } else {
+      return {value, bit};
+    }
+  }
+}
+
 static bool inCone(Operation *op) {
   if (!op || op->getNumRegions() || isa<hw::InstanceOp, hw::OutputOp>(op))
     return false;
   auto ns = op->getDialect()->getNamespace();
   return ns == "comb" || ns == "hw";
 }
+
 
 /// Folds the fixed-latency pipelines of `model`, of `threads` instances, as
 /// `foldsim-fame5` does: an unthreaded copy of each on the host clock, fed the
@@ -14147,7 +15595,8 @@ static LogicalResult foldPipelines(
     hw::HWModuleOp model, unsigned threads, uint64_t aheadBits,
     unsigned stageLevels, std::unique_ptr<Folding> &out,
     function_ref<bool(unsigned, uint64_t, unsigned)> inHbm = {},
-    bool landingRing = false) {
+    bool landingRing = false,
+    function_ref<bool(unsigned, unsigned, bool)> runtimeDepth = {}) {
   auto *body = model.getBodyBlock();
   ImplicitLocOpBuilder b(model.getLoc(), body->getTerminator());
   foldsim::PipelineAnalysis analysis(model);
@@ -14242,7 +15691,50 @@ static LogicalResult foldPipelines(
     unsigned outAt = depth + 1;
     unsigned readable = outAt + 2;
     unsigned firstRead = stored ? 2 * layers : 2 * (layers - 1);
-    if (readable > firstRead)
+    // `runtime-latencies`: its slots in turn a run-time count (the copy
+    // checks its least against the frame).
+    bool runtime = runtimeDepth && runtimeDepth(pi, layers, stored);
+    // Its copy passes the layers of delay alone (each bit a copy of a bit of
+    // the layer before): a result is the same however many host cycles the
+    // copy takes, and it then lands as soon as the logic's layers allow,
+    // which is what bounds the least latency. (The copy's value of such a
+    // bit is its data's, a word that reads the register's own other bits:
+    // no cycle bit by bit, and the canonicalizer leaves none.)
+    SmallVector<bool> delayLayer(layers + 1, false);
+    if (runtime && !stageLevels && p.boxes.empty()) {
+      for (unsigned k = 2; k <= layers; ++k)
+        delayLayer[k] = true;
+      for (auto ri : p.registers) {
+        auto &reg = registers[ri];
+        for (unsigned bit = 0; bit < reg.layer.size(); ++bit) {
+          unsigned k = reg.layer[bit];
+          if (reg.pipeline[bit] != pi || k < 2 || !delayLayer[k])
+            continue;
+          auto [from, at] = wireOf(reg.data, bit);
+          bool copy = false;
+          for (auto rj : p.registers)
+            if (registers[rj].reg.getResult() == from &&
+                at < registers[rj].layer.size() &&
+                registers[rj].pipeline[at] == pi &&
+                registers[rj].layer[at] == k - 1)
+              copy = true;
+          if (!copy)
+            delayLayer[k] = false;
+        }
+      }
+      // (Of the copy's layers: the last stays the target's unless stored.)
+      for (unsigned k = 2; k <= depth; ++k)
+        if (delayLayer[k]) {
+          --outAt;
+          --readable;
+        }
+    }
+    auto passes = [&](const foldsim::PipelineRegister &reg, unsigned bit) {
+      return reg.layer[bit] > 1 && reg.pipeline[bit] == pi &&
+             delayLayer[reg.layer[bit]] && (stored || reg.layer[bit] < layers);
+    };
+    SmallVector<std::pair<unsigned, Backedge>> passedData;
+    if (!runtime && readable > firstRead)
       return model.emitError("folded pipeline ")
              << pi << " of " << layers << " layers: its results are back "
              << readable << " host cycles after issue, after their first "
@@ -14253,7 +15745,7 @@ static LogicalResult foldPipelines(
     // its slot counter the copy's (a store of one slot has none).
     // `fold-store-hbm`: a virtual memory read at the next slot instead.
     uint64_t storeBits = uint64_t(depth) * llvm::PowerOf2Ceil(threads) * width;
-    bool hbm = inHbm && inHbm(pi, storeBits, depth);
+    bool hbm = !runtime && inHbm && inHbm(pi, storeBits, depth);
     if (hbm && depth < 2)
       return model.emitError("fold-store-hbm: ")
              << prefix << "_store has one slot: its result is read the "
@@ -14261,11 +15753,34 @@ static LogicalResult foldPipelines(
     bool ahead = !hbm && aheadBits && depth >= 2 && storeBits >= aheadBits;
     // The instance's slot: its enabled edges modulo the store's depth.
     auto slotType = b.getIntegerType(llvm::Log2_32_Ceil(depth));
-    std::optional<Backedge> slotNow;
+    std::optional<Backedge> slotNow, lastSlot;
     Value slot, nextSlot;
+    // `runtime-latencies`: the slots taken in turn are 0 to `lastSlot`, of
+    // the copy's input.
+    if (runtime)
+      lastSlot = f.edges->get(slotType);
     if (ahead) {
       slotNow = f.edges->get(slotType);
       slot = *slotNow;
+    } else if (runtime) {
+      // A count past the last slot (the state has no reset) starts again at
+      // 0.
+      auto slotNext = f.edges->get(slotType);
+      slot = seq::FirRegOp::create(b, slotNext, modelClock,
+                                   b.getStringAttr(prefix + "_slot"));
+      Value over = comb::ICmpOp::create(b, comb::ICmpPredicate::ugt, slot,
+                                        Value(*lastSlot));
+      slot = comb::MuxOp::create(b, over, hw::ConstantOp::create(b, slotType, 0),
+                                 slot);
+      Value last = comb::ICmpOp::create(b, comb::ICmpPredicate::eq, slot,
+                                        Value(*lastSlot));
+      Value step = comb::MuxOp::create(
+          b, last, hw::ConstantOp::create(b, slotType, 0),
+          comb::AddOp::create(b, slot,
+                              hw::ConstantOp::create(b, slotType, 1)));
+      nextSlot = p.enable ? Value(comb::MuxOp::create(b, p.enable, step, slot))
+                          : step;
+      slotNext.setValue(nextSlot);
     } else {
       auto slotNext = f.edges->get(slotType);
       slot = seq::FirRegOp::create(b, slotNext, modelClock,
@@ -14414,7 +15929,7 @@ static LogicalResult foldPipelines(
           {"word_bits", int64_t(width)},
           {"last_layer_stored", stored}, {"gated", p.gated},
           {"boxes", int64_t(p.boxes.size())}, {"always", !p.enable},
-          {"ahead", ahead}, {"hbm", hbm},
+          {"ahead", ahead}, {"hbm", hbm}, {"runtime", runtime},
           {"probe", std::move(probe)}, {"enable", enableOf(p.enable)},
           {"word", std::move(word)}, {"registers", std::move(regs)}});
     }
@@ -14445,8 +15960,20 @@ static LogicalResult foldPipelines(
         if (reg.layer[bit] && reg.pipeline[bit] == pi &&
             !llvm::is_contained(held, reg.layer[bit]))
           held.push_back(reg.layer[bit]);
+      Value seen = copy;
+      bool anyPassed = false;
+      for (unsigned bit = 0; bit < reg.layer.size(); ++bit)
+        anyPassed |= passes(reg, bit);
+      if (anyPassed) {
+        auto data = f.edges->get(type);
+        SmallVector<std::tuple<Value, unsigned, unsigned>> runs;
+        for (unsigned bit = 0; bit < reg.layer.size(); ++bit)
+          addBit(runs, passes(reg, bit) ? Value(data) : copy, bit);
+        seen = fromRuns(b, runs);
+        passedData.push_back({ri, data});
+      }
       copies[reg.reg.getResult()] =
-          castBits(b, copy, reg.reg.getResult().getType());
+          castBits(b, seen, reg.reg.getResult().getType());
       copyNexts.push_back({ri, next});
     }
     SmallVector<std::pair<unsigned, hw::InstanceOp>> boxCopies;
@@ -14561,6 +16088,16 @@ static LogicalResult foldPipelines(
                bit);
       }
       next.setValue(fromRuns(b, runs));
+    }
+    // (A passed register's data may be the placeholder of another passed one
+    // (stages of delay in registers of their own), read before that one was
+    // set or after: its uses move on once the copy is built, below.)
+    SmallVector<std::pair<Value, Value>> passedValues;
+    for (auto &[ri, data] : passedData) {
+      Value placeholder = data;
+      Value value = castBits(b, copiedData(ri), placeholder.getType());
+      passedValues.push_back({placeholder, value});
+      data.setValue(value);
     }
     if (cloneFailed)
       return failure();
@@ -14752,7 +16289,18 @@ static LogicalResult foldPipelines(
                    << " layers, " << layerEnd1 << " stage registers on their way, write data "
                    << wordEnd1 << " more: results " << staged
                    << " host cycles later\n";
+    // (A chain of passed placeholders is resolved a link a round.)
+    bool moved = true;
+    for (size_t round = 0; moved && round <= passedValues.size(); ++round) {
+      moved = false;
+      for (auto &[placeholder, value] : passedValues)
+        if (!placeholder.use_empty()) {
+          placeholder.replaceAllUsesWith(value);
+          moved = true;
+        }
+    }
     fold.slotNow = slotNow;
+    fold.lastSlot = lastSlot;
     f.folds.push_back(fold);
   }
 
@@ -14782,6 +16330,8 @@ static LogicalResult foldPipelines(
       auto next = f.edges->get(data.getType());
       keptReg = seq::FirRegOp::create(b, next, reg.reg.getClk(),
                                       b.getStringAttr(name));
+      if (reg.enable && pipelines[reg.pipeline[kept[0]]].gated)
+        f.folds[reg.pipeline[kept[0]]].gates.push_back(reg.enable);
       next.setValue(reg.enable ? Value(comb::MuxOp::create(b, reg.enable, data,
                                                            keptReg))
                                : data);
@@ -15090,6 +16640,7 @@ static Value nextValue(ImplicitLocOpBuilder &b, Value root,
   }
   return nexts.lookup(root);
 }
+
 
 /// A registered read's previous row (--vmem-skip-held-reads): the row the
 /// read took in the previous target cycle. Found where the address is a
@@ -18765,7 +20316,7 @@ LogicalResult StaticFolder::buildPPStream(
   // is never compared. (11-20 VMEM3: such slots held instance 0 from
   // power-up, and a response of instance 0 ORed their indices into a slot
   // not its own: its pass waited for ever.)
-  SmallVector<Value> slotInst;
+  SmallVector<Value> slotInst, slotHeld;
   SmallVector<unsigned> slotIndex;
   if (idxWidth && slotBits) {
     SmallVector<int> occupant(cls.pageWindow, -1);
@@ -18800,6 +20351,14 @@ LogicalResult StaticFolder::buildPPStream(
                       "pps_slot_set2_" + Twine(w));
       next.setValue(comb::MuxOp::create(b, here, startInst2, held));
       slotInst.push_back(held);
+      // (runtime-counts: a slot no prefetch has filled yet, as one of an
+      // instance a count leaves out, holds no instance: from the reset.)
+      if (!runtimeCounts.empty() || enable.on) {
+        auto heldNext = edges.get(i1);
+        Value filled = resetReg(heldNext, "pps_slot_filled" + Twine(w));
+        heldNext.setValue(comb::OrOp::create(b, filled, here));
+        slotHeld.push_back(filled);
+      }
       slotIndex.push_back(w);
     }
   }
@@ -18907,8 +20466,11 @@ LogicalResult StaticFolder::buildPPStream(
     if (!slotInst.empty()) {
       // The slot holding the response's instance (one-hot over the slots).
       SmallVector<Value> hit;
-      for (auto held : slotInst)
+      for (auto [w, held] : llvm::enumerate(slotInst)) {
         hit.push_back(comb::ICmpOp::create(b, comb::ICmpPredicate::eq, held, rspInstance));
+        if (w < slotHeld.size())
+          hit.back() = comb::AndOp::create(b, hit.back(), slotHeld[w]);
+      }
       for (unsigned k = 0; k < hit.size(); ++k)
         hitOf[slotIndex[k]] = hit[k];
       Value acc = constant(slotBits, 0);
@@ -19218,14 +20780,9 @@ void StaticFolder::planFoldLanding(Class &cls) {
          Twine(outAt) + ", " + Twine(n) + " instances, II " + Twine(ii) + ")");
 }
 
-void StaticFolder::planClassRing(
-    Class &cls, function_ref<bool(const Class::VirtualMemory &)> eligible) {
-  if (!llvm::any_of(cls.virtualMemories, eligible))
-    return;
-  auto refuse = [&](const std::string &why) {
-    llvm::errs() << "foldsim-fold-static: vmem-rings: " << cls.name
-                 << ": read buffers kept (" << why << ")\n";
-  };
+bool StaticFolder::ringInstances(const Class &cls, unsigned staggerMax,
+                                 SmallVectorImpl<foldsim::RingInstance> &insts,
+                                 std::string &why) const {
   // Positions are one stream (frame g's position p at g * II + p), so an
   // overlapped class's tail slot (past the frame, run in the next frame's
   // time) is its slot there too. Its first frame's tail evaluations do not
@@ -19234,15 +20791,17 @@ void StaticFolder::planClassRing(
   auto before = [&](ArrayRef<int> slots) {
     return llvm::any_of(slots, [&](int s) { return s < 0; });
   };
-  if (before(cls.slot[kState]) || (cls.hasReady && before(cls.slot[kReady])))
-    return refuse("a slot before the frame");
-  SmallVector<foldsim::RingInstance> insts(cls.threads());
+  if (before(cls.slot[kState]) || (cls.hasReady && before(cls.slot[kReady]))) {
+    why = "a slot before the frame";
+    return false;
+  }
+  insts.assign(cls.threads(), {});
   for (unsigned i = 0; i < cls.threads(); ++i) {
     // (`fold-store-stream`: its folded stores' requests leave later.)
     insts[i].issue = (cls.foldIssue.empty()
                           ? cls.slot[kState][i]
                           : std::max(cls.slot[kState][i], cls.foldIssue[i])) +
-                     int(cls.staggerMax);
+                     int(staggerMax);
     // Its evaluations of the next frame read at their read positions.
     insts[i].uses.push_back(cls.readSlot(kState, 0, i) + int(ii));
     if (cls.hasReady)
@@ -19250,21 +20809,70 @@ void StaticFolder::planClassRing(
         insts[i].uses.push_back(cls.readSlot(kReady, l, i) + int(ii));
     // The state pass reads last (a ready pass after it would read the
     // frame after's state).
-    if (*llvm::max_element(insts[i].uses) != insts[i].uses.front())
-      return refuse("a ready pass after its state pass");
+    if (*llvm::max_element(insts[i].uses) != insts[i].uses.front()) {
+      why = "a ready pass after its state pass";
+      return false;
+    }
   }
+  return true;
+}
+
+unsigned StaticFolder::classStagger(const Class &cls) const {
+  unsigned threads = cls.threads();
+  if (!(vmemEngines && vmemStagger && threads > 1))
+    return 0;
+  SmallVector<int> at;
+  for (unsigned i = 0; i < threads; ++i)
+    at.push_back(((cls.slot[kState][i] % int(ii)) + int(ii)) % int(ii));
+  llvm::sort(at);
+  int gap = at.front() + int(ii) - at.back();
+  for (size_t i = 1; i < at.size(); ++i)
+    gap = std::min(gap, at[i] - at[i - 1]);
+  return std::min<unsigned>({vmemStagger, unsigned(std::max(gap - 1, 0)),
+                             staggerRoomCap()});
+}
+
+unsigned StaticFolder::ringFixedEntries(const Class &cls) const {
   // (vmem-fixed: the ring at its ceiling, a constant of the class's pass
   // count and the lead: a copy starts an instance at most every P positions,
   // so at most (lead + 8) / P prefetches are live, whatever the count.)
-  unsigned fixedEntries =
-      vmemFixed ? unsigned(llvm::PowerOf2Ceil(std::max<uint64_t>(
-                      2, llvm::divideCeil(uint64_t(ringLead()) + 8, std::max(1u, cls.pp)))))
-                : 0u;
+  return vmemFixed ? unsigned(llvm::PowerOf2Ceil(std::max<uint64_t>(
+                         2, llvm::divideCeil(uint64_t(ringLead()) + 8, std::max(1u, cls.pp)))))
+                   : 0u;
+}
+
+void StaticFolder::planClassRing(
+    Class &cls, function_ref<bool(const Class::VirtualMemory &)> eligible) {
+  if (!llvm::any_of(cls.virtualMemories, eligible))
+    return;
+  auto refuse = [&](const std::string &why) {
+    llvm::errs() << "foldsim-fold-static: vmem-rings: " << cls.name
+                 << ": read buffers kept (" << why << ")\n";
+  };
+  SmallVector<foldsim::RingInstance> insts;
+  std::string why;
+  if (!ringInstances(cls, cls.staggerMax, insts, why))
+    return refuse(why);
+  unsigned fixedEntries = ringFixedEntries(cls);
   auto plan = std::make_shared<foldsim::RingPlan>(
       foldsim::planRing(insts, ii, ringLead(), decisionLead() + 2, decisionLead() + 2,
                         std::max(vmemRingEntries, fixedEntries), fixedEntries));
   if (!plan->ok)
     return refuse(plan->why);
+  // runtime-counts: the ring planRuntimeCounts kept positions for and
+  // checked at each combination of counts is this one.
+  if ((!runtimeCounts.empty() || enable.on) && countRingsPlanned) {
+    auto planned = countRings.find(unsigned(&cls - classes.data()));
+    auto same = [&](const foldsim::RingPlan &x) {
+      return x.ok && x.entries == plan->entries && x.prefValid == plan->prefValid &&
+             x.prefInst == plan->prefInst && x.prefEntry == plan->prefEntry &&
+             x.useValid == plan->useValid && x.useEntry == plan->useEntry &&
+             x.useOwner == plan->useOwner && x.useCross == plan->useCross &&
+             x.useLast == plan->useLast;
+    };
+    if (planned == countRings.end() || !same(planned->second))
+      countRingsDiffer = true;
+  }
   unsigned rings = 0;
   for (auto &vm : cls.virtualMemories)
     if (eligible(vm)) {
@@ -19277,6 +20885,21 @@ void StaticFolder::planClassRing(
                << " entries (window " << plan->window << ", " << cls.threads()
                << " instances, " << plan->prefetches << " prefetches a frame, lead "
                << ringLead() << ")\n";
+}
+
+bool StaticFolder::ringEligible(const Class &cls) const {
+  unsigned threads = cls.threads();
+  size_t c = size_t(&cls - classes.data());
+  // (runtime-counts, a run-time enable: a ring turns at every state pass, and
+  // an instance the counts or the selected value leave out has none: the ring
+  // turns for it in a host cycle after the state pass of the instance before
+  // it, where every combination's frame leaves those host cycles before the
+  // next instance's first pass (countTurnsFit); else a store.)
+  return !cls.stages && !cls.page && !cls.deferSpan && !cls.sir && threads > 1 &&
+         threads <= registerStateEntries &&
+         (!activityMasked(int(c)) ||
+          (c < countTurnsFit.size() && countTurnsFit[c])) &&
+         ringOrder(cls, ii);
 }
 
 LogicalResult StaticFolder::buildCopy(Class &cls) {
@@ -19326,9 +20949,16 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   bool pageMasks = this->pageMasks || cls.sir > 1;
   // Registers of so few instances, passed in a ring order, are a ring of
   // flops: no store, no read select and no bypass.
-  bool ring = !cls.stages && !cls.page && !cls.deferSpan && !cls.sir && threads > 1 &&
-              threads <= registerStateEntries &&
-              ringOrder(cls, ii);
+  // (runtime-counts: a ring turns at every state pass, and a counted model
+  // passes only its active instances.)
+  // An instance the counts (or the selected value) leave out has no state
+  // pass: the ring turns for it in a host cycle after the state pass of the
+  // instance before it, where every count's frame leaves those host cycles
+  // before the next instance's first pass (countTurnsFit); else a store.
+  bool onePass = true;
+  bool ringMasked = activityMasked(int(&cls - classes.data()));
+  bool ring = onePass && ringEligible(cls);
+  cls.ringTurns = ring && ringMasked;
   // A per-instance store this shallow is flops: Vivado would otherwise spend
   // a distributed RAM LUT's whole depth on a few words, and with two entries
   // the read folds into the bypass mux's LUT.
@@ -19697,17 +21327,7 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     planFoldLanding(cls);
   // `vmem-stagger`: the class's least gap between passes (less one) bounds
   // how late a member may leave, as do the room and the frame's end.
-  if (vmemEngines && vmemStagger && threads > 1) {
-    SmallVector<int> at;
-    for (unsigned i = 0; i < threads; ++i)
-      at.push_back(((cls.slot[kState][i] % int(ii)) + int(ii)) % int(ii));
-    llvm::sort(at);
-    int gap = at.front() + int(ii) - at.back();
-    for (size_t i = 1; i < at.size(); ++i)
-      gap = std::min(gap, at[i] - at[i - 1]);
-    cls.staggerMax = std::min<unsigned>({vmemStagger, unsigned(std::max(gap - 1, 0)),
-                                         staggerRoomCap()});
-  }
+  cls.staggerMax = classStagger(cls);
   if (vmemRingLead && threads > 1)
     planClassRing(cls, [&](const Class::VirtualMemory &vm) {
       Fold *fold = hbmFold(vm.lanes.front());
@@ -19750,8 +21370,9 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   ImplicitLocOpBuilder mb(model.getLoc(), modelOutput);
   DenseMap<Value, Value> nexts;
   SmallVector<Value> results;
-  for (auto [o, value] : llvm::enumerate(modelOutput->getOperands()))
+  for (auto [o, value] : llvm::enumerate(modelOutput->getOperands())) {
     results.push_back(cls.late[o] ? value : nextValue(mb, value, nexts));
+  }
 
   // The copy's ports: the host clock, the slot's instance and whether it is a
   // state pass three host cycles ahead, then the model's inputs and outputs.
@@ -19843,6 +21464,13 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       addPort("ppfslot3", IntegerType::get(context, cls.ppSlotBits()), true);
     }
   }
+  // A ring under counts: each of its turns, three host cycles ahead (a
+  // state pass, or an instance left out after one).
+  unsigned turnArg = 0;
+  if (cls.ringTurns) {
+    turnArg = numIn;
+    addPort("turn3", IntegerType::get(context, 1), true);
+  }
   SmallVector<unsigned> inputArg(cls.inputNames.size(), 0);
   for (auto [i, name] : llvm::enumerate(cls.inputNames)) {
     if (int(i) == cls.clockInput)
@@ -19879,6 +21507,46 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     addPort(name + "wr_mask", intType(vm.maskWidth), false);
     addPort(name + "pending", intType(entries), false);
   }
+  // `runtime-latencies`: each such pipeline's last slot, the copy's last
+  // inputs (in the folds' order).
+  SmallVector<std::pair<unsigned, unsigned>> lastSlotArgs;
+  if (folding)
+    for (auto [k, fold] : llvm::enumerate(folding->folds)) {
+      if (!fold.lastSlot)
+        continue;
+      auto *rl = runtimeLatencyOf(cls, unsigned(k));
+      // The least latency's slots: a result lands `outAt + 1` host cycles
+      // after its issue, and is first read its slots of edges after, a frame
+      // apart (the shortest of any count), less a frame plus the state gap.
+      unsigned least = rl->min - (rl->stored ? 0 : 1);
+      uint64_t frame = shortestFrame ? shortestFrame : ii;
+      uint64_t need = uint64_t(fold.outAt) + 2;
+      uint64_t gap = uint64_t(std::max(cls.stateGap, 0));
+      uint64_t slots = need > gap ? (need - gap + frame - 1) / frame + 1 : 1;
+      if (rl->min < 1 || least < 1 || least < slots)
+        return model.emitError("runtime-latencies: ")
+               << cls.name << " fold" << k << ": a latency of " << rl->min
+               << " is too short: its results land " << fold.outAt + 1
+               << " host cycles after their issue, in a frame of " << frame
+               << " (state gap " << cls.stateGap << "): the least is "
+               << std::max<uint64_t>(slots, 1) + (rl->stored ? 0 : 1);
+      llvm::errs() << "foldsim-fold-static: runtime latency " << cls.name << " fold"
+                   << k << ": " << rl->min << ".." << rl->max << " (a store of "
+                   << fold.depth << " slots)\n";
+      fold.least = least;
+      lastSlotArgs.push_back({unsigned(k), numIn});
+      addPort("fold" + Twine(k) + "_last",
+              IntegerType::get(context, llvm::Log2_32_Ceil(fold.depth)), true);
+    }
+  // FoldScout: each chain group of a run-time depth, its tap (the element
+  // read as the last), the copy's next inputs.
+  SmallVector<std::pair<unsigned, unsigned>> chainTapArgs;
+  if (cls.chains)
+    for (auto [t, tap] : llvm::enumerate(cls.chains->taps)) {
+      chainTapArgs.push_back({unsigned(t), numIn});
+      addPort("chain" + Twine(tap.group) + "_last",
+              IntegerType::get(context, llvm::Log2_32_Ceil(tap.depth)), true);
+    }
 #ifdef FOLDSIM_PROFILE
   // FOLDSIM_PROFILE: a model with observers (foldsim/Observers.h). They are
   // state as the target's is, so the state pass writes them; the copy's last
@@ -19910,8 +21578,6 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
         if (auto wire = dyn_cast<hw::WireOp>(op);
             wire && foldsim::observerOf(&op)->kind == "gin") {
           // C7 v2b: a global trigger's state: an input of the copy. (Each
-          // cycle closes when every instance has given it:
-          // buildProfileDrain.)
           cls.obsGin.push_back({wire.getName()->str(), hw::getBitWidth(wire.getType())});
           continue;
         }
@@ -19976,6 +21642,13 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   Value hostClock = body->getArgument(0);
   Value state3 = body->getArgument(1);
   Value inst3 = threads > 1 ? body->getArgument(2) : Value();
+  for (auto [k, arg] : lastSlotArgs)
+    folding->folds[k].lastSlot->setValue(body->getArgument(arg));
+  if (cls.chains) {
+    for (auto [t, arg] : chainTapArgs)
+      cls.chains->taps[t].last.setValue(body->getArgument(arg));
+    (void)cls.chains->edges->clearOrEmitError();
+  }
   bool offChip = cls.page && cls.pagesOffChip;
   bool window = offChip && cls.pageWindow;
   bool fetches = cls.page && (!offChip || window || cls.sirMixed);
@@ -20258,6 +21931,8 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   // `kRegionsPerGroup` regions, so that the ports drive only the groups.
   struct Ahead {
     Value state2, inst2, winst2;
+    /// A ring under counts: its turn, two host cycles ahead.
+    Value turn2;
     /// Paged: a fetch two host cycles ahead, and the page read address,
     /// {instance, page}: the fetched instance's page 0 two host cycles after
     /// the fetch's `fetch3`, its next pages one a host cycle.
@@ -20271,6 +21946,10 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       std::string prefix = ("ahead" + Twine(aheads.size())).str();
       ahead.state2 = keep(seq::FirRegOp::create(
           b, state3, hostClock, b.getStringAttr(prefix + "_state2")));
+      if (cls.ringTurns)
+        ahead.turn2 = keep(seq::FirRegOp::create(
+            b, body->getArgument(turnArg), hostClock,
+            b.getStringAttr(prefix + "_turn2")));
       if (threads > 1) {
         ahead.inst2 = keep(seq::FirRegOp::create(
             b, readInst3, hostClock, b.getStringAttr(prefix + "_inst2")));
@@ -20312,6 +21991,9 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   struct Region {
     std::string prefix;
     Value inst2, inst1, inst, state, instStaged;
+    /// A ring's turn: its state pass, and under counts also the host cycles
+    /// after it that pass the instances left out.
+    Value turn;
     /// Paged: its group's fetch two host cycles ahead, and its page read
     /// address.
     Value fetch2, readAt;
@@ -20328,6 +22010,13 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
           b, ahead.state2, hostClock, b.getStringAttr(prefix + "_state1")));
       region.state = keep(seq::FirRegOp::create(
           b, state1, hostClock, b.getStringAttr(prefix + "_state")));
+      region.turn = region.state;
+      if (ahead.turn2)
+        region.turn = keep(seq::FirRegOp::create(
+            b,
+            keep(seq::FirRegOp::create(b, ahead.turn2, hostClock,
+                                       b.getStringAttr(prefix + "_turn1"))),
+            hostClock, b.getStringAttr(prefix + "_turn")));
       region.fetch2 = ahead.fetch2;
       region.readAt = ahead.readAt;
       if (threads > 1) {
@@ -20847,8 +22536,13 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     // its instance is its stage's).
     Value staged = readInst.lookup(read);
     int gap = cls.stateGap;
+    // (`runtime-latencies`: by the least latency's slots; `runtime-counts`:
+    // in the shortest frame of any count, as the state gap is the least of
+    // any count's. Without them the shortest frame is the schedule's.)
     auto landed = [&](unsigned lead) {
-      return uint64_t(fold.depth - 1) * ii + uint64_t(std::max(gap, 0)) >=
+      uint64_t slots = fold.lastSlot ? fold.least : fold.depth;
+      uint64_t frame = shortestFrame ? shortestFrame : ii;
+      return (slots - 1) * frame + uint64_t(std::max(gap, 0)) >=
              uint64_t(fold.outAt) + lead + 2;
     };
     unsigned lead = ram && !staged ? foldStoreLead : 0;
@@ -20878,6 +22572,13 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       return hw::ConstantOp::create(b, slotType, v);
     };
     auto wrap = [&](Value slot) -> Value {
+      // (`runtime-latencies`: a count past the last slot starts again at 0.)
+      if (fold.lastSlot)
+        return comb::MuxOp::create(
+            b,
+            comb::ICmpOp::create(b, comb::ICmpPredicate::ugt, slot,
+                                 Value(*fold.lastSlot)),
+            slotConst(0), slot);
       if (llvm::isPowerOf2_32(fold.depth))
         return slot;
       Value size = slotConst(fold.depth);
@@ -20893,8 +22594,9 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
         b.getStringAttr(name + "_slots"), hw::InnerSymAttr{},
         seq::FirMemInitAttr{}, StringAttr{}, Attribute{});
     keepShallowInFlops(slots);
-    Value last = comb::ICmpOp::create(b, comb::ICmpPredicate::eq, fold.slot1,
-                                      slotConst(fold.depth - 1));
+    Value last = comb::ICmpOp::create(
+        b, comb::ICmpPredicate::eq, fold.slot1,
+        fold.lastSlot ? Value(*fold.lastSlot) : slotConst(fold.depth - 1));
     Value stepped = comb::MuxOp::create(
         b, last, slotConst(0),
         comb::AddOp::create(b, fold.slot1, slotConst(1)));
@@ -21092,7 +22794,6 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
           Operation *heldNext = hold(ValueRange{next});
           if (obs->kind == "tick") {
             obsTick = heldNext;
-          } else if (obs->sampled()) {
             obsRow.push_back({reg.getName().str(), heldNext});
             sampled = true;
           } else
@@ -21253,7 +22954,7 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
         for (unsigned i = 0; i < threads; ++i) {
           Value in = i + 1 < threads ? ringRegs[i + 1] : tail;
           nextEdges[i].setValue(
-              comb::MuxOp::create(b, region.state, in, ringRegs[i]));
+              comb::MuxOp::create(b, region.turn, in, ringRegs[i]));
         }
         value = head;
       } else if (threads == 1 || ring) {
@@ -23410,16 +25111,6 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     };
     SmallVector<std::pair<StringAttr, Value>> tap;
     SmallVector<Value> held;
-    tap.push_back({b.getStringAttr("obs_valid"),
-                   seq::FirRegOp::create(b, region.state, hostClock,
-                                         b.getStringAttr("obs_valid_q"),
-                                         body->getArgument(cls.obsResetArg),
-                                         hw::ConstantOp::create(b, i1, 0))});
-    if (threads > 1)
-      tap.push_back({b.getStringAttr("obs_inst"), tapReg(region.inst, "obs_inst_q")});
-    release(obsTick, held);
-    cls.obsTickBits = hw::getBitWidth(held[0].getType());
-    tap.push_back({b.getStringAttr("obs_tick"), tapReg(asBits(b, held[0]), "obs_tick_q")});
     SmallVector<std::pair<std::string, Value>> got;
     for (auto &[name, heldNext] : obsRow) {
       SmallVector<Value> v;
@@ -23440,7 +25131,6 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       release(entry.second, h);
     }
     // The row: the fields one after another from bit 0, in the state's order
-    // of names.
     std::map<unsigned, Value> placed;
     if (failed(layoutRow(cls, got, placed)))
       return failure();
@@ -23569,6 +25259,30 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     llvm::json::Array stateSlots;
     for (int slot : cls.slot[kState])
       stateSlots.push_back(slot);
+    // runtime-counts: each instance's terms [count, r] (it is evaluated, and
+    // so in the design built at the counts, where every count k of its terms
+    // is above r: its number among its parent's children, then its parent's,
+    // as countActive has it).
+    llvm::json::Value counted = nullptr;
+    if (!runtimeCounts.empty()) {
+      llvm::json::Array all;
+      for (unsigned i = 0; i < threads; ++i) {
+        llvm::json::Array terms;
+        unsigned c = unsigned(&cls - classes.data()), inst = i;
+        for (;;) {
+          if (c < countedBy.size() && countedBy[c] >= 0) {
+            auto &rc = runtimeCounts[countedBy[c]];
+            terms.push_back(llvm::json::Array{countedBy[c], countNumber[c][inst] % rc.max});
+          }
+          if (c >= countedBy.size() || (countedBy[c] < 0 && countedUnder[c] < 0) ||
+              classes[c].parent < 0 || classes[c].parentInst.empty())
+            break;
+          std::tie(c, inst) = countParent(c, inst);
+        }
+        all.push_back(std::move(terms));
+      }
+      counted = std::move(all);
+    }
     // A register named as one of the copy's ports (a design's `output logic
     // s` written in always_ff: the class's output s and its register s)
     // would lose its name to the port in the emitted Verilog (`s_0`), and
@@ -23601,6 +25315,7 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       }
     }
     snapshotClasses.push_back(llvm::json::Object{
+        {"counted", std::move(counted)},
         {"class", cls.name},
         {"model", model.getModuleName()},
         {"module", copy.getModuleName()},
@@ -23640,8 +25355,30 @@ void StaticFolder::writeSnapshotMap() {
     llvm::errs() << "foldsim-fold-static: snapshot-map: " << ec.message() << "\n";
     return;
   }
+  // runtime-counts: each count's input (a key's port lists the counts by
+  // the key's value; a model in lock step has its lead's), as in the
+  // snapshot's configuration.
+  llvm::json::Array counts;
+  for (auto &rc : runtimeCounts) {
+    auto &lead = rc.with >= 0 ? runtimeCounts[rc.with] : rc;
+    llvm::json::Value table = nullptr;
+    if (!lead.from.empty()) {
+      llvm::json::Array rows;
+      for (auto &[key, n] : lead.table)
+        rows.push_back(llvm::json::Array{int64_t(key), n});
+      table = std::move(rows);
+    }
+    counts.push_back(llvm::json::Object{
+        {"model", classes[rc.cls].name},
+        {"input", lead.from.empty() ? "count_" + classes[lead.cls].name : lead.from},
+        {"table", std::move(table)},
+        {"min", rc.min},
+        {"max", rc.max}});
+  }
   llvm::json::Object map{{"version", 1},
                          {"sim", simName},
+                         {"counts", std::move(counts)},
+                         {"runtime_enable", enable.on},
                          {"frame", int64_t(ii)},
                          {"modulo", modulo},
                          {"slr_groups", !slrOf.empty()},
@@ -23771,7 +25508,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     return comb::ICmpOp::create(b, comb::ICmpPredicate::eq, x, y);
   };
   // A copy's tap: its state pass's valid, instance and target cycle, and the
-  // index of its next output (the row's, or what follows it).
   struct Tap {
     Value valid, inst, tick;
     unsigned next;
@@ -23781,9 +25517,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     hw::InstanceOp copy = copies[c];
     unsigned out = unsigned(cls.obsOut);
     Tap tap;
-    tap.valid = copy.getResult(out++);
-    tap.inst = cls.threads() > 1 ? copy.getResult(out++) : Value();
-    tap.tick = copy.getResult(out++);
     tap.next = out;
     return tap;
   };
@@ -23799,8 +25532,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     return netlist.emitError("profile: more than 4096 sources (copies with observers and "
                              "their trace records)");
   unsigned selBits = std::max(1u, llvm::Log2_32_Ceil(allSources));
-  // (The self record: at most eight fields of 32 bits.)
-  unsigned mostWords = profileSelf ? 5 : 1;
   for (unsigned c : sources)
     mostWords = std::max(mostWords, 1 + (classes[c].obsRowBits + 63) / 64);
   for (auto &trace : traces)
@@ -23839,7 +25570,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     unsigned idxBits = threads > 1 ? llvm::Log2_32_Ceil(threads) : 0;
     Value atSample = eq(comb::AndOp::create(b, comb::XorOp::create(b, tick, phase), mask),
                         constant(tickBits, 0));
-    // (`force`: a sample whatever T.)
     if (force)
       atSample = comb::OrOp::create(b, atSample, force);
     Value sample = trace ? valid
@@ -24174,8 +25904,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
   // with no room for its requests). The causes are registered first (the
   // counters end no path of the frame's decision).
   // A copy's own host cycles are not counted: they are the schedule's (its
-  // passes at each position of the frame), so the host derives them from the
-  // frames (the JSON's `self.copies` and `self.configs`).
   std::optional<Backedge> selfHold;
   SmallVector<std::string> selfFields;
   if (profileSelf) {
@@ -24235,7 +25963,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     std::reverse(fields.begin(), fields.end());
     if (failed(addSource(unsigned(sources.size()), 5, "prof_self_", 1, startingQ, Value(), frames,
                          b.createOrFold<comb::ConcatOp>(fields), 32 * fields.size(), false,
-                         Value())))
       return failure();
   }
   // C7 v2b: each global trigger G, its ring: W entries {tag, armed} by
@@ -24245,7 +25972,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
   // ORs its start/stop (its `trg` wires on obs_live) into the conditions of
   // T mod W and counts once; when all instances have given cycle D's
   // (D: the next cycle to close), a(D+1) is written with its tag and D
-  // advances. A pass W cycles or more ahead of D would reuse an
   // entry: the sticky `prof_trg_late` (each instance also counts its own
   // early reads, <G>_late). The ring is the copies' `gin` input (its
   // placeholder).
@@ -24320,7 +26046,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
         v = comb::MuxOp::create(b, eq(idx, constant(ib, e)), xs[e], v);
       return v;
     };
-    // Close cycle D when all its passes are in: every instance's.
     Value all = constant(cntBits, total);
     Value closing = eq(pick(count, doneIdx), all);
     Value armedD = comb::ExtractOp::create(b, i1, pick(ring, doneIdx), 0);
@@ -24769,7 +26494,6 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     text += "]";
   }
   if (profileSelf)
-    text += selfReport(unsigned(sources.size()), selfFields, quoted);
   // C6: the trace records' sources (kind 2), in the stream's same numbering.
   if (!traces.empty()) {
     text += ",\n \"trace_depth\": " + std::to_string(traceDepth);
@@ -24835,13 +26559,8 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
 /// copy's host cycles are derived from on the host, exactly: the frame's
 /// positions (`ii`), each copy's passes at them (`slots`: [position,
 /// instance, "s" state | "r" ready | "sr" both, 1 when the pass is the frame
-/// before's]), and (`configs`, one: index 0) the frame and each copy's host
-/// cycles a frame: [its state passes, ready passes only, positions with no
 /// pass of the copy (`idle`: the frame is longer than the copy's own
 /// work)]. A position of a frame is one host cycle of every copy, so a
-/// copy's host cycles are its counts a frame times the frames, plus the
-/// record's causes when no position moves.
-std::string StaticFolder::selfReport(unsigned id, ArrayRef<std::string> fields,
                                      llvm::function_ref<std::string(StringRef)> quoted) {
   std::string text = ",\n \"self\": {\"id\": " + std::to_string(id) + ", \"kind\": 5, \"words\": " +
                      std::to_string(1 + (32 * fields.size() + 63) / 64) + ", \"fields\": [";
@@ -24874,35 +26593,8 @@ std::string StaticFolder::selfReport(unsigned id, ArrayRef<std::string> fields,
     text += "]}";
   }
   text += "],\n  \"configs\": [";
-  text += "\n   {\"index\": 0, \"name\": \"-\", \"frame\": " + std::to_string(ii) + ", \"copies\": [";
-  // (Overlapped frames: of those, the passes in slots past the frame -- the
-  // frame before's, run in this one's time -- as state and ready. The first
-  // frame since the reset has no frame before: none of them runs there
-  // (`primed`), so the host counts them `fill` in that frame alone.)
-  std::string tails;
-  bool anyTail = false;
-  for (auto [k, c] : llvm::enumerate(built)) {
-    unsigned state = 0, ready = 0, idle = 0;
-    unsigned tailState = 0, tailReady = 0;
-    for (unsigned p = 0; p < ii; ++p) {
-      auto &e = frameAt[c][p];
-      if (!e.runs())
-        ++idle;
-      else if (e.state)
-        ++state, tailState += e.tail;
-      else
-        ++ready, tailReady += e.tail;
     }
-    anyTail |= tailState || tailReady;
-    text += std::string(k ? ", " : "") + "[" + std::to_string(state) + ", " +
-            std::to_string(ready) + ", " + std::to_string(idle) + "]";
-    tails += std::string(k ? ", " : "") + "[" + std::to_string(tailState) + ", " +
-             std::to_string(tailReady) + "]";
   }
-  text += "]";
-  if (anyTail)
-    text += ", \"tails\": [" + tails + "]";
-  text += "}";
   return text + "]}";
 }
 #endif // FOLDSIM_PROFILE
@@ -26514,19 +28206,2753 @@ static Value tableCare(ImplicitLocOpBuilder &b, Value index, ArrayRef<uint64_t> 
   return v;
 }
 
-#ifdef FOLDSIM_PROFILE
-LogicalResult StaticFolder::layoutRow(Class &cls, ArrayRef<std::pair<std::string, Value>> got,
-                                      std::map<unsigned, Value> &placed) {
-  // Packed from bit 0, in the state's order.
-  for (auto &[name, bits] : got) {
-    unsigned width = hw::getBitWidth(bits.getType());
-    cls.obsFields.push_back({name, width, cls.obsRowBits});
-    placed[cls.obsRowBits] = bits;
-    cls.obsRowBits += width;
+StringRef StaticFolder::modelOf(const Class &cls) const {
+  return cls.splitFrom >= 0 ? StringRef(classes[cls.splitFrom].name)
+                            : StringRef(cls.name);
+}
+
+StaticFolder::RuntimeLatency *StaticFolder::runtimeLatencyOf(const Class &cls,
+                                                             unsigned fold) {
+  for (auto &rl : runtimeLatencies)
+    if (rl.fold == fold && modelOf(cls) == rl.model)
+      return &rl;
+  return nullptr;
+}
+
+LogicalResult StaticFolder::parseRuntimeLatencies() {
+  for (auto &spec : runtimeLatencySpecs) {
+    SmallVector<StringRef, 3> parts;
+    StringRef(spec).split(parts, ':');
+    RuntimeLatency rl;
+    if (parts.size() != 3 || parts[0].empty() || parts[1].getAsInteger(10, rl.fold) ||
+        parts[2].getAsInteger(10, rl.min) || !rl.min)
+      return netlist.emitError("runtime-latencies: '")
+             << spec << "' is not <model>:<k>:<min>";
+    rl.model = parts[0].str();
+    runtimeLatencies.push_back(rl);
+  }
+  for (auto &spec : runtimeChainSpecs) {
+    SmallVector<StringRef, 3> parts;
+    StringRef(spec).split(parts, ':');
+    RuntimeChain rc;
+    if (parts.size() != 3 || parts[0].empty() || parts[1].getAsInteger(10, rc.chain) ||
+        parts[2].getAsInteger(10, rc.min) || !rc.min)
+      return netlist.emitError("runtime-chains: '")
+             << spec << "' is not <model>:<c>:<min>";
+    rc.model = parts[0].str();
+    for (auto &other : runtimeChains)
+      if (other.model == rc.model && other.chain == rc.chain)
+        return netlist.emitError("runtime-chains: ")
+               << rc.model << " chain " << rc.chain << " named twice";
+    runtimeChains.push_back(rc);
   }
   return success();
 }
+
+bool StaticFolder::runtimeRows(
+    unsigned c, unsigned &rows,
+    llvm::StringMap<std::pair<unsigned, unsigned>> &ports) const {
+  rows = 1;
+  ports.clear();
+  llvm::StringMap<const RuntimeInput *> firstOf;
+  // (In the order of the entries, which no map's order moves.)
+  for (auto [k, ri] : llvm::enumerate(runtimeInputs)) {
+    bool mine = false;
+    for (auto &[at, j] : runtimeInputAt)
+      mine |= at.first == c && j == k;
+    if (!mine)
+      continue;
+    if (ri.table.empty())
+      return false;
+    auto it = ports.find(ri.port);
+    if (it != ports.end()) {
+      auto &first = firstOf[ri.port]->table;
+      if (first.size() != ri.table.size())
+        return false;
+      for (unsigned r = 0; r < first.size(); ++r)
+        if (first[r].first != ri.table[r].first)
+          return false;
+      continue;
+    }
+    firstOf[ri.port] = &ri;
+    // (More combinations than are worth evaluating: not listed.)
+    if (uint64_t(rows) * ri.table.size() > 4096)
+      return false;
+    ports[ri.port] = {rows, unsigned(ri.table.size())};
+    rows *= ri.table.size();
+  }
+  return true;
+}
+
+bool StaticFolder::readsRuntimeInput(unsigned c, Value root) const {
+  DenseSet<Value> seen;
+  SmallVector<Value> stack{root};
+  while (!stack.empty()) {
+    Value value = stack.pop_back_val();
+    if (!seen.insert(value).second)
+      continue;
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+      if (runtimeInputOf(c, arg.getArgNumber()))
+        return true;
+      continue;
+    }
+    auto *op = value.getDefiningOp();
+    if (isa<seq::FirRegOp, seq::CompRegOp, hw::InstanceOp>(op))
+      continue;
+    stack.append(op->operand_begin(), op->operand_end());
+  }
+  return false;
+}
+
+LogicalResult StaticFolder::resolveRuntimeInputs() {
+  // The option's entries, then each model's own (`foldsim.runtime_inputs`,
+  // as foldsim-generalize-sizes leaves them: <input>[=<port>][@...]).
+  SmallVector<std::string> specs(runtimeInputSpecs.begin(), runtimeInputSpecs.end());
+  for (auto &cls : classes)
+    if (cls.splitFrom < 0)
+      if (auto own = cls.model->getAttrOfType<ArrayAttr>("foldsim.runtime_inputs"))
+        for (auto entry : own.getAsValueRange<StringAttr>())
+          specs.push_back(cls.name + ":" + entry.str());
+#ifndef FOLDSCOUT_ENABLE
+  if (!specs.empty())
+    return netlist.emitError("runtime-inputs are FoldScout's, which this foldsim "
+                             "is built without (cmake -DFOLDSCOUT_ENABLE=ON)");
 #endif
+  if (specs.empty())
+    return success();
+  for (auto &spec : specs) {
+    auto [head, table] = StringRef(spec).split('@');
+    auto [name, port] = head.split('=');
+    auto [model, input] = name.split(':');
+    RuntimeInput ri;
+    ri.model = model.str();
+    ri.input = input.str();
+    ri.port = port.empty() ? (model + "_" + input).str() : port.str();
+    bool listed = StringRef(spec).contains('@');
+    auto bad = [&] {
+      return netlist.emitError("runtime-inputs: '")
+             << spec << "' is not <model>:<input>[=<port>][@<key>=<value>/...]";
+    };
+    if (model.empty() || input.empty() || (head.contains('=') && port.empty()) ||
+        (listed && table.empty()) ||
+        !llvm::all_of(ri.port, [](char ch) { return llvm::isAlnum(ch) || ch == '_'; }))
+      return bad();
+    bool found = false;
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      if (modelOf(cls) != model)
+        continue;
+      auto at = llvm::find(cls.inputNames, input);
+      unsigned i = unsigned(at - cls.inputNames.begin());
+      if (at == cls.inputNames.end() || cls.consumerOf[i] < 0 ||
+          !isa<IntegerType>(cls.inputTypes[i]) ||
+          !cast<IntegerType>(cls.inputTypes[i]).getWidth())
+        return netlist.emitError("runtime-inputs: model '")
+               << model << "' has no input '" << input << "' of bits";
+      // What the netlist ties it to is what the simulator's input replaces:
+      // one constant, the same in every instance.
+      auto &consumer = consumers[cls.consumerOf[i]];
+      if (consumer.indexOutput >= 0 || consumer.ghostOf >= 0)
+        return netlist.emitError("runtime-inputs: '")
+               << model << ":" << input << "' is an element input";
+      for (auto &pieces : consumer.pieces)
+        for (auto &piece : pieces)
+          if (piece.producer >= 0)
+            return netlist.emitError("runtime-inputs: '")
+                   << model << ":" << input << "' is not tied to a constant in every "
+                   << "instance (" << producers[piece.producer].name << " drives it)";
+      for (auto &pieces : consumer.pieces)
+        if (pieces.size() != 1 || pieces[0].constant != consumer.pieces[0][0].constant)
+          return netlist.emitError("runtime-inputs: '")
+                 << model << ":" << input << "' is tied to another constant in "
+                 << "another instance (one input of the simulator feeds them all)";
+      if (!runtimeInputAt.try_emplace({unsigned(c), i}, runtimeInputs.size()).second)
+        return netlist.emitError("runtime-inputs: '")
+               << model << ":" << input << "' twice";
+      ri.width = consumer.width;
+      ri.tied = consumer.pieces[0][0].constant.zextOrTrunc(ri.width);
+      found = true;
+    }
+    if (!found)
+      return netlist.emitError("runtime-inputs: no model '") << model << "'";
+    if (listed) {
+      SmallVector<StringRef> rows;
+      table.split(rows, '/');
+      for (auto row : rows) {
+        auto [key, value] = row.split('=');
+        uint64_t k = 0;
+        APInt v;
+        if (key.getAsInteger(0, k) || value.empty() || value.getAsInteger(0, v) ||
+            v.getActiveBits() > ri.width)
+          return bad() << " ('" << row << "': a key and a value of at most "
+                       << ri.width << " bits)";
+        if (llvm::any_of(ri.table, [&](auto &e) { return e.first == k; }))
+          return bad() << " (key " << k << " twice)";
+        ri.table.push_back({k, v.zextOrTrunc(ri.width)});
+      }
+    }
+    // One port, one meaning: a key of the same values, or a value of the
+    // same bits.
+    for (auto &other : runtimeInputs) {
+      if (other.port != ri.port)
+        continue;
+      bool same = other.table.size() == ri.table.size() &&
+                  (ri.table.empty() ? other.width == ri.width
+                                    : llvm::all_of(llvm::zip(other.table, ri.table), [](auto e) {
+                                        return std::get<0>(e).first == std::get<1>(e).first;
+                                      }));
+      if (!same)
+        return netlist.emitError("runtime-inputs: '")
+               << spec << "': port '" << ri.port << "' is also '" << other.model << ":"
+               << other.input << "', of other "
+               << (ri.table.empty() && other.table.empty() ? "bits" : "keys");
+    }
+    runtimeInputs.push_back(std::move(ri));
+  }
+  // An input that also lists a model's count (runtime-counts
+  // <model>:<min>=<port>@...): the same keys.
+  for (auto &rc : runtimeCounts)
+    for (auto &ri : runtimeInputs) {
+      if (rc.from.empty() || rc.from != ri.port)
+        continue;
+      bool same = ri.table.size() == rc.table.size();
+      for (auto &row : rc.table)
+        same &= llvm::any_of(ri.table, [&](auto &e) { return e.first == row.first; });
+      if (!same)
+        return netlist.emitError("runtime-inputs: port '")
+               << ri.port << "' lists '" << ri.model << ":" << ri.input << "' and the count of '"
+               << classes[rc.cls].name << "' by other keys";
+    }
+  return success();
+}
+
+bool StaticFolder::movesChains(const Class &cls) const {
+  for (auto &rl : runtimeLatencies)
+    if (rl.model == modelOf(cls))
+      return true;
+  for (auto &rc : runtimeChains)
+    if (rc.model == modelOf(cls))
+      return true;
+  return false;
+}
+
+LogicalResult StaticFolder::moveChainsOf(Class &cls, StringRef before) {
+  if (!movesChains(cls))
+    return success();
+  auto model = cls.model;
+  StringRef name = modelOf(cls);
+  foldsim::ChainAnalysis chains(model);
+  chains.run();
+  SmallVector<foldsim::ChainMove> moves;
+  DenseMap<unsigned, std::string> movedBy;
+  auto describe = [&](unsigned g) {
+    auto &chain = chains.chains[chains.groups[g].chains[0]];
+    auto &e = chain.elements.back();
+    return (Twine(name) + " chain " + Twine(g) + " ('" + e.reg.getName() +
+            "[" + Twine(e.bit) + "]' at its end)")
+        .str();
+  };
+  for (auto [i, rc] : llvm::enumerate(runtimeChains)) {
+    if (rc.model != name)
+      continue;
+    if (rc.chain >= chains.groups.size())
+      return model.emitError("runtime-chains: no chain ")
+             << rc.chain << " of a model '" << name << "' (it has "
+             << chains.groups.size() << ")";
+    unsigned depth = chains.groups[rc.chain].depth;
+    if (rc.min > depth)
+      return model.emitError("runtime-chains: ")
+             << describe(rc.chain) << " is " << depth << " deep, for a least of "
+             << rc.min;
+    rc.found = true;
+    rc.max = depth;
+    movedBy[rc.chain] = "runtime-chains";
+    moves.push_back({rc.chain, -1, unsigned(i), -1, rc.min,
+                     "runtime-chains: " + describe(rc.chain), "a depth of"});
+  }
+  // A gated pipeline of a run-time latency: its valid chain follows it, by
+  // as many elements as it has stages fewer.
+  if (cls.folding)
+    for (auto [k, fold] : llvm::enumerate(cls.folding->folds)) {
+      if (fold.gates.empty() || !fold.lastSlot)
+        continue;
+      auto *rl = runtimeLatencyOf(cls, unsigned(k));
+      auto g = chains.gateGroup(fold.gates);
+      if (!g)
+        return model.emitError("runtime-latencies: ")
+               << name << " fold" << k << " is gated by a bit that is no "
+               << "reset shift chain's: its valid chain cannot follow its "
+               << "latency";
+      auto what = (Twine("fold") + Twine(k)).str();
+      if (movedBy.count(*g))
+        return model.emitError("runtime-latencies: ")
+               << describe(*g) << " gates " << what << " and moves with "
+               << movedBy[*g] << " too";
+      movedBy[*g] = what;
+      unsigned depth = chains.groups[*g].depth;
+      moves.push_back({*g, int(k), unsigned(rl - runtimeLatencies.begin()),
+                       int(depth) - int(rl->max) - 1, rl->min,
+                       "runtime-latencies: " + describe(*g) + ", the valid "
+                       "chain of " + what + ",",
+                       "latency"});
+    }
+  if (cls.folding)
+    for (auto [k, fold] : llvm::enumerate(cls.folding->folds)) {
+      if (fold.gates.empty() || fold.lastSlot)
+        continue;
+      if (auto g = chains.gateGroup(fold.gates); g && movedBy.count(*g))
+        return model.emitError("runtime-chains: ")
+               << describe(*g) << " moves with " << movedBy[*g]
+               << " and gates fold" << k << ", whose latency is fixed";
+    }
+  // (The chains' numbers are those of the model before the fold, which
+  // foldsim-collapse-pipelines reports.)
+  if (!moves.empty() && chains.signature() != before)
+    return model.emitError("runtime-chains: ")
+           << name << ": folding its pipelines changes its chains (a "
+           << "register of a chain is in a folded pipeline)";
+  if (failed(foldsim::moveChains(model, chains, moves, cls.chains)))
+    return failure();
+  if (cls.chains)
+    for (auto &tap : cls.chains->taps)
+      llvm::errs() << "foldsim-fold-static: runtime chain " << cls.name << " chain "
+                 << tap.group << ": " << tap.depth << " deep, "
+                 << (tap.fold >= 0 ? "following fold" + std::to_string(tap.fold)
+                                   : std::string("its own input"))
+                 << "\n";
+  return success();
+}
+
+/// `runtime-counts`: the most combinations of counts a simulator takes (each
+/// is checked against the schedule, and has its row in the sequencer's and
+/// the readers' tables), and the most runs of positions one leaves out (a
+/// compare each in the sequencer's step).
+static constexpr unsigned kCountCombinations = 4096, kCountRuns = 64;
+
+LogicalResult StaticFolder::resolveRuntimeCounts() {
+  runtimeCounts.clear();
+  countedBy.assign(classes.size(), -1);
+  countNumber.assign(classes.size(), {});
+  countedUnder.assign(classes.size(), -1);
+  countWhere.assign(classes.size(), {});
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    auto &where = countWhere[countBase(c)];
+    for (unsigned t = 0; t < cls.threads(); ++t) {
+      unsigned orig = countOrig(c, t);
+      if (where.size() <= orig)
+        where.resize(orig + 1, {0, 0});
+      where[orig] = {unsigned(c), t};
+    }
+  }
+  countCombinations.clear();
+  countIndexBits = 0;
+  // (Each model of a spec: <model>+<model>...:<min> is a group in lock step.)
+  SmallVector<std::tuple<std::string, StringRef, bool>> counted;
+  for (auto &spec : runtimeCountSpecs) {
+    auto [names, least] = StringRef(spec).split('=').first.split(':');
+    SmallVector<StringRef> group;
+    names.split(group, '+');
+    for (auto [k, name] : llvm::enumerate(group))
+      counted.push_back({(name + (least.empty() ? "" : ":") + least).str(), spec, k > 0});
+  }
+  for (auto &[one, spec, follows] : counted) {
+    auto [name, least] = StringRef(one).split(':');
+    StringRef listed = StringRef(spec).split('=').second;
+    unsigned min = 1;
+    if (name.empty() || (!least.empty() && (least.getAsInteger(10, min) || !min)))
+      return netlist.emitError("runtime-counts: '")
+             << spec << "' is not <model>:<min>";
+    int found = -1;
+    for (auto [c, cls] : llvm::enumerate(classes))
+      if (cls.name == name && cls.splitFrom < 0)
+        found = int(c);
+    if (found < 0)
+      return netlist.emitError("runtime-counts: no model '") << name << "'";
+    if (countedBy[found] >= 0)
+      return netlist.emitError("runtime-counts: model '") << name << "' given twice";
+    RuntimeCount rc;
+    rc.cls = unsigned(found);
+    rc.min = min;
+    unsigned total = 0;
+    for (auto [c, cls] : llvm::enumerate(classes))
+      if (int(c) == found || cls.splitFrom == found) {
+        rc.classes.push_back(c);
+        total += cls.threads();
+      }
+    auto &model = classes[found];
+    // Nested under a class of several instances: a count of each parent's
+    // children, the same number under every parent.
+    SmallVector<unsigned> children;
+    if (model.parent >= 0 && !model.parentInst.empty()) {
+      unsigned parents = 0;
+      for (auto [c, cls] : llvm::enumerate(classes))
+        if (int(c) == model.parent || cls.splitFrom == model.parent)
+          parents += cls.threads();
+      if (parents > 1) {
+        // (Copies of the model or of its parents: a child names its
+        // parent by the parent's number before the split.)
+        children.assign(parents, 0);
+        for (unsigned c : rc.classes)
+          for (unsigned p : classes[c].parentInst)
+            ++children[p];
+        if (llvm::any_of(children, [&](unsigned n) { return n != children[0]; }))
+          return netlist.emitError("runtime-counts: model '")
+                 << name << "' has not the same number of instances under every '"
+                 << classes[model.parent].name << "'";
+        rc.parent = model.parent;
+        rc.groups = parents;
+      }
+    }
+    rc.max = total / rc.groups;
+    bool few = rc.max < 2;
+    if (few || min > rc.max) {
+      auto diag = netlist.emitError("runtime-counts: model '")
+                  << name << "' has " << rc.max << " instances";
+      if (rc.parent >= 0)
+        diag << " under each '" << classes[rc.parent].name << "'";
+      return diag << ", for a least count of " << min;
+    }
+    // The instances in the model's order: the netlist's (a copy's instance
+    // at the number it had before the split), a parent's children together.
+    rc.where.assign(total, {0, 0});
+    SmallVector<unsigned> next(rc.groups, 0);
+    for (unsigned c : rc.classes) {
+      countedBy[c] = int(runtimeCounts.size());
+      countNumber[c].assign(classes[c].threads(), 0);
+    }
+    // (In the netlist's order, over the copies.)
+    for (auto [c, t] : countWhere[found]) {
+      auto &cls = classes[c];
+      unsigned g = countOrig(c, t);
+      if (rc.parent >= 0)
+        g = cls.parentInst[t] * rc.max + next[cls.parentInst[t]]++;
+      countNumber[c][t] = g;
+      rc.where[g] = {c, t};
+    }
+    // The count listed for each key of another input of the simulator.
+    if (StringRef(spec).contains('=')) {
+      auto [port, table] = listed.split('@');
+      SmallVector<StringRef> rows;
+      table.split(rows, '/');
+      rc.from = port.str();
+      for (auto row : rows) {
+        auto [key, value] = row.split('=');
+        uint64_t k = 0;
+        unsigned n = 0;
+        if (port.empty() || key.getAsInteger(0, k) || value.getAsInteger(0, n) ||
+            !llvm::all_of(port, [](char ch) { return llvm::isAlnum(ch) || ch == '_'; }) ||
+            n < rc.min || n > rc.max ||
+            llvm::any_of(rc.table, [&](auto &e) { return e.first == k; }))
+          return netlist.emitError("runtime-counts: '")
+                 << spec << "' is not <model>:<min>=<port>@<key>=<count>/..., each key once "
+                 << "and each count from " << rc.min << " to " << rc.max;
+        rc.table.push_back({k, n});
+      }
+    }
+    if (follows) {
+      // In lock step with the group's first: its count, no field of its own.
+      rc.with = int(runtimeCounts.size()) - 1;
+      if (runtimeCounts.back().with >= 0)
+        rc.with = runtimeCounts.back().with;
+      auto &first = runtimeCounts[rc.with];
+      if (first.max != rc.max)
+        return netlist.emitError("runtime-counts: '")
+               << spec << "': '" << name << "' has " << rc.max << " instances and '"
+               << classes[first.cls].name << "' " << first.max
+               << " (models in lock step have one count)";
+      runtimeCounts.push_back(std::move(rc));
+      continue;
+    }
+    if (rc.from.empty()) {
+      rc.bits = llvm::Log2_32_Ceil(rc.max - rc.min + 1);
+      rc.shift = countIndexBits;
+      countIndexBits += rc.bits;
+    }
+    runtimeCounts.push_back(std::move(rc));
+  }
+  // count-read-first: a model counted alone, not nested, every count at
+  // least 2 (at 1 the one instance is the first and the last).
+  for (auto &name : countReadFirstSpecs) {
+    auto it = llvm::find_if(runtimeCounts, [&](auto &rc) { return classes[rc.cls].name == name; });
+    if (it == runtimeCounts.end() || it->with >= 0 || it->parent >= 0 || it->min < 2 ||
+        llvm::any_of(runtimeCounts, [&](auto &rc) {
+          return rc.with == int(it - runtimeCounts.begin());
+        }))
+      return netlist.emitError("count-read-first: '")
+             << name << "' is no model counted alone, not nested, from at least 2";
+  }
+  if (runtimeCounts.empty())
+    return success();
+  // The ports counts are listed for: a field each, of their combinations'
+  // ranks (each count's own for a key: a count's table lists every key of
+  // the port).
+  countKeys.clear();
+  for (auto [k, rc] : llvm::enumerate(runtimeCounts)) {
+    if (rc.with >= 0 || rc.from.empty())
+      continue;
+    auto it = llvm::find_if(countKeys, [&](auto &key) { return key.port == rc.from; });
+    if (it == countKeys.end()) {
+      countKeys.push_back({});
+      countKeys.back().port = rc.from;
+      it = countKeys.end() - 1;
+    } else if (rc.table.size() != runtimeCounts[it->counts[0]].table.size() ||
+               !llvm::all_of(rc.table, [&](auto &row) {
+                 return llvm::any_of(runtimeCounts[it->counts[0]].table,
+                                     [&](auto &e) { return e.first == row.first; });
+               })) {
+      return netlist.emitError("runtime-counts: '")
+             << classes[rc.cls].name << "' and '" << classes[runtimeCounts[it->counts[0]].cls].name
+             << "' list counts for other keys of " << rc.from;
+    }
+    rc.key = int(it - countKeys.begin());
+    it->counts.push_back(unsigned(k));
+  }
+  for (auto &key : countKeys) {
+    auto rowOf = [&](SmallVector<unsigned, 2> row) {
+      auto at = llvm::find(key.rows, row);
+      if (at == key.rows.end()) {
+        key.rows.push_back(row);
+        at = key.rows.end() - 1;
+      }
+      return unsigned(at - key.rows.begin());
+    };
+    for (auto &[value, n] : runtimeCounts[key.counts[0]].table) {
+      SmallVector<unsigned, 2> row;
+      for (unsigned c : key.counts)
+        row.push_back(llvm::find_if(runtimeCounts[c].table, [&, value = value](auto &e) {
+                        return e.first == value;
+                      })->second);
+      key.rank.push_back({value, rowOf(row)});
+    }
+    SmallVector<unsigned, 2> last;
+    for (unsigned c : key.counts)
+      last.push_back(runtimeCounts[c].table.back().second);
+    key.fallback = rowOf(last);
+    key.bits = llvm::Log2_32_Ceil(key.rows.size());
+    key.shift = countIndexBits;
+    countIndexBits += key.bits;
+  }
+  // A class under a counted one (nested) is kept with its parent.
+  bool nested = false;
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    unsigned steps = 0;
+    for (int p = cls.parent; p >= 0 && steps <= classes.size();
+         p = classes[p].parent, ++steps)
+      if (countedBy[p] >= 0 && !cls.parentInst.empty()) {
+        countedUnder[c] = p;
+        break;
+      }
+    nested |= countedUnder[c] >= 0;
+  }
+  for (auto &rc : runtimeCounts)
+    if (rc.parent >= 0)
+      rc.parentCount = countedBy[rc.parent];
+  countChild.assign(classes.size(), {});
+  countChildAt.assign(classes.size(), {});
+  // (A model's children of a parent numbered over its copies, in the
+  // netlist's order; `countChildAt` by the model, each copy's the same.)
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    if (countedBy[c] >= 0 || countedUnder[c] < 0)
+      continue;
+    if (countChild[c].size() != cls.threads())
+      countChild[c].assign(cls.threads(), 0);
+    if (cls.splitFrom >= 0)
+      continue;
+    std::map<unsigned, unsigned> next;
+    for (auto [x, t] : countWhere[c]) {
+      unsigned parent = classes[x].parentInst[t];
+      unsigned child = next[parent]++;
+      if (countChild[x].size() != classes[x].threads())
+        countChild[x].assign(classes[x].threads(), 0);
+      countChild[x][t] = child;
+      countChildAt[c][{parent, child}] = {x, t};
+    }
+  }
+  (void)nested;
+  // The combinations of counts: those of the counts on their own inputs,
+  // by those listed for each port.
+  uint64_t combinations = 1;
+  for (auto &rc : runtimeCounts)
+    if (rc.with < 0 && rc.key < 0)
+      combinations *= rc.max - rc.min + 1;
+  for (auto &key : countKeys)
+    combinations *= key.rows.size();
+  if (combinations > kCountCombinations) {
+    auto diag = netlist.emitError("runtime-counts: ");
+    diag << combinations << " combinations of counts (";
+    for (auto [k, rc] : llvm::enumerate(runtimeCounts)) {
+      diag << (k ? ", " : "") << classes[rc.cls].name << " " << rc.min << ".."
+           << rc.max;
+      if (rc.key >= 0)
+        diag << " on " << rc.from;
+    }
+    for (auto &key : countKeys)
+      diag << "; " << key.port << " lists " << key.rows.size();
+    return diag << "), more than " << kCountCombinations << " (not supported yet)";
+  }
+  // (Each field in turn, the first fastest: a count's own value, or a
+  // port's row.)
+  SmallVector<unsigned, 2> counts;
+  for (auto &rc : runtimeCounts)
+    counts.push_back(rc.min);
+  SmallVector<unsigned, 2> rows(countKeys.size(), 0);
+  for (;;) {
+    for (auto [r, key] : llvm::enumerate(countKeys))
+      for (auto [j, c] : llvm::enumerate(key.counts))
+        counts[c] = key.rows[rows[r]][j];
+    for (auto [k, rc] : llvm::enumerate(runtimeCounts))
+      if (rc.with >= 0)
+        counts[k] = counts[rc.with];
+    countCombinations.push_back(counts);
+    unsigned k = 0;
+    for (; k < counts.size(); ++k) {
+      if (runtimeCounts[k].with >= 0 || runtimeCounts[k].key >= 0)
+        continue;
+      if (counts[k] < runtimeCounts[k].max) {
+        ++counts[k];
+        break;
+      }
+      counts[k] = runtimeCounts[k].min;
+    }
+    if (k < counts.size())
+      continue;
+    unsigned r = 0;
+    for (; r < rows.size(); ++r) {
+      if (++rows[r] < countKeys[r].rows.size())
+        break;
+      rows[r] = 0;
+    }
+    if (r == rows.size())
+      break;
+  }
+  return success();
+}
+
+bool StaticFolder::countActive(unsigned c, unsigned inst,
+                               ArrayRef<unsigned> counts) const {
+  if (withEnable(counts) && !enableHas(c, inst, counts.back()))
+    return false;
+  for (;;) {
+    if (countedBy[c] >= 0) {
+      auto &rc = runtimeCounts[countedBy[c]];
+      if (countNumber[c][inst] % rc.max >= counts[countedBy[c]])
+        return false;
+    }
+    auto &cls = classes[c];
+    if (countedBy[c] < 0 && countedUnder[c] < 0)
+      return true;
+    if (cls.parent < 0 || cls.parentInst.empty())
+      return true;
+    std::tie(c, inst) = countParent(c, inst);
+  }
+}
+
+bool StaticFolder::moves(int c, const Piece &piece) const {
+  if (runtimeCounts.empty() || piece.producer < 0 || piece.alternative || piece.ownLane)
+    return false;
+  int pc = producers[piece.producer].cls;
+  if (pc < 0 || (countedBy[pc] < 0 && countedUnder[pc] < 0))
+    return false;
+  SmallVector<unsigned, 2> counts;
+  for (auto &rc : runtimeCounts)
+    counts.push_back(rc.max);
+  unsigned cls = pc, inst = piece.inst;
+  bool moving = false;
+  movedInstanceOf(c, cls, inst, counts, moving, piece.fromEnd);
+  return moving;
+}
+
+int StaticFolder::movingInstance(const Consumer &consumer) const {
+  int one = -1;
+  for (auto [i, pieces] : llvm::enumerate(consumer.pieces))
+    for (auto &piece : pieces)
+      if (moves(consumer.cls, piece)) {
+        if (one >= 0 && one != int(i))
+          return -1;
+        one = int(i);
+      }
+  return one;
+}
+
+/// The instance a reader of class `reader` (-1: a netlist output) takes at
+/// the counts in place of instance `inst` of class `c` (in `c`, `inst`;
+/// false: the counts leave none such), and whether it ever moves. A counted
+/// class's instance is its parent's child r; one read from outside the
+/// model, with r at or past the least count, is child r - max + n. Under a
+/// counted class, the parent is taken likewise by a reader outside it.
+bool StaticFolder::movedInstanceOf(int reader, unsigned &c, unsigned &inst,
+                                   ArrayRef<unsigned> counts, bool &moving,
+                                   bool fromEnd) const {
+  auto &cls = classes[c];
+  // Whether the reader is of class `x`'s model, or nested under it.
+  auto within = [&](unsigned x) {
+    if (reader < 0)
+      return false;
+    int base = classes[x].splitFrom >= 0 ? classes[x].splitFrom : int(x);
+    unsigned steps = 0;
+    for (int r = reader; r >= 0 && steps <= classes.size();
+         r = classes[r].parent, ++steps) {
+      int rb = classes[r].splitFrom >= 0 ? classes[r].splitFrom : r;
+      if (rb == base)
+        return true;
+      if (classes[r].parentInst.empty())
+        break;
+    }
+    return false;
+  };
+  bool nestedHere = (countedBy[c] >= 0 ? runtimeCounts[countedBy[c]].parent >= 0
+                                        : countedUnder[c] >= 0);
+  // The parent, as the reader takes it.
+  unsigned parent = 0, child = inst;
+  if (nestedHere) {
+    // (The parent's copy and its instance there; then, as the reader takes
+    // it, its number before the split, which names its children.)
+    unsigned pc;
+    std::tie(pc, parent) = countParent(c, inst);
+    // The child's number among its parent's.
+    child = countedBy[c] >= 0
+                ? countNumber[c][inst] % runtimeCounts[countedBy[c]].max
+                : countChild[c][inst];
+    if (countedBy[pc] >= 0 || countedUnder[pc] >= 0) {
+      if (!movedInstanceOf(reader, pc, parent, counts, moving))
+        return false;
+    }
+    parent = countOrig(pc, parent);
+  } else if (countedBy[c] >= 0) {
+    child = countNumber[c][inst];
+  }
+  if (countedBy[c] >= 0) {
+    auto &rc = runtimeCounts[countedBy[c]];
+    // (A reader of a model in lock step with this one is no reader from
+    // outside: instance k of one reads instance k of the other at every
+    // count that has them.)
+    int first = rc.with >= 0 ? rc.with : countedBy[c];
+    // (count-read-first: the instance standing for the last one reads its
+    // own model as a reader outside it.)
+    bool inside = false;
+    for (auto [k, other] : llvm::enumerate(runtimeCounts))
+      if (int(k) == first || other.with == first)
+        inside |= within(other.cls) && !fromEnd;
+    if (!inside && child >= rc.min && rc.max > rc.min) {
+      moving = true;
+      int to = int(child) - int(rc.max) + int(counts[countedBy[c]]);
+      // (count-read-first: the instances 1 to n - 2 are numbered 2 to n - 1,
+      // and the first is 0: as far from the last as the netlist's, from
+      // the instance standing for the last, is number `to` down to 2, then
+      // the first, then none.)
+      if (fromEnd)
+        to = to > 1 ? to : to - 1;
+      if (to < 0)
+        return false;
+      child = unsigned(to);
+    }
+    std::tie(c, inst) = rc.where[parent * rc.max + child];
+    return true;
+  }
+  if (!nestedHere)
+    return true;
+  // Not counted itself: the same child of the parent taken.
+  auto &childAt = countChildAt[countBase(c)];
+  auto it = childAt.find({parent, child});
+  if (it == childAt.end())
+    return false;
+  std::tie(c, inst) = it->second;
+  return true;
+}
+
+std::optional<Piece> StaticFolder::movedPiece(int c, const Piece &piece,
+                                              ArrayRef<unsigned> counts) const {
+  // (An instance of another value than the one selected: no reader at that
+  // value takes it -- what reads it is the other value's logic, or a select
+  // of the other value's -- so it is none to wait for.)
+  if (withEnable(counts) && piece.producer >= 0 && !piece.alternative &&
+      producers[piece.producer].cls >= 0 &&
+      !enableHas(unsigned(producers[piece.producer].cls), piece.inst, counts.back()))
+    return std::nullopt;
+  // (A model's absent input, the read of a lane the count leaves out: the
+  // generalization gates it off there, any value will do -- none to wait
+  // for. moveReads leaves such a read as the netlist has it.)
+  if (!runtimeCounts.empty() && piece.ownLane && piece.producer >= 0 && !piece.alternative &&
+      producers[piece.producer].cls >= 0 &&
+      !countActive(unsigned(producers[piece.producer].cls), piece.inst, counts))
+    return std::nullopt;
+  if (runtimeCounts.empty() || piece.producer < 0 || piece.alternative || piece.ownLane)
+    return piece;
+  int pc = producers[piece.producer].cls;
+  if (pc < 0 || (countedBy[pc] < 0 && countedUnder[pc] < 0))
+    return piece;
+  unsigned cls = pc, inst = piece.inst;
+  bool moving = false;
+  if (!movedInstanceOf(c, cls, inst, counts, moving, piece.fromEnd))
+    return std::nullopt;
+  Piece moved = piece;
+  moved.producer = classes[cls].producerOf[producers[piece.producer].port];
+  moved.inst = inst;
+  return moved;
+}
+
+std::string StaticFolder::countsName(ArrayRef<unsigned> counts) const {
+  std::string name;
+  llvm::raw_string_ostream os(name);
+  if (withEnable(counts)) {
+    os << enable.port << " " << enable.keys[counts.back()];
+    if (runtimeCounts.empty())
+      return name;
+    os << ", ";
+    counts = counts.drop_back();
+  }
+  if (counts.size() == 1) {
+    os << "count " << counts[0];
+    return name;
+  }
+  os << "counts ";
+  for (auto [k, rc] : llvm::enumerate(runtimeCounts))
+    os << (k ? ", " : "") << classes[rc.cls].name << " " << counts[k];
+  return name;
+}
+
+
+
+#ifdef FOLDSIM_PROFILE
+LogicalResult StaticFolder::layoutRow(Class &cls, ArrayRef<std::pair<std::string, Value>> got,
+                                      std::map<unsigned, Value> &placed) {
+  for (auto &[name, bits] : got) {
+    unsigned width = hw::getBitWidth(bits.getType());
+#endif
+
+LogicalResult StaticFolder::resolveRuntimeEnable() {
+  enable = RuntimeEnable();
+  // The selector's input (`runtime-enable`), a port of keys.
+  if (runtimeEnablePort.empty())
+    return success();
+  const RuntimeInput *sel = nullptr;
+  for (auto &ri : runtimeInputs)
+    if (ri.port == runtimeEnablePort && !ri.table.empty())
+      sel = &ri;
+  if (!sel)
+    return netlist.emitError("runtime-enable: '")
+           << runtimeEnablePort << "' is no run-time input of keys (runtime-inputs)";
+  for (auto &row : sel->table)
+    if (!llvm::is_contained(enable.keys, row.first))
+      enable.keys.push_back(row.first);
+  llvm::sort(enable.keys);
+  if (enable.keys.size() < 2 || enable.keys.size() > 64)
+    return success();
+  enable.port = sel->port;
+  enable.of.assign(classes.size(), {});
+  uint64_t all = enable.keys.size() == 64 ? ~uint64_t(0)
+                                          : (uint64_t(1) << enable.keys.size()) - 1;
+  bool any = false;
+  for (auto [c, cls] : llvm::enumerate(classes))
+    for (auto instance : cls.instances) {
+      uint64_t mask = all;
+      if (auto values = instance->getAttrOfType<ArrayAttr>("foldscout.values")) {
+        mask = 0;
+        for (auto key : values.getAsRange<IntegerAttr>()) {
+          auto at = llvm::find(enable.keys, key.getValue().getZExtValue());
+          if (at != enable.keys.end())
+            mask |= uint64_t(1) << (at - enable.keys.begin());
+        }
+      }
+      any |= mask != all;
+      enable.of[c].push_back(mask);
+    }
+  if (!any)
+    return success();
+  uint64_t combinations = std::max<size_t>(1, countCombinations.size()) * enable.keys.size();
+  if (combinations > kCountCombinations) {
+    netlist.emitWarning("runtime enable ")
+        << enable.port << ": " << combinations << " combinations with the counts, more than "
+        << kCountCombinations << ": every value's positions kept";
+    return success();
+  }
+  enable.on = true;
+  enable.shift = countIndexBits;
+  enable.bits = llvm::Log2_64_Ceil(enable.keys.size());
+  countIndexBits += enable.bits;
+  // (Without counts, one combination of none.)
+  auto plain = countCombinations;
+  if (plain.empty())
+    plain.push_back({});
+  countCombinations.clear();
+  for (unsigned k = 0; k < enable.keys.size(); ++k)
+    for (auto counts : plain) {
+      counts.push_back(k);
+      countCombinations.push_back(counts);
+    }
+  return success();
+}
+
+LogicalResult StaticFolder::moveReads() {
+  movingRows.clear();
+  if (runtimeCounts.empty())
+    return success();
+  // count-read-first: the instance standing for the last one (number 1)
+  // reads its own model from the end, as a reader outside it.
+  for (auto &consumer : consumers) {
+    int c = consumer.cls;
+    auto *rc = runtimeCountOf(c);
+    if (!rc || !llvm::is_contained(countReadFirstSpecs, classes[rc->cls].name))
+      continue;
+    for (auto [i, pieces] : llvm::enumerate(consumer.pieces)) {
+      if (countNumber[c][i] != 1)
+        continue;
+      for (auto &piece : pieces)
+        if (piece.producer >= 0 && producers[piece.producer].cls >= 0 &&
+            runtimeCountOf(producers[piece.producer].cls) == rc)
+          piece.fromEnd = true;
+    }
+  }
+  // (A model's absent inputs: its reads of a lane's own port.)
+  for (auto &consumer : consumers) {
+    int c = consumer.cls;
+    if (c < 0 || !classes[c].model || consumer.port >= classes[c].inputNames.size())
+      continue;
+    auto gaps = classes[c].model->getAttrOfType<ArrayAttr>("foldsim.absent_inputs");
+    if (!gaps || llvm::none_of(gaps, [&](Attribute x) {
+          return cast<StringAttr>(x).getValue() == classes[c].inputNames[consumer.port];
+        }))
+      continue;
+    for (auto &pieces : consumer.pieces)
+      for (auto &piece : pieces)
+        piece.ownLane = true;
+  }
+  std::set<std::pair<int, int>> movingBetween;
+  // An element input's reads (and its ghosts') are built by index: none of
+  // them moves.
+  for (auto &consumer : consumers) {
+    bool moving = false;
+    for (auto &elements : consumer.instElements)
+      for (auto &pieces : elements)
+        for (auto &piece : pieces)
+          moving |= moves(consumer.cls, piece);
+    if (consumer.ghostOf >= 0 || consumer.indexOutput >= 0)
+      for (auto &pieces : consumer.pieces)
+        for (auto &piece : pieces)
+          moving |= moves(consumer.cls, piece);
+    if (moving)
+      return netlist.emitError("runtime-counts: '")
+             << consumer.name
+             << "', an element input, reads an instance that moves with a count "
+                "(not supported yet)";
+  }
+  for (auto &consumer : consumers) {
+    if (consumer.ghostOf >= 0 || consumer.indexOutput >= 0)
+      continue;
+    int c = consumer.cls;
+    for (auto [i, pieces] : llvm::enumerate(consumer.pieces)) {
+      // What each count gives in place of each piece: an instance it has
+      // (as the reader has its own), and where it is another, an
+      // alternative.
+      Pieces alternatives;
+      for (auto &piece : pieces) {
+        if (piece.producer < 0 || producers[piece.producer].cls < 0)
+          continue;
+        int pc = producers[piece.producer].cls;
+        // (Neither end ever left out: the netlist's read at every count.)
+        if (!countMasked(pc) && !countMasked(c))
+          continue;
+        bool moving = moves(c, piece);
+        // Two counted models, each reading the other at instances that move
+        // with its count, are not two counts: the k-th of one reads the k-th
+        // of the other only while the counts are the same (lock step, one
+        // count: <model>+<model>:<min>), and that is no moving read.
+        if (moving && !piece.fromEnd && c >= 0 && countedBy[c] >= 0 && countedBy[pc] >= 0) {
+          auto first = [&](int x) {
+            auto &rc = runtimeCounts[countedBy[x]];
+            return rc.with >= 0 ? rc.with : countedBy[x];
+          };
+          movingBetween.insert({first(c), first(pc)});
+          if (movingBetween.count({first(pc), first(c)}))
+            return netlist.emitError("runtime-counts: '")
+                   << classes[runtimeCounts[first(c)].cls].name << "' and '"
+                   << classes[runtimeCounts[first(pc)].cls].name
+                   << "' each read instances of the other that move with its count ("
+                   << consumer.name << "): two counts do not keep such reads; in lock step, "
+                   << "they have one count (runtime-counts="
+                   << classes[runtimeCounts[first(pc)].cls].name << "+"
+                   << classes[runtimeCounts[first(c)].cls].name << ":<min>)";
+        }
+        for (auto &counts : countCombinations) {
+          if (c >= 0 && !countActive(c, i, counts))
+            continue;
+          auto moved = movedPiece(c, piece, counts);
+          int mc = moved ? producers[moved->producer].cls : pc;
+          if (moved && countActive(mc, moved->inst, counts)) {
+            if (moved->producer == piece.producer && moved->inst == piece.inst)
+              continue;
+            movingRows.insert({mc, c, moved->inst});
+            if (llvm::none_of(alternatives, [&](const Piece &a) {
+                  return a.producer == moved->producer && a.inst == moved->inst;
+                })) {
+              Piece alternative{moved->producer, moved->inst, piece.low, 0, APInt()};
+              alternative.alternative = true;
+              alternatives.push_back(alternative);
+            }
+            continue;
+          }
+          // An input that the model's generalization gates off where the
+          // lane it reads is left out (foldsim-generalize-sizes' absent
+          // inputs, checked at each value): any value will do there, so
+          // the read stays as the netlist has it (a stale link).
+          if (piece.ownLane)
+            continue;
+          // A reader in the model, of a later instance.
+          auto *rc = runtimeCountOf(pc);
+          if (rc && runtimeCountOf(c) == rc)
+            return netlist.emitError("runtime-counts: instance ")
+                   << countNumber[c][i] << " of '" << classes[rc->cls].name
+                   << "' reads instance " << countNumber[pc][piece.inst] << " ("
+                   << consumer.name
+                   << "): a later one, which a count may leave out (not "
+                      "supported yet)";
+          auto diag = netlist.emitError("runtime-counts: '") << consumer.name << "'";
+          if (c >= 0 && classes[c].threads() > 1)
+            diag << " (instance " << i << ")";
+          return diag << " reads instance "
+                      << (rc ? countNumber[pc][piece.inst] : piece.inst) << " of '"
+                      << classes[rc ? rc->cls : unsigned(pc)].name
+                      << "', and at " << countsName(counts)
+                      << " there is no instance for it to read";
+        }
+        if (moving)
+          movingRows.insert({pc, c, piece.inst});
+      }
+      pieces.append(alternatives.begin(), alternatives.end());
+    }
+    // A reader of several instances: each takes the same output of the one
+    // class, every moving instance as many instances before the netlist's;
+    // or one instance alone moves (count-read-first's, in the copy that
+    // holds it), which takes its own source and entry by the counts.
+    if (c < 0 || classes[c].threads() <= 1 || movingInstance(consumer) >= 0)
+      continue;
+    for (auto &counts : countCombinations) {
+      std::map<int, int> before;
+      for (auto [i, pieces] : llvm::enumerate(consumer.pieces))
+        for (auto &piece : pieces) {
+          if (!moves(c, piece) || !countActive(c, i, counts))
+            continue;
+          auto moved = movedPiece(c, piece, counts);
+          if (!moved)
+            continue;
+          auto [it, fresh] =
+              before.try_emplace(piece.producer, int(piece.inst) - int(moved->inst));
+          if (moved->producer != piece.producer ||
+              it->second != int(piece.inst) - int(moved->inst))
+            return netlist.emitError("runtime-counts: '")
+                   << consumer.name << "', of several instances, reads instances of '"
+                   << classes[producers[piece.producer].cls].name
+                   << "' that move with the count each its own way (copies of "
+                      "the model, or instances that move apart; not supported yet)";
+        }
+    }
+  }
+  return success();
+}
+
+LogicalResult StaticFolder::parseRuntimeCounts() {
+  // (Nothing is refused by option: what a count's frame, with positions
+  // left out, would not keep is kept whole, planRuntimeCounts' keepAll.)
+  // fold-store-stream: a streamed store's landing is counted in its class's
+  // state passes (the L-th after the issue sends the write, planFoldLanding)
+  // and placed by the positions between them, which an instance a count
+  // leaves out does not pass and a count's frame does not keep: with a
+  // count the folded stores are as without the option (on chip, or in HBM
+  // by fold-store-hbm and the storage rules, read at the passes).
+  if (!runtimeCounts.empty() && foldStoreStream) {
+    llvm::errs() << "foldsim-fold-static: fold-store-stream: the folded stores are "
+                    "not streamed (runtime-counts: a landing is counted in the "
+                    "class's passes, which a count leaves out)\n";
+    foldStoreStream = false;
+  }
+  return success();
+}
+
+LogicalResult StaticFolder::planRuntimeCounts(const Choice &best,
+                                              llvm::raw_ostream &os) {
+  // (Planned again once the engines are placed: from the frames first
+  // planned, keeping more positions only; the shortest frame, the rings'
+  // plans and what the simulator masks stay the first plan's.)
+  bool keepOnly = countEnginesPlaced;
+  auto firstSkips = countSkips;
+  auto firstLines = countLines;
+  unsigned firstShortest = shortestFrame;
+  bool firstRingsPlanned = countRingsPlanned, firstRingsDiffer = countRingsDiffer;
+  bool firstStreams = countStreams, firstPages = countPages, firstRows = countRowsOffChip;
+  shortestFrame = ii;
+  countDueMax.clear();
+  countFrames.clear();
+  countLines.clear();
+  countSkips.clear();
+  skipAfter.clear();
+  countTurnsFit.clear();
+  if (runtimeCounts.empty() && !enable.on)
+    return success();
+  countTurnsFit.assign(classes.size(), 1);
+  // (staged-links under counts: the copies decided from this plan's frames,
+  // once it is made; planned again, those decided stay, below.)
+  if (!countChoice || &*countChoice != &best) {
+    countStaged.clear();
+    stagedPlannedII = -1;
+  }
+  countStagedPlanned = false;
+  if (!countChoice || &*countChoice != &best)
+    countChoice = best;
+  // What keeps a table of the frame's positions that a count's frame, with
+  // positions left out, does not keep -- a ring's prefetches and uses, a
+  // page engine's or an off-chip page's reads and writes, an HBM link
+  // stream's requests and landings, each placed by the host cycles between
+  // positions of the whole frame: every position is kept at every count
+  // (the frame the schedule's; an instance a count leaves out has no pass,
+  // and its requests are the schedule's, of rows nothing reads).
+  std::string keepAll;
+  // (vmem-rings: a ring's prefetches and uses are kept and checked at each
+  // combination of counts, below; but with fold-store-stream, whose folded
+  // stores' requests leave at positions chosen once the copies are built.)
+  countRings.clear();
+  countRingsPlanned = countRingsDiffer = false;
+  bool rings = !virtualMemoryPattern.empty() && vmemRingLead;
+  if (rings && foldStoreStream)
+    keepAll = "vmem-rings";
+  else if (!vmemRingLead && foldRingLead && foldStoreStream)
+    keepAll = "fold-store-rings";
+  // (Pages off chip, fetched directly on their own controllers or on page
+  // engines (which move the reads and writes: planned again once placed,
+  // replanCountEngines): an instance's positions from its fetch to its
+  // write-back are kept, below. With a window (chosen once the schedule is
+  // known: planned again once it is, replanRuntimeCounts, as a fetch from
+  // the slot's prefetch), or state in RAM beside them, every position.)
+  countPages = false;
+  for (auto &cls : classes) {
+    if (cls.page && cls.pagesOffChip) {
+      if ((pageHbmWindow && !streamWindowsChosen) || cls.sirMixed ||
+          getenv("FOLDSIM_COUNT_KEEP_WINDOWS"))
+        keepAll = "pages off chip";
+      else
+        countPages = true;
+    }
+    // (State rows off chip: planned once their windows are chosen, below;
+    // on page engines (page-engines-pp: a chunk at its class's own
+    // positions, checkCountEngines) too; with beats, every position.)
+    if (cls.ppHbm && (!streamWindowsChosen || cls.ppBeats > 1 ||
+                      ppBeatPorts(cls) || getenv("FOLDSIM_COUNT_KEEP_ROWS")))
+      keepAll = "state rows off chip";
+  }
+  bool hbmLinks = llvm::any_of(linkKinds, [](auto &k) { return k.second.kind == "hbm"; }) ||
+                  csfMailboxHbm;
+  // page-engines: engines that carry class memories (vmem-on-engines: a
+  // request leaves its pass's position, or a fixed number of positions run
+  // after it), page columns or HBM link streams (each at positions the
+  // engines leave free, near its own: planned again once placed,
+  // replanCountEngines) are checked at each combination of counts once they
+  // are assigned (checkCountEngines); with state rows, static ports
+  // (vport-engines) carrying columns or streams, or streamed folded stores,
+  // every position.
+  countEngines = false;
+  bool columns = llvm::any_of(classes, [](const Class &cls) {
+    return cls.page && cls.pagesOffChip;
+  });
+  if (pageEngineCap) {
+    if (!keepAll.empty() || foldStoreStream || (vportEngines && (hbmLinks || columns)))
+      keepAll = "page-engines";
+    else
+      countEngines = true;
+  }
+  // HBM link streams, each on its own controller with rows of one beat (no
+  // page engine, no csf-mailbox-hbm mailbox or ping-pong sets): planned
+  // here, with the schedule (planStreams: their landings, requests and
+  // writes are the slots' and the lead's), a count's frame keeps what they
+  // need, below. Others keep every position.
+  // (FOLDSIM_COUNT_KEEP_STREAMS: every position, for a test of the fallback.)
+  countStreams = false;
+  if (hbmLinks) {
+    bool plain = !csfMailboxHbm && !getenv("FOLDSIM_COUNT_KEEP_STREAMS");
+    if (plain && !linkStreams.empty()) {
+      if (failed(planStreams()))
+        return failure();
+      for (auto &st : linkStreams)
+        if (st.kept && !st.excluded &&
+            (st.beats > 1 || st.beatRows || st.twoSets || st.mailbox || st.sliced))
+          plain = false;
+    }
+    if (!plain)
+      keepAll = "HBM link streams";
+    else
+      countStreams = true;
+  }
+  countStreams = countStreams && keepAll.empty();
+  countPages = countPages && keepAll.empty();
+  // staged-links, link-rings, csf-single-bank: each keeps a link by the
+  // host cycles between positions of the whole frame (a staged link's copy
+  // position, a ring entry's reads before the write K entries on, a single
+  // bank's reads before its write). Those links are of producers no count
+  // leaves instances out of (a single bank's readers too: linkRing's and the
+  // single bank's callers; a staged link of a class a count may leave
+  // instances out of takes a position the counts keep without it,
+  // countStagedAt), at
+  // the schedule's positions: the positions those host cycles are counted from
+  // are kept, below, as many as the host cycles each needs, so that a count's
+  // frame has them as the schedule's does.
+  // (Where a link of the design may take the form, as buildSim decides it,
+  // or more widely: with none, nothing is placed by those distances.)
+  // Paged links (link-kinds with a page): a page written a host cycle each
+  // over the p after the producer's pass and gathered over the p + 1 before
+  // the reader's slot, by tables of the frame's positions (gatherFor), with
+  // the writes and reads p apart and each write 2p + 3 host cycles before
+  // its read, in the whole frame's host cycles (linkPaged): a count's frame
+  // keeps none of that (a gather at a position left out is never made), so
+  // every position is kept where a link is paged.
+  // (FOLDSIM_COUNT_NO_PAGED_LINKS: without, for a test that a count then
+  // fails.)
+  bool pagedLinks = !getenv("FOLDSIM_COUNT_NO_PAGED_LINKS") &&
+                    llvm::any_of(linkKinds, [](auto &k) {
+                      return k.second.kind != "distributed" && k.second.page;
+                    });
+  // (Each a position kept: by a class's instance, the counts having it, or
+  // by none, always; `formWhy` the last form that kept one, for the
+  // fallback, FOLDSIM_COUNT_KEEP_FORMS: every position, or
+  // FOLDSIM_COUNT_NO_FORMS: none of them, for a test that a count then
+  // fails.)
+  struct FormKeep {
+    int c;
+    unsigned i;
+    int x;
+  };
+  std::vector<FormKeep> formKeeps;
+  std::string formWhy;
+  if (stagedLinks || linkRings || csfSingleBank || pagedLinks) {
+    std::vector<LinkUse> uses;
+    linkUses(uses);
+    for (auto &use : uses) {
+      auto &producer = producers[use.producer];
+      if (producer.cls < 0)
+        continue;
+      unsigned pthreads = classes[producer.cls].threads();
+      unsigned rthreads = classes[use.reader].threads();
+      bool compact = compacted(use.producer, use.rows.size(), int(use.reader));
+      SmallVector<bool> takes(rthreads, false);
+      SmallVector<uint64_t> rws(rthreads, 0);
+      for (auto [i, r] : llvm::zip(use.readers, use.readerRows)) {
+        takes[i] = true;
+        rws[i] = r;
+      }
+      bool masked = countMasked(producer.cls) || countMasked(int(use.reader));
+      auto &rcls = classes[use.reader];
+      // (Each reader instance's reads of the link: its passes' read slots.)
+      auto readsOfInst = [&](unsigned i) {
+        SmallVector<int> reads{rcls.readSlot(kState, 0, i)};
+        for (unsigned l = 0; l < rcls.readyLevels; ++l)
+          reads.push_back(rcls.readSlot(kReady, l, i));
+        return reads;
+      };
+      // (A staged link of a class a count may leave instances out of is at
+      // a position each combination keeps without it, or kept below.)
+      if (stagedLinks && !producer.late && !masked &&
+          (pthreads == 1 || (compact && use.rows.size() == 1))) {
+        if (auto window = stagedWindow(use.producer, compact ? unsigned(use.rows[0]) : 0,
+                                       use.reader, use.readers)) {
+          // A staged link's copy at a position of its window (stagedCopy's,
+          // its last; staged-link-memories', any), 2 host cycles before the
+          // first read (1 read in place): the copy's position kept, and the
+          // one after it, as many as the window's (its classes, which no
+          // count leaves instances out of, keep their passes' positions:
+          // the copy stays after the write it takes and the frame before's
+          // last read, before the next write).
+          int shift = stagedDirect(use.reader) ? 1 : 0;
+          int from = stagedLinkMemories ? window->first : window->second;
+          for (int x = from; x <= window->second + 1 - shift; ++x)
+            formKeeps.push_back({-1, 0, x});
+          formWhy = "staged-links";
+        }
+      }
+      if (linkRings && pthreads > 1 && !countMasked(producer.cls) &&
+          linkRing(use.producer, use.reader, use.port, takes, rws,
+                   compact ? ArrayRef<uint64_t>(use.rows) : ArrayRef<uint64_t>())) {
+        // A ring entry's read takes the write made at T, no write of an
+        // entry of its address from a host cycle before T to 3 after the
+        // read (linkRing, of the positions between): T's position and the
+        // one before, and the read's and the 3 after it, kept for a reader
+        // instance the counts have, so that the writes outside those
+        // positions stay outside those host cycles.
+        auto &pcls = classes[producer.cls];
+        for (unsigned i = 0; i < rthreads; ++i) {
+          if (!takes[i])
+            continue;
+          int w = producer.atReady ? pcls.readySlots(producer.readyLevel)[rws[i]]
+                                   : pcls.slot[kState][rws[i]];
+          for (int r : readsOfInst(i)) {
+            int t = w - int(ii);
+            if (producer.late) {
+              int k = r - w >= 0 ? (r - w) / int(ii) : -((w - r + int(ii) - 1) / int(ii));
+              t = w + k * int(ii);
+            }
+            int c = countMasked(int(use.reader)) ? int(use.reader) : -1;
+            for (int x : {t - 1, t, r, r + 1, r + 2, r + 3})
+              formKeeps.push_back({c, i, x});
+          }
+        }
+        formWhy = "link-rings";
+      }
+      if (csfSingleBank && !producer.late && pthreads > 1 && !masked &&
+          readsBeforeWrite(use.producer, use.reader, rws, takes, 3)) {
+        // A single bank's reads 3 host cycles (4 from a shared write
+        // register) before the producer's write: the 4 positions from each
+        // reader instance's last read kept.
+        for (unsigned i = 0; i < rthreads; ++i) {
+          if (!takes[i])
+            continue;
+          auto reads = readsOfInst(i);
+          int last = *llvm::max_element(reads);
+          for (int x = last; x <= last + 3; ++x)
+            formKeeps.push_back({-1, 0, x});
+        }
+        formWhy = "csf-single-bank";
+      }
+      if (pagedLinks && linkPageRule(use.producer, use.reader) &&
+          linkPaged(use, !producer.late, pthreads))
+        keepAll = "paged links";
+    }
+  }
+  if (!formWhy.empty() && getenv("FOLDSIM_COUNT_KEEP_FORMS"))
+    keepAll = formWhy;
+  if (getenv("FOLDSIM_COUNT_NO_FORMS"))
+    formKeeps.clear();
+  // staged-links, of a class a count may leave instances out of
+  // (countStagedAt): a copy decided from the frames first planned stays as
+  // the counts are planned again -- its position kept at the counts that
+  // have a reader instance of it, and its distance to their reads (below).
+  struct StagedAt {
+    unsigned reader;
+    ArrayRef<unsigned> readers;
+    int at, least;
+  };
+  std::vector<StagedAt> stagedAt;
+  for (auto &[key, at] : countStaged) {
+    if (!at)
+      continue;
+    unsigned reader = std::get<2>(key);
+    stagedAt.push_back({reader, std::get<3>(key), *at, stagedDirect(reader) ? 1 : 2});
+    for (unsigned i : std::get<3>(key))
+      formKeeps.push_back({int(reader), i, *at});
+  }
+  // csf-mailbox-builder: a mailbox whose lanes are not distinct within a
+  // reader's rows has its reader read several rows a pass over its link port,
+  // the passes kept that many positions apart (mailboxSpacing, linkSpacing,
+  // as a paged link's): every position is kept, as for paged links. (A
+  // guard: no design here put a count's left-out positions among a reader's
+  // passes; with the mailbox's producers between them a count kept them.)
+  for (auto [c, spacing] : llvm::enumerate(mailboxSpacing))
+    if (spacing > 1 && !getenv("FOLDSIM_COUNT_NO_MAILBOX"))
+      keepAll = "csf mailbox reads";
+  const ReadyWrites &writes = best.writes;
+  auto &slots = best.slots;
+  auto counted = [&](unsigned c) {
+    return countedBy[c] >= 0 || countedUnder[c] >= 0 || enableMasked(int(c));
+  };
+  // What each position evaluates: instances that a count may leave out, and
+  // whether anything else is there (another class's pass, an output's push,
+  // the frame's first position, where the inputs load, or its last).
+  std::vector<SmallVector<std::pair<unsigned, unsigned>, 2>> evaluates(ii);
+  llvm::BitVector other(ii);
+  for (auto [c, cls] : llvm::enumerate(classes))
+    for (unsigned i = 0; i < cls.threads(); ++i)
+      for (auto pass : {kReady, kState})
+        for (unsigned l = 0; l < (pass == kReady ? writes.passes[c] : 1); ++l) {
+          int s = slots[writes.row(c, pass, l)][i];
+          if (s < int(cls.stages) || s >= int(2 * ii))
+            return netlist.emitError("runtime-counts: a slot of '")
+                   << cls.name << "' is not of the frame or the next";
+          // (A staged evaluation: from its read, its stages before. A slot
+          // past the frame, of overlapped frames, is its position of the
+          // next frame's.)
+          for (int q = s - int(cls.stages); q <= s; ++q) {
+            if (counted(c))
+              evaluates[q % int(ii)].push_back({unsigned(c), i});
+            else
+              other.set(q % int(ii));
+          }
+        }
+  for (auto [k, consumer] : llvm::enumerate(consumers))
+    if (consumer.cls < 0 && outputSlot[k] >= 0 && outputSlot[k] < int(ii))
+      other.set(outputSlot[k]);
+  other.set(0);
+  other.set(ii - 1);
+  // Positions as one stream (frame g's position p at g * II + p).
+  auto wrapPos = [&](int x) { return unsigned(((x % int(ii)) + int(ii)) % int(ii)); };
+  // The link forms' positions (above).
+  for (auto &f : formKeeps) {
+    if (f.c >= 0 && counted(unsigned(f.c)))
+      evaluates[wrapPos(f.x)].push_back({unsigned(f.c), f.i});
+    else
+      other.set(wrapPos(f.x));
+  }
+  auto frameOf = [&](int x) {
+    return x >= 0 ? x / int(ii) : -((-x + int(ii) - 1) / int(ii));
+  };
+  // vmem-rings: each class's ring, as planClassRing will plan it (from the
+  // slots alone; a class with no memory for it has none, and its positions
+  // here are kept for nothing). A use group of an instance the counts have:
+  // its prefetch's position is kept, a prefetch at least minGap host cycles
+  // after its read's issue (the read in flight when the prefetch is queued)
+  // and useGap before its first use (the entry's landed bit cleared before
+  // that use's decision), its last use before its next prefetch, and no two
+  // groups of an entry live at once (planRing's rules, there of positions).
+  struct RingGroupAt {
+    unsigned c, inst, entry;
+    /// The state pass that issues the read and the host cycles the request
+    /// leaves after it; the prefetch; the uses, in order.
+    int pass, later, at;
+    SmallVector<int, 2> uses;
+  };
+  std::vector<RingGroupAt> ringGroups;
+  if (keepAll.empty() && rings) {
+    countRingsPlanned = true;
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      if (cls.threads() <= 1)
+        continue;
+      SmallVector<foldsim::RingInstance> insts;
+      std::string why;
+      unsigned later = classStagger(cls);
+      if (!ringInstances(cls, later, insts, why))
+        continue;
+      unsigned fixedEntries = ringFixedEntries(cls);
+      auto plan = foldsim::planRing(insts, ii, ringLead(), decisionLead() + 2,
+                                    decisionLead() + 2,
+                                    std::max(vmemRingEntries, fixedEntries), fixedEntries);
+      if (!plan.ok)
+        continue;
+      for (auto [i, inst] : llvm::enumerate(insts)) {
+        SmallVector<int> uses(inst.uses.begin(), inst.uses.end());
+        llvm::sort(uses);
+        int owner = -1;
+        for (int u : uses) {
+          unsigned q = wrapPos(u);
+          if (int(plan.useOwner[q]) != owner || ringGroups.empty()) {
+            owner = int(plan.useOwner[q]);
+            RingGroupAt g;
+            g.c = unsigned(c);
+            g.inst = unsigned(i);
+            g.entry = unsigned(plan.prefEntry[owner]);
+            g.pass = cls.slot[kState][i];
+            g.later = int(later);
+            g.at = (frameOf(u) - int(plan.useCross[q])) * int(ii) + owner;
+            ringGroups.push_back(g);
+          }
+          ringGroups.back().uses.push_back(u);
+        }
+      }
+      countRings[unsigned(c)] = std::move(plan);
+    }
+    for (auto &g : ringGroups) {
+      if (counted(g.c))
+        evaluates[wrapPos(g.at)].push_back({g.c, g.inst});
+      else
+        other.set(wrapPos(g.at));
+    }
+  }
+  // page-engines: a member's request leaves its pass's position, a host
+  // cycle after it (a held read) or up to the class's stagger of positions
+  // run after it: those positions after a pass of an instance the counts
+  // have are kept, so that the request leaves at the position the engine
+  // has it at, as no other of the engine does.
+  if (countEngines && vmemEngines)
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      unsigned most = std::max(1u, classStagger(cls));
+      for (unsigned i = 0; i < cls.threads(); ++i)
+        for (unsigned d = 1; d <= most; ++d) {
+          unsigned q = wrapPos(cls.slot[kState][i] + int(d));
+          if (counted(c))
+            evaluates[q].push_back({unsigned(c), i});
+          else
+            other.set(q);
+        }
+    }
+  // Pages off chip: an instance's pages are read at its fetch's positions
+  // (from the copy's state pass before it, or a lead before its own) and
+  // written back after its state pass (offChipRows). Every position from
+  // its fetch to its last write-back is kept for an instance the counts
+  // have: the host cycles between its fetch, its evaluation and its
+  // write-back are the schedule's, and the instances' fetches and
+  // write-backs keep their order (one fetch at a time, a write-back before
+  // the next state pass, a fetch after the frame before's write-back).
+  struct WindowAt {
+    unsigned c, inst;
+    int pf, s;
+  };
+  std::vector<WindowAt> windowAt;
+  if (countPages)
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      if (!cls.page || !cls.pagesOffChip)
+        continue;
+      SmallVector<uint64_t> readRow, instRow, pageRow, writeRow, wpageRow, winstRow;
+      offChipRows(cls, readRow, instRow, pageRow, writeRow, wpageRow);
+      offChipWriteInst(cls, winstRow);
+      for (unsigned i = 0; i < cls.threads(); ++i) {
+        int s = cls.slot[kState][i];
+        int from = s, to = s + int(cls.deferSpan) + int(cls.page);
+        for (unsigned p = 0; p < ii; ++p)
+          if (readRow[p] && instRow[p] == i && pageRow[p] == 0)
+            from = s - int(wrapPos(s - int(p)));
+        // (On page engines: its last write where the engines placed it,
+        // after its state pass and at the next one at the latest.)
+        if (countEnginesPlaced) {
+          to = s + 1;
+          for (unsigned p = 0; p < ii; ++p)
+            if (writeRow[p] && winstRow[p] == i) {
+              int d = int(wrapPos(int(p) - s));
+              to = std::max(to, s + (d ? d : int(ii)));
+            }
+        }
+        // (Staged: from its read, the stages before.)
+        from = std::min(from, s - int(cls.stages));
+        // (page-hbm-window: its fetch the prefetch into its window slot, at
+        // the copy's state pass a window before; the next frame's after its
+        // state pass, below.)
+        if (cls.pageWindow)
+          windowAt.push_back({unsigned(c), i, from, s});
+        for (int x = from; x <= to && x < from + int(ii); ++x) {
+          if (counted(c))
+            evaluates[wrapPos(x)].push_back({unsigned(c), i});
+          else
+            other.set(wrapPos(x));
+        }
+      }
+    }
+  // HBM link streams: a landing (a row of producer instance `row` for reader
+  // instance `inst`, at its position q of the stream) is requested `lead`
+  // positions before (t) and read by the reader's pass, the landings of a
+  // pass over the positions just before it. For a reader instance the counts
+  // have, its requests and every position from its pass's first landing to
+  // the pass are kept (the host cycles from a landing to its read the
+  // schedule's); a producer instance's pages are written at the positions
+  // after its pass, kept for one the counts have. The requests and landings
+  // keep their order (the landing slots are taken in it), so the request's
+  // write (a frame before) stays before it and its landing before the row's
+  // next write; the distances below keep the host cycles between them.
+  // A reader instance left out has no request and no landing.
+  struct StreamLandingAt {
+    unsigned k, inst;
+    uint64_t row;
+    int q, t, w;
+  };
+  std::vector<StreamLandingAt> streamLandings;
+  countStreams = countStreams && keepAll.empty();
+  if (countStreams)
+    for (auto [k, st] : llvm::enumerate(linkStreams)) {
+      if (!st.kept || st.excluded)
+        continue;
+      auto &rcls = classes[st.rcls];
+      auto &pcls = classes[st.pcls];
+      auto mark = [&](unsigned c, unsigned i, int x) {
+        if (counted(c))
+          evaluates[wrapPos(x)].push_back({c, i});
+        else
+          other.set(wrapPos(x));
+      };
+      // (Each request and write where the tables have them: on a page
+      // engine, moved from its own, a request up to the stream's slack
+      // earlier and a write later; `w` the row's last write, each producer
+      // pass's pages at the positions after it.)
+      auto passOf = [&](unsigned j) {
+        return !st.atReady ? pcls.slot[kState][j] : pcls.readySlots(st.level)[j];
+      };
+      auto writeAt = [&](unsigned j, unsigned p) {
+        int w = passOf(j);
+        auto at = llvm::lower_bound(st.writePasses, int(wrapPos(w)));
+        size_t x = size_t(at - st.writePasses.begin()) * st.pages + p;
+        if (at == st.writePasses.end() || *at != int(wrapPos(w)) || x >= st.placedWrite.size())
+          return w + 1 + int(p);
+        return w + (st.placedWrite[x] - *at);
+      };
+      for (auto [x, l] : llvm::enumerate(st.landings)) {
+        int t = x < st.placedReq.size() ? st.placedReq[x] : l.q - int(st.lead);
+        int w = st.pages ? writeAt(unsigned(l.row), st.pages - 1) : passOf(unsigned(l.row));
+        streamLandings.push_back({unsigned(k), l.inst, l.row, l.q, t, w});
+        mark(st.rcls, l.inst, t);
+      }
+      for (unsigned i = 0; i < rcls.threads(); ++i) {
+        int n = int(st.needs[i].size());
+        if (!n)
+          continue;
+        for (int s : streamReadPasses(rcls, i))
+          for (int x = s - n - 1; x <= s; ++x)
+            mark(st.rcls, i, x);
+      }
+      for (unsigned j = 0; j < pcls.threads(); ++j)
+        for (unsigned p = 0; p < st.pages; ++p)
+          mark(st.pcls, j, writeAt(j, p));
+    }
+  // State rows off chip: a streamed instance's P rows are read into its
+  // window slot at its prefetch's positions (ppPrefetches: a lead before its
+  // state pass, after its slot's previous occupant's state pass) and written
+  // by its passes. For an instance the counts have every position from its
+  // prefetch to its state pass is kept (the host cycles from its prefetch to
+  // its first pass the schedule's: its rows pending before that pass is
+  // decided, the memory's round trip hidden as the schedule hides it), and
+  // its next frame's prefetch at least 3 host cycles after its state pass
+  // (after its writes, below). The prefetches keep their order, so each is
+  // after its slot's previous occupant's state pass. An instance left out
+  // has no prefetch (its slot is no other's).
+  struct RowsAt {
+    unsigned c, inst;
+    int pf, s;
+  };
+  std::vector<RowsAt> rowsAt;
+  countRowsOffChip = keepAll.empty() &&
+                     llvm::any_of(classes, [](const Class &cls) { return cls.ppHbm; });
+  if (countRowsOffChip)
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      if (!cls.ppHbm)
+        continue;
+      SmallVector<int> pf;
+      ppPrefetches(cls, cls.pageWindow, pf);
+      for (unsigned i = 0; i < cls.threads(); ++i) {
+        if (!cls.ppStreamed.empty() && !cls.ppStreamed[i])
+          continue;
+        int s = cls.slot[kState][i];
+        rowsAt.push_back({unsigned(c), i, pf[i], s});
+        for (int x = pf[i]; x <= s && x < pf[i] + int(ii); ++x) {
+          if (counted(c))
+            evaluates[wrapPos(x)].push_back({unsigned(c), i});
+          else
+            other.set(wrapPos(x));
+        }
+      }
+    }
+  // Pages on chip: an instance's page-in is at a position of its own, a
+  // page lead before its evaluation's read (the stages before its state
+  // pass), and its pages come in over the host cycles between. No placement
+  // rule puts that position among those of instances the counts have (it
+  // is the frame before's where the read is within a lead of the frame's
+  // start, and any class's elsewhere), so every position from the fetch to
+  // the read is kept for an instance the counts have: the fetch is made,
+  // and as many host cycles before the read as in the schedule's frame.
+  // (Kept only: a position nothing evaluates at is left out no more than
+  // before.)
+  // (FOLDSIM_COUNT_NO_FETCH: without, for a test that a count then fails.)
+  std::vector<SmallVector<std::pair<unsigned, unsigned>, 2>> fetches(ii);
+  if (!getenv("FOLDSIM_COUNT_NO_FETCH"))
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      if (!cls.page || (cls.pagesOffChip && !cls.sirMixed))
+        continue;
+      for (unsigned i = 0; i < cls.threads(); ++i) {
+        int read = cls.slot[kState][i] - int(cls.stages);
+        for (int x = read - int(cls.pageLead()); x < read; ++x) {
+          if (counted(c))
+            fetches[wrapPos(x)].push_back({unsigned(c), i});
+          else
+            other.set(wrapPos(x));
+        }
+      }
+    }
+  // (What was every position kept for: the runs of positions a combination
+  // then leaves out, where more than the sequencer steps over, are merged.)
+  bool lifted = !ringGroups.empty() || countEngines || countPages || countStreams ||
+                countRowsOffChip;
+  // What a pass of a class reads: every input at the state pass, at a ready
+  // pass those its outputs written there depend on (as frameGraph).
+  auto readsOf = [&](unsigned c, Pass pass, unsigned level) {
+    auto &cls = classes[c];
+    llvm::BitVector reads(cls.inputNames.size(), pass == kState);
+    if (pass == kReady)
+      for (auto [o, late] : llvm::enumerate(cls.late)) {
+        unsigned p = cls.producerOf[o];
+        if (writes.atReady[p] && writes.level[p] == level)
+          reads |= cls.deps[o];
+      }
+    return reads;
+  };
+  // The evaluations, numbered (each instance's pass, by the row of its
+  // slots), with the position each has and whether the schedule has it past
+  // the frame (overlapped frames: at its position of the next frame's).
+  SmallVector<unsigned> rowBase(slots.size() + 1, 0);
+  for (unsigned r = 0; r < slots.size(); ++r)
+    rowBase[r + 1] = rowBase[r] + slots[r].size();
+  unsigned evaluations = rowBase[slots.size()];
+  SmallVector<int> posOf(evaluations, 0);
+  SmallVector<char> tailOf(evaluations, 0);
+  for (unsigned r = 0; r < slots.size(); ++r)
+    for (auto [i, s] : llvm::enumerate(slots[r]))
+      if (s >= 0) {
+        posOf[rowBase[r] + i] = s % int(ii);
+        tailOf[rowBase[r] + i] = s >= int(ii);
+      }
+  // A distance the schedule needs at a combination of counts: evaluation
+  // `u` at least `least` host cycles after `v` (-1: the frame's first
+  // position; -2 both: a distance of positions alone, which does not hold).
+  // An evaluation's host cycle is its position's among those kept, and a
+  // frame's length more if it is past the frame. Where it does not hold:
+  // between two positions too short (`inside`: a position kept between them
+  // mends it) or too long for the frame (one kept outside them does).
+  struct Distance {
+    enum Kind {
+      kStages, kFollows, kLate, kGap, kEarly, kEarlyLate, kPush, kSelect,
+      kTrip, kShort, kRingUse, kRingIssue, kRingSpan, kFoldLanding, kSerial,
+      kFoldStaged, kPortRows, kStreamLead, kStreamWrite, kStreamSlot, kRowsWrite,
+      kWindowWrite, kStagedCopy
+    };
+    int u = -2, v = -2, least = 0;
+    Kind kind = kStages;
+    /// Between two positions of the stream: `up` at least `least` host
+    /// cycles after `vp` and the `later` host cycles after it.
+    bool stream = false;
+    int up = 0, vp = 0, later = 0;
+    /// What it names: a class and its instance, another's, a consumer.
+    int c = 0, i = 0, pc = 0, pi = 0, k = 0, latency = 0;
+    int low = 0, high = 0;
+    bool inside = false;
+  };
+  struct Broken {
+    std::string why;
+    int low = 0, high = 0;
+    bool inside = false;
+  };
+  auto describe = [&](const Distance &d, Broken &broken) {
+    llvm::raw_string_ostream w(broken.why);
+    broken.low = std::min(d.low, d.high);
+    broken.high = std::max(d.low, d.high);
+    broken.inside = d.inside;
+    switch (d.kind) {
+    case Distance::kStages:
+      w << classes[d.c].name << "[" << d.i << "]'s stages";
+      break;
+    case Distance::kFollows:
+      w << classes[d.c].name << "[" << d.i << "] follows " << classes[d.pc].name
+        << "[" << d.pi << "] by fewer than " << d.latency << " host cycles";
+      break;
+    case Distance::kLate:
+      w << classes[d.c].name << "[" << d.i << "] reads " << classes[d.pc].name
+        << "[" << d.pi << "] a frame or more after it is written";
+      break;
+    case Distance::kGap:
+      w << classes[d.c].name << "[" << d.i << "]'s state gap";
+      break;
+    case Distance::kEarly:
+      w << consumers[d.k].name << "'s early link";
+      break;
+    case Distance::kEarlyLate:
+      w << consumers[d.k].name
+        << "'s early link, read a frame or more after it is written";
+      break;
+    case Distance::kPush:
+      w << "output " << consumers[d.k].name << " is pushed before "
+        << classes[d.pc].name << "[" << d.pi << "] is written";
+      break;
+    case Distance::kSelect:
+      w << "output " << consumers[d.k].name
+        << ", a group's select: its round trip through the environment";
+      break;
+    case Distance::kTrip:
+      w << "output " << consumers[d.k].name
+        << "'s round trip through the environment";
+      break;
+    case Distance::kShort:
+      w << "a frame of fewer than two host cycles";
+      break;
+    case Distance::kFoldLanding:
+      w << "a folded store in HBM, whose results land before the next state pass in a frame of "
+        << d.least << " host cycles or more";
+      break;
+    case Distance::kRingUse:
+      w << classes[d.c].name << "[" << d.i << "]'s ring prefetch fewer than "
+        << d.least << " host cycles before its use";
+      break;
+    case Distance::kRingIssue:
+      w << classes[d.c].name << "[" << d.i << "]'s ring prefetch fewer than "
+        << d.least << " host cycles after its read's issue";
+      break;
+    case Distance::kPortRows:
+      w << "fold-ports-rows, whose frames are decided 4 host cycles or more ahead";
+      break;
+    case Distance::kFoldStaged:
+      w << "a staged folded pipeline, whose results land before their first read in a "
+           "frame of "
+        << d.least << " host cycles or more";
+      break;
+    case Distance::kSerial:
+      w << classes[d.c].name << "[" << d.i << "]'s pass fewer than " << d.least
+        << " host cycles after the one before (slr-serialize)";
+      break;
+    case Distance::kRingSpan:
+      w << classes[d.c].name << "[" << d.i
+        << "]'s ring uses a frame or more after their prefetch";
+      break;
+    case Distance::kStreamLead:
+      w << classes[d.c].name << "[" << d.i << "]'s link stream landing fewer than "
+        << d.least << " host cycles after its request";
+      break;
+    case Distance::kStreamWrite:
+      w << classes[d.c].name << "[" << d.i << "]'s link stream request fewer than "
+        << d.least << " host cycles after its row's write";
+      break;
+    case Distance::kRowsWrite:
+      w << classes[d.c].name << "[" << d.i << "]'s state rows prefetched fewer than "
+        << d.least << " host cycles after its state pass";
+      break;
+    case Distance::kWindowWrite:
+      w << classes[d.c].name << "[" << d.i << "]'s page window prefetch fewer than "
+        << d.least << " host cycles after its state pass";
+      break;
+    case Distance::kStreamSlot:
+      w << classes[d.c].name << "[" << d.i << "]'s link stream request fewer than "
+        << d.least << " host cycles after its landing slot's last landing";
+      break;
+    case Distance::kStagedCopy:
+      w << classes[d.c].name << "[" << d.i << "]'s read of a staged link fewer than "
+        << d.least << " host cycles after its copy";
+      break;
+    }
+  };
+  // A folded store in HBM (fold-store-hbm, a storage rule): its landing
+  // buffer is read a host cycle before the instance's next state pass, a
+  // frame on, after its results have landed: a frame of outAt + 3 host
+  // cycles or more (buildCopy's rule of the schedule's frame, which refuses
+  // a shorter one).
+  int foldLanding = 0;
+  if (!getenv("FOLDSIM_COUNT_NO_LANDING"))
+    for (auto &cls : classes)
+      if (cls.folding)
+        for (auto &fold : cls.folding->folds)
+          if (fold.hbm && fold.outAt + 3 <= ii)
+            foldLanding = std::max(foldLanding, int(fold.outAt) + 3);
+  auto serial = serialSpacing();
+  if (getenv("FOLDSIM_COUNT_NO_SERIAL"))
+    serial.assign(classes.size(), 0);
+  // A staged folded pipeline (fold-stage-levels): its results land outAt + 1
+  // host cycles after their issue and are first read depth - 1 of the
+  // instance's passes on, a frame apart; buildCopy checks that against the
+  // schedule's frame (with the state gap). A count's frame is kept at least
+  // (outAt + 2) / (depth - 1) host cycles (rounded up; without the gap, so
+  // at most the schedule's frame, which buildCopy checks): a guard, as no
+  // design here could be made to break it (a count's frame is at least the
+  // outputs' round trip, about six host cycles, and depth - 1 is at least 3).
+  int foldStaged = 0;
+  for (auto &cls : classes)
+    if (cls.folding)
+      for (auto &fold : cls.folding->folds)
+        if (fold.staged && fold.depth > 1)
+          foldStaged = std::max<int>(
+              foldStaged, std::min<int>(int(ii), int(llvm::divideCeil(fold.outAt + 2,
+                                                                       fold.depth - 1))));
+  // At the counts with the positions `out` left out: the distances the
+  // schedule needs, in the order they are reported; `at` each position's
+  // host cycle and the frame's length.
+  auto distances = [&](ArrayRef<unsigned> counts, const llvm::BitVector &out,
+                       SmallVectorImpl<int> &at, std::vector<Distance> &needs) {
+    at.assign(ii + 1, 0);
+    for (unsigned p = 0; p < ii; ++p)
+      at[p + 1] = at[p] + (out.test(p) ? 0 : 1);
+    int length = at[ii];
+    needs.clear();
+    auto need = [&](int u, int v, int least, Distance::Kind kind, int low, int high,
+                    bool inside) -> Distance & {
+      Distance d;
+      d.u = u;
+      d.v = v;
+      d.least = least;
+      d.kind = kind;
+      d.low = low;
+      d.high = high;
+      d.inside = inside;
+      needs.push_back(d);
+      return needs.back();
+    };
+    auto active = [&](unsigned c, unsigned i) { return countActive(c, i, counts); };
+    auto node = [&](unsigned row, unsigned i) { return int(rowBase[row] + i); };
+    // (Between positions of the stream: mended by a position kept from `vp`
+    // on to `up`, around the frame's end where they span it.)
+    auto needStream = [&](int up, int vp, int later, int least,
+                          Distance::Kind kind) -> Distance & {
+      int a = int(wrapPos(vp)), z = int(wrapPos(up));
+      bool within = up - vp < int(ii);
+      auto &d = within && a < z ? need(-2, -2, least, kind, a, z, true)
+                : within        ? need(-2, -2, least, kind, z, a, false)
+                                : need(-2, -2, least, kind, 0, -1, false);
+      d.stream = true;
+      d.up = up;
+      d.vp = vp;
+      d.later = later;
+      return d;
+    };
+    for (auto &g : stagedAt)
+      for (unsigned i : g.readers) {
+        if (!active(g.reader, i))
+          continue;
+        auto &rcls = classes[g.reader];
+        SmallVector<int, 4> reads{rcls.readSlot(kState, 0, i)};
+        for (unsigned l = 0; l < rcls.readyLevels; ++l)
+          reads.push_back(rcls.readSlot(kReady, l, i));
+        for (int r : reads) {
+          auto &d = needStream(r, g.at, 0, g.least, Distance::kStagedCopy);
+          d.c = int(g.reader);
+          d.i = int(i);
+        }
+      }
+    for (auto &g : ringGroups) {
+      if (!active(g.c, g.inst))
+        continue;
+      auto named = [&](Distance &d) {
+        d.c = int(g.c);
+        d.i = int(g.inst);
+      };
+      // (Or as many host cycles as the schedule's frame has there, where
+      // planRing placed a prefetch nearer: then every position between.)
+      int gap = decisionLead() + 2;
+      named(needStream(g.uses.front(), g.at, 0, std::min(gap, g.uses.front() - g.at),
+                       Distance::kRingUse));
+      named(needStream(g.at, g.pass, g.later, std::min(gap, g.at - g.pass - g.later),
+                       Distance::kRingIssue));
+      named(needStream(g.at + int(ii), g.uses.back(), 0, 1, Distance::kRingSpan));
+    }
+    // HBM link streams: each landing of a reader instance the counts have as
+    // many host cycles after its request as the stream's lead (the request
+    // pending before the decision of the landing's position, which waits
+    // for it, linkHbmMinLead() at least; and the memory's round trip hidden
+    // as the schedule hides it: the decision's readiness checks the slots of
+    // the landings of a window of positions, some run already, so a lead
+    // shorter than the schedule's has it wait on later slots), its request pages + 5 host cycles after its row's write (the
+    // producer's pass a frame before, as keepStreamMembers' room), and
+    // 8 after the landing that last took its landing slot (the slots are
+    // taken by the landings the counts have, in order: that landing is the
+    // slots-th of them before); each as the schedule's frame has it where
+    // that is less.
+    // (FOLDSIM_COUNT_NO_STREAM_LEAD: without the first, for a test that a
+    // count then fails.)
+    {
+      static const bool noLead = getenv("FOLDSIM_COUNT_NO_STREAM_LEAD");
+      std::map<unsigned, SmallVector<const StreamLandingAt *>> byStream;
+      for (auto &g : streamLandings) {
+        auto &st = linkStreams[g.k];
+        if (!active(st.rcls, g.inst))
+          continue;
+        byStream[g.k].push_back(&g);
+        auto named = [&](Distance &d) {
+          d.c = int(st.rcls);
+          d.i = int(g.inst);
+        };
+        if (!noLead)
+          named(needStream(g.q, g.t, 0, g.q - g.t, Distance::kStreamLead));
+        // (`w` the row's last write: pages + 5 after its pass, 5 after it.)
+        int wrote = g.w - int(ii);
+        if (active(st.pcls, unsigned(g.row)))
+          named(needStream(g.t, wrote, 0, std::min(5, g.t - wrote),
+                           Distance::kStreamWrite));
+      }
+      for (auto &[k, list] : byStream) {
+        // (In the frame's order, by position, as the slots are taken.)
+        llvm::stable_sort(list, [&](auto *x, auto *y) { return wrapPos(x->q) < wrapPos(y->q); });
+        int n = int(list.size()), slots = int(linkStreams[k].slots());
+        for (int x = 0; x < n; ++x) {
+          auto &g = *list[x];
+          int q = int(wrapPos(g.q)), t = q - (g.q - g.t);
+          int y = x - slots, back = y < 0 ? (-y + n - 1) / n : 0;
+          int before = int(wrapPos(list[y + back * n]->q)) - back * int(ii);
+          auto &d = needStream(t, before, 0, std::min(8, t - before), Distance::kStreamSlot);
+          d.c = int(linkStreams[k].rcls);
+          d.i = int(g.inst);
+        }
+      }
+    }
+    // State rows off chip: an instance's next frame's prefetch after its
+    // state pass's writes (chooseStreamWindows: 3 host cycles on).
+    for (auto &r : rowsAt)
+      if (active(r.c, r.inst)) {
+        auto &d = needStream(r.pf + int(ii), r.s, 0, std::min(3, r.pf + int(ii) - r.s),
+                             Distance::kRowsWrite);
+        d.c = int(r.c);
+        d.i = int(r.inst);
+      }
+    // page-hbm-window: an instance's next frame's prefetch 2 host cycles
+    // after its state pass, at least (chooseWindows).
+    // (FOLDSIM_COUNT_NO_WINDOW: without, for a test that a count then
+    // fails.)
+    static const bool noWindow = getenv("FOLDSIM_COUNT_NO_WINDOW");
+    for (auto &r : windowAt)
+      if (active(r.c, r.inst) && !noWindow) {
+        auto &d = needStream(r.pf + int(ii), r.s, 0, std::min(2, r.pf + int(ii) - r.s),
+                             Distance::kWindowWrite);
+        d.c = int(r.c);
+        d.i = int(r.inst);
+      }
+    // slr-serialize: a class whose link crosses groups in k chunks holds the
+    // bits of each pass and sends them over the k host cycles after it, so
+    // its passes of one kind stay k host cycles apart (serialSpacing, as the
+    // schedule places them; the next frame's first after the last).
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      if (serial[c] <= 1)
+        continue;
+      SmallVector<unsigned> rows{unsigned(c) * 2 + kState};
+      for (unsigned l = 0; l < writes.passes[c]; ++l)
+        rows.push_back(writes.row(c, kReady, l));
+      for (unsigned row : rows) {
+        SmallVector<std::pair<int, unsigned>> passAt;
+        for (unsigned i = 0; i < cls.threads(); ++i)
+          if (active(c, i) && slots[row][i] >= 0)
+            passAt.push_back({slots[row][i], i});
+        llvm::sort(passAt);
+        for (size_t x = 0; x < passAt.size(); ++x) {
+          bool wraps = x + 1 == passAt.size();
+          int up = wraps ? passAt[0].first + int(ii) : passAt[x + 1].first;
+          auto &d = needStream(up, passAt[x].first, 0, int(serial[c]), Distance::kSerial);
+          d.c = int(c);
+          d.i = int(passAt[wraps ? 0 : x + 1].second);
+        }
+      }
+    }
+    // Each evaluation after what it reads within the frame.
+    for (auto [c, cls] : llvm::enumerate(classes))
+      for (auto pass : {kReady, kState})
+        for (unsigned l = 0; l < (pass == kReady ? writes.passes[c] : 1); ++l) {
+          auto reads = readsOf(c, pass, l);
+          unsigned row = writes.row(c, pass, l);
+          for (unsigned i = 0; i < cls.threads(); ++i) {
+            if (!active(c, i))
+              continue;
+            int s = slots[row][i], p = s % int(ii);
+            // A staged evaluation's stages, a host cycle each: its
+            // positions kept (from the frame before's last ones, of an
+            // evaluation then past its frame).
+            if (cls.stages) {
+              int span = p >= int(cls.stages)
+                             ? at[p] - at[p - int(cls.stages)]
+                             : at[p] + length - at[p + int(ii) - int(cls.stages)];
+              Distance *d = nullptr;
+              if (span != int(cls.stages))
+                d = &need(-2, -2, 0, Distance::kStages, s - int(cls.stages) - 1, s, true);
+              else if (p < int(cls.stages))
+                d = &need(node(row, i), -1, length, Distance::kStages,
+                          s - int(cls.stages) - 1, s, true);
+              if (d) {
+                d->c = int(c);
+                d->i = int(i);
+              }
+            }
+            for (auto input : reads.set_bits()) {
+              int k = cls.consumerOf[input];
+              if (k < 0)
+                continue;
+              for (auto &piece : consumers[k].pieces[i]) {
+                if (piece.producer < 0 || piece.alternative)
+                  continue;
+                auto moved = movedPiece(int(c), piece, counts);
+                if (!moved)
+                  continue;
+                auto &producer = producers[moved->producer];
+                if (producer.cls < 0 || !producer.late)
+                  continue;
+                unsigned fromRow = writeRow(writes, producer, moved->producer);
+                int from = slots[fromRow][moved->inst];
+                int latency =
+                    zeroLink(moved->producer, c, input)
+                        ? 0
+                        : int(linkLatency + crossDelay(producer.cls, int(c)) +
+                              splitDelayP(int(moved->producer)) + cls.stages);
+                // Written before, and (overlapped frames, as placeModulo)
+                // read before its producer writes the next frame's: a late
+                // link holds one frame's value.
+                for (auto kind : {Distance::kFollows, Distance::kLate}) {
+                  bool follows = kind == Distance::kFollows;
+                  auto &d = follows ? need(node(row, i), node(fromRow, moved->inst),
+                                           latency, kind, from, s, true)
+                                    : need(node(fromRow, moved->inst), node(row, i),
+                                           1 - length, kind, from, s, false);
+                  d.c = int(c);
+                  d.i = int(i);
+                  d.pc = producer.cls;
+                  d.pi = int(moved->inst);
+                  d.latency = latency;
+                }
+              }
+            }
+          }
+        }
+    // Each instance's passes, for its first read and (overlapped) its last.
+    auto passes = [&](unsigned c, unsigned i, auto &&each) {
+      each(node(c * 2 + kState, i));
+      for (unsigned l = 0; l < writes.passes[c]; ++l)
+        each(node(writes.row(c, kReady, l), i));
+    };
+    for (auto [c, cls] : llvm::enumerate(classes))
+      for (unsigned i = 0; i < cls.threads(); ++i) {
+        if (!active(c, i))
+          continue;
+        int s = slots[c * 2 + kState][i];
+        passes(c, i, [&](int first) {
+          auto &d = need(first, node(c * 2 + kState, i),
+                         minStateGap(cls) + int(cls.stages) - length, Distance::kGap,
+                         firstSlot(writes, slots, c, i, 0), s, false);
+          d.c = int(c);
+          d.i = int(i);
+        });
+      }
+    for (auto [k, consumer] : llvm::enumerate(consumers)) {
+      if (consumer.cls < 0)
+        continue;
+      for (auto [i, pieces] : llvm::enumerate(consumer.pieces)) {
+        if (!active(consumer.cls, i))
+          continue;
+        for (auto &piece : pieces) {
+          if (piece.producer < 0 || piece.alternative)
+            continue;
+          auto moved = movedPiece(consumer.cls, piece, counts);
+          if (!moved)
+            continue;
+          auto &producer = producers[moved->producer];
+          if (producer.cls < 0 || producer.late)
+            continue;
+          int written = slots[producer.cls * 2 + kState][moved->inst];
+          int writer = node(producer.cls * 2 + kState, moved->inst);
+          int read = firstSlot(writes, slots, consumer.cls, i, 0);
+          int latency = linkLatency + crossDelay(producer.cls, consumer.cls) +
+                        int(splitDelayP(int(moved->producer))) +
+                        int(classes[consumer.cls].stages);
+          // An early link holds two frames' values: this frame's write
+          // lands before the reader's first read of the next, and
+          // (overlapped frames, as placeModulo) the next frame's after its
+          // last read of this one's.
+          passes(consumer.cls, i, [&](int reader) {
+            bool mends = written > read;
+            need(reader, writer, latency - length, Distance::kEarly, mends ? read : 0,
+                 mends ? written : 0, false)
+                .k = int(k);
+            need(writer, reader, 1 - length, Distance::kEarlyLate, read, written, false)
+                .k = int(k);
+          });
+        }
+      }
+    }
+    for (auto [k, consumer] : llvm::enumerate(consumers)) {
+      if (consumer.cls >= 0)
+        continue;
+      int push = at[outputSlot[k]];
+      // Pushed once every instance it reads at the counts is written.
+      for (auto &piece : consumer.pieces[0]) {
+        if (piece.producer < 0 || piece.alternative)
+          continue;
+        auto moved = movedPiece(-1, piece, counts);
+        if (!moved || producers[moved->producer].cls < 0)
+          continue;
+        auto &producer = producers[moved->producer];
+        unsigned row = writeRow(writes, producer, moved->producer);
+        auto &d = need(-1, node(row, moved->inst), linkLatency - 1 - push,
+                       Distance::kPush, slots[row][moved->inst], outputSlot[k], true);
+        d.k = int(k);
+        d.pc = producer.cls;
+        d.pi = int(moved->inst);
+      }
+      // (As the schedule's frame: a folded bundle's record leaves a host
+      // cycle after its last push; a spec group's select is captured
+      // before the next frame's load, the environment's round trip within
+      // the frames its offers span and the next one.)
+      int sent = push + (portFold.on && portFold.consumerPort[k] >= 0 ? 1 : 0);
+      bool fits = sent + 1 <= length;
+      if (envSink[k])
+        ;
+      else if (outputEarly[k])
+        fits = fits && (sent + envRoundTrip + 1) / 2 <= length;
+      else if (specSelect[k] >= 0)
+        fits = fits && sent + 2 <= length &&
+               sent + envRoundTrip <= int(specDepth + 1) * length;
+      else
+        fits = fits && sent + envRoundTrip <= length;
+      if (!fits)
+        need(-2, -2, 0, specSelect[k] >= 0 ? Distance::kSelect : Distance::kTrip, 0,
+             outputSlot[k], false)
+            .k = int(k);
+    }
+    if (length < 2)
+      need(-2, -2, 0, Distance::kShort, 0, 0, false);
+    // (Any position kept mends it.)
+    if (length < foldLanding)
+      need(-2, -2, foldLanding, Distance::kFoldLanding, 0, -1, false);
+    if (length < foldStaged)
+      need(-2, -2, foldStaged, Distance::kFoldStaged, 0, -1, false);
+    // fold-ports-rows: rows by frame mod 4, a frame decided at least 4 host
+    // cycles before its first slot (buildSim refuses a schedule's frame of
+    // fewer): a count's frame as long. A guard: a count's frame is at least
+    // the outputs' round trip (the bundles' requests are outputs), 4 host
+    // cycles or more but for an early field pushed at the first position.
+    if (portFold.on && foldPortsRows && length < 4)
+      need(-2, -2, 4, Distance::kPortRows, 0, -1, false);
+  };
+  // Whether the distances hold: the first that does not, or -1.
+  auto firstBroken = [&](ArrayRef<Distance> needs, ArrayRef<int> at) -> int {
+    int length = at[ii];
+    auto when = [&](int n) { return n < 0 ? 0 : at[posOf[n]] + (tailOf[n] ? length : 0); };
+    auto time = [&](int x) { return frameOf(x) * length + at[wrapPos(x)]; };
+    for (auto [n, d] : llvm::enumerate(needs))
+      if (d.stream ? time(d.up) - time(d.vp) - d.later < d.least
+                   : d.u == -2 || when(d.u) - when(d.v) < d.least)
+        return int(n);
+    return -1;
+  };
+  // vmem-rings: whether two use groups of an entry, of instances the counts
+  // have, are live at once ([prefetch, last use], frame after frame).
+  auto ringsMeet = [&](ArrayRef<unsigned> counts, ArrayRef<int> at) {
+    int length = at[ii];
+    auto time = [&](int x) { return frameOf(x) * length + at[wrapPos(x)]; };
+    for (auto [x, g] : llvm::enumerate(ringGroups)) {
+      if (!countActive(g.c, g.inst, counts))
+        continue;
+      for (auto &h : llvm::drop_begin(ringGroups, x + 1)) {
+        if (h.c != g.c || h.entry != g.entry || !countActive(h.c, h.inst, counts))
+          continue;
+        for (int k = -2; k <= 2; ++k)
+          if (std::max(time(g.at), time(h.at) + k * length) <=
+              std::min(time(g.uses.back()), time(h.uses.back()) + k * length))
+            return true;
+      }
+    }
+    return false;
+  };
+  countDueMax.assign(consumers.size(), 0);
+  countSkips.assign(size_t(1) << countIndexBits, {});
+  skipAfter.assign(ii, {});
+  SmallVector<int> gap(classes.size(), std::numeric_limits<int>::max());
+  for (auto &rc : runtimeCounts) {
+    os << "  runtime count " << classes[rc.cls].name << ": " << rc.min << ".."
+       << rc.max;
+    if (rc.parent >= 0)
+      os << " under each of " << rc.groups << " " << classes[rc.parent].name;
+    if (rc.with >= 0)
+      os << ", with " << classes[runtimeCounts[rc.with].cls].name;
+    if (!rc.from.empty()) {
+      os << "; " << rc.from << " =";
+      for (auto [k, row] : llvm::enumerate(rc.table))
+        os << (k ? ", " : " ") << row.first << ": " << row.second;
+    }
+    os << "\n";
+  }
+  if (enable.on) {
+    os << "  runtime enable " << enable.port << ":";
+    for (auto [k, key] : llvm::enumerate(enable.keys)) {
+      os << (k ? ";" : "") << " " << key << ":";
+      unsigned none = 0;
+      for (auto [c, cls] : llvm::enumerate(classes)) {
+        unsigned out = 0;
+        for (unsigned i = 0; i < cls.threads(); ++i)
+          out += !enableHas(unsigned(c), i, unsigned(k));
+        if (out)
+          os << " " << cls.name << " " << out << " of " << cls.threads() << " out";
+        none += out;
+      }
+      if (!none)
+        os << " every instance";
+    }
+    os << "\n";
+  }
+  for (auto &counts : countCombinations) {
+    // Left out: the positions that evaluate only instances the counts
+    // leave out.
+    llvm::BitVector out(ii);
+    for (unsigned p = 0; p < ii && keepAll.empty(); ++p)
+      out[p] = !other.test(p) && !evaluates[p].empty() &&
+               llvm::none_of(evaluates[p], [&](auto &e) {
+                 return countActive(e.first, e.second, counts);
+               }) &&
+               llvm::none_of(fetches[p], [&](auto &e) {
+                 return countActive(e.first, e.second, counts);
+               });
+    // (Planned again: of the positions first left out alone.)
+    if (keepOnly) {
+      llvm::BitVector was(ii);
+      if (countIndex(counts) < firstSkips.size())
+        for (auto [from, to] : firstSkips[countIndex(counts)])
+          was.set(from, to);
+      out &= was;
+    }
+    // A distance that the positions left out would break keeps one of them
+    // (an idle position, the instances there being past the count).
+    std::string firstWhy;
+    SmallVector<int> at;
+    std::vector<Distance> needs;
+    auto settle = [&]() -> LogicalResult {
+      for (;;) {
+        distances(counts, out, at, needs);
+        int first = firstBroken(needs, at);
+        if (first < 0) {
+          // (An entry's groups keep their order as positions are left out:
+          // were two to meet, the schedule's frame, where planRing has
+          // them apart.)
+          if (out.any() && ringsMeet(counts, at)) {
+            if (firstWhy.empty())
+              firstWhy = "a ring entry's use groups";
+            out.reset();
+            continue;
+          }
+          break;
+        }
+        Broken broken;
+        describe(needs[first], broken);
+        if (firstWhy.empty())
+          firstWhy = broken.why;
+        int keep = -1;
+        if (broken.inside) {
+          for (int p = broken.low + 1; p < broken.high && keep < 0; ++p)
+            if (p >= 0 && out.test(p))
+              keep = p;
+        } else {
+          for (int p = int(ii) - 1; p > broken.high && keep < 0; --p)
+            if (out.test(p))
+              keep = p;
+          for (int p = 0; p < broken.low && keep < 0; ++p)
+            if (out.test(p))
+              keep = p;
+        }
+        // (Overlapped, a distance between slots of two frames: any position
+        // kept may mend it; with every position kept the frame is the
+        // schedule's, whose distances placeModulo has checked. So a
+        // distance of the stream's positions, which the schedule's frame
+        // has as its planner placed it.)
+        if (keep < 0 && (modulo || needs[first].stream))
+          keep = out.find_first();
+        // (An early output's round trip is counted from half its push's
+        // slot: a position kept at or before the push moves the push a host
+        // cycle and the frame's end a host cycle, and so mends it too, half
+        // a host cycle each; the positions after the push first, above.)
+        if (keep < 0 && needs[first].kind == Distance::kTrip && needs[first].k >= 0 &&
+            outputEarly[needs[first].k] && !envSink[needs[first].k])
+          for (int p = std::min<int>(broken.high, int(ii) - 1); p >= 0 && keep < 0; --p)
+            if (out.test(p))
+              keep = p;
+        // (Planned again, after the copies are built: every position, the
+        // schedule's frame, rather than none.)
+        if (keep < 0 && keepOnly) {
+          if (out.none())
+            break;
+          out.reset();
+          continue;
+        }
+        // (A selected value whose frame no position kept mends: every
+        // position, the schedule's frame, whose distances hold at the value
+        // as they are a subset of the schedule's -- an instance of another
+        // value is no reader's to wait for, and nothing moves.)
+        if (keep < 0 && withEnable(counts) && out.any()) {
+          firstWhy = "a distance no position mends (" + broken.why + "): every position";
+          out.reset();
+          continue;
+        }
+        if (keep < 0) {
+          auto diag = netlist.emitError("runtime-counts: ");
+          if (counts.size() == 1 && !withEnable(counts))
+            diag << "count " << counts[0] << " of '" << classes[runtimeCounts[0].cls].name
+                 << "'";
+          else
+            diag << countsName(counts);
+          return diag << " does not hold: " << broken.why;
+        }
+        out.reset(keep);
+      }
+      return success();
+    };
+    // (FOLDSIM_ENABLE_UNVERIFIED: a selected value as if its frame did not
+    // hold, for a test of the fallback.)
+    if (withEnable(counts) && out.any() && getenv("FOLDSIM_ENABLE_UNVERIFIED")) {
+      firstWhy = "FOLDSIM_ENABLE_UNVERIFIED: every position";
+      out.reset();
+    }
+    if (failed(settle()))
+      return failure();
+    auto &runs = countSkips[countIndex(counts)];
+    auto leftOut = [&] {
+      runs.clear();
+      for (unsigned p = 0; p < ii; ++p)
+        if (out.test(p)) {
+          if (!runs.empty() && runs.back().second == p)
+            ++runs.back().second;
+          else
+            runs.push_back({p, p + 1});
+        }
+    };
+    leftOut();
+    // (More runs than the sequencer steps over, of what was every position
+    // kept for: the shortest are kept, until as many are left.)
+    while (lifted && runs.size() > kCountRuns) {
+      auto shortest = llvm::min_element(runs, [](auto &x, auto &y) {
+        return x.second - x.first < y.second - y.first;
+      });
+      out.reset(shortest->first, shortest->second);
+      if (failed(settle()))
+        return failure();
+      leftOut();
+    }
+    if (runs.size() > kCountRuns)
+      return netlist.emitError("runtime-counts: ")
+             << countsName(counts) << " leaves out " << runs.size()
+             << " runs of positions, more than " << kCountRuns
+             << " (not supported yet)";
+    for (auto [from, to] : runs)
+      if (!llvm::is_contained(skipAfter[from - 1], to))
+        skipAfter[from - 1].push_back(to);
+    unsigned length = at[ii];
+    auto when = [&](unsigned row, unsigned i) {
+      unsigned n = rowBase[row] + i;
+      return at[posOf[n]] + (tailOf[n] ? int(length) : 0);
+    };
+    shortestFrame = std::min(shortestFrame, length);
+    for (auto [k, consumer] : llvm::enumerate(consumers))
+      if (consumer.cls < 0 && overlapFrames)
+        countDueMax[k] = std::max<unsigned>(
+            {countDueMax[k], 1u,
+             unsigned((4 + at[outputSlot[k]] + int(length) - 1) / int(length) - 1)});
+    for (auto [c, cls] : llvm::enumerate(classes))
+      for (unsigned i = 0; i < cls.threads(); ++i)
+        if (countActive(c, i, counts)) {
+          int first = when(c * 2 + kState, i);
+          for (unsigned l = 0; l < writes.passes[c]; ++l)
+            first = std::min(first, when(writes.row(c, kReady, l), i));
+          gap[c] = std::min(gap[c], first - int(cls.stages) + int(length) -
+                                        when(c * 2 + kState, i));
+        }
+    // A ring's turns (countTurnsFit): the instances the counts have, in the
+    // order of the state passes; from one's state pass to the next's first
+    // pass (the frame after's, for the last), a host cycle and one more for
+    // each instance left out between them.
+    for (auto [c, cls] : llvm::enumerate(classes)) {
+      unsigned threads = cls.threads();
+      if (!countTurnsFit[c] || threads < 2 || threads > registerStateEntries)
+        continue;
+      SmallVector<unsigned, 4> order;
+      for (unsigned i = 0; i < threads; ++i)
+        order.push_back(i);
+      llvm::stable_sort(order, [&](unsigned x, unsigned y) {
+        return slots[c * 2 + kState][x] < slots[c * 2 + kState][y];
+      });
+      SmallVector<unsigned, 4> have;
+      for (auto [rank, i] : llvm::enumerate(order))
+        if (countActive(c, i, counts))
+          have.push_back(rank);
+      for (unsigned k = 0; k < have.size(); ++k) {
+        unsigned from = have[k], to = have[(k + 1) % have.size()];
+        unsigned turns = (to + threads - from - 1) % threads + 1;
+        int passed = when(c * 2 + kState, order[from]);
+        int first = when(c * 2 + kState, order[to]);
+        for (unsigned l = 0; l < writes.passes[c]; ++l)
+          first = std::min(first, when(writes.row(c, kReady, l), order[to]));
+        if (k + 1 == have.size())
+          first += int(length);
+        if (first - passed < int(turns))
+          countTurnsFit[c] = 0;
+      }
+    }
+    countFrames.push_back({SmallVector<unsigned, 2>(counts.begin(), counts.end()), length});
+    std::string line;
+    {
+      llvm::raw_string_ostream ls(line);
+      ls << "    " << countsName(counts) << ": frame " << length;
+      if (!runs.empty()) {
+        ls << " (positions ";
+        for (auto [r, run] : llvm::enumerate(runs))
+          ls << (r ? ", " : "") << run.first << ".." << run.second - 1;
+        ls << " left out)";
+      }
+      if (!firstWhy.empty())
+        ls << "; kept for " << firstWhy;
+      if (!keepAll.empty())
+        ls << " (every position kept for " << keepAll << ")";
+      ls << "\n";
+    }
+    // (Planned again, every position kept as first planned: its line.)
+    if (keepOnly && runs.empty() && countLines.size() < firstLines.size() &&
+        countIndex(counts) < firstSkips.size() && firstSkips[countIndex(counts)].empty())
+      line = firstLines[countLines.size()];
+    os << line;
+    countLines.push_back(std::move(line));
+  }
+  // A class's state gap, which chooses its stores and bypasses, is the least
+  // of any count's.
+  for (auto [c, cls] : llvm::enumerate(classes))
+    if (gap[c] != std::numeric_limits<int>::max())
+      cls.stateGap = std::min(cls.stateGap, gap[c]);
+  if (keepOnly) {
+    shortestFrame = std::min(shortestFrame, firstShortest);
+    countRingsPlanned = firstRingsPlanned;
+    countRingsDiffer = firstRingsDiffer;
+    countStreams = firstStreams;
+    countPages = firstPages;
+    countRowsOffChip = firstRows;
+  }
+  // (The frames planned: a staged copy of a class a count may leave
+  // instances out of is decided from them, countStagedAt.)
+  countStagedPlanned = true;
+  return success();
+}
+
+LogicalResult StaticFolder::replanRuntimeCounts() {
+  // The counts planned again from the schedule's choice; each combination's
+  // line of the report replaced (the report written with the schedule).
+  auto before = countLines;
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  if (failed(planRuntimeCounts(*countChoice, os)))
+    return failure();
+  if (reportPath.empty() || before.size() != countLines.size())
+    return success();
+  if (auto file = llvm::MemoryBuffer::getFile(reportPath)) {
+    std::string report = (*file)->getBuffer().str();
+    for (auto [old, now] : llvm::zip(before, countLines)) {
+      size_t at = report.find(old);
+      if (at != std::string::npos)
+        report.replace(at, old.size(), now);
+    }
+    std::error_code ec;
+    llvm::raw_fd_ostream out(reportPath, ec);
+    if (!ec)
+      out << report;
+  }
+  return success();
+}
+
+LogicalResult StaticFolder::replanCountEngines() {
+  if ((runtimeCounts.empty() && !enable.on) || !countEngines || !countChoice)
+    return success();
+  bool moved = false;
+  for (auto &eng : pageEngines) {
+    moved |= !eng.streams.empty();
+    for (auto [c, k] : eng.members)
+      moved |= classes[c].virtualMemories[k].pages && classes[c].pagesOffChip;
+  }
+  // (FOLDSIM_COUNT_NO_PLACED: not planned again, for a test that a count
+  // then fails.)
+  if (!moved || getenv("FOLDSIM_COUNT_NO_PLACED"))
+    return success();
+  countEnginesPlaced = true;
+  return replanRuntimeCounts();
+}
+
+void StaticFolder::keepEveryPosition(unsigned index, const Twine &why) {
+  if (index >= countSkips.size() || countSkips[index].empty())
+    return;
+  countSkips[index].clear();
+  skipAfter.assign(ii, {});
+  for (auto &runs : countSkips)
+    for (auto [from, to] : runs)
+      if (!llvm::is_contained(skipAfter[from - 1], to))
+        skipAfter[from - 1].push_back(to);
+  // (The shortest frame and the state gaps stay those of the frames first
+  // planned: bounds from below, as the copies were built for.)
+  for (auto [k, frame] : llvm::enumerate(countFrames)) {
+    if (countIndex(frame.first) != index)
+      continue;
+    frame.second = ii;
+    std::string line = ("    " + countsName(frame.first) + ": frame " + Twine(ii) +
+                        " (every position kept for " + why + ")\n")
+                           .str();
+    if (!reportPath.empty())
+      if (auto file = llvm::MemoryBuffer::getFile(reportPath)) {
+        std::string text = (*file)->getBuffer().str();
+        size_t at = text.find(countLines[k]);
+        if (at != std::string::npos) {
+          text.replace(at, countLines[k].size(), line);
+          std::error_code ec;
+          llvm::raw_fd_ostream out(reportPath, ec);
+          if (!ec)
+            out << text;
+        }
+      }
+    countLines[k] = line;
+  }
+}
+
+void StaticFolder::checkCountEngines() {
+  if ((runtimeCounts.empty() && !enable.on) || !countEngines)
+    return;
+  // What the engines' assignment relied on in the schedule's frame, at each
+  // combination of counts that leaves positions out, in the host cycles of
+  // the positions it keeps (a request's delay is of positions run):
+  //  - an engine's reads, and its writes, each in a host cycle of its own;
+  //  - a staggered member's fields held from its pass until its last beat:
+  //    the class's next pass after it;
+  //  - a static port's fences: each member's least distance from a write to
+  //    a read no shorter than the fence class built for it, and none in a
+  //    write's own host cycle where the schedule has none;
+  //  - a copy ring's prefetch, shifted, still a decision's lead + 2 before
+  //    its uses (or as far as the schedule has it).
+  // A combination where one does not hold keeps every position.
+  auto fenceClass = [&](unsigned least) {
+    unsigned cls = 0;
+    if (vportFS && least >= 2) {
+      cls = std::min<unsigned>(15, (least - 2) >> vportFS);
+      cls = cls ? cls - 1 : 0;
+    }
+    return cls;
+  };
+  for (auto &counts : countCombinations) {
+    unsigned index = countIndex(counts);
+    if (countSkips[index].empty())
+      continue;
+    SmallVector<int> at(ii + 1, 0);
+    {
+      llvm::BitVector out(ii);
+      for (auto [from, to] : countSkips[index])
+        out.set(from, to);
+      for (unsigned p = 0; p < ii; ++p)
+        at[p + 1] = at[p] + (out.test(p) ? 0 : 1);
+    }
+    int length = at[ii];
+    auto wrapPos = [&](int x) { return unsigned(((x % int(ii)) + int(ii)) % int(ii)); };
+    auto mod = [&](int t) { return ((t % length) + length) % length; };
+    std::string why;
+    std::map<unsigned, unsigned> held;  // by class: its members' last beat
+    llvm::BitVector kept(ii, true);
+    for (auto [from, to] : countSkips[index])
+      kept.reset(from, to);
+    for (auto [e, eng] : llvm::enumerate(pageEngines)) {
+      llvm::BitVector reads(length), writes(length);
+      auto take = [&](llvm::BitVector &row, int t) {
+        if (row.test(mod(t)))
+          why = ("two requests of engine " + Twine(e) + " in a host cycle").str();
+        row.set(mod(t));
+      };
+      // Its link streams' requests and writes, and its page columns', at
+      // their positions as placed (of instances the counts have; a request
+      // at a position left out is none): a host cycle each, of the
+      // positions kept.
+      for (unsigned k : eng.streams) {
+        auto &st = linkStreams[k];
+        SmallVector<uint64_t> reqInst(ii + 1, 0);
+        for (unsigned p = 0; p < ii; ++p)
+          if (st.popValid[p])
+            reqInst[wrapPos(int(p) - int(st.popLead[p]))] = st.popInst[p];
+        for (unsigned p = 0; p < ii; ++p) {
+          if (!kept.test(p))
+            continue;
+          if (st.reqValid[p] && countActive(st.rcls, unsigned(reqInst[p]), counts))
+            take(reads, at[p]);
+          if (st.writeValid[p])
+            take(writes, at[p]);
+        }
+      }
+      for (auto [m, member] : llvm::enumerate(eng.members)) {
+        auto [c, k] = member;
+        auto &cls = classes[c];
+        auto &vm = cls.virtualMemories[k];
+        if (vm.pages && cls.pagesOffChip) {
+          SmallVector<uint64_t> readRow, instRow, pageRow, writeRow, wpageRow, winstRow;
+          offChipRows(cls, readRow, instRow, pageRow, writeRow, wpageRow);
+          offChipWriteInst(cls, winstRow);
+          for (unsigned p = 0; p < ii; ++p) {
+            if (!kept.test(p))
+              continue;
+            if (readRow[p] && countActive(c, unsigned(instRow[p]), counts))
+              take(reads, at[p]);
+            if (writeRow[p] && countActive(c, unsigned(winstRow[p]), counts))
+              take(writes, at[p]);
+          }
+          continue;
+        }
+        // (A state row chunk: its prefetch reads, of streamed instances the
+        // counts have, and its passes' writes, row j a host cycle after
+        // the state pass's read position and j on.)
+        if (vm.pages && cls.ppHbm && cls.ppBeats <= 1 && countRowsOffChip) {
+          SmallVector<uint64_t> readRow, instRow, rowRow;
+          ppStreamRows(cls, readRow, instRow, rowRow);
+          for (unsigned p = 0; p < ii; ++p)
+            if (kept.test(p) && readRow[p] && countActive(c, unsigned(instRow[p]), counts))
+              take(reads, at[p]);
+          for (unsigned i = 0; i < cls.threads(); ++i) {
+            if ((!cls.ppStreamed.empty() && !cls.ppStreamed[i]) || !countActive(c, i, counts))
+              continue;
+            int r = int(wrapPos(cls.slot[kState][i] - int(cls.stages)));
+            for (unsigned j = 0; j < cls.pp; ++j)
+              take(writes, at[r] + int(j) + 1);
+          }
+          continue;
+        }
+        if (vm.pages || (vm.fold && !cls.foldIssue.empty())) {
+          why = "state rows of beats or a streamed folded store on an engine";
+          continue;
+        }
+        unsigned beats = std::max(1u, vm.wbeats);
+        unsigned last = vm.delay + beats - 1;
+        if (vm.delay)
+          held[c] = std::max(held[c], last);
+        SmallVector<int> rs, ws;
+        for (unsigned i = 0; i < cls.threads(); ++i) {
+          if (!countActive(c, i, counts))
+            continue;
+          int t = at[wrapPos(cls.slot[kState][i])] + (vm.delayed ? 1 : 0) + int(vm.delay);
+          int r = t + (beats > 1 && !vm.readFirst ? int(beats) - 1 : 0);
+          take(reads, r);
+          rs.push_back(mod(r));
+          for (unsigned j = 0; j < beats; ++j) {
+            take(writes, t + int(j));
+            ws.push_back(mod(t + int(j)));
+          }
+        }
+        if (!vportEngines)
+          continue;
+        bool rf = vm.readFirst;
+        unsigned built = eng.leastWriteToRead(unsigned(m), ii, rf);
+        unsigned least = unsigned(length);
+        for (int w : ws)
+          for (int r : rs) {
+            unsigned d = unsigned(mod(r - w));
+            if (!d && rf)
+              d = unsigned(length);
+            least = std::min(least, d);
+          }
+        if (!rs.empty() && !ws.empty() &&
+            (fenceClass(least) < fenceClass(built) || (!least && built)))
+          why = "a write of " + cls.name + ":" + vm.name +
+                " nearer a read than its port's fence";
+      }
+      for (auto [j, ck] : llvm::enumerate(eng.images)) {
+        auto &cls = classes[ck.first];
+        auto &plan = *cls.ring;
+        int shift = int(eng.imageShift[j]);
+        for (unsigned p = 0; p < ii; ++p)
+          if (plan.prefValid[p] && countActive(ck.first, unsigned(plan.prefInst[p]), counts))
+            take(reads, at[p] + shift);
+        for (unsigned q = 0; q < ii; ++q) {
+          if (!plan.useValid[q])
+            continue;
+          unsigned p = unsigned(plan.useOwner[q]);
+          if (!countActive(ck.first, unsigned(plan.prefInst[p]), counts))
+            continue;
+          int dist = (int(q) - int(p) + int(ii)) % int(ii);
+          int host = q > p ? at[q] - at[p] : at[q] + length - at[p];
+          if (host - shift < std::min(decisionLead() + 2, dist - shift))
+            why = "a prefetch of " + cls.name + "'s copy ring too near its use";
+        }
+      }
+    }
+    for (auto [c, last] : held) {
+      auto &cls = classes[c];
+      SmallVector<int> passes;
+      for (unsigned i = 0; i < cls.threads(); ++i)
+        if (countActive(c, i, counts))
+          passes.push_back(at[wrapPos(cls.slot[kState][i])]);
+      llvm::sort(passes);
+      for (size_t x = 0; x < passes.size(); ++x) {
+        int next = x + 1 < passes.size() ? passes[x + 1] : passes[0] + length;
+        if (next - passes[x] <= int(last))
+          why = "a pass of " + cls.name + " before its staggered request has left";
+      }
+    }
+    // (FOLDSIM_COUNT_KEEP_ALL: as if one did not hold, for a test of that.)
+    if (why.empty() && getenv("FOLDSIM_COUNT_KEEP_ALL"))
+      why = "FOLDSIM_COUNT_KEEP_ALL";
+    if (!why.empty())
+      keepEveryPosition(index, "page-engines: " + why);
+  }
+}
+
+void StaticFolder::nextPositions(
+    unsigned pos, int frames,
+    SmallVectorImpl<std::pair<unsigned, int>> &next) const {
+  auto step = [&](unsigned to) {
+    if (to < ii) {
+      next.push_back({to, frames});
+      return;
+    }
+    next.push_back({0, frames + 1});
+    next.push_back({ii, frames});
+  };
+  step(pos + 1);
+  if (pos < skipAfter.size())
+    for (unsigned to : skipAfter[pos])
+      step(to);
+}
 
 void StaticFolder::buildFrameTable(bool stalls) {
   // What each class evaluates at each position of the frame: its instance,
@@ -26612,14 +31038,8 @@ bool StaticFolder::needsForward(unsigned p, unsigned c, ArrayRef<bool> takes,
     SmallVector<std::pair<unsigned, int>> reach{{at, 0}};
     for (unsigned step = 0; step < steps; ++step) {
       SmallVector<std::pair<unsigned, int>> next;
-      for (auto [pos, frames] : reach) {
-        if (pos + 1 < ii) {
-          next.push_back({pos + 1, frames});
-          continue;
-        }
-        next.push_back({0, frames + 1});
-        next.push_back({ii, frames});
-      }
+      for (auto [pos, frames] : reach)
+        nextPositions(pos, frames, next);
       reach = std::move(next);
     }
     for (auto [pos, frames] : reach) {
@@ -26628,7 +31048,10 @@ bool StaticFolder::needsForward(unsigned p, unsigned c, ArrayRef<bool> takes,
       auto &read = readFrameAt[c][pos];
       if (!read.runs() || !takes[read.inst])
         continue;
-      if (threaded && from[read.inst] != write.inst)
+      // (runtime-counts: a read that moves with the count may be of any
+      // instance.)
+      if (threaded && from[read.inst] != write.inst &&
+          !countRelative(producer.cls, int(c), from[read.inst]))
         continue;
       // The write's token is of the frame after its own, the read's of
       // its own.
@@ -26656,7 +31079,8 @@ bool StaticFolder::takesNow(unsigned p, unsigned c, ArrayRef<bool> takes,
     auto &read = readFrameAt[c][at];
     if (!read.runs() || !takes[read.inst])
       continue;
-    if (threaded && from[read.inst] != frameAt[producer.cls][at].inst)
+    if (threaded && from[read.inst] != frameAt[producer.cls][at].inst &&
+        !countRelative(producer.cls, int(c), from[read.inst]))
       continue;
     return true;
   }
@@ -26674,7 +31098,8 @@ bool StaticFolder::hitsOnlyTakes(unsigned p, unsigned c, ArrayRef<bool> takes,
     auto &read = readFrameAt[c][at];
     if (!writesAt(producer, at) || !read.runs() || takes[read.inst])
       continue;
-    if (!threaded || from[read.inst] == frameAt[producer.cls][at].inst)
+    if (!threaded || from[read.inst] == frameAt[producer.cls][at].inst ||
+        countRelative(producer.cls, int(c), from[read.inst]))
       return false;
   }
   return true;
@@ -26940,7 +31365,7 @@ void StaticFolder::offerMailboxLinks(
               rows[i] = r;
               kept.push_back(r);
             }
-          if (!compacted(unsigned(key.first), kept.size()))
+          if (!compacted(unsigned(key.first), kept.size(), int(c)))
             kept.clear();
           if (linkRing(unsigned(key.first), c, consumer.port, takes, rows, kept))
             continue;
@@ -26955,6 +31380,14 @@ void StaticFolder::offerMailboxLinks(
 }
 
 LogicalResult StaticFolder::buildSim() {
+  // runtime-counts: a ring built that is not the one the counts' frames
+  // were checked with keeps every position, at every combination.
+  // (FOLDSIM_COUNT_KEEP_ALL: as if it were, for a test of that.)
+  if (countRingsDiffer || (countRingsPlanned && getenv("FOLDSIM_COUNT_KEEP_ALL"))) {
+    for (unsigned index = 0; index < countSkips.size(); ++index)
+      keepEveryPosition(index, "vmem-rings");
+    countRingsPlanned = false;
+  }
   // slot-segments: each class's pass sequences, for position tables that
   // read through one (table()).
   gPassSeqs.clear();
@@ -27085,6 +31518,72 @@ LogicalResult StaticFolder::buildSim() {
   unsigned advancePort = numIn;
   if (bubbles)
     addPort("advance", i1, true);
+  // runtime-latencies: each such pipeline's latency.
+  SmallVector<unsigned> latencyPort;
+  for (auto &rl : runtimeLatencies) {
+    latencyPort.push_back(numIn);
+    addPort("latency_" + rl.model + "_fold" + Twine(rl.fold),
+            IntegerType::get(context, llvm::Log2_32_Ceil(rl.max + 1)), true);
+  }
+  // runtime-chains: each such chain group's depth.
+  SmallVector<unsigned> chainPort;
+  for (auto &rc : runtimeChains) {
+    chainPort.push_back(numIn);
+    addPort("latency_" + rc.model + "_chain" + Twine(rc.chain),
+            IntegerType::get(context, llvm::Log2_32_Ceil(rc.max + 1)), true);
+  }
+  // runtime-counts: each counted model's count.
+  SmallVector<unsigned> countPort;
+  // (A count listed by another input's key: that input, once.)
+  std::map<std::string, unsigned> keyPort;
+  for (auto &rc : runtimeCounts) {
+    if (rc.with >= 0) {
+      countPort.push_back(countPort[rc.with]);
+      continue;
+    }
+    if (!rc.from.empty()) {
+      auto [it, fresh] = keyPort.try_emplace(rc.from, numIn);
+      countPort.push_back(it->second);
+      uint64_t most = 0;
+      for (auto &row : rc.table)
+        most = std::max(most, row.first);
+      if (fresh)
+        addPort(rc.from, IntegerType::get(context, std::max(1u, llvm::Log2_64_Ceil(most + 1))),
+                true);
+      continue;
+    }
+    countPort.push_back(numIn);
+    addPort("count_" + classes[rc.cls].name,
+            IntegerType::get(context, llvm::Log2_32_Ceil(rc.max + 1)), true);
+  }
+  // runtime-inputs: each port once (a key's bits, or the input's).
+  for (auto &ri : runtimeInputs) {
+    if (auto it = keyPort.find(ri.port); it != keyPort.end()) {
+      ri.arg = it->second;
+      continue;
+    }
+    auto first = llvm::find_if(runtimeInputs, [&](auto &o) { return o.port == ri.port; });
+    if (&*first != &ri) {
+      ri.arg = first->arg;
+      continue;
+    }
+    ri.arg = numIn;
+    uint64_t most = 0;
+    for (auto &row : ri.table)
+      most = std::max(most, row.first);
+    addPort(ri.port,
+            IntegerType::get(context, ri.table.empty()
+                                          ? ri.width
+                                          : std::max(1u, llvm::Log2_64_Ceil(most + 1))),
+            true);
+  }
+  heldInputs.clear();
+  heldInputs.append(latencyPort.begin(), latencyPort.end());
+  heldInputs.append(chainPort.begin(), chainPort.end());
+  heldInputs.append(countPort.begin(), countPort.end());
+  for (auto &ri : runtimeInputs)
+    if (!llvm::is_contained(heldInputs, ri.arg))
+      heldInputs.push_back(ri.arg);
   // Each class's virtual memories, numbered over the netlist: a controller's
   // responses and free request entries in, its requests out.
   struct SimVirtual {
@@ -27104,8 +31603,9 @@ LogicalResult StaticFolder::buildSim() {
   SmallVector<SimVirtual> simVirtuals;
   if (!linkStreams.empty() && failed(planStreams()))
     return failure();
-  if (failed(assignPageEngines()))
+  if (failed(assignPageEngines()) || failed(replanCountEngines()))
     return failure();
+  checkCountEngines();
   // `vport-copy`: each copy ring's (engine, image member index).
   std::map<std::pair<unsigned, unsigned>, std::pair<unsigned, unsigned>> imageSlot;
   for (auto [e, eng] : llvm::enumerate(pageEngines))
@@ -27309,6 +31809,26 @@ LogicalResult StaticFolder::buildSim() {
     addPort(name + "wr_data", dw, false);
     addPort(name + "wr_mask", mw, false);
   }
+  // runtime-inputs: each port that carries a key, its output
+  // `<port>_unlisted`, last (high while the key held is not one listed).
+  SmallVector<const RuntimeInput *> keyedPorts;
+  for (auto &ri : runtimeInputs)
+    if (!ri.table.empty() &&
+        llvm::none_of(keyedPorts, [&](auto *o) { return o->port == ri.port; })) {
+      keyedPorts.push_back(&ri);
+      addPort(ri.port + "_unlisted", i1, false);
+    }
+  // (runtime-counts listed on a port that feeds no input: the same, of the
+  // counts' keys. Each such port's first count.)
+  SmallVector<unsigned> keyedCounts;
+  for (auto [k, rc] : llvm::enumerate(runtimeCounts))
+    if (!rc.from.empty() &&
+        llvm::none_of(keyedPorts, [&](auto *o) { return o->port == rc.from; }) &&
+        llvm::none_of(keyedCounts,
+                      [&](unsigned o) { return runtimeCounts[o].from == rc.from; })) {
+      keyedCounts.push_back(unsigned(k));
+      addPort(rc.from + "_unlisted", i1, false);
+    }
   // `vmem-sir-engine`: each engine's simulator side (foldsim_vmem_engine's
   // step, read, write and forward of the step; its ready for the next step
   // and its landing), after every other port.
@@ -27435,14 +31955,148 @@ LogicalResult StaticFolder::buildSim() {
   }
   foldsim::currentPosCounters() = gSlotSegments ? &posCounters : nullptr;
   llvm::scope_exit dropCounters([&] { foldsim::currentPosCounters() = nullptr; });
+  // runtime-counts: each counted model's count, in a register (the input is
+  // held from before the target's reset); out of range, the nearest count's.
+  // What a combination of counts chooses -- the positions the sequencer
+  // steps over, a moving read's entry and source -- is a table of the
+  // combination's index (`countAt`, countIndex), in a register (countTable).
+  SmallVector<Value> countValue;
+  Value countAt;
+  for (auto [k, rc] : llvm::enumerate(runtimeCounts)) {
+    auto &name = classes[rc.cls].name;
+    Value n = body->getArgument(countPort[k]);
+    if (!rc.from.empty()) {
+      // The count listed for the key (the last listed for a key of none).
+      Value key = n;
+      auto width = b.getIntegerType(llvm::Log2_32_Ceil(rc.max + 1));
+      n = hw::ConstantOp::create(b, width, rc.table.back().second);
+      for (auto &row : llvm::drop_begin(llvm::reverse(rc.table)))
+        n = comb::MuxOp::create(b, eq(key, row.first),
+                                hw::ConstantOp::create(b, width, row.second), n);
+    }
+    n = reg(n, name + "_count");
+    auto type = n.getType();
+    auto is = [&](comb::ICmpPredicate pred, unsigned v) -> Value {
+      return comb::ICmpOp::create(b, pred, n, hw::ConstantOp::create(b, type, v));
+    };
+    n = comb::MuxOp::create(
+        b, is(comb::ICmpPredicate::ult, rc.min),
+        hw::ConstantOp::create(b, type, rc.min),
+        comb::MuxOp::create(b, is(comb::ICmpPredicate::ugt, rc.max),
+                            hw::ConstantOp::create(b, type, rc.max), n));
+    countValue.push_back(n);
+    if (!rc.bits || rc.key >= 0)
+      continue;
+    Value field = b.createOrFold<comb::ExtractOp>(
+        b.getIntegerType(rc.bits),
+        comb::SubOp::create(b, n, hw::ConstantOp::create(b, type, rc.min)), 0);
+    countAt = countAt ? Value(b.createOrFold<comb::ConcatOp>(field, countAt)) : field;
+  }
+  // A port's field: its key's row (the counts' combination's rank).
+  for (auto &key : countKeys) {
+    if (!key.bits)
+      continue;
+    Value value = body->getArgument(countPort[key.counts[0]]);
+    auto width = b.getIntegerType(key.bits);
+    Value row = hw::ConstantOp::create(b, width, key.fallback);
+    for (auto &[k, r] : llvm::reverse(key.rank))
+      row = comb::MuxOp::create(b, eq(value, k), hw::ConstantOp::create(b, width, r), row);
+    Value field = reg(row, key.port + "_count_row");
+    countAt = countAt ? Value(b.createOrFold<comb::ConcatOp>(field, countAt)) : field;
+  }
+  // The enable: the selected value's number among its keys (the port is
+  // held as a count's is; a key not listed starts no frame), its field of
+  // the combination's index above the counts'.
+  Value enableAt;
+  if (enable.on) {
+    auto ri = llvm::find_if(runtimeInputs, [&](auto &r) { return r.port == enable.port; });
+    Value key = body->getArgument(ri->arg);
+    Value k = constant(enable.bits, 0);
+    for (auto [x, row] : llvm::enumerate(enable.keys))
+      if (x)
+        k = comb::MuxOp::create(b, eq(key, row), constant(enable.bits, x), k);
+    enableAt = reg(k, enable.port + "_value");
+    countAt = countAt ? Value(b.createOrFold<comb::ConcatOp>(enableAt, countAt)) : enableAt;
+  }
+  // `rows`: by combination's index (those of no combination never read).
+  auto countTable = [&](ArrayRef<uint64_t> rows, unsigned width,
+                        const Twine &name) -> Value {
+    bool same = true;
+    for (auto &counts : countCombinations)
+      same &= rows[countIndex(counts)] == rows[countIndex(countCombinations[0])];
+    if (same || !countAt)
+      return constant(width, rows[countIndex(countCombinations[0])]);
+    SmallVector<Value> values;
+    for (size_t r = rows.size(); r-- > 0;)
+      values.push_back(constant(width, rows[r]));
+    return reg(hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, values), countAt),
+               name);
+  };
+  // At a combination that leaves positions out, the position before each
+  // run of them steps to the one after it.
+  struct Skip {
+    Value on, from, to;
+  };
+  SmallVector<Skip> skips;
+  SmallVector<SmallVector<uint64_t, 0>> skipTargets;
+  {
+    size_t runs = 0;
+    for (auto &skipped : countSkips)
+      runs = std::max(runs, skipped.size());
+    for (size_t r = 0; r < runs; ++r) {
+      SmallVector<uint64_t> on(countSkips.size(), 0), from(countSkips.size(), 0),
+          to(countSkips.size(), 0);
+      for (auto [index, skipped] : llvm::enumerate(countSkips))
+        if (r < skipped.size()) {
+          on[index] = 1;
+          from[index] = skipped[r].first - 1;
+          to[index] = skipped[r].second;
+        }
+      std::string name = "count_skip" + std::to_string(r);
+      skips.push_back({countTable(on, 1, name), countTable(from, posWidth, name + "_from"),
+                       countTable(to, posWidth, name + "_to")});
+      skipTargets.emplace_back(to.begin(), to.end());
+    }
+  }
+  // slot-segments: the position's counters step over a run as it does.
+  if (gSlotSegments && !skips.empty())
+    posCounters.setSkips(skipTargets, [&, countTable](ArrayRef<uint64_t> rows,
+                                                      unsigned width, const Twine &name) {
+      return countTable(rows, width, name);
+    });
+  // The position after `pos` within the frame: the next, or past a run of
+  // positions the counts leave out (`hits`: by run, whether `pos` is the
+  // position before it).
+  auto stepOver = [&](Value pos, SmallVectorImpl<Value> &hits) -> Value {
+    Value step = comb::AddOp::create(b, pos, constant(posWidth, 1));
+    if (!skips.empty()) {
+      // (At most one run starts after a position: the hits' targets ORed.)
+      SmallVector<Value> targets;
+      for (auto &skip : skips) {
+        Value hit = comb::AndOp::create(
+            b, skip.on,
+            comb::ICmpOp::create(b, comb::ICmpPredicate::eq, pos, skip.from));
+        hits.push_back(hit);
+        targets.push_back(comb::MuxOp::create(b, hit, skip.to, constant(posWidth, 0)));
+      }
+      step = comb::MuxOp::create(
+          b, hits.size() == 1 ? hits[0] : Value(comb::OrOp::create(b, hits, false)),
+          targets.size() == 1 ? targets[0]
+                              : Value(comb::OrOp::create(b, targets, false)),
+          step);
+    }
+    return step;
+  };
   auto nextPosition = [&](Value pos) -> Value {
     Value end = comb::OrOp::create(b, eq(pos, ii - 1), eq(pos, ii));
+    SmallVector<Value> hits;
+    Value step = stepOver(pos, hits);
     Value next = comb::MuxOp::create(
         b, end,
         comb::MuxOp::create(b, go, constant(posWidth, 0), constant(posWidth, ii)),
-        comb::AddOp::create(b, pos, constant(posWidth, 1)));
+        step);
     Value r = advance ? comb::MuxOp::create(b, advance, next, pos) : next;
-    posCounters.addNext(r, pos);
+    posCounters.addNext(r, pos, hits);
     return r;
   };
   // The position the slot tables read: `ii` in a bubble. With a short lead
@@ -27515,6 +32169,8 @@ LogicalResult StaticFolder::buildSim() {
   // (the table's), two, one, then now.
   struct Controls {
     Value inst3, state3;
+    /// A ring under counts: its turns, three host cycles ahead.
+    Value turn3;
     /// The instance at each position (inst3's rows), for a table read at
     /// inst3 to be composed into one read at the position.
     SmallVector<uint64_t> instRow3;
@@ -27606,6 +32262,65 @@ LogicalResult StaticFolder::buildSim() {
       tagSince(mark, controlGroup(c), int(c));
     }
   }
+  // runtime-counts: whether the instance of class `c` a row names by
+  // position (`rowInst`) is one the counts have, the row read by `read` (a
+  // table of the class's position, or of the one a decision is made on):
+  // one before the count among its parent's children (among the model's,
+  // whatever copies hold them), under instances that are.
+  auto countActiveRows = [&](unsigned c, ArrayRef<uint64_t> rowInst,
+                             function_ref<Value(ArrayRef<uint64_t>, unsigned)> read)
+      -> Value {
+    Value active;
+    // (Each position's instance, then its parent, in the copy that holds
+    // it: `x` any copy of the model at this step.)
+    SmallVector<std::pair<unsigned, unsigned>> instAt;
+    for (uint64_t i : rowInst)
+      instAt.push_back({c, unsigned(i)});
+    for (unsigned x = c;;) {
+      // (A count of one instance -- a group of keys' own schedule,
+      // schedule-keys -- has it at every key.)
+      if (countedBy[x] >= 0 && runtimeCounts[countedBy[x]].max > 1) {
+        auto &rc = runtimeCounts[countedBy[x]];
+        Value n = countValue[countedBy[x]];
+        unsigned nw = hw::getBitWidth(n.getType());
+        unsigned rw = llvm::Log2_32_Ceil(rc.max);
+        SmallVector<uint64_t> childRow(instAt.size(), 0);
+        for (auto [p, at] : llvm::enumerate(instAt))
+          childRow[p] = countNumber[at.first][at.second] % rc.max;
+        Value child3 = read(childRow, rw);
+        if (nw > rw)
+          child3 = comb::ConcatOp::create(b, constant(nw - rw, 0), child3);
+        Value has = comb::ICmpOp::create(b, comb::ICmpPredicate::ult, child3, n);
+        active = active ? Value(comb::AndOp::create(b, active, has)) : has;
+      }
+      if (countedUnder[x] < 0)
+        break;
+      for (auto &at : instAt)
+        at = countParent(at.first, at.second);
+      x = unsigned(classes[x].parent);
+    }
+    // The enable: of the selected value (`enableAt`, its key's number), the
+    // values of each position's instance a mask of bits read by position.
+    if (enableMasked(int(c))) {
+      unsigned kw = unsigned(enable.keys.size());
+      SmallVector<uint64_t> maskRow;
+      for (uint64_t i : rowInst)
+        maskRow.push_back(enable.of[c][i]);
+      Value mask = read(maskRow, kw);
+      Value has = b.createOrFold<comb::ExtractOp>(
+          b.getIntegerType(1),
+          comb::ShrUOp::create(
+              b, mask,
+              kw > enable.bits ? Value(comb::ConcatOp::create(b, constant(kw - enable.bits, 0),
+                                                              enableAt))
+                               : enableAt),
+          0);
+      active = active ? Value(comb::AndOp::create(b, active, has)) : has;
+    }
+    if (!active)
+      active = constant(1, 1);
+    return active;
+  };
   // Overlapped frames: a slot past the frame runs in the next frame's, for
   // the frame before it, so none runs until a frame has finished.
   bool overlapped = llvm::any_of(classes, [&](const Class &cls) {
@@ -27674,6 +32389,50 @@ LogicalResult StaticFolder::buildSim() {
       ctl.stateSkip3 = skip;
       ctl.state3 = comb::AndOp::create(b, ctl.state3, notOf(skip));
     }
+    // runtime-counts: an instance its model's count leaves out has no pass:
+    // one at or past the count among its parent's children (among the
+    // model's, whatever copies hold them), or one under such an instance.
+    // (`rowInst`: the class's instance by position; its activity there.)
+    auto activeAt = [&](ArrayRef<uint64_t> rowInst) -> Value {
+      return countActiveRows(unsigned(c), rowInst,
+                             [&](ArrayRef<uint64_t> rows, unsigned width) {
+                               return table(b, at, rows, width);
+                             });
+    };
+    Value active3;
+    if (activityMasked(int(c))) {
+      active3 = activeAt(instRow);
+      ctl.state3 = comb::AndOp::create(b, ctl.state3, active3);
+      ready3 = comb::AndOp::create(b, ready3, active3);
+    }
+    // A ring under counts (Class::ringTurns): it turns at a state pass and,
+    // a host cycle each after it, for the instances the counts leave out
+    // after that pass's instance, in the order of the state passes (the
+    // frames leave those host cycles before the next pass: countTurnsFit).
+    if (cls.ringTurns) {
+      SmallVector<unsigned, 4> order;
+      for (unsigned i = 0; i < threads; ++i)
+        order.push_back(i);
+      llvm::stable_sort(order, [&](unsigned x, unsigned y) {
+        return cls.slot[kState][x] < cls.slot[kState][y];
+      });
+      SmallVector<unsigned, 4> rankOf(threads, 0);
+      for (auto [rank, i] : llvm::enumerate(order))
+        rankOf[i] = rank;
+      ctl.turn3 = ctl.state3;
+      Value more = ctl.state3;
+      for (unsigned k = 1; k < threads; ++k) {
+        // The k-th instance after the position's, left out as those between.
+        SmallVector<uint64_t> afterRow(instRow.size(), 0);
+        for (auto [p, i] : llvm::enumerate(instRow))
+          afterRow[p] = order[(rankOf[i] + k) % threads];
+        more = comb::AndOp::create(b, more, notOf(activeAt(afterRow)));
+        Value turn = more;
+        for (unsigned d = 0; d < k; ++d)
+          turn = resetReg(turn, prefix + "_turn" + Twine(k) + "_" + Twine(d), 0);
+        ctl.turn3 = comb::OrOp::create(b, ctl.turn3, turn);
+      }
+    }
     ctl.state2 = reg(ctl.state3, prefix + "_state2");
     ctl.ready2 = reg(ready3, prefix + "_ready2");
     Value state1 = reg(ctl.state2, prefix + "_state1");
@@ -27726,6 +32485,15 @@ LogicalResult StaticFolder::buildSim() {
       ctl.offChip3 = {table(b, at, readRow, 1), table(b, at, instRow, idxWidth),
                       table(b, at, pageRow, pageBits), table(b, at, writeRow, 1),
                       table(b, at, wpageRow, pageBits)};
+      // runtime-counts: an instance the counts leave out has no fetch and
+      // no write-back (its positions are kept only where another's are).
+      // (On page engines, the reads and writes where the engines placed them.)
+      if (countPages && activityMasked(int(c)) && !getenv("FOLDSIM_COUNT_UNMASKED")) {
+        SmallVector<uint64_t> winstRow;
+        offChipWriteInst(cls, winstRow);
+        ctl.offChip3[0] = comb::AndOp::create(b, ctl.offChip3[0], activeAt(instRow));
+        ctl.offChip3[3] = comb::AndOp::create(b, ctl.offChip3[3], activeAt(winstRow));
+      }
     } else if (cls.ppHbm) {
       // State rows in HBM: each instance's P rows prefetched into its window
       // slot (ppStreamRows); its writes are its passes' (no table).
@@ -27738,6 +32506,10 @@ LogicalResult StaticFolder::buildSim() {
       for (auto [k, r] : llvm::enumerate(readRow))
         reads[k] = r != 0;
       Value read3 = table(b, at, readRow, 1);
+      // runtime-counts: an instance the counts leave out has no prefetch
+      // (its positions are kept only where another's are).
+      if (countRowsOffChip && activityMasked(int(c)) && !getenv("FOLDSIM_COUNT_UNMASKED"))
+        read3 = comb::AndOp::create(b, read3, activeAt(instRow));
       Value row3 = tableCare(b, at, rowRow, reads, rowBits);
       // The read's instance: its prefetch a fixed lead before its state
       // pass, the instance of the state pass that lead ahead of the read's
@@ -27814,6 +32586,8 @@ LogicalResult StaticFolder::buildSim() {
       Value later3 = table(b, at, row, 1);
       if (overlapped)
         later3 = comb::AndOp::create(b, later3, runs);
+      if (active3)
+        later3 = comb::AndOp::create(b, later3, active3);
       ctl.laterReady2.push_back(
           reg(later3, prefix + "_ready_l" + Twine(l + 1) + "_2"));
     }
@@ -27855,6 +32629,17 @@ LogicalResult StaticFolder::buildSim() {
       }
       if (cls.multicycle)
         rctl.pre3 = table(b, at, preRow, 1);
+      // runtime-counts: an instance its model's count leaves out has no
+      // evaluation: its capture and end registers are not taken (the one
+      // set of them is another instance's, whose evaluation's positions,
+      // all kept, may hold a read's position of an instance left out).
+      if (cls.multicycle && activityMasked(int(c))) {
+        SmallVector<uint64_t> pinstRow(ii + 1, 0);
+        for (unsigned i = 0; i < threads; ++i)
+          pinstRow[(cls.slot[kState][i] - 1) % ii] = i;
+        rctl.live3 = comb::AndOp::create(b, rctl.live3, activeAt(rinstRow));
+        rctl.pre3 = comb::AndOp::create(b, rctl.pre3, activeAt(pinstRow));
+      }
       if (threads > 1) {
         rctl.inst3 = table(b, at, rinstRow, idxWidth);
         rctl.instRow3.assign(rinstRow.begin(), rinstRow.end());
@@ -27896,6 +32681,12 @@ LogicalResult StaticFolder::buildSim() {
         idleRowSkip.insert({unsigned(c), skip});
         ctl.ppValid3 = comb::AndOp::create(b, ctl.ppValid3, notOf(skip));
       }
+      // (runtime-counts, state rows off chip: an instance left out has no
+      // pass, so it reads and writes no row of its window slot, which its
+      // prefetch, left out too, did not fill.)
+      if (cls.ppHbm && countRowsOffChip && activityMasked(int(c)) &&
+          !getenv("FOLDSIM_COUNT_UNMASKED"))
+        ctl.ppValid3 = comb::AndOp::create(b, ctl.ppValid3, activeAt(pinstRow));
       if (threads > 1)
         ctl.ppInst3 = table(b, at, pinstRow, idxWidth);
       ctl.ppRow3 = table(b, at, prowRow, rowWidth);
@@ -28071,7 +32862,9 @@ LogicalResult StaticFolder::buildSim() {
     Value full, head, x;
   };
   std::map<unsigned, EnvAhead> envAhead;
-  unsigned holdDepth = 1 + (ii < 4 ? 3 / ii : 0);
+  // (runtime-counts: for the shortest frame of any count.)
+  unsigned holdFrame = shortestFrame ? shortestFrame : ii;
+  unsigned holdDepth = 1 + (holdFrame < 4 ? 3 / holdFrame : 0);
   unsigned cntWidth = llvm::Log2_32_Ceil(holdDepth + 2);
   Value decidedUnloaded;
   if (holdDepth > 1) {
@@ -28486,6 +33279,10 @@ LogicalResult StaticFolder::buildSim() {
   // ring, and taken by the others: the same values.
   struct RingCtl {
     Value seen, uentry2, skip2, pv3, pref0, pinst0, pentry0, last0, uentry0;
+    /// runtime-counts: whether the use at the position three host cycles
+    /// ahead is of an instance the counts have; each use's instance.
+    Value uactive3;
+    SmallVector<uint64_t> useInst;
   };
   std::map<unsigned, RingCtl> ringCtl;
   // A simulator virtual's input j (0 answer valid, 1 tag/instance, 2 data):
@@ -28594,6 +33391,27 @@ LogicalResult StaticFolder::buildSim() {
         return reg(reg(reg(v, n + "2"), n + "1"), n + "0");
       };
       ctl.pv3 = table(b, at, plan.prefValid, 1);
+      // runtime-counts: a use group of an instance the counts leave out has
+      // no prefetch (its entry another group's by then, whose positions
+      // follow where its own are left out) and no use.
+      // (FOLDSIM_COUNT_UNMASKED: without, for a test that the bench's
+      // check of those requests fails then.)
+      bool masked = countRingsPlanned && activityMasked(int(c)) &&
+                    !getenv("FOLDSIM_COUNT_UNMASKED");
+      if (masked) {
+        SmallVector<uint64_t> useInst(ii + 1, 0);
+        for (unsigned p = 0; p < ii; ++p)
+          if (plan.useValid[p])
+            useInst[p] = plan.prefInst[plan.useOwner[p]];
+        ctl.useInst.assign(useInst.begin(), useInst.end());
+        auto activeRow = [&](ArrayRef<uint64_t> rowInst) {
+          return countActiveRows(c, rowInst, [&](ArrayRef<uint64_t> rows, unsigned width) {
+            return table(b, at, rows, width);
+          });
+        };
+        ctl.pv3 = comb::AndOp::create(b, ctl.pv3, activeRow(plan.prefInst));
+        ctl.uactive3 = activeRow(useInst);
+      }
       ctl.pref0 = resetReg(resetReg(resetReg(ctl.pv3, prefix + "_pref2", 0), prefix + "_pref1", 0),
                            prefix + "_pref0", 0);
       ctl.pinst0 = idxWidth ? chain3(tableCare(b, at, plan.prefInst, prefRows, idxWidth), prefix + "_pinst")
@@ -28606,8 +33424,15 @@ LogicalResult StaticFolder::buildSim() {
       Value rank3 = comb::MuxOp::create(b, eq(at, 0), constant(eb, 0), rank);
       rankNext.setValue(comb::AddOp::create(
           b, rank3, eb > 1 ? b.createOrFold<comb::ConcatOp>(constant(eb - 1, 0), ctl.pv3) : ctl.pv3));
+      // (runtime-counts: the rank in the schedule's frame, whatever
+      // prefetches the counts leave out before it: the plan's table.)
+      if (masked)
+        rank3 = tableCare(b, at, plan.prefEntry, prefRows, eb);
       ctl.pentry0 = chain3(rank3, prefix + "_pentry");
-      ctl.last0 = resetReg(resetReg(resetReg(table(b, at, plan.useLast, 1), prefix + "_last2", 0),
+      Value last3 = table(b, at, plan.useLast, 1);
+      if (masked)
+        last3 = comb::AndOp::create(b, last3, ctl.uactive3);
+      ctl.last0 = resetReg(resetReg(resetReg(last3, prefix + "_last2", 0),
                                     prefix + "_last1", 0),
                            prefix + "_last0", 0);
       ctl.uentry0 = reg(reg(ctl.uentry2, prefix + "_uentry1"), prefix + "_uentry0");
@@ -28728,6 +33553,8 @@ LogicalResult StaticFolder::buildSim() {
         operands.push_back(controls[c].ppPrefSlot3);
       }
     }
+    if (cls.ringTurns)
+      operands.push_back(controls[c].turn3);
     for (auto [i, type] : llvm::enumerate(cls.inputTypes)) {
       if (int(i) == cls.clockInput)
         continue;
@@ -28757,79 +33584,66 @@ LogicalResult StaticFolder::buildSim() {
       sirLandOf[c] = backedges.get(b.getIntegerType(512));
       operands.push_back(*sirLandOf[c]);
     }
-#ifdef FOLDSIM_PROFILE
-    // FOLDSIM_PROFILE: the observers' inputs, each at its port of the copy
-    // (added after the target's, in this order).
-    {
-      SmallVector<std::pair<StringRef, Value>> obsIn;
-      // The observers' reset, the simulator's.
-      if (cls.obsResetArg >= 0)
-        obsIn.push_back({"obs_reset", hostReset});
-      // (`profile-row-read`: the readout's select and address, the drain's,
-      // set when it is built.)
-      if (cls.obsRdArg >= 0) {
-        obsIn.push_back({"obs_rd_on", hw::ConstantOp::create(b, b.getI1Type(), 0)});
-        obsIn.push_back({"obs_rd_addr", hw::ConstantOp::create(b, b.getIntegerType(20), 0)});
-      }
-      // C7 host windows: the class's `hin` values, its bits of the simulator's
-      // input `prof_hin` (registered; one field a name, over all classes).
-      if (cls.obsHinArg >= 0) {
-        if (!hinValue) {
-          unsigned bits = 0;
-          for (auto &other : classes)
-            for (auto &[name, width] : other.obsHin) {
-              auto [it, fresh] = hinLayout.try_emplace(name, bits, width);
-              if (fresh)
-                bits += width;
-              else if (it->second.second != width)
-                return netlist.emitError("profile: host value '")
-                       << name << "' of two widths";
-            }
-          Value in = sim.appendInput("prof_hin", b.getIntegerType(bits)).second;
-          hinValue = seq::FirRegOp::create(b, in, hostClock, b.getStringAttr("prof_hin_q"));
+    // runtime-latencies, runtime-chains: each last slot or tap at its own
+    // input of the copy, which buildCopy adds before the virtual memories
+    // that come once its body is built (pages off chip, state rows off
+    // chip: appended after it), so not always the operands' last.
+    SmallVector<std::pair<unsigned, Value>> lasts;
+    auto atInput = [&](const Twine &name, Value v) {
+      std::string n = name.str();
+      for (unsigned j = 0, e = cls.copy.getNumInputPorts(); j < e; ++j)
+        if (cls.copy.getInputName(j) == n) {
+          lasts.push_back({j, v});
+          return;
         }
-        SmallVector<Value> parts;
-        for (auto &[name, width] : llvm::reverse(cls.obsHin))
-          parts.push_back(b.createOrFold<comb::ExtractOp>(
-              b.getIntegerType(width), hinValue, hinLayout[name].first));
-        obsIn.push_back({"obs_hin", b.createOrFold<comb::ConcatOp>(parts)});
+      llvm_unreachable("a run-time latency's or chain's input of the copy");
+    };
+    // runtime-latencies: each such pipeline's last slot, from its latency
+    // (a register; the store's slots, a layer fewer where the last layer
+    // stays a register of the target, less one).
+    if (cls.folding)
+      for (auto [k, fold] : llvm::enumerate(cls.folding->folds)) {
+        if (!fold.lastSlot)
+          continue;
+        auto *rl = runtimeLatencyOf(cls, unsigned(k));
+        unsigned index = unsigned(rl - runtimeLatencies.begin());
+        Value l = reg(body->getArgument(latencyPort[index]),
+                      cls.name + "_fold" + Twine(k) + "_latency");
+        Value last = comb::SubOp::create(
+            b, l, hw::ConstantOp::create(b, l.getType(), rl->stored ? 1 : 2));
+        unsigned w = llvm::Log2_32_Ceil(fold.depth);
+        unsigned lw = hw::getBitWidth(l.getType());
+        if (lw < w)
+          last = comb::ConcatOp::create(b, constant(w - lw, 0), last);
+        atInput("fold" + Twine(k) + "_last",
+                reg(b.createOrFold<comb::ExtractOp>(b.getIntegerType(w), last, 0),
+                    cls.name + "_fold" + Twine(k) + "_last"));
       }
-      // C7 v2b: each global trigger's state, from its placeholder (the drain's
-      // ring), whatever path of the class holds it.
-      if (cls.obsGinArg >= 0) {
-        SmallVector<Value> parts;
-        for (auto &[name, width] : llvm::reverse(cls.obsGin)) {
-          std::string g = foldsim::parseObserver(name)->label;
-          auto [it, fresh] = ginWires.try_emplace(g, hw::WireOp());
-          if (fresh)
-            it->second = hw::WireOp::create(b, hw::ConstantOp::create(b, b.getIntegerType(width), 0),
-                                            b.getStringAttr("prof_gin_" + g));
-          else if (hw::getBitWidth(it->second.getType()) != width)
-            return netlist.emitError("profile: global trigger '") << g << "' of two widths";
-          parts.push_back(it->second);
-        }
-        obsIn.push_back({"obs_gin", b.createOrFold<comb::ConcatOp>(parts)});
+    // runtime-chains: each chain group's tap, from its depth (or the
+    // latency of the pipeline it is the valid chain of) plus its offset.
+    if (cls.chains)
+      for (auto &tap : cls.chains->taps) {
+        Value l = body->getArgument(tap.fold >= 0 ? latencyPort[tap.spec]
+                                                  : chainPort[tap.spec]);
+        unsigned w = llvm::Log2_32_Ceil(tap.depth);
+        unsigned lw = hw::getBitWidth(l.getType());
+        unsigned ww = std::max(w, lw) + 1;
+        Value wide = lw < ww ? comb::ConcatOp::create(b, constant(ww - lw, 0), l)
+                             : l;
+        Value sum = comb::AddOp::create(
+            b, wide,
+            hw::ConstantOp::create(b, APInt(ww, uint64_t(int64_t(tap.offset)),
+                                            /*isSigned=*/true)));
+        atInput("chain" + Twine(tap.group) + "_last",
+                reg(b.createOrFold<comb::ExtractOp>(b.getIntegerType(w), sum, 0),
+                    cls.name + "_chain" + Twine(tap.group) + "_last"));
       }
-      for (auto &[name, v] : obsIn) {
-        unsigned j = 0, e = cls.copy.getNumInputPorts();
-        while (j < e && cls.copy.getInputName(j) != name)
-          ++j;
-        assert(j < e && "an observer input of the copy");
-        operands.insert(operands.begin() + std::min<size_t>(j, operands.size()), v);
-      }
-    }
-#endif
-    // Staged, one instance (`stageCapture`): its inputs' captures at each
-    // pass's read, at the copy's input `read3`, which stageLogic appends
-    // once the copy's body is built (so not always the operands' last).
-    if (cls.stageCapture) {
-      unsigned j = 0, e = cls.copy.getNumInputPorts();
-      while (j < e && cls.copy.getInputName(j) != "read3")
-        ++j;
-      assert(j < e && "a staged class's capture input of the copy");
-      operands.insert(operands.begin() + std::min<size_t>(j, operands.size()),
-                      readControls[c].read3);
-    }
+    // Staged, one instance: its inputs' captures at each pass's read.
+    if (cls.stageCapture)
+      atInput("read3", readControls[c].read3);
+    llvm::sort(lasts, [](auto &x, auto &y) { return x.first < y.first; });
+    for (auto &[j, v] : lasts)
+      operands.insert(operands.begin() + std::min<size_t>(j, operands.size()), v);
     copies[c] = hw::InstanceOp::create(b, cls.copy,
                                        b.getStringAttr(cls.name + "_copy"),
                                        operands);
@@ -30156,6 +34970,11 @@ LogicalResult StaticFolder::buildSim() {
     /// `useSelEarly` the set of the next pass (the host cycle before it).
     bool pingPong = false;
     Value popPar, useSel, useSelEarly;
+    /// runtime-counts: the landings of reader instances left out masked
+    /// (`pop1` too): the members' enables follow it; `popped0` a landing
+    /// run (taken, or missing in the first frames).
+    bool masked = false;
+    Value popped0;
     SmallVector<Value> outs;
     /// Its write data and mask zero while no write leaves (the page and
     /// beat select's spare zero entry): a page engine ORs them as they are.
@@ -30463,6 +35282,18 @@ LogicalResult StaticFolder::buildSim() {
         sb.useSelEarly = comb::XorOp::create(b, sb.useSel, use0);
       }
     };
+    // runtime-counts (countStreams): a reader instance the counts leave out
+    // has no landing and no request (its positions are kept only where
+    // another's are), so the landing slots are taken by the landings of
+    // those it has, in order.
+    bool streamMasked = countStreams && activityMasked(int(st.rcls)) &&
+                        !getenv("FOLDSIM_COUNT_UNMASKED");
+    sb.masked = streamMasked;
+    auto activeRows = [&](ArrayRef<uint64_t> rowInst) -> Value {
+      return countActiveRows(st.rcls, rowInst, [&](ArrayRef<uint64_t> rows, unsigned width) {
+        return table(b, rctl.at3, rows, width);
+      });
+    };
     unsigned kb = st.beats, bw = st.beatWidth(), bb = st.beatBits();
     Value req0, rbeat0, reqPtr;
     SmallVector<Value> rowBits;
@@ -30533,8 +35364,14 @@ LogicalResult StaticFolder::buildSim() {
         return reg(reg(table(b, rctl.at3, rows, w), prefix + "_" + n + "2"),
                    prefix + "_" + n + "1");
       };
-      sb.pop1 = resetReg(resetReg(table(b, rctl.at3, st.popValid, 1), prefix + "_pop2", 0),
-                         prefix + "_pop1", 0);
+      // runtime-counts (countStreams): a reader instance the counts leave out
+      // has no landing and no request (its positions are kept only where
+      // another's are), so the landing slots are taken by the landings of
+      // those it has, in order.
+      Value pop3 = table(b, rctl.at3, st.popValid, 1);
+      if (streamMasked)
+        pop3 = comb::AndOp::create(b, pop3, activeRows(st.popInst));
+      sb.pop1 = resetReg(resetReg(pop3, prefix + "_pop2", 0), prefix + "_pop1", 0);
       // (A landing's instance, row and page are not read here: its slot is
       // the pop pointer's, and the members' enables are their own tables.)
       // Missing: requested in a frame before the first (cross > the frames
@@ -30545,6 +35382,7 @@ LogicalResult StaticFolder::buildSim() {
             b, comb::ICmpPredicate::ugt,
             reg(t1(cross, cb, "cross"), prefix + "_cross0"), ran);
       Value pop0 = resetReg(sb.pop1, prefix + "_pop0", 0);
+      sb.popped0 = pop0;
       pingPongOf(pop0);
       Value take0 = comb::AndOp::create(b, pop0, notOf(skip0));
       auto popNext = backedges.get(b.getIntegerType(ib));
@@ -30658,7 +35496,17 @@ LogicalResult StaticFolder::buildSim() {
         sb.skip = skip0;
       }
       // The requests, now.
-      req0 = chain3r(table(b, rctl.at3, st.reqValid, 1), prefix + "_req");
+      Value req3 = table(b, rctl.at3, st.reqValid, 1);
+      if (streamMasked) {
+        // (Each request's reader instance: its landing's, `popLead` before it.)
+        SmallVector<uint64_t> reqInst(ii + 1, 0);
+        for (unsigned p = 0; p < ii; ++p)
+          if (st.popValid[p])
+            reqInst[unsigned(((int(p) - int(st.popLead[p])) % frame + frame) % frame)] =
+                st.popInst[p];
+        req3 = comb::AndOp::create(b, req3, activeRows(reqInst));
+      }
+      req0 = chain3r(req3, prefix + "_req");
       Value flip0 = chain3(table(b, rctl.at3, st.reqFlip, 1), prefix + "_flip");
       Value parity0 = reg(par1, prefix + "_parity0");
       rowBits.assign({comb::XorOp::create(b, parity0, flip0)});
@@ -31125,6 +35973,9 @@ LogicalResult StaticFolder::buildSim() {
   // each, the sources the instances take it from, each read at the slot's
   // instance's producer instance, chosen by the instance, into the read
   // register. Netlist inputs and shared constants are wired around it.
+  // (runtime-inputs: each one's value, and each port's register, once.)
+  DenseMap<const RuntimeInput *, Value> runtimeInputValues;
+  DenseMap<unsigned, Value> runtimePortRegs;
   for (auto [k, entry] : llvm::enumerate(consumers)) {
     auto &consumer = entry;
     if (consumer.cls < 0)
@@ -31153,6 +36004,41 @@ LogicalResult StaticFolder::buildSim() {
     // A ghost of an element input: built by the element input.
     if (consumer.ghostOf >= 0)
       continue;
+    // runtime-inputs: the simulator's input, registered (it is held from
+    // before the target's reset); with a table, the value listed for the
+    // key it carries, registered again (for a key of none, the last listed:
+    // never used, as no frame starts then; see `<port>_unlisted`).
+    if (auto *ri = runtimeInputOf(c, consumer.port)) {
+      // (A staged class's outputs written late in their own frame, as one
+      // that reads a run-time input may be, do not match the target today,
+      // run-time inputs or not: refused.)
+      if (cls.stages && llvm::any_of(startLate, [&](auto &entry) {
+            return entry.first == cls.model.getOperation();
+          }))
+        return netlist.emitError("runtime-inputs: '")
+               << cls.name << "' is evaluated in stages (stage-levels, multicycle) and has "
+               << "outputs written late for their initial value (not supported)";
+      Value &value = runtimeInputValues[ri];
+      if (!value) {
+        Value &port = runtimePortRegs[ri->arg];
+        if (!port)
+          port = reg(body->getArgument(ri->arg), ri->port + "_held");
+        value = port;
+        if (!ri->table.empty()) {
+          value = hw::ConstantOp::create(b, ri->table.back().second);
+          for (auto &row : llvm::drop_begin(llvm::reverse(ri->table)))
+            value = comb::MuxOp::create(b, eq(port, row.first),
+                                        hw::ConstantOp::create(b, row.second), value);
+          value = reg(value, ri->model + "_" + ri->input + "_rt");
+        }
+      }
+      unsigned argIndex = 0;
+      for (unsigned i = 0; i < consumer.port; ++i)
+        if (int(i) != cls.clockInput)
+          ++argIndex;
+      copyInputs[c][argIndex].setValue(value);
+      continue;
+    }
     // An element input (foldsim-index-class-inputs): the element at the
     // index the instance's evaluation computes, read in the host cycle of the
     // evaluation (the copy's index output, through no register, back into
@@ -31467,6 +36353,67 @@ LogicalResult StaticFolder::buildSim() {
         sources.try_emplace(key, sources.size());
         sourceOf[i] = key;
       }
+      // runtime-counts: an instance whose piece moves with a count takes, at
+      // each combination, the source and the producer instance the counts
+      // give (`movedOf`, by the combination's index): another entry of its
+      // source, or where the instance is in another copy of the model, that
+      // copy's output, a source of its own -- read as any, and chosen by the
+      // counts (`selectByCount`; of a reader of one instance: moveReads).
+      std::vector<std::vector<std::pair<std::pair<int, unsigned>, uint64_t>>> movedOf;
+      bool selectByCount = false;
+      if (!movingRows.empty())
+        for (unsigned i = 0; i < threads; ++i) {
+          auto [piece, offset] = pieceAt(i, at);
+          if (!moves(int(c), *piece))
+            continue;
+          movedOf.resize(threads);
+          movedOf[i].assign(size_t(1) << countIndexBits,
+                            {sourceOf[i], producerInst[i]});
+          for (auto &counts : countCombinations)
+            if (auto moved = movedPiece(int(c), *piece, counts)) {
+              std::pair<int, unsigned> key{moved->producer, moved->low + offset};
+              movedOf[i][countIndex(counts)] = {key, moved->inst};
+              sources.try_emplace(key, sources.size());
+              selectByCount |= key != sourceOf[i];
+            }
+        }
+      // (Of a reader of several instances, one instance alone moves:
+      // `mover`, whose source and entry the counts choose, the others' by
+      // instance.)
+      unsigned mover = 0;
+      for (unsigned i = 0; i < movedOf.size(); ++i)
+        if (!movedOf[i].empty())
+          mover = i;
+      assert((!selectByCount || threads == 1 ||
+              llvm::count_if(movedOf, [](auto &m) { return !m.empty(); }) == 1) &&
+             "a moving read of another copy: a reader of one instance, or one moving");
+      // Whether a source's entry moves for some instance.
+      auto movesAt = [&](std::pair<int, unsigned> key) {
+        for (auto &moved : movedOf)
+          for (auto &entry : moved)
+            if (entry.first == key)
+              return true;
+        return false;
+      };
+      // The source by the counts, as its index among `sources`.
+      auto countSelect = [&](const Twine &name) -> Value {
+        SmallVector<uint64_t> rows(movedOf[mover].size(), 0);
+        for (auto [index, entry] : llvm::enumerate(movedOf[mover]))
+          rows[index] = sources[entry.first];
+        return countTable(rows, llvm::Log2_32_Ceil(sources.size()), name);
+      };
+      // The source by instance (`rows`, at `inst`), the mover's by the
+      // counts.
+      auto instSelect = [&](Value inst, ArrayRef<uint64_t> rows, unsigned w,
+                            const Twine &name) -> Value {
+        Value byInst = table(b, inst, rows, w);
+        if (!selectByCount)
+          return byInst;
+        return comb::MuxOp::create(
+            b, comb::ICmpOp::create(b, comb::ICmpPredicate::eq, inst,
+                                    hw::ConstantOp::create(b, inst.getType(), mover)),
+            countSelect(name), byInst);
+      };
       if (linkReaderRamReport && !frame && threads > 1) {
         // A write lands a host cycle after its slot and is read at the
         // reader's read slot: its slack, cyclic (the next frame's read).
@@ -31583,6 +36530,14 @@ LogicalResult StaticFolder::buildSim() {
             rows[i] = producerInst[i];
             takes[i] = true;
           }
+        // (runtime-counts: an instance that takes it at some counts; its
+        // row there one of `movingRows`, read as any instance.)
+        for (unsigned i = 0; i < movedOf.size(); ++i)
+          for (auto &entry : movedOf[i])
+            if (entry.first == key && !takes[i]) {
+              rows[i] = entry.second;
+              takes[i] = true;
+            }
       };
       // Forwarded past the read register only where no source is taken in
       // its producer's host cycle: a taken write is chosen there too, and the
@@ -31777,6 +36732,9 @@ LogicalResult StaticFolder::buildSim() {
             }
             mine1 = resetReg(resetReg(table(b, rctl.at3, mineRows, 1), name + "_mine2", 0),
                              name + "_mine1", 0);
+            // (runtime-counts: no landing of a reader instance left out.)
+            if (sb.masked)
+              mine1 = comb::AndOp::create(b, mine1, sb.pop1);
           }
           SmallVector<Value> slices, early;
           for (unsigned j = off / st.dw; j <= (off + width - 1) / st.dw; ++j) {
@@ -31796,6 +36754,8 @@ LogicalResult StaticFolder::buildSim() {
                                       name + "_pg" + Twine(j) + "_2", 0),
                              name + "_pg" + Twine(j) + "_1", 0);
             }
+            if (sb.masked && en1 != mine1)
+              en1 = comb::AndOp::create(b, en1, sb.pop1);
             Value en0 = resetReg(en1, name + "_en" + Twine(j), 0);
             if (sb.beatRows) {
               // `link-hbm-beat-rows`: the slice's part in each beat its own
@@ -31953,7 +36913,7 @@ LogicalResult StaticFolder::buildSim() {
         llvm::sort(kept);
         kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
         SmallVector<uint64_t> entryRows = rows;
-        if (compacted(key.first, kept.size())) {
+        if (compacted(key.first, kept.size(), int(c))) {
           ++compactReads;
           pThreads = kept.size();
           for (unsigned i = 0; i < threads; ++i)
@@ -31966,14 +36926,58 @@ LogicalResult StaticFolder::buildSim() {
         // Each piece of the link reads at its own copy of the address and
         // the bank.
         unsigned addressCopies = 0, bankCopies = 0;
+        // runtime-counts: the entry moves with a count. A reader of one
+        // instance reads the entry the counts give (a table of them); of
+        // several, each moving instance's as many entries before the
+        // netlist's (moveReads), a table of the counts taken from the
+        // instance's entry (`plain`, read at instance `inst`).
+        bool movingHere = movesAt(key);
+        auto movedEntry = [&](Value plain, Value inst, const Twine &name) -> Value {
+          size_t combinations = size_t(1) << countIndexBits;
+          if (threads == 1) {
+            SmallVector<uint64_t> entry(combinations, 0);
+            for (auto [index, moved] : llvm::enumerate(movedOf[0]))
+              if (moved.first == key)
+                entry[index] = moved.second;
+            return countTable(entry, w, name);
+          }
+          if (selectByCount) {
+            // (The mover's entry of this source by the counts, the others'
+            // at their instances.)
+            SmallVector<uint64_t> entry(combinations, 0);
+            for (auto [index, moved] : llvm::enumerate(movedOf[mover]))
+              if (moved.first == key)
+                entry[index] = moved.second;
+            return comb::MuxOp::create(
+                b,
+                comb::ICmpOp::create(b, comb::ICmpPredicate::eq, inst,
+                                     hw::ConstantOp::create(b, inst.getType(), mover)),
+                countTable(entry, w, name + "_moved"), plain);
+          }
+          SmallVector<uint64_t> before(combinations, 0), moving(threads, 0);
+          for (unsigned i = 0; i < movedOf.size(); ++i)
+            for (auto [index, moved] : llvm::enumerate(movedOf[i])) {
+              moving[i] = 1;
+              before[index] = std::max(before[index], producerInst[i] - moved.second);
+            }
+          Value by = countTable(before, w, name + "_before");
+          return comb::SubOp::create(
+              b, plain,
+              comb::MuxOp::create(b, table(b, inst, moving, 1), by, constant(w, 0)));
+        };
         auto address = [&]() -> Value {
           if (pThreads <= 1)
             return Value();
+          std::string name = (consumer.name + "_addr" + Twine(at) + "_" +
+                              Twine(addressCopies++))
+                                 .str();
           if (threads == 1)
-            return constant(w, entryRows[0]);
-          return copyReg(table(b, ctl.inst2, entryRows, w),
-                         consumer.name + "_addr" + Twine(at) + "_" +
-                             Twine(addressCopies++));
+            return movingHere ? movedEntry(Value(), Value(), name)
+                              : constant(w, entryRows[0]);
+          Value entry = table(b, ctl.inst2, entryRows, w);
+          if (movingHere)
+            entry = movedEntry(entry, ctl.inst2, name);
+          return copyReg(entry, name);
         };
         auto bank = [&]() -> Value {
           std::string name = (consumer.name + "_parity1_" + Twine(at) + "_" +
@@ -31992,6 +36996,15 @@ LogicalResult StaticFolder::buildSim() {
         auto address2 = [&]() -> Value {
           if (pThreads <= 1)
             return Value();
+          if (movingHere) {
+            std::string name = (consumer.name + "_addr2_" + Twine(at) + "_" +
+                                Twine(addressCopies++))
+                                   .str();
+            if (threads == 1)
+              return movedEntry(Value(), Value(), name);
+            return copyReg(
+                movedEntry(table(b, ctl.inst3, entryRows, w), ctl.inst3, name), name);
+          }
           if (threads == 1)
             return constant(w, entryRows[0]);
           // Read at the position itself where that decodes (one decoder,
@@ -32030,6 +37043,8 @@ LogicalResult StaticFolder::buildSim() {
         // instance in two registers, the first written at the producer's
         // pass, the second, which the reader reads, loaded from it at a
         // position of the frame between the reads of consecutive frames.
+        // (runtime-counts: of a class a count may leave instances out of
+        // too, where every combination keeps the copy, stagedWindow.)
         if (!producer.late && pThreads == 1) {
           SmallVector<unsigned> readers;
           for (unsigned i = 0; i < threads; ++i)
@@ -32108,11 +37123,14 @@ LogicalResult StaticFolder::buildSim() {
         }
         bool now = zeroLink(key.first, c, consumer.port) &&
                    takesNow(key.first, c, takes, rows);
-        nowAlone[index] = now && hitsOnlyTakes(key.first, c, takes, rows);
+        // (runtime-counts: a source chosen by the counts takes its hit
+        // only where it is the chosen one.)
+        nowAlone[index] =
+            now && !selectByCount && hitsOnlyTakes(key.first, c, takes, rows);
         // link-rings: K entries where every read's window allows.
-        RingPlan ring = pThreads > 1 ? linkRing(key.first, c, consumer.port,
-                                                takes, rows, kept)
-                                     : RingPlan();
+        RingPlan ring = pThreads > 1 && !countMasked(producer.cls)
+                            ? linkRing(key.first, c, consumer.port, takes, rows, kept)
+                            : RingPlan();
         SmallVector<uint64_t> ringWrite;
         if (ring) {
           ++ringReads;
@@ -32185,7 +37203,7 @@ LogicalResult StaticFolder::buildSim() {
         }
         // A paged link (`link-kinds` with a page), where the schedule lets it.
         unsigned page = 0;
-        if (!style.empty() && !ring) {
+        if (!style.empty() && !ring && !movingHere) {
           LinkUse use{unsigned(key.first), key.second, width, unsigned(c), std::string(), {}, {}, {}};
           std::set<uint64_t> distinct;
           for (unsigned i = 0; i < threads; ++i)
@@ -32260,7 +37278,10 @@ LogicalResult StaticFolder::buildSim() {
         // or forwarded, all of whose reads come at least 3 host cycles (4
         // from a shared write register) before its producer's write.
         bool single = false;
-        if (csfSingleBank && !producer.late && pThreads > 1 && !ring) {
+        // (runtime-counts: as a ring, not a link of a class a count may
+        // leave instances out of.)
+        if (csfSingleBank && !producer.late && pThreads > 1 && !ring &&
+            !countMasked(producer.cls) && !countMasked(int(c))) {
           single = !now && !forward && !crossing &&
                    readsBeforeWrite(key.first, c, rows, takes, late ? 4 : 3);
           (single ? singleReads : doubleReads) += 1;
@@ -32344,10 +37365,13 @@ LogicalResult StaticFolder::buildSim() {
           for (unsigned i = 0; i < threads; ++i)
             rows[i] = sources[sourceOf[i]];
           unsigned w = llvm::Log2_32_Ceil(sources.size());
-          Value select = copyReg(
-              copyReg(table(b, ctl.inst2, rows, w),
-                      consumer.name + "_select_now1_" + Twine(at)),
-              consumer.name + "_select_now0_" + Twine(at));
+          Value select =
+              selectByCount && threads == 1
+                  ? countSelect(consumer.name + "_select_now_" + Twine(at))
+                  : copyReg(copyReg(instSelect(ctl.inst2, rows, w,
+                                               consumer.name + "_select_now_" + Twine(at)),
+                                    consumer.name + "_select_now1_" + Twine(at)),
+                            consumer.name + "_select_now0_" + Twine(at));
           SmallVector<Value> hits, lives;
           for (uint64_t s = (uint64_t(1) << w); s-- > 0;) {
             auto &v = sourceNow[std::min<uint64_t>(s, sources.size() - 1)];
@@ -32428,62 +37452,79 @@ LogicalResult StaticFolder::buildSim() {
           // a source passes an AND and the OR, two levels, whatever the
           // sources' count.)
           unsigned last = sources.size() - 1;
-          SmallVector<Value> hots;
-          Value select = tableThenReg(b, ctl.inst2, rows, w, [&](Value v) {
-            if (anyLive)
-              for (unsigned src = 0; src <= last; ++src)
-                hots.push_back(copyReg(
-                    src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge, v,
-                                                       constant(w, src))
-                                : eq(v, src),
-                    consumer.name + "_hot" + Twine(at) + "_" + Twine(low) + "_" + Twine(src)));
-            return copyReg(v, consumer.name + "_select" + Twine(at) + "_" + Twine(low));
-          });
           Value got;
-          if (anyLive) {
-            // (A select taken as a register already: its compares.)
-            if (hots.empty())
-              for (unsigned src = 0; src <= last; ++src)
-                hots.push_back(src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
-                                                                  select, constant(w, src))
-                                           : eq(select, src));
-            // (The OR in groups a LUT can take: a live source with one
-            // other source -- the live value's own select and hold beside
-            // it --, the others three by three; then the groups' OR: two
-            // levels up to 18 sources, as built, whatever a mapper's
-            // decomposition of one wide OR.)
-            auto termOf = [&](unsigned src) -> Value {
-              return comb::MuxOp::create(b, hots[src], pieceOf(src), constant(n, 0));
-            };
-            SmallVector<unsigned> rest;
-            for (unsigned src = 0; src <= last; ++src)
-              if (!live[src])
-                rest.push_back(src);
-            SmallVector<Value> groups;
-            auto orOf = [&](SmallVector<Value> vs) -> Value {
-              return vs.size() == 1 ? vs[0] : Value(comb::OrOp::create(b, vs, false));
-            };
-            size_t next = 0;
-            for (unsigned src = 0; src <= last; ++src)
-              if (live[src]) {
-                SmallVector<Value> g{termOf(src)};
-                if (next < rest.size())
-                  g.push_back(termOf(rest[next++]));
-                groups.push_back(orOf(g));
-              }
-            while (next < rest.size()) {
-              SmallVector<Value> g;
-              for (unsigned k = 0; k < 3 && next < rest.size(); ++k)
-                g.push_back(termOf(rest[next++]));
-              groups.push_back(orOf(g));
-            }
-            got = orOf(groups);
-            ++liveLastReads;
-          } else {
+          if (selectByCount) {
+            // (runtime-counts: the source the counts choose, by the
+            // combination's index or the instance's; a select of the
+            // sources' pieces.)
+            Value select =
+                threads == 1
+                    ? countSelect(consumer.name + "_select" + Twine(at) + "_" + Twine(low))
+                    : copyReg(instSelect(ctl.inst2, rows, w,
+                                         consumer.name + "_select" + Twine(at) + "_" +
+                                             Twine(low) + "_count"),
+                              consumer.name + "_select" + Twine(at) + "_" + Twine(low));
             SmallVector<Value> elements;
             for (uint64_t s = (uint64_t(1) << w); s-- > 0;)
               elements.push_back(pieceOf(std::min<uint64_t>(s, last)));
             got = hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, elements), select);
+          } else {
+            SmallVector<Value> hots;
+            Value select = tableThenReg(b, ctl.inst2, rows, w, [&](Value v) {
+              if (anyLive)
+                for (unsigned src = 0; src <= last; ++src)
+                  hots.push_back(copyReg(
+                      src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge, v,
+                                                         constant(w, src))
+                                  : eq(v, src),
+                      consumer.name + "_hot" + Twine(at) + "_" + Twine(low) + "_" + Twine(src)));
+              return copyReg(v, consumer.name + "_select" + Twine(at) + "_" + Twine(low));
+            });
+            if (anyLive) {
+              // (A select taken as a register already: its compares.)
+              if (hots.empty())
+                for (unsigned src = 0; src <= last; ++src)
+                  hots.push_back(src == last ? comb::ICmpOp::create(b, comb::ICmpPredicate::uge,
+                                                                    select, constant(w, src))
+                                             : eq(select, src));
+              // (The OR in groups a LUT can take: a live source with one
+              // other source -- the live value's own select and hold beside
+              // it --, the others three by three; then the groups' OR: two
+              // levels up to 18 sources, as built, whatever a mapper's
+              // decomposition of one wide OR.)
+              auto termOf = [&](unsigned src) -> Value {
+                return comb::MuxOp::create(b, hots[src], pieceOf(src), constant(n, 0));
+              };
+              SmallVector<unsigned> rest;
+              for (unsigned src = 0; src <= last; ++src)
+                if (!live[src])
+                  rest.push_back(src);
+              SmallVector<Value> groups;
+              auto orOf = [&](SmallVector<Value> vs) -> Value {
+                return vs.size() == 1 ? vs[0] : Value(comb::OrOp::create(b, vs, false));
+              };
+              size_t next = 0;
+              for (unsigned src = 0; src <= last; ++src)
+                if (live[src]) {
+                  SmallVector<Value> g{termOf(src)};
+                  if (next < rest.size())
+                    g.push_back(termOf(rest[next++]));
+                  groups.push_back(orOf(g));
+                }
+              while (next < rest.size()) {
+                SmallVector<Value> g;
+                for (unsigned k = 0; k < 3 && next < rest.size(); ++k)
+                  g.push_back(termOf(rest[next++]));
+                groups.push_back(orOf(g));
+              }
+              got = orOf(groups);
+              ++liveLastReads;
+            } else {
+              SmallVector<Value> elements;
+              for (uint64_t s = (uint64_t(1) << w); s-- > 0;)
+                elements.push_back(pieceOf(std::min<uint64_t>(s, last)));
+              got = hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, elements), select);
+            }
           }
           chosen.push_back(got);
         }
@@ -32508,10 +37549,19 @@ LogicalResult StaticFolder::buildSim() {
           unsigned w = llvm::Log2_32_Ceil(sources.size());
           mine = comb::ICmpOp::create(
               b, comb::ICmpPredicate::eq,
-              tableThenReg(b, ctl.inst2, rows, w, [&](Value v) {
-                return copyReg(v, consumer.name + "_select_after" + Twine(at) + "_" +
-                                      Twine(index));
-              }),
+              selectByCount && threads == 1
+                  ? countSelect(consumer.name + "_select_after" + Twine(at) + "_" +
+                                Twine(index))
+              : selectByCount
+                  ? copyReg(instSelect(ctl.inst2, rows, w,
+                                       consumer.name + "_select_after" + Twine(at) + "_" +
+                                           Twine(index) + "_count"),
+                            consumer.name + "_select_after" + Twine(at) + "_" +
+                                Twine(index))
+                  : tableThenReg(b, ctl.inst2, rows, w, [&](Value v) {
+                      return copyReg(v, consumer.name + "_select_after" + Twine(at) +
+                                            "_" + Twine(index));
+                    }),
               constant(w, index));
         }
         for (auto &piece : sourceAfter[index]) {
@@ -32917,6 +37967,12 @@ LogicalResult StaticFolder::buildSim() {
   // here; a bundle's record leaves whole (`reqSent`), a host cycle after
   // the last of its pushes.
   SmallVector<Backedge> reqSent;
+  // runtime-inputs: while a port holds a key that is not listed, no output
+  // token leaves either (an output's initial one neither); set with the
+  // frame's start below.
+  SmallVector<Backedge, 1> unlistedHold;
+  if (!keyedPorts.empty() || !keyedCounts.empty())
+    unlistedHold.push_back(backedges.get(i1));
   struct FoldOut {
     Value push, data, queued;
     unsigned capacity = 0;
@@ -32991,12 +38047,13 @@ LogicalResult StaticFolder::buildSim() {
       continue;
     SmallVector<Value> bits;
     for (auto &piece : consumer.pieces[0]) {
+      if (piece.alternative)
+        continue;
       if (piece.producer < 0) {
         bits.push_back(hw::ConstantOp::create(b, piece.constant));
         continue;
       }
-      auto &producer = producers[piece.producer];
-      if (producer.cls < 0) {
+      if (producers[piece.producer].cls < 0) {
         Value in = portRows && folded(piece.producer)
                        ? rowsFrameValue(piece.producer)
                        : frameInput[piece.producer];
@@ -33004,27 +38061,74 @@ LogicalResult StaticFolder::buildSim() {
             b.getIntegerType(piece.width), in, piece.low));
         continue;
       }
-      unsigned pThreads = classes[producer.cls].threads();
+      // runtime-counts: a piece that moves with a count is, at each
+      // combination, the output and the instance the counts give
+      // (`movedAt`, by the combination's index): each output it may be (the
+      // model's copies') read at the entry the counts give there, and the
+      // one the counts name chosen.
+      SmallVector<int> from{piece.producer};
+      std::vector<std::pair<int, uint64_t>> movedAt;
+      if (moves(-1, piece)) {
+        movedAt.assign(size_t(1) << countIndexBits, {piece.producer, piece.inst});
+        for (auto &counts : countCombinations)
+          if (auto moved = movedPiece(-1, piece, counts)) {
+            movedAt[countIndex(counts)] = {moved->producer, moved->inst};
+            if (!llvm::is_contained(from, moved->producer))
+              from.push_back(moved->producer);
+          }
+      }
       unsigned bankCopies = 0;
-      unsigned inst = piece.inst;
       std::string bankName = consumer.name + "_parity0_";
-      auto address = [&]() -> Value {
-        if (pThreads <= 1)
-          return Value();
-        return constant(llvm::Log2_32_Ceil(pThreads), inst);
-      };
-      auto bank = [&]() -> Value {
-        return notOf(copyReg(par1, bankName + Twine(bankCopies++)));
-      };
-      bits.push_back(linkRead(piece.producer, piece.low, piece.width, address,
-                              bank, producer.name + "_to_" + consumer.name,
-                              /*to=*/outGroup));
+      SmallVector<Value> reads;
+      for (int p : from) {
+        auto &producer = producers[p];
+        unsigned pThreads = classes[producer.cls].threads();
+        auto address = [&]() -> Value {
+          if (pThreads <= 1)
+            return Value();
+          unsigned w = llvm::Log2_32_Ceil(pThreads);
+          if (movedAt.empty())
+            return constant(w, piece.inst);
+          SmallVector<uint64_t> entry(movedAt.size(), 0);
+          for (auto [index, moved] : llvm::enumerate(movedAt))
+            if (moved.first == p)
+              entry[index] = moved.second;
+          return countTable(entry, w, consumer.name + "_addr" + Twine(bits.size()));
+        };
+        auto bank = [&]() -> Value {
+          return notOf(copyReg(par1, bankName + Twine(bankCopies++)));
+        };
+        reads.push_back(linkRead(p, piece.low, piece.width, address, bank,
+                                 producer.name + "_to_" + consumer.name,
+                                 /*to=*/outGroup));
+      }
+      if (reads.size() == 1) {
+        bits.push_back(reads[0]);
+        continue;
+      }
+      unsigned sw = llvm::Log2_32_Ceil(reads.size());
+      SmallVector<uint64_t> which(movedAt.size(), 0);
+      for (auto [index, moved] : llvm::enumerate(movedAt))
+        which[index] = llvm::find(from, moved.first) - from.begin();
+      Value select =
+          countTable(which, sw, consumer.name + "_select" + Twine(bits.size()));
+      SmallVector<Value> elements;
+      for (uint64_t r = uint64_t(1) << sw; r-- > 0;)
+        elements.push_back(reads[std::min<uint64_t>(r, reads.size() - 1)]);
+      bits.push_back(
+          hw::ArrayGetOp::create(b, hw::ArrayCreateOp::create(b, elements), select));
     }
     Value data = bits.empty() ? constant(0, 0)
                  : bits.size() == 1
                      ? bits[0]
                      : b.createOrFold<comb::ConcatOp>(
                            SmallVector<Value>(bits.rbegin(), bits.rend()));
+    // (zeroStartByReads: its pieces written XOR their initial value, XORed
+    // back; the first token, the queue's from reset, that value.)
+    auto startMask = zeroStartEnv.find(consumer.name);
+    if (startMask != zeroStartEnv.end())
+      data = comb::XorOp::create(b, data,
+                                 hw::ConstantOp::create(b, startMask->second));
     unsigned width = consumer.width;
     // A token is offered the host cycle it is pushed if the queue is empty,
     // and queued otherwise.
@@ -33070,6 +38174,8 @@ LogicalResult StaticFolder::buildSim() {
     unsigned dueMax =
         overlapFrames ? std::max<unsigned>(1, (4 + outputSlot[k] + ii - 1) / ii - 1)
                       : 0;
+    if (!countDueMax.empty())
+      dueMax = std::max(dueMax, countDueMax[k]);
     unsigned capacity = 2 + dueMax;
     unsigned qWidth = llvm::Log2_32_Ceil(capacity + dueMax + 1);
     auto countNext = backedges.get(b.getIntegerType(qWidth));
@@ -33077,6 +38183,8 @@ LogicalResult StaticFolder::buildSim() {
     Value queued = comb::ICmpOp::create(b, comb::ICmpPredicate::ne, count,
                                         constant(qWidth, 0));
     Value valid = foldedOut(k) ? queued : comb::OrOp::create(b, queued, push);
+    if (!unlistedHold.empty())
+      valid = comb::AndOp::create(b, valid, notOf(unlistedHold[0]));
     Value pop = comb::AndOp::create(b, readyIn, valid);
     Value popQueued = comb::AndOp::create(b, pop, queued);
     Value pushQueued =
@@ -33138,7 +38246,7 @@ LogicalResult StaticFolder::buildSim() {
     roomAheadDue = Value();
     roomTerms.push_back(room);
     if (foldedOut(k)) {
-      foldOut[k] = {push, data, queued, capacity};
+      foldOut[k] = {push, data, valid, capacity};
       continue;
     }
     portOutputs.push_back(valid);
@@ -33150,6 +38258,15 @@ LogicalResult StaticFolder::buildSim() {
       SmallVector<Value> entries;
       for (unsigned e = 0; e < capacity; ++e) {
         nexts.push_back(backedges.get(b.getIntegerType(width)));
+        if (e == 0 && startMask != zeroStartEnv.end()) {
+          auto type = b.getIntegerType(width);
+          entries.push_back(seq::FirRegOp::create(
+              b, nexts[e], hostClock, b.getStringAttr(consumer.name + "_head"),
+              hostReset, hw::ConstantOp::create(b, startMask->second),
+              hw::InnerSymAttr{}, /*isAsync=*/false,
+              IntegerAttr::get(type, startMask->second)));
+          continue;
+        }
         entries.push_back(e == 0 ? resetReg(nexts[e], consumer.name + "_head", 0)
                                  : reg(nexts[e], consumer.name + "_entry" +
                                                      Twine(e)));
@@ -33571,6 +38688,46 @@ LogicalResult StaticFolder::buildSim() {
     selfAcct.allRoom = all(roomTerms);
   }
 #endif
+  // runtime-inputs: a key that is not one of a port's listed values would
+  // give its inputs no listed value -- the simulator would be of no design
+  // built. While the key held is such a one, no frame starts and
+  // `<port>_unlisted` is high (a register of the port's compare, as early
+  // as the port's own register: it delays no frame of a listed key).
+  SmallVector<Value> unlistedOut;
+  for (auto *kp : keyedPorts) {
+    Value port = body->getArgument(kp->arg);
+    SmallVector<Value> misses;
+    for (auto &ri : runtimeInputs) {
+      if (ri.port != kp->port || ri.table.empty())
+        continue;
+      SmallVector<Value> hits;
+      for (auto &row : ri.table)
+        hits.push_back(eq(port, row.first));
+      misses.push_back(notOf(hits.size() == 1 ? hits[0]
+                                              : Value(comb::OrOp::create(b, hits, false))));
+    }
+    Value unlisted = reg(misses.size() == 1 ? misses[0]
+                                            : Value(comb::OrOp::create(b, misses, false)),
+                         kp->port + "_unlisted");
+    unlistedOut.push_back(unlisted);
+    goTerms.push_back(notOf(unlisted));
+  }
+  for (unsigned k : keyedCounts) {
+    auto &rc = runtimeCounts[k];
+    Value port = body->getArgument(countPort[k]);
+    SmallVector<Value> hits;
+    for (auto &row : rc.table)
+      hits.push_back(eq(port, row.first));
+    Value unlisted =
+        reg(notOf(hits.size() == 1 ? hits[0] : Value(comb::OrOp::create(b, hits, false))),
+            rc.from + "_unlisted");
+    unlistedOut.push_back(unlisted);
+    goTerms.push_back(notOf(unlisted));
+  }
+  if (!unlistedHold.empty())
+    unlistedHold[0].setValue(unlistedOut.size() == 1
+                                 ? unlistedOut[0]
+                                 : Value(comb::OrOp::create(b, unlistedOut, false)));
   Value goValue = goTerms.empty() ? constant(1, 1)
                                   : Value(comb::AndOp::create(b, goTerms, false));
   go.setValue(goValue);
@@ -34055,10 +39212,12 @@ LogicalResult StaticFolder::buildSim() {
   // go (every output's room) into the position's next.
   if (virtualReady) {
     Value end = comb::OrOp::create(b, eq(posD, ii - 1), eq(posD, ii));
-    Value next = comb::MuxOp::create(
-        b, end, constant(posWidth, 0),
-        comb::AddOp::create(b, posD, constant(posWidth, 1)));
-    posCounters.addNextFree(next, posD);
+    // (runtime-counts: past a run of positions left out, as the sequencer
+    // steps.)
+    SmallVector<Value> nextHits;
+    Value next = comb::MuxOp::create(b, end, constant(posWidth, 0),
+                                     stepOver(posD, nextHits));
+    posCounters.addNextFree(next, posD, nextHits);
     // A table at `next`, read from a register loaded a host cycle before
     // (the lookahead): the readiness a decision waits on no longer chains the
     // position's increment and the table's decoder before the pending bit's
@@ -34091,7 +39250,10 @@ LogicalResult StaticFolder::buildSim() {
       return atNextImpl(row, width, lookaheadStepRegs);
     };
     atNextImpl = [&](ArrayRef<uint64_t> row, unsigned width, bool stepReg) -> Value {
-      if (!lookaheadTables)
+      // (runtime-counts: where a count leaves positions out, the position
+      // two steps on is not a table of the position; the table at `next`
+      // itself, the same value.)
+      if (!lookaheadTables || !skips.empty())
         return table(b, next, row, width);
       bool uniform = llvm::all_of(row, [&](uint64_t v) { return v == row[0]; });
       if (row.empty() || uniform)
@@ -34444,6 +39606,16 @@ LogicalResult StaticFolder::buildSim() {
         terms.push_back(ringRoom(count, qb, kRingQueue, fp + "_qroom_ahead", decisionLead() + 2));
       }
     };
+    // A ring's use at the position decided (runtime-counts: of an instance
+    // the counts have; one left out has no prefetch to wait for).
+    auto ringUse = [&](unsigned c, const foldsim::RingPlan &plan) -> Value {
+      Value uv = atNext(plan.useValid, 1);
+      auto ctl = ringCtl.find(c);
+      if (ctl != ringCtl.end() && !ctl->second.useInst.empty())
+        uv = comb::AndOp::create(
+            b, uv, countActiveRows(c, ctl->second.useInst, atNext));
+      return uv;
+    };
     for (auto [c, cls] : llvm::enumerate(classes)) {
       // (`slr-group-vmem`: everything this iteration builds for the class's
       // virtual memories -- their uses, prefetches, flights and rooms -- in
@@ -34506,7 +39678,7 @@ LogicalResult StaticFolder::buildSim() {
         // State rows in HBM: waited for at the first pass's read position
         // (the stages before the state pass), all P rows of its window slot
         // in (the pending bits are the slots').
-        SmallVector<uint64_t> fetchRow(ii + 1, 0), fetchInst(ii + 1, 0);
+        SmallVector<uint64_t> fetchRow(ii + 1, 0), fetchInst(ii + 1, 0), useInst(ii + 1, 0);
         for (unsigned i = 0; i < threads; ++i) {
           if (!cls.ppStreamed[i])
             continue;
@@ -34514,9 +39686,18 @@ LogicalResult StaticFolder::buildSim() {
           unsigned pos = unsigned(((f % int(ii)) + int(ii)) % int(ii));
           fetchRow[pos] = 1;
           fetchInst[pos] = cls.windowSlot[i];
+          useInst[pos] = i;
         }
         stateUse = atNext(fetchRow, 1);
         pageInst = atNext(fetchInst, idxWidth);
+        // (runtime-counts: an instance left out has no prefetch and waits for
+        // none: its slot is another's, whose prefetch may run past it.)
+        if (countRowsOffChip && activityMasked(int(c)) && !getenv("FOLDSIM_COUNT_UNMASKED"))
+          stateUse = comb::AndOp::create(
+              b, stateUse,
+              countActiveRows(unsigned(c), useInst, [&](ArrayRef<uint64_t> rows, unsigned width) {
+                return table(b, next, rows, width);
+              }));
       }
       for (auto &vm : cls.virtualMemories) {
         if (vm.ring) {
@@ -34529,7 +39710,7 @@ LogicalResult StaticFolder::buildSim() {
             // before it (no table of reads in flight, no queue): a use waits
             // for its entry alone.
             unsigned eb = llvm::Log2_32_Ceil(plan.entries);
-            Value uv = atNext(plan.useValid, 1);
+            Value uv = ringUse(unsigned(c), plan);
             Value entry = atNext(plan.useEntry, eb);
             Value seen = comb::OrOp::create(b, rb.seen, lastAt());
             Value skip = comb::AndOp::create(b, atNext(plan.useCross, 1), notOf(seen));
@@ -34849,7 +40030,8 @@ LogicalResult StaticFolder::buildSim() {
           // A term's control: the use (valid, entry) and the skip, from
           // lookahead registers.
           auto control = [&]() -> std::array<Value, 3> {
-            Value uv = atNext(plan.useValid, 1);
+            // (runtime-counts: of an instance a count leaves out, none.)
+            Value uv = ringUse(unsigned(c), plan);
             Value entry = atNext(plan.useEntry, eb);
             Value skip = comb::AndOp::create(b, atNext(plan.useCross, 1), notOf(seen));
             return {notOf(uv), entry, skip};
@@ -35291,9 +40473,11 @@ LogicalResult StaticFolder::buildSim() {
       // bit, a table of the position, through its own lookahead register --
       // not the count summed from the window's landing bits and compared,
       // whose logic over the registers' next values (advance-partials)
-      // chained the decision's step into an adder and a compare.)
+      // chained the decision's step into an adder and a compare. Not where a
+      // count leaves positions out: the landings decided and not yet run are
+      // then not a table of the position.)
       SmallVector<Value> within;
-      if (lookaheadTables) {
+      if (lookaheadTables && skips.empty() && !sb.masked) {
         for (unsigned d = 0; d < window; ++d) {
           SmallVector<uint64_t> row(ii + 1, 0);
           for (unsigned q = 0; q <= ii; ++q)
@@ -35301,7 +40485,47 @@ LogicalResult StaticFolder::buildSim() {
           within.push_back(atNext(row, 1));
         }
       }
-      if (lookaheadTables && within.empty()) {
+      // (runtime-counts, countStreams: a landing of a reader instance left
+      // out is none, and the slots are taken by the others in order, so the
+      // landings decided and not yet run are counted as they are decided
+      // (`next` stepping past a landing) and run (its pop): the count is
+      // theirs exactly, and the slots checked those of the landings up to
+      // `next`'s. The window's count, which takes in landings of positions
+      // run already, would have a decision wait on the slots of later
+      // landings, requested less long ago where the slots are taken by fewer
+      // landings than the schedule's.)
+      if (sb.masked) {
+        landsNext = comb::AndOp::create(
+            b, landsNext,
+            countActiveRows(st.rcls, st.popInst, [&](ArrayRef<uint64_t> rows, unsigned width) {
+              return table(b, next, rows, width);
+            }));
+        Value steps = comb::OrOp::create(b, notOf(end), go);
+        if (advance)
+          steps = comb::AndOp::create(b, advance, steps);
+        unsigned fw = cw + 1;
+        auto widen = [&](Value bit) {
+          return b.createOrFold<comb::ConcatOp>(constant(fw - 1, 0), bit);
+        };
+        auto decidedNext = backedges.get(b.getIntegerType(fw));
+        Value decided = resetReg(decidedNext, "lks" + Twine(k) + "_decided", 0);
+        decidedNext.setValue(comb::SubOp::create(
+            b,
+            comb::AddOp::create(b, decided, widen(comb::AndOp::create(b, steps, landsNext))),
+            widen(sb.popped0)));
+        Value exact = comb::AddOp::create(b, decided, widen(landsNext));
+        // (Fewer than the window's: the positions decided and not yet run
+        // are the decision's lead; the cap only keeps the width.)
+        Value over = comb::ICmpOp::create(b, comb::ICmpPredicate::ugt, exact,
+                                          constant(fw, window));
+        count = b.createOrFold<comb::ExtractOp>(
+            b.getIntegerType(cw),
+            comb::MuxOp::create(b, over, constant(fw, window), exact), 0);
+      } else if ((lookaheadTables || !skips.empty()) && within.empty()) {
+        // (runtime-counts: where a count leaves positions out, the landings
+        // decided and not yet run are those of the last positions `next`
+        // held, not of the positions of the frame before it: the registers,
+        // which shift as `next` steps over the positions left out.)
         // The landing table at `next` - d is the one at `next` d steps of
         // `next` before (`next` steps by one, wrapping from ii - 1 to 0, and
         // holds through the gap between frames): one lookahead table, d - 1
@@ -35974,6 +41198,7 @@ LogicalResult StaticFolder::buildSim() {
     for (unsigned j = 0; j < 8; ++j)
       results.push_back(copies[v.cls].getResult(vm.firstOutput + j));
   }
+  results.append(unlistedOut.begin(), unlistedOut.end());
   results.append(sirEngineOutputs.begin(), sirEngineOutputs.end());
   hw::OutputOp::create(b, results);
 #ifdef FOLDSIM_PROFILE
@@ -36005,6 +41230,119 @@ LogicalResult StaticFolder::buildSim() {
     threads.push_back(
         b.getStringAttr(cls.name + "=" + Twine(cls.threads())));
   sim->setAttr("foldsim.threads", b.getArrayAttr(threads));
+  // FoldScout's run-time inputs, for the kernel's configuration registers
+  // and a host: `<kind>:<port>:<what>:<least>:<most>:<default>[:<values>]`
+  // in port order, kind count, latency, chain, size (a key: the values
+  // listed, `/`-separated) or input (the value itself, any of its bits);
+  // the default is the design as elaborated (the built maximum). And each
+  // combination of counts with its frame (`<count>,...:<frame>`).
+  {
+    SmallVector<Attribute> runtime;
+    auto entry = [&](StringRef kind, const Twine &port, const Twine &what,
+                     uint64_t least, uint64_t most, uint64_t init,
+                     const std::string &values = "") {
+      runtime.push_back(b.getStringAttr(kind + ":" + port + ":" + what + ":" +
+                                        Twine(least) + ":" + Twine(most) + ":" +
+                                        Twine(init) + values));
+    };
+    for (auto &rl : runtimeLatencies)
+      entry("latency", "latency_" + rl.model + "_fold" + Twine(rl.fold), rl.model,
+            rl.min, rl.max, rl.max);
+    for (auto &rc : runtimeChains)
+      entry("chain", "latency_" + rc.model + "_chain" + Twine(rc.chain), rc.model,
+            rc.min, rc.max, rc.max);
+    // (A model in lock step with another is counted by that one's input,
+    // and listed with it; a count listed on a parameter's input is listed
+    // with that input, a key, below. `foldsim.runtime_counted`: the
+    // counted models in the order of a combination's counts.)
+    SmallVector<Attribute> countedNames;
+    for (auto [k, rc] : llvm::enumerate(runtimeCounts)) {
+      countedNames.push_back(b.getStringAttr(classes[rc.cls].name));
+      if (rc.with >= 0 || !rc.from.empty())
+        continue;
+      std::string what = classes[rc.cls].name;
+      for (auto &other : runtimeCounts)
+        if (other.with == int(k))
+          what += "+" + classes[other.cls].name;
+      entry("count", "count_" + classes[rc.cls].name, what, rc.min, rc.max, rc.max);
+    }
+    // (The enable's port after them: a combination's selected key.)
+    if (enable.on)
+      countedNames.push_back(b.getStringAttr(enable.port));
+    if (!countedNames.empty())
+      sim->setAttr("foldsim.runtime_counted", b.getArrayAttr(countedNames));
+    // (The counts a port lists, as `+<model>.count` after what it feeds.)
+    auto countsOn = [&](StringRef port) {
+      std::string what;
+      for (auto &rc : runtimeCounts)
+        if (rc.from == port)
+          what += "+" + classes[rc.cls].name + ".count";
+      return what;
+    };
+    for (auto [k, rc] : llvm::enumerate(runtimeCounts)) {
+      // A port that lists counts and feeds no input: a key all the same.
+      if (rc.from.empty() ||
+          llvm::any_of(runtimeInputs, [&](auto &ri) { return ri.port == rc.from; }) ||
+          llvm::any_of(ArrayRef(runtimeCounts).take_front(k),
+                       [&](auto &other) { return other.from == rc.from; }))
+        continue;
+      uint64_t least = ~uint64_t(0), most = 0, init = 0;
+      std::string values;
+      for (auto &row : rc.table) {
+        least = std::min(least, row.first);
+        most = std::max(most, row.first);
+        values += (values.empty() ? ":" : "/") + std::to_string(row.first);
+        if (row.second == rc.max)
+          init = row.first;
+      }
+      entry("size", rc.from, countsOn(rc.from).substr(1), least, most, init, values);
+    }
+    for (auto &ri : runtimeInputs) {
+      if (llvm::find_if(runtimeInputs, [&](auto &o) { return o.port == ri.port; }) != &ri)
+        continue;
+      std::string what;
+      for (auto &o : runtimeInputs)
+        if (o.port == ri.port)
+          what += (what.empty() ? "" : "+") + o.model + "." + o.input;
+      if (ri.table.empty()) {
+        uint64_t most = ri.width >= 64 ? ~uint64_t(0) : (uint64_t(1) << ri.width) - 1;
+        entry("input", ri.port, what, 0, most, ri.tied.getZExtValue());
+        continue;
+      }
+      // A key: the key at which every input of the port takes the constant
+      // the netlist ties it to (else the largest).
+      uint64_t least = ~uint64_t(0), most = 0, init = ~uint64_t(0);
+      std::string values;
+      for (auto &[key, value] : ri.table) {
+        least = std::min(least, key);
+        most = std::max(most, key);
+        values += (values.empty() ? ":" : "/") + std::to_string(key);
+        bool tied = true;
+        for (auto &o : runtimeInputs)
+          if (o.port == ri.port)
+            for (auto &[k, v] : o.table)
+              tied &= k != key || v == o.tied;
+        if (tied && init == ~uint64_t(0))
+          init = key;
+      }
+      entry("size", ri.port, what + countsOn(ri.port), least, most,
+            init == ~uint64_t(0) ? most : init, values);
+    }
+    if (!runtime.empty())
+      sim->setAttr("foldsim.runtime", b.getArrayAttr(runtime));
+    SmallVector<Attribute> frames;
+    for (auto &[counts, length] : countFrames) {
+      std::string row;
+      for (auto [x, n] : llvm::enumerate(counts))
+        row += (row.empty() ? "" : ",") +
+               std::to_string(withEnable(counts) && x + 1 == counts.size()
+                                  ? enable.keys[n]
+                                  : uint64_t(n));
+      frames.push_back(b.getStringAttr(row + ":" + Twine(length)));
+    }
+    if (!frames.empty())
+      sim->setAttr("foldsim.runtime_frames", b.getArrayAttr(frames));
+  }
   // The virtual memories, for the kernel: name, class, instance index, row
   // address, data and mask widths, read-first, instances.
   if (!simVirtuals.empty()) {
@@ -36848,6 +42186,28 @@ LogicalResult StaticFolder::extractGroups() {
         advanceStaged = true;
       }
     }
+    // FoldScout's run-time parameters (a count, a latency, a chain's depth,
+    // a runtime-input's port) reach every group that reads them the same
+    // way: two stages, the first in the level and the second replicated
+    // into each reading group, of no reset (the input is held from before
+    // the target's reset, which is held the host cycles the stages take:
+    // every reader has the value before the first frame starts, as
+    // without them).
+    unsigned heldStaged = 0;
+    for (unsigned i : heldInputs) {
+      Value held = body->getArgument(i);
+      if (held.use_empty() || taken.contains(i))
+        continue;
+      StringRef name = simModule.getInputName(i);
+      auto h1 = keep(seq::FirRegOp::create(b, loc, held, clk,
+                                           b.getStringAttr(name + "_env1")));
+      h1->setAttr(kEnvStage1, UnitAttr::get(context));
+      Value h2 = keep(seq::FirRegOp::create(b, loc, h1, clk,
+                                            b.getStringAttr(name + "_env2")));
+      held.replaceAllUsesExcept(h2, h1);
+      taken.insert(i);
+      ++heldStaged;
+    }
     SmallVector<std::string> others;
     for (unsigned i = 2, e = simModule.getNumInputPorts(); i < e; ++i)
       if (!taken.contains(i) && !body->getArgument(i).use_empty())
@@ -36857,6 +42217,9 @@ LogicalResult StaticFolder::extractGroups() {
                  << (slrEnvHome ? ", " + std::to_string(envHomed) + " output buffers in their group"
                                 : std::string())
                  << (advanceStaged ? ", advance staged" : "");
+    if (heldStaged)
+      llvm::errs() << ", " << heldStaged << " run-time parameters staged";
+
     if (!others.empty())
       llvm::errs() << "; inputs not on a channel, left as they are: "
                    << llvm::join(others, ", ");
@@ -39479,17 +44842,24 @@ void StaticFolder::staggerPortPushes() {
   }
 }
 
-#ifdef FOLDSIM_PROFILE
-/// FOLDSIM_PROFILE: the simulator held in its reset after the reset ends,
-/// so that observers count from the reset on. Slot-control registers have no
-/// reset, so a state pass of before the reset could still reach an observer
-/// after a short one: the simulator is held at least the slot controls'
-/// depth and a margin (its reset is the input's OR the hold's). An observer
-/// store marked `foldsim.cleared` (one row an instance) is swept to zero
-/// meanwhile: a row counter writes zeros through its first write port, a row
-/// a host cycle. No frame changes: the hold is a one-time wait after a reset,
-/// and its port switches are of the write ports alone (a mux of the address,
-/// data and mask, an OR of the enable).
+#if defined(FOLDSCOUT_ENABLE) || defined(FOLDSIM_PROFILE)
+/// FoldScout's memories cleared at every apply. A generalized model's memory
+/// whose bits follow a size (`foldsim.cleared`, foldsim-generalize-sizes) is
+/// read unmasked: its rows must hold no bits above the value's, which a
+/// memory holds once it starts at zero (every write is of the value's bits).
+/// The simulator's reset -- the kernel's and every apply's (the simulator's
+/// inputs change only in it) -- so starts a sweep: a row counter that writes
+/// zeros, through each such memory's first write port, a row a host cycle,
+/// from the reset's last cycle on until the deepest's rows are done (the
+/// bits above the fewest any value has; those below are the value's own,
+/// undefined in the design until written); the
+/// simulator is held in its reset until then (its reset is the input's OR
+/// the sweep's). No frame changes: the sweep is a one-time wait of the
+/// deepest memory's rows after a reset, and its port switches are of the
+/// write ports alone (a mux of the address, data and mask, an OR of the
+/// enable). A memory in the virtual memories' region is cleared by the host
+/// with the region (an apply leaves it to be cleared and placed again); a
+/// cleared memory found on no path that clears it is refused by name.
 LogicalResult StaticFolder::clearMemories() {
   auto sim = simModule;
   auto *context = sim.getContext();
@@ -39508,18 +44878,32 @@ LogicalResult StaticFolder::clearMemories() {
       });
   }
   llvm::MapVector<Operation *, SmallVector<seq::FirMemOp>> marked;
+  llvm::StringSet<> seen = virtualMemoryNames;
   uint64_t deepest = 0;
   for (auto mod : mods)
     mod.walk([&](seq::FirMemOp mem) {
       if (!mem->hasAttr("foldsim.cleared"))
         return;
       marked[mod].push_back(mem);
+      seen.insert(mem.getName().value_or(""));
       deepest = std::max<uint64_t>(deepest, mem.getType().getDepth());
     });
+  for (auto &entry : clearedModelMemories) {
+    StringRef name = entry.getKey().split('.').second;
+    if (!seen.contains(name))
+      return netlist.emitError("runtime-sizes: the memory '")
+             << entry.getKey()
+             << "', whose bits follow a size, is read unmasked and must be cleared at every apply, "
+                "but its storage in this simulator is none that the reset's sweep clears "
+                "(not supported)";
+  }
   // (FOLDSIM_PROFILE: observers count from the reset on, so no state pass of
   // before it may reach them: the hold is at least the slot controls' depth
   // and a margin, with or without a store to sweep.)
-  deepest = std::max<uint64_t>(deepest, 2 * kControlStages + 2);
+  if (observerCopies)
+    deepest = std::max<uint64_t>(deepest, 2 * kControlStages + 2);
+  if (marked.empty() && !observerCopies)
+    return success();
   unsigned rowBits = std::max(1u, llvm::Log2_64_Ceil(deepest));
   auto i1 = IntegerType::get(context, 1);
   auto rowType = IntegerType::get(context, rowBits);
@@ -39532,10 +44916,10 @@ LogicalResult StaticFolder::clearMemories() {
   auto rowNext = BackedgeBuilder(b, sim.getLoc());
   Backedge rowIn = rowNext.get(rowType), busyIn = rowNext.get(i1);
   auto zero = [&](Type t) { return hw::ConstantOp::create(b, t, 0).getResult(); };
-  auto row = keep(seq::FirRegOp::create(b, rowIn, hostClock, b.getStringAttr("foldsim_clear_row"),
+  auto row = keep(seq::FirRegOp::create(b, rowIn, hostClock, b.getStringAttr("foldscout_clear_row"),
                                         hostReset, zero(rowType), hw::InnerSymAttr{},
                                         /*isAsync=*/false, b.getIntegerAttr(rowType, 0)));
-  auto busy = keep(seq::FirRegOp::create(b, busyIn, hostClock, b.getStringAttr("foldsim_clearing"),
+  auto busy = keep(seq::FirRegOp::create(b, busyIn, hostClock, b.getStringAttr("foldscout_clearing"),
                                          hostReset, hw::ConstantOp::create(b, i1, 1),
                                          hw::InnerSymAttr{}, /*isAsync=*/false,
                                          b.getIntegerAttr(i1, 0)));
@@ -39576,15 +44960,15 @@ LogicalResult StaticFolder::clearMemories() {
     ++gated;
   }
   // Each module that holds a marked memory, and every module above it, takes
-  // the sweep's two ports (`foldsim_clear`, `foldsim_clear_row`).
+  // the sweep's two ports (`foldscout_clear`, `foldscout_clear_row`).
   DenseMap<Operation *, std::pair<Value, Value>> portsOf;
   portsOf[sim] = {busy, row};
   std::function<std::pair<Value, Value>(hw::HWModuleOp)> ports =
       [&](hw::HWModuleOp mod) -> std::pair<Value, Value> {
     if (auto it = portsOf.find(mod); it != portsOf.end())
       return it->second;
-    auto clear = mod.appendInput("foldsim_clear", i1).second;
-    auto at = mod.appendInput("foldsim_clear_row", rowType).second;
+    auto clear = mod.appendInput("foldscout_clear", i1).second;
+    auto at = mod.appendInput("foldscout_clear_row", rowType).second;
     portsOf[mod] = {clear, at};
     // Every instance of it, in a module that then takes them too.
     SmallVector<hw::InstanceOp> users;
@@ -39665,7 +45049,8 @@ LogicalResult StaticFolder::clearMemories() {
       ++swept;
     }
   }
-  llvm::errs() << "foldsim-fold-static: profile: " << swept
+  llvm::errs() << "foldsim-fold-static: " << (clearedModelMemories.empty() ? "profile" : "runtime-sizes")
+               << ": " << swept
                << " memories cleared at every reset (a sweep of " << deepest
                << " host cycles before the first frame; " << gated << " handshakes held low)\n";
   return success();
@@ -39683,7 +45068,8 @@ LogicalResult StaticFolder::run() {
   if (failed(collect()) || failed(resolveEnvironment()) || failed(resolvePortFold()) ||
       failed(parseRegisteredLinks()) || failed(parseSplitLatency()) ||
       failed(parseSerialize()) ||
-      failed(parseLinkKinds()))
+      failed(parseLinkKinds()) || failed(parseRuntimeCounts()) ||
+      failed(parseRuntimeLatencies()))
     return failure();
   // `snapshot-map`: each model's state as the design has it, before the fold
   // rewrites any of it (folded pipelines, rows): what a snapshot must give.
@@ -39763,10 +45149,45 @@ LogicalResult StaticFolder::run() {
       }
       return true;
     };
+    auto runtimeDepth = [&](unsigned pi, unsigned layers, bool stored) {
+      auto *rl = runtimeLatencyOf(cls, pi);
+      if (!rl)
+        return false;
+      rl->found = true;
+      rl->max = layers;
+      rl->stored = stored;
+      return true;
+    };
+    // FoldScout: the model's chains before the fold, which numbers them.
+    std::string chainsBefore;
+    if (movesChains(cls)) {
+      foldsim::ChainAnalysis chains(cls.model);
+      chains.run();
+      chainsBefore = chains.signature();
+    }
     if (cls.threads() > 1 &&
         failed(foldPipelines(cls.model, cls.threads(), foldStoreRam, levels,
-                             cls.folding, inHbm, foldStoreStream)))
+                             cls.folding, inHbm, foldStoreStream, runtimeDepth)))
       return failure();
+    if (failed(moveChainsOf(cls, chainsBefore))) {
+      if (cls.folding && cls.folding->edges)
+        cls.folding->edges->abandon();
+      return failure();
+    }
+  }
+  for (auto &rc : runtimeChains)
+    if (!rc.found)
+      return netlist.emitError("runtime-chains: no model '")
+             << rc.model << "' of a class";
+  for (auto &rl : runtimeLatencies) {
+    if (!rl.found)
+      return netlist.emitError("runtime-latencies: no folded pipeline ")
+             << rl.fold << " of a model '" << rl.model
+             << "' (of several instances)";
+    if (rl.min > rl.max)
+      return netlist.emitError("runtime-latencies: ")
+             << rl.model << " fold" << rl.fold << " has a latency of " << rl.max
+             << ", for a least of " << rl.min;
   }
   for (auto [k, spec] : llvm::enumerate(foldStageLevelClassSpecs))
     if (!foldLevelMatched[k])
@@ -39783,17 +45204,23 @@ LogicalResult StaticFolder::run() {
   // one): for a quick look at a large design.
   if (getenv("FOLDSIM_LINKS_ONLY")) {
     reportLinks(llvm::errs());
-    for (auto &cls : classes)
+    for (auto &cls : classes) {
       if (cls.folding && cls.folding->edges)
         cls.folding->edges->abandon();
+      if (cls.chains)
+        cls.chains->edges->abandon();
+    }
     return failure();
   }
   // Without a schedule, or with one only, nothing is built: the folded
   // pipelines' edges stay unresolved.
   auto abandonFolds = [&] {
-    for (auto &cls : classes)
+    for (auto &cls : classes) {
       if (cls.folding && cls.folding->edges)
         cls.folding->edges->abandon();
+      if (cls.chains)
+        cls.chains->edges->abandon();
+    }
   };
   if (failed(parsePages()) || failed(parseStorage()) ||
       failed(planStateInRam()) || failed(pagesOffChip()) ||
@@ -39805,6 +45232,18 @@ LogicalResult StaticFolder::run() {
   }
   chooseWindows();
   if (failed(chooseStreamWindows())) {
+    abandonFolds();
+    return failure();
+  }
+  // runtime-counts: state rows off chip and pages off chip behind a window
+  // are planned now that their windows are chosen (the copies are not built
+  // yet).
+  streamWindowsChosen = true;
+  if ((!runtimeCounts.empty() || enable.on) && countChoice &&
+      llvm::any_of(classes, [&](const Class &cls) {
+        return cls.ppHbm || (pageHbmWindow && cls.page && cls.pagesOffChip);
+      }) &&
+      failed(replanRuntimeCounts())) {
     abandonFolds();
     return failure();
   }
@@ -39837,6 +45276,17 @@ LogicalResult StaticFolder::run() {
     abandonFolds();
     return success();
   }
+#ifdef FOLDSCOUT_ENABLE
+  for (auto &cls : classes) {
+    cls.model.walk([&](seq::FirMemOp mem) {
+      if (mem->hasAttr("foldsim.cleared"))
+        clearedModelMemories.insert((cls.name + "." + mem.getName().value_or("")).str());
+    });
+    for (auto &vm : cls.virtualMemories)
+      for (auto lane : vm.lanes)
+        virtualMemoryNames.insert(lane.getName().value_or(""));
+  }
+#endif
 #ifdef FOLDSIM_PROFILE
   // `profile-row-read`: refused by configuration here, before any copy is
   // built (a refusal later leaves the build's pending values behind it).
@@ -39860,9 +45310,9 @@ LogicalResult StaticFolder::run() {
     return failure();
   if (!snapshotMap.empty())
     writeSnapshotMap();
-#ifdef FOLDSIM_PROFILE
-  // (An observer copy's hold after the reset; its stores swept meanwhile.)
-  if (observerCopies && failed(clearMemories()))
+#if defined(FOLDSCOUT_ENABLE) || defined(FOLDSIM_PROFILE)
+  // (FOLDSIM_PROFILE: an observer's store is swept with them.)
+  if ((!clearedModelMemories.empty() || observerCopies) && failed(clearMemories()))
     return failure();
 #endif
   // `vmem-members-out`: the member records, the simulator built (report only).
@@ -39924,6 +45374,14 @@ void FoldStaticPass::runOnOperation() {
     top.emitError("no netlist module '") << moduleName << "'";
     return signalPassFailure();
   }
+#ifdef FOLDSCOUT_ENABLE
+  // (FoldScout: an early output whose first value follows a run-time key
+  // stays early, RuntimeStarts.cpp; nothing without run-time inputs.)
+  {
+    SmallVector<std::string> specs(runtimeInputs.begin(), runtimeInputs.end());
+    foldsim::keyedStartOutputs(top, specs);
+  }
+#endif
   StaticFolder folder(top, netlist, simName, regionBits, report, copies,
                       nest, scheduleOnly, oneCycleLinks, overlapFrames,
                       modulo, interleaveCopies, zeroLatencyLinks, zeroLatencyChains,
@@ -39942,6 +45400,107 @@ void FoldStaticPass::runOnOperation() {
                       linkUltraDepth, linkKinds, stageLevels, multicycle);
   folder.moduloLinear = moduloLinear;
   folder.announcedEnv = announcedEnv;
+#ifdef FOLDSCOUT_ENABLE
+  folder.runtimeCountSpecs.assign(runtimeCounts.begin(), runtimeCounts.end());
+  folder.countReadFirstSpecs.assign(countReadFirst.begin(), countReadFirst.end());
+  folder.runtimeLatencySpecs.assign(runtimeLatencies.begin(), runtimeLatencies.end());
+  folder.runtimeChainSpecs.assign(runtimeChains.begin(), runtimeChains.end());
+  folder.runtimeInputSpecs.assign(runtimeInputs.begin(), runtimeInputs.end());
+  folder.runtimeEnablePort = runtimeEnable;
+  // (Options foldsim gained after FoldScout was built, which FoldScout has
+  // not been tested with: refused by name with its run-time parameters, at
+  // any value but the default.)
+  if (!runtimeCounts.empty() || !runtimeLatencies.empty() || !runtimeChains.empty() ||
+      !runtimeInputs.empty() || !runtimeEnable.empty()) {
+    std::pair<const char *, bool> untested[] = {
+        {"pp-idle-skip", ppIdleSkip},
+        {"pp-dirty-writeback", ppDirtyWriteback},
+        {"pp-chunk-min-columns", ppChunkMinColumns != 7},
+        {"link-engines", linkEngines},
+        {"link-pending-counts", linkPendingCounts},
+        {"go-partials", goPartials},
+        {"stream-masters", streamMasters != 8},
+        {"stream-master-bits", streamMasterBits != 1024},
+        {"stream-move-bits", streamMoveBits != 32},
+        {"stream-stripe", streamStripe != 1},
+        {"slr-cross-select", slrCrossSelect},
+        {"slr-cross-cofactor", slrCrossCofactor != 0},
+        {"slr-group-outputs", slrGroupOutputs},
+        {"slr-env-home", slrEnvHome},
+        
+        {"slr-sll-measured", !slrSllMeasured.empty()},
+        {"csf-mailbox-hbm-budget", csfMailboxHbmBudget != 0},
+        // (foldsim's options of the upstream update of 12-02, 651c275; the
+        // reports alone, vmem-members-out and link-reader-ram-report, and
+        // the search's budget, slr-search-nodes, allowed.)
+        {"vmem-ready-reads", vmemReadyReads},
+        {"slr-group-vmem", slrGroupVmem},
+        {"slr-repair", !slrRepair},
+        {"slr-vmem-ports-local", slrVmemPortsLocal},
+        {"slr-charge-links", slrChargeLinks},
+        {"slr-resources", slrResources != "uram10,bram10"},
+        {"slr-sites-per-lut", slrSitesPerLut != 1455},
+        {"slr-level-reserve", !slrLevelReserve.empty()},
+        {"slr-glue-measured", !slrGlueMeasured.empty()},
+        {"slr-vmem-charge", !slrVmemCharge.empty()},
+        {"slr-cross-select-no-deeper", slrCrossSelectNoDeeper},
+        {"slr-serial-receive", slrSerialReceive},
+        {"ports-room-ahead", portsRoomAhead},
+        {"slr-env-in-home", slrEnvInHome},
+        {"slr-env-valid-reg", slrEnvValidReg},
+        {"slr-cross-cofactor-outputs", slrCrossCofactorOutputs},
+        {"vmem-fixed", vmemFixed},
+        {"vmem-sir-engine", vmemSirEngine},
+        {"vmem-link-engine", vmemLinkEngine},
+        {"vmem-link-engines", vmemLinkEngines != 4},
+        {"link-engine-span", linkEngineSpan != 0},
+        {"vmem-min-frame", vmemMinFrame != 0},
+        {"room-ahead-and-groups", roomAheadAndGroups},
+        {"ring-cands-home", ringCandsHome},
+        {"lookahead-step-regs", lookaheadStepRegs},
+        {"last-ahead", lastAhead},
+        {"link-live-last", linkLiveLast},
+        {"link-live-defer", linkLiveDefer},
+        {"end-ahead", endAhead},
+        {"ring-landed-split", ringLandedSplit},
+        {"pp-write-reg", ppWriteReg},
+        {"ready-ahead-terms", readyAheadTerms},
+        {"ready-ahead-split", readyAheadSplit},
+        {"ready-ahead-terms-per", readyAheadTermsPer != 1},
+        {"room-ahead-and", roomAheadAnd}};
+    for (auto &[name, on] : untested)
+      if (on) {
+        top.emitError("FoldScout's run-time parameters with ")
+            << name << ": not supported (not tested with FoldScout)";
+        return signalPassFailure();
+      }
+  }
+#else
+  if (!runtimeCounts.empty() || !runtimeLatencies.empty() || !runtimeChains.empty() ||
+      !runtimeInputs.empty()) {
+    top.emitError("runtime-counts, runtime-latencies, runtime-chains and runtime-inputs are "
+                  "FoldScout's, which "
+                  "this foldsim is built without (cmake -DFOLDSCOUT_ENABLE=ON)");
+    return signalPassFailure();
+  }
+#endif
+  if (!scheduleKeys.empty() || !copyStateGaps.empty() ||
+      !copyRings.empty() || copyFrame) {
+    top.emitError("schedule-keys (and copy-state-gaps, copy-rings, copy-frame) is "
+                  "FOLDSCOUT_MULTISCHED's (separate schedules), "
+                  "which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)");
+    return signalPassFailure();
+  }
+  if (enableSchedule >= 0) {
+    top.emitError("enable-schedule is FOLDSCOUT_MULTISCHED's (separate schedules for run-time enables), "
+                  "which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)");
+    return signalPassFailure();
+  }
+  if (profileSchedule >= 0) {
+    top.emitError("profile-schedule is FOLDSCOUT_MULTISCHED's (separate schedules), "
+                  "which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)");
+    return signalPassFailure();
+  }
   folder.passSplitSpecs.assign(passSplit.begin(), passSplit.end());
   folder.stateInRamSpecs.assign(stateInRam.begin(), stateInRam.end());
   folder.splitLatencySpecs.assign(splitLatency.begin(), splitLatency.end());

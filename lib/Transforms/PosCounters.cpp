@@ -8,6 +8,12 @@
 // position's divmod at every host cycle, at the cost of a small counter, and
 // a slot table can test a residue and scale a quotient instead of dividing.
 //
+// runtime-counts: at a combination of counts that leaves positions out, the
+// position before a run of them steps to the one after it. That position is
+// a constant of the combination, so its quotient, remainder, rank and
+// ahead value are too: tables of the combination (registers), which the
+// counters load where the position jumps (withSkips).
+//
 //===----------------------------------------------------------------------===//
 
 #include "PosCounters.h"
@@ -40,24 +46,60 @@ void PosCounters::begin(unsigned ii_, unsigned posWidth_, Value clock_,
   cache.clear();
   rankCache.clear();
   aheadCache.clear();
+  skipCache.clear();
+  hitSets.clear();
+  skipTo.clear();
+  countTable = nullptr;
   aheadCount = 0;
+}
+
+void PosCounters::setSkips(ArrayRef<SmallVector<uint64_t, 0>> to, CountTable table) {
+  skipTo.assign(to.begin(), to.end());
+  countTable = std::move(table);
+}
+
+Value PosCounters::withSkips(ImplicitLocOpBuilder &b, const Node &n, Value step,
+                             unsigned width, const std::string &key,
+                             function_ref<uint64_t(uint64_t)> at) {
+  if (n.hits < 0)
+    return step;
+  auto &hits = hitSets[n.hits];
+  for (unsigned r = 0; r < hits.size() && r < skipTo.size(); ++r) {
+    Value &value = skipCache[{r, key}];
+    if (!value) {
+      SmallVector<uint64_t> rows;
+      for (uint64_t to : skipTo[r])
+        rows.push_back(at(to));
+      value = countTable(rows, width, "count_skip" + std::to_string(r) + "_" + key);
+    }
+    step = comb::MuxOp::create(b, hits[r], value, step);
+  }
+  return step;
 }
 
 void PosCounters::addReg(Value reg, Value next) {
   if (on)
-    known[reg] = {Reg, next, Value()};
+    known[reg] = {Reg, next, Value(), -1};
 }
-void PosCounters::addNext(Value v, Value pos) {
-  if (on)
-    known[v] = {Next, pos, Value()};
+void PosCounters::addNext(Value v, Value pos, ArrayRef<Value> hits) {
+  if (!on)
+    return;
+  int set = -1;
+  if (!hits.empty() && countTable) {
+    set = int(hitSets.size());
+    hitSets.emplace_back(hits.begin(), hits.end());
+  }
+  known[v] = {Next, pos, Value(), set};
 }
-void PosCounters::addNextFree(Value v, Value pos) {
-  if (on)
-    known[v] = {NextFree, pos, Value()};
+void PosCounters::addNextFree(Value v, Value pos, ArrayRef<Value> hits) {
+  if (!on)
+    return;
+  addNext(v, pos, hits);
+  known[v].kind = NextFree;
 }
 void PosCounters::addShown(Value v, Value pos, Value bubble) {
   if (on)
-    known[v] = {Shown, pos, bubble};
+    known[v] = {Shown, pos, bubble, -1};
 }
 
 std::pair<Value, Value> PosCounters::divmod(ImplicitLocOpBuilder &b, Value v,
@@ -117,14 +159,26 @@ std::pair<Value, Value> PosCounters::divmod(ImplicitLocOpBuilder &b, Value v,
   case Next: {
     auto p = divmod(b, n.a, d);
     Value end = comb::OrOp::create(b, eqc(n.a, ii - 1), eqc(n.a, ii));
-    auto step = mux(end, mux(go, zero, idle), inc(p));
+    auto over = inc(p);
+    std::string name = std::to_string(d);
+    over.first = withSkips(b, n, over.first, posWidth, "q" + name,
+                           [&](uint64_t to) { return to / d; });
+    over.second = withSkips(b, n, over.second, rw, "r" + name,
+                            [&](uint64_t to) { return to % d; });
+    auto step = mux(end, mux(go, zero, idle), over);
     out = advance ? mux(advance, step, p) : step;
     break;
   }
   case NextFree: {
     auto p = divmod(b, n.a, d);
     Value end = comb::OrOp::create(b, eqc(n.a, ii - 1), eqc(n.a, ii));
-    out = mux(end, zero, inc(p));
+    auto over = inc(p);
+    std::string name = std::to_string(d);
+    over.first = withSkips(b, n, over.first, posWidth, "q" + name,
+                           [&](uint64_t to) { return to / d; });
+    over.second = withSkips(b, n, over.second, rw, "r" + name,
+                            [&](uint64_t to) { return to % d; });
+    out = mux(end, zero, over);
     break;
   }
   case Shown:
@@ -162,6 +216,14 @@ Value PosCounters::rank(ImplicitLocOpBuilder &b, Value v, ArrayRef<uint64_t> set
                       : bit;
     return comb::AddOp::create(b, r, inc);
   };
+  // (Over a run of positions left out: the rank of the position after it,
+  // those of the set before it, left out or not.)
+  auto before = [&](uint64_t to) {
+    uint64_t rank = 0;
+    for (uint64_t p = 0; p < to && p < ii && p < set.size(); ++p)
+      rank += set[p] ? 1 : 0;
+    return rank & mask;
+  };
   auto node = known.find(v);
   assert(node != known.end() && "a position the counters do not know");
   Node n = node->second;
@@ -178,8 +240,9 @@ Value PosCounters::rank(ImplicitLocOpBuilder &b, Value v, ArrayRef<uint64_t> set
   }
   case Next: {
     Value end = comb::OrOp::create(b, eqc(n.a, ii - 1), eqc(n.a, ii));
+    Value over = withSkips(b, n, stepped(n.a), w, "rank" + std::to_string(key), before);
     Value step = comb::MuxOp::create(b, end, comb::MuxOp::create(b, go, c(0), c(total)),
-                                     stepped(n.a));
+                                     over);
     out = advance ? Value(comb::MuxOp::create(b, advance, step,
                                               rank(b, n.a, set, key, inSet)))
                   : step;
@@ -187,7 +250,8 @@ Value PosCounters::rank(ImplicitLocOpBuilder &b, Value v, ArrayRef<uint64_t> set
   }
   case NextFree: {
     Value end = comb::OrOp::create(b, eqc(n.a, ii - 1), eqc(n.a, ii));
-    out = comb::MuxOp::create(b, end, c(0), stepped(n.a));
+    out = comb::MuxOp::create(b, end, c(0), withSkips(b, n, stepped(n.a), w,
+                                                      "rank" + std::to_string(key), before));
     break;
   }
   case Shown:
@@ -263,10 +327,13 @@ Value PosCounters::ahead(
   };
   // The table at a Next node of `pos`: held (`hold`), stepped, or a frame's
   // end's 0 (the next frame starting) or `ii`.
-  auto atNext = [&](Value pos, Value hold) -> Value {
+  auto atNext = [&](Value pos, Value hold, const Node &next) -> Value {
     Value end = comb::OrOp::create(b, eqc(pos, ii - 1), eqc(pos, ii));
+    // (Over a run of positions left out: the row of the position after it.)
+    Value over = withSkips(b, next, stepped(pos), width, "ahead" + std::to_string(key),
+                           [&](uint64_t to) { return row(to); });
     Value step = comb::MuxOp::create(
-        b, end, comb::MuxOp::create(b, go, c(row(0)), c(row(ii))), stepped(pos));
+        b, end, comb::MuxOp::create(b, go, c(row(0)), c(row(ii))), over);
     return advance ? Value(comb::MuxOp::create(b, advance, step, hold)) : step;
   };
   auto node = known.find(v);
@@ -287,18 +354,21 @@ Value PosCounters::ahead(
     auto nn = known.find(n.a);
     assert(nn != known.end() && "a position register loaded with an unknown value");
     if (nn->second.kind == Next && same(nn->second.a, v))
-      next = atNext(nn->second.a, reg);
+      next = atNext(nn->second.a, reg, nn->second);
     else
       next = ahead(b, n.a, rows, width, key, decode, care);
     reg.getNextMutable().assign(next);
     return reg;
   }
   case Next:
-    out = atNext(n.a, advance ? ahead(b, n.a, rows, width, key, decode, care) : Value());
+    out = atNext(n.a, advance ? ahead(b, n.a, rows, width, key, decode, care) : Value(), n);
     break;
   case NextFree: {
     Value end = comb::OrOp::create(b, eqc(n.a, ii - 1), eqc(n.a, ii));
-    out = comb::MuxOp::create(b, end, c(row(0)), stepped(n.a));
+    out = comb::MuxOp::create(
+        b, end, c(row(0)),
+        withSkips(b, n, stepped(n.a), width, "ahead" + std::to_string(key),
+                  [&](uint64_t to) { return row(to); }));
     break;
   }
   case Shown:

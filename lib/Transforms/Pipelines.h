@@ -117,6 +117,10 @@ public:
   /// unmet contract.
   mlir::LogicalResult run(mlir::ImplicitLocOpBuilder &b);
 
+  /// The fewest store slots a pipeline has to be one (three: what a threaded
+  /// simulator's copy needs to be back in time; FoldScout's check of a
+  /// latency takes the latency out of shorter ones too).
+  unsigned minDepth = 3;
   std::vector<PipelineRegister> registers;
   std::vector<PipelineBox> boxes;
   std::vector<Pipeline> pipelines;
