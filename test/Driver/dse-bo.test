@@ -1,0 +1,113 @@
+# REQUIRES: foldscout_dse_bo, dse_bo_deps
+# foldscout_dse_bo.py (FOLDSCOUT_DSE_BO): Bayesian optimisation over a design space, on the by-hand space of
+# dse-prune.test (Inputs/profile/prune_hand.py: depth 4/8/16 a queue never full, units 1/2/4 a pool stalling
+# 400/100/0, acc 0/1 an accelerator never used; cycles = 1000 + the stall, min) with a declared size. The profiles
+# stand for the runs (a stub evaluator); the tool runs with FOLDSCOUT_DSE_BO_PYTHON (%dse_bo_python).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/profile/prune_hand.py %t/p
+# RUN: printf '[[parameter]]\nname = "depth"\nvalues = [4, 8, 16]\n[[parameter]]\nname = "units"\nvalues = [1, 2, 4]\n' > %t/s.toml
+# RUN: printf '[[parameter]]\nname = "acc"\nvalues = [0, 1]\n[objective]\nevents = "^top:cycles$"\nsense = "min"\n' >> %t/s.toml
+# RUN: printf '[size]\nexpr = "depth + 4 * units + 8 * acc"\n' >> %t/s.toml
+#
+# Before --initial configurations have run the suggestions are random (seeded, so the same twice), written as a
+# sweep space of explicit points that foldsim_profile_sweep.py runs exactly.
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest --space %t/s.toml --count 3 --seed 1 --out-space %t/next.toml > %t/r1.txt
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest --space %t/s.toml --count 3 --seed 1 > %t/r2.txt
+# RUN: diff %t/r1.txt %t/r2.txt
+# RUN: FileCheck %s --check-prefix=RAND < %t/r1.txt
+# RAND: suggest: 0 configurations run; candidates 18; next 3 by random (fewer than --initial run)
+# RAND-COUNT-3: {{^  depth=[0-9]+;units=[0-9];acc=[01]$}}
+# RUN: printf '{"profile": {"version": 1}}\n' > %t/img.json
+# RUN: python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/img.json --space %t/next.toml --run 'true' --out %t/sw --decode '' --dry-run | FileCheck %s --check-prefix=SWEEP
+# SWEEP-COUNT-3: {{^run [1-3] \(depth=}}
+# SWEEP-NOT: {{^run 4 }}
+#
+# Each method, from four configurations run, suggests configurations not run yet (deterministic for a seed).
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest %t/p/d4_u1_a0.csv %t/p/d16_u4_a1.csv %t/p/d4_u4_a0.csv %t/p/d8_u2_a1.csv --space %t/s.toml --initial 4 --count 2 --method gp > %t/m.txt
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest %t/p/d4_u1_a0.csv %t/p/d16_u4_a1.csv %t/p/d4_u4_a0.csv %t/p/d8_u2_a1.csv --space %t/s.toml --initial 4 --count 2 --method rf >> %t/m.txt
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest %t/p/d4_u1_a0.csv %t/p/d16_u4_a1.csv %t/p/d4_u4_a0.csv %t/p/d8_u2_a1.csv --space %t/s.toml --initial 4 --count 2 --method gp-size >> %t/m.txt
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest %t/p/d4_u1_a0.csv %t/p/d16_u4_a1.csv %t/p/d4_u4_a0.csv %t/p/d8_u2_a1.csv --space %t/s.toml --initial 4 --count 2 --method parego >> %t/m.txt
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest %t/p/d4_u1_a0.csv %t/p/d16_u4_a1.csv %t/p/d4_u4_a0.csv %t/p/d8_u2_a1.csv --space %t/s.toml --initial 4 --count 2 --method ehvi >> %t/m.txt
+# RUN: FileCheck %s --check-prefix=METHOD < %t/m.txt
+# METHOD: next 2 by gp
+# METHOD: next 2 by rf
+# METHOD: next 2 by gp-size
+# METHOD: next 2 by parego
+# METHOD: next 2 by ehvi
+# METHOD-NOT: depth=4;units=1;acc=0
+# METHOD-NOT: depth=16;units=4;acc=1
+#
+# The user's loop (Inputs/profile/bo_loop.py: suggest one, "run" it, again), 8 runs of 18: the two multi-objective
+# methods return the whole front (objective against size: units 1, 2, 4 at depth 4 without the accelerator).
+# RUN: %dse_bo_python %S/Inputs/profile/bo_loop.py %foldsim_tools %t/s.toml %t/p --method parego --steps 8 | FileCheck %s --check-prefix=FRONT
+# RUN: %dse_bo_python %S/Inputs/profile/bo_loop.py %foldsim_tools %t/s.toml %t/p --method ehvi --steps 8 | FileCheck %s --check-prefix=FRONT
+# FRONT: loop {{parego|ehvi}}: 8 runs:
+# FRONT: front: 8 of 18 configurations run; best objective 1000 at
+# FRONT-NEXT: front: 3 configurations on the Pareto front (objective against size); hypervolume 0.8400
+# FRONT-NEXT: depth=4;units=1;acc=0  size 8  objective 1400
+# FRONT-NEXT: depth=4;units=2;acc=0  size 12  objective 1100
+# FRONT-NEXT: depth=4;units=4;acc=0  size 20  objective 1000
+#
+# The seam: prune first (dse-prune.test's rules, from the 8 corner probes), then BO over the kept set (3 of 18):
+# every suggestion is in it, and the probes' profiles still inform the model.
+# RUN: cp %t/s.toml %t/r.toml
+# RUN: printf '[[rule]]\nname = "queue"\nkind = "unused"\nevents = "^top/q:full$"\nparameter = "depth"\n' >> %t/r.toml
+# RUN: printf '[[rule]]\nname = "accel"\nkind = "idle"\nevents = "^top/acc:busy$"\nparameter = "acc"\n' >> %t/r.toml
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py prune %t/p/d4_u1_a0.csv %t/p/d4_u1_a1.csv %t/p/d4_u4_a0.csv %t/p/d4_u4_a1.csv %t/p/d16_u1_a0.csv %t/p/d16_u1_a1.csv %t/p/d16_u4_a0.csv %t/p/d16_u4_a1.csv --space %t/r.toml --kept-space %t/kept.toml | FileCheck %s --check-prefix=PRUNE
+# PRUNE: kept: 3 of 18 configurations (depth 4 x units 1,2,4 x acc 0)
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest %t/p/d4_u1_a0.csv %t/p/d4_u1_a1.csv %t/p/d4_u4_a0.csv %t/p/d4_u4_a1.csv %t/p/d16_u1_a0.csv %t/p/d16_u1_a1.csv %t/p/d16_u4_a0.csv %t/p/d16_u4_a1.csv --space %t/r.toml --within %t/kept.toml --method ehvi --count 3 --initial 4 | FileCheck %s --check-prefix=SEAM
+# SEAM: suggest: 8 configurations run; candidates 3 (within {{.*}}kept.toml); next 1 by ehvi
+# SEAM-NEXT: {{^  depth=4;units=2;acc=0$}}
+# RUN: %dse_bo_python %S/Inputs/profile/bo_loop.py %foldsim_tools %t/r.toml %t/p --method parego --steps 3 --initial 1 --within %t/kept.toml | FileCheck %s --check-prefix=SEAMLOOP
+# SEAMLOOP: loop parego: 3 runs:
+# SEAMLOOP-NEXT: front: 3 of 18 configurations run
+# SEAMLOOP-NEXT: front: 3 configurations on the Pareto front
+#
+# The comparison harness (foldscout_dse_compare.py, with FOLDSCOUT_DSE_PRUNE too): pruning, random order and every
+# BO method over the whole truth table.
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_compare.py %t/p/*.csv --space %t/r.toml --methods prune,random,bo-gp,bo-rf,bo-gp-size,bo-parego,bo-ehvi --seeds 2 --budget 18 --csv %t/cmp.csv | FileCheck %s --check-prefix=CMP
+# CMP: compare: 18 configurations; best objective 1000 at 6; front 3 configurations
+# CMP-NEXT: prune      to best        9  to front        9  certified yes, front 3/3 kept
+# CMP-NEXT: random     to best    2.714  to front    14.25  certified no
+# CMP-DAG: bo-ehvi    to best: reached in 2/2 seeds within 18 runs
+# CMP-DAG: bo-parego  to best: reached in 2/2 seeds within 18 runs
+# CMP-DAG: bo-gp      to best: reached in 2/2 seeds
+# RUN: FileCheck %s --check-prefix=CMPCSV < %t/cmp.csv
+# CMPCSV: method,seed,to_best,to_front,runs,front_at,certified
+# CMPCSV: bo-ehvi,1,
+#
+# prune -> BO in the harness (prune-bo-<m>, the seam: the probes run first and inform the model, then BO over the kept
+# set; the probes and BO's runs both count). The by-hand space has one kept configuration not probed, so every method
+# ends at prune's count and knows it is done; --budget bounds BO's runs after the probes (0: the probes only).
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_compare.py %t/p/*.csv --space %t/r.toml --methods prune,prune-bo-gp,prune-bo-rf,prune-bo-gp-size,prune-bo-parego,prune-bo-ehvi --seeds 2 --budget 18 --csv %t/seam.csv | FileCheck %s --check-prefix=SEAMCMP
+# SEAMCMP: prune      to best        9  to front        9  certified yes, front 3/3 kept
+# SEAMCMP-COUNT-5: (8 probes, then BO over 3 kept, up to 18 BO runs): to best 2/2 (median 8); to front 2/2 (median 9); runs median 9; certified 2/2
+# RUN: FileCheck %s --check-prefix=SEAMCSV < %t/seam.csv
+# SEAMCSV: prune,,9,9,9,3,yes
+# SEAMCSV-NEXT: prune-bo-gp,1,8,9,9,3,yes
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_compare.py %t/p/*.csv --space %t/r.toml --methods prune-bo-ehvi --seeds 1 --budget 0 | FileCheck %s --check-prefix=SEAM0
+# SEAM0: prune-bo-ehvi (8 probes, then BO over 3 kept, up to 0 BO runs): to best 1/1 (median 8); to front 0/1; runs median 8; certified 0/1
+# RUN: %dse_bo_python %foldsim_tools/foldscout_dse_compare.py %t/p/*.csv --space %t/r.toml --methods prune-bo-kept-gp,prune-bo-kept-ehvi --seeds 1 --budget 18 | FileCheck %s --check-prefix=SEAMK
+# SEAMK-COUNT-2: (8 probes, then BO over 3 kept, up to 18 BO runs): to best 1/1 (median 8); to front 1/1 (median 9); runs median 9; certified 1/1
+# On generated designs (Inputs/profile/seam_check.py, in process, every method, with every probe observed and with only
+# the probes in the kept set observed, prune-bo-kept-<m>): the probes first, then only kept
+# configurations not probed, none twice; at most the probes + --budget runs; certified exactly when the whole kept set
+# ran; never more runs than prune; the front found whenever the kept set holds it.
+# RUN: %dse_bo_python %S/Inputs/profile/seam_check.py %foldsim_tools --designs mono:6000019:5,inter:6000019:5 | FileCheck %s --check-prefix=SEAMGEN
+# SEAMGEN: seam check: 20 cases, invariants hold; front found in 20/20
+#
+# Refused by name: an unknown method, a kept set of another space, the packages missing (python3 -S: no site
+# packages), and in the comparison an unknown method.
+# RUN: not %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest --space %t/s.toml --method anneal 2>&1 | FileCheck %s --check-prefix=BADM
+# BADM: foldscout_dse_bo: --method: no method 'anneal' (gp, rf, gp-size, parego, ehvi)
+# RUN: printf '[[parameter]]\nname = "width"\nvalues = [1, 2]\n' > %t/other.toml
+# RUN: not %dse_bo_python %foldsim_tools/foldscout_dse_bo.py suggest --space %t/s.toml --within %t/other.toml 2>&1 | FileCheck %s --check-prefix=BADW
+# BADW: other.toml: no parameter depth (the kept set of another space?)
+# RUN: not python3 -S %foldsim_tools/foldscout_dse_bo.py suggest %t/p/d4_u1_a0.csv --space %t/s.toml --initial 0 2>&1 | FileCheck %s --check-prefix=NODEPS
+# NODEPS: foldscout_dse_bo: Bayesian optimisation needs numpy, scipy and scikit-learn
+# RUN: not %dse_bo_python %foldsim_tools/foldscout_dse_compare.py %t/p/*.csv --space %t/r.toml --methods prune,anneal 2>&1 | FileCheck %s --check-prefix=METH
+# METH: --methods: no method anneal
+# RUN: cp %t/s.toml %t/badp.toml
+# RUN: printf '[[point]]\ndepth = 4\nunits = 3\nacc = 0\n' >> %t/badp.toml
+# RUN: not python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/img.json --space %t/badp.toml --run 'true' --out %t/sw2 --dry-run 2>&1 | FileCheck %s --check-prefix=BADP
+# BADP: a {{\[\[}}point]] has units = 3, not one of the parameter's values

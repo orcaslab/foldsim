@@ -1,0 +1,119 @@
+# REQUIRES: foldscout_dse_prune
+# foldscout_dse_prune.py (FOLDSCOUT_DSE_PRUNE): profile-guided design-space pruning.
+#
+# By hand (Inputs/profile/prune_hand.py): depth 4/8/16 sizes a queue that is never full, units 1/2/4 a pool that
+# stalls 400/100/0, acc 0/1 an accelerator never used; cycles = 1000 + the pool's stall (min). Corner probes: 8.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/profile/prune_hand.py %t/p
+# RUN: python3 %S/Inputs/profile/prune_hand.py %t/b --break
+# RUN: printf '[[parameter]]\nname = "depth"\nvalues = [4, 8, 16]\n[[parameter]]\nname = "units"\nvalues = [1, 2, 4]\n' > %t/s.toml
+# RUN: printf '[[parameter]]\nname = "acc"\nvalues = [0, 1]\n[objective]\nevents = "^top:cycles$"\nsense = "min"\n' >> %t/s.toml
+# RUN: printf '[[rule]]\nname = "queue"\nkind = "unused"\nevents = "^top/q:full$"\nparameter = "depth"\n' >> %t/s.toml
+# RUN: printf '[[rule]]\nname = "pool"\nkind = "idle"\nevents = "^top/u:busy$"\nparameter = "units"\n' >> %t/s.toml
+# RUN: printf '[[rule]]\nname = "accel"\nkind = "idle"\nevents = "^top/acc:busy$"\nparameter = "acc"\n' >> %t/s.toml
+# RUN: printf '[[rule]]\nname = "flat"\nkind = "saturate"\nparameter = "*"\n' >> %t/s.toml
+#
+# The probes, as a sweep space.
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py probe --space %t/s.toml --probe-space %t/probe.toml | FileCheck %s --check-prefix=PROBE
+# PROBE: foldscout_dse_prune: 8 probes (corners) of 18 configurations
+# PROBE-NEXT: depth=4;units=1;acc=0
+# PROBE: depth=16;units=4;acc=1
+# RUN: FileCheck %s --check-prefix=PSPACE < %t/probe.toml
+# PSPACE: name = "depth"
+# PSPACE-NEXT: values = [4, 16]
+#
+# Prune from the probes' profiles alone: the queue's depth and the accelerator collapse (unused, idle; saturate
+# agrees), the pool keeps every value (busy, and its stall moves the objective).
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py prune %t/p/d4_u1_a0.csv %t/p/d4_u1_a1.csv %t/p/d4_u4_a0.csv %t/p/d4_u4_a1.csv %t/p/d16_u1_a0.csv %t/p/d16_u1_a1.csv %t/p/d16_u4_a0.csv %t/p/d16_u4_a1.csv --space %t/s.toml --kept-space %t/kept.toml --pruned %t/pruned.csv --explain 'depth=8;units=2;acc=1' --validate-sample 2 | FileCheck %s --check-prefix=CUT
+# CUT: foldscout_dse_prune: 18 configurations (depth 3, units 3, acc 2); 8 probes (corners)
+# CUT-NEXT: prunes depth=8,16: rule queue (unused): '^top/q:full$' is 0 at depth=4 at all 4 probes with depth=4, so a larger depth relieves nothing
+# CUT-NEXT: prunes acc=1: rule accel (idle): '^top/acc:busy$' is 0 at all 8 probes (acc = 0, 1): the unit is never used, so acc stays at 0
+# CUT-NEXT: prunes depth=8,16: rule flat (saturate): the objective does not change from depth=4 to depth=16 on any of the 4 probe lines, so a larger depth adds size and changes nothing
+# CUT-NEXT: prunes acc=1: rule flat (saturate): the objective does not change from acc=0 to acc=1 on any of the 4 probe lines, so a larger acc adds size and changes nothing
+# CUT-NEXT: kept: 3 of 18 configurations (depth 4 x units 1,2,4 x acc 0); pruned 15 (83.33 %)
+# CUT-NEXT: runs: 8 probes + 1 kept not probed = 9 of 18 (saves 50 % of the runs)
+# CUT-NEXT: explain depth=8;units=2;acc=1: pruned, dominated by depth=4;units=2;acc=0
+# CUT-NEXT: rule queue (unused)
+# CUT: validation sample: 2 pruned configurations and their dominators (run both)
+# CUT-NOT: validate
+# RUN: FileCheck %s --check-prefix=KEPT < %t/kept.toml
+# KEPT: name = "depth"
+# KEPT-NEXT: values = [4]
+# KEPT-NEXT: {{\[\[}}parameter]]
+# KEPT-NEXT: name = "units"
+# KEPT-NEXT: values = [1, 2, 4]
+# KEPT-NEXT: {{\[\[}}parameter]]
+# KEPT-NEXT: name = "acc"
+# KEPT-NEXT: values = [0]
+# RUN: FileCheck %s --check-prefix=PCSV < %t/pruned.csv
+# PCSV: config,dominator,reasons
+# PCSV-NEXT: depth=4;units=1;acc=1,depth=4;units=1;acc=0,"rule accel (idle)
+# RUN: grep -c . %t/pruned.csv | FileCheck %s --check-prefix=NPR
+# NPR: {{^}}16{{$}}
+#
+# The validation check: profiles beyond the probes, of a pruned configuration and its dominator. With --break the
+# accelerator is used at units=2 only, where no corner probe looks: a wrong prune, reported as such.
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py prune %t/p/d4_u1_a*.csv %t/p/d4_u4_a*.csv %t/p/d16_u1_a*.csv %t/p/d16_u4_a*.csv %t/b/d4_u2_a1.csv %t/b/d4_u2_a0.csv %t/b/d8_u2_a0.csv --space %t/s.toml | FileCheck %s --check-prefix=VAL
+# VAL: validate depth=4;units=2;acc=1: WRONG PRUNE by depth=4;units=2;acc=0 (objective 1050 vs 1100)
+# VAL-NEXT: validate depth=8;units=2;acc=0: dominated by depth=4;units=2;acc=0 (objective 1100 vs 1100)
+#
+# Replay over the whole space (development): best and front kept; with --break the wrong prunes are off the front.
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py replay %t/p/*.csv --space %t/s.toml --csv %t/rep.csv | FileCheck %s --check-prefix=REP
+# REP: replay: best objective 1000 (min) at 6 configurations: kept at depth=4;units=4;acc=0
+# REP-NEXT: Pareto front (objective against size): 3 configurations, all kept
+# REP-NEXT: pruned configurations against their dominators: 15 of 15 dominated
+# REP-NEXT: runs: 9 of 18 (50 %); target cycles: 10700 of 21000 (50.95 %)
+# REP-NEXT: replay verdict: SAFE (the best objective and every front configuration kept)
+# RUN: FileCheck %s --check-prefix=RCSV < %t/rep.csv
+# RCSV: config,objective,size,probe,status,best,front,dominator,reasons
+# RCSV: depth=4;units=4;acc=0,1000,2,yes,kept,yes,yes,,
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py replay %t/b/*.csv --space %t/s.toml | FileCheck %s --check-prefix=BRK
+# BRK: pruned configurations against their dominators: 12 of 15 dominated; WRONG PRUNE: depth=4;units=2;acc=1, depth=8;units=2;acc=1, depth=16;units=2;acc=1
+# BRK: replay verdict: SAFE (the best objective and every front configuration kept); 3 pruned configurations off the front beat their dominators
+#
+# A size expression changes the front, not the pruning.
+# RUN: sed 's/^\[objective\]/[size]\nexpr = "depth * 2 + units * 30 + acc * 40"\n[objective]/' %t/s.toml > %t/sz.toml
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py replay %t/p/*.csv --space %t/sz.toml | FileCheck %s --check-prefix=SIZE
+# SIZE: kept: 3 of 18 configurations
+# SIZE: Pareto front (objective against size): 3 configurations, all kept
+#
+# grid:3 probes every value here (3 values a parameter): 18 probes, the same cut.
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py replay %t/p/*.csv --space %t/s.toml --policy grid:3 | FileCheck %s --check-prefix=GRID
+# GRID: 18 probes (grid:3)
+# GRID: kept: 3 of 18 configurations
+#
+# (The comparison with Bayesian optimisation, foldscout_dse_compare.py, is in dse-bo.test: it needs FOLDSCOUT_DSE_BO.)
+#
+# Generated test designs (Inputs/profile/prune_gen.py), in process, every configuration's truth: designs whose
+# stalls fall with their own parameter (mono) or that interact (inter) are always safe; rugged ones (a dip at an
+# unprobed value) may lose the best, by construction.
+# RUN: python3 %S/Inputs/profile/prune_eval.py %foldsim_tools --sizes 1000:20000 --designs 4 --check-all --expect-safe mono,inter | FileCheck %s --check-prefix=GEN
+# GEN: prune eval: 24 cases, 22 safe; 0 unsafe in mono,inter
+# And a generated design through the command line (its CSVs): replay is safe.
+# RUN: python3 %S/Inputs/profile/prune_gen.py --seed 3000011 --params 6 --policy grid:3 --toml %t/g.toml --csv-dir %t/g | FileCheck %s --check-prefix=GCSV
+# GCSV: design seed 3000011: {{[0-9]+}} configurations
+# RUN: python3 %foldsim_tools/foldscout_dse_prune.py replay %t/g/*.csv --space %t/g.toml | FileCheck %s --check-prefix=GREP
+# GREP: replay verdict: SAFE
+#
+# Refused by name.
+# RUN: not python3 %foldsim_tools/foldscout_dse_prune.py prune %t/p/d4_u1_a0.csv --space %t/s.toml 2>&1 | FileCheck %s --check-prefix=MISS
+# MISS: 7 of the 8 probes (corners) have no profile: depth=4;units=1;acc=1, depth=4;units=4;acc=0, depth=4;units=4;acc=1, depth=16;units=1;acc=0 ...
+# RUN: not python3 %foldsim_tools/foldscout_dse_prune.py replay %t/p/d4*.csv %t/p/d16*.csv --space %t/s.toml 2>&1 | FileCheck %s --check-prefix=RMISS
+# RMISS: replay needs every configuration of the space: 6 of 18 missing
+# RUN: sed 's/kind = "unused"/kind = "never"/' %t/s.toml > %t/k.toml
+# RUN: not python3 %foldsim_tools/foldscout_dse_prune.py probe --space %t/k.toml 2>&1 | FileCheck %s --check-prefix=KIND
+# KIND: rule queue: kind must be one of unused, idle, saturate
+# RUN: sed 's/parameter = "units"/parameter = "*"/' %t/s.toml > %t/st.toml
+# RUN: not python3 %foldsim_tools/foldscout_dse_prune.py probe --space %t/st.toml 2>&1 | FileCheck %s --check-prefix=STAR
+# STAR: rule pool: parameter "*" is for saturate rules
+# RUN: not python3 %foldsim_tools/foldscout_dse_prune.py probe --space %t/s.toml --policy grid:1 2>&1 | FileCheck %s --check-prefix=POL
+# POL: probe policy 'grid:1': corners or grid:K with K >= 2
+# RUN: sed 's/^\[objective\]/[size]\nexpr = "depth * cores"\n[objective]/' %t/s.toml > %t/se.toml
+# RUN: not python3 %foldsim_tools/foldscout_dse_prune.py probe --space %t/se.toml 2>&1 | FileCheck %s --check-prefix=SEXPR
+# SEXPR: [size] expr 'depth * cores': no parameter 'cores' in the space
+# RUN: sed 's/^\[objective\]/[size]\nexpr = "__import__(1)"\n[objective]/' %t/s.toml > %t/sc.toml
+# RUN: not python3 %foldsim_tools/foldscout_dse_prune.py probe --space %t/sc.toml 2>&1 | FileCheck %s --check-prefix=SCALL
+# SCALL: [size] expr '__import__(1)'
+# RUN: grep -v '^\[\[rule\]\]\|^kind\|^events = "^top/\|^parameter\|^name = "queue\|^name = "pool\|^name = "accel\|^name = "flat' %t/s.toml > %t/nr.toml
+# RUN: not python3 %foldsim_tools/foldscout_dse_prune.py probe --space %t/nr.toml 2>&1 | FileCheck %s --check-prefix=NORULE
+# NORULE: no {{\[\[}}rule]] entries

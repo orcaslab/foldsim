@@ -8,6 +8,9 @@ config.verilator = "@FOLDSIM_VERILATOR@"
 config.foldscout = "@FOLDSCOUT_ENABLE@"
 config.foldscout_multisched = "@FOLDSCOUT_MULTISCHED@"
 config.foldscout_pr = "@FOLDSCOUT_PR@"
+config.foldscout_dse_prune = "@FOLDSCOUT_DSE_PRUNE@"
+config.foldscout_dse_bo = "@FOLDSCOUT_DSE_BO@"
+config.foldscout_dse_bo_python = "@FOLDSCOUT_DSE_BO_PYTHON@"
 config.foldsim_profile = "@FOLDSIM_PROFILE@"
 
 import lit.llvm

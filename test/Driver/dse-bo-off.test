@@ -1,0 +1,7 @@
+# REQUIRES: foldscout
+# UNSUPPORTED: foldscout_dse_bo
+# Without FOLDSCOUT_DSE_BO the Bayesian-optimisation tool and the comparison (which needs it) are neither built nor
+# installed; the pruning tool (FOLDSCOUT_DSE_PRUNE) and the other profiling host tools are unchanged.
+# RUN: not test -e %foldsim_tools/foldscout_dse_bo.py
+# RUN: not test -e %foldsim_tools/foldscout_dse_compare.py
+# RUN: test -e %foldsim_tools/foldsim_profile_sweep.py
