@@ -1,0 +1,28 @@
+# UNSUPPORTED: foldscout
+# A foldsim built without FoldScout (no -DFOLDSCOUT_ENABLE=ON): each of its
+# driver options is refused by name before anything is elaborated, each of
+# its passes refuses to run, and its tool is not beside the driver.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/size_queue
+# RUN: not ls %foldsim_tools/foldscout
+# RUN: not foldsim --srcs top.f --top Top --out %t/c --static --runtime-counts Queue:1 Queue 2>&1 | FileCheck %s --check-prefix=COUNTS
+# RUN: not foldsim --srcs top.f --top Top --out %t/l --static --runtime-latencies Queue:0:2 Queue 2>&1 | FileCheck %s --check-prefix=LATENCIES
+# RUN: not foldsim --srcs top.f --top Top --out %t/h --static --runtime-chains Queue:0:2 Queue 2>&1 | FileCheck %s --check-prefix=CHAINS
+# RUN: not foldsim --srcs top.f --top Top --out %t/i --static --runtime-inputs Queue:push Queue 2>&1 | FileCheck %s --check-prefix=INPUTS
+# RUN: not foldsim --srcs top.f --top Top --out %t/s --static --define DEPTH=8 --runtime-sizes Queue:DEPTH=8:5=%t/m/models.mlir --runtime-sizes-extra Queue:6:DEPTH_k0=7 Queue 2>&1 | FileCheck %s --check-prefix=SIZES
+# RUN: not ls %t/c %t/l %t/h %t/i %t/s
+# RUN: foldsim --srcs top.f --top Top --out %t/m --static --models-only --define DEPTH=5 Queue > %t/m.log 2>&1
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-collapse-pipelines)' -o /dev/null 2>&1 | FileCheck %s --check-prefix=PASS -DP=foldsim-collapse-pipelines
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-canonical-order)' -o /dev/null 2>&1 | FileCheck %s --check-prefix=PASS -DP=foldsim-canonical-order
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-generalize-sizes{model=Queue param=DEPTH value=5})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=PASS -DP=foldsim-generalize-sizes
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-pack-arrays{model=Queue})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=PASS -DP=foldsim-pack-arrays
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-bind-sizes{model=Queue value=5})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=PASS -DP=foldsim-bind-sizes
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-narrow-widths{model=Queue})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=PASS -DP=foldsim-narrow-widths
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-same-model{model=Queue with=%t/m/models.mlir})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=PASS -DP=foldsim-same-model
+# RUN: not foldsim-opt %t/m/models.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top runtime-counts=Queue:1})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=FOLD
+# COUNTS: foldsim: --runtime-counts: FoldScout's, which this foldsim is built without (cmake -DFOLDSCOUT_ENABLE=ON)
+# LATENCIES: foldsim: --runtime-latencies: FoldScout's, which this foldsim is built without
+# CHAINS: foldsim: --runtime-chains: FoldScout's, which this foldsim is built without
+# INPUTS: foldsim: --runtime-inputs: FoldScout's, which this foldsim is built without
+# SIZES: foldsim: --runtime-sizes, --runtime-sizes-extra: FoldScout's, which this foldsim is built without
+# PASS: error: [[P]] is FoldScout's, which this foldsim is built without (cmake -DFOLDSCOUT_ENABLE=ON)
+# FOLD: error: runtime-counts, runtime-latencies, runtime-chains and runtime-inputs are FoldScout's, which this foldsim is built without

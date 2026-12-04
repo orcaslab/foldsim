@@ -27,6 +27,10 @@ Writes <out>/foldsim_sim.sv, the module `foldsim_sim` with a channel per target
 port (`<port>_valid`, `_ready`, `_bits`) and a `profile_finish` bit per class;
 <out>/foldsim_sim.json, its port list and the classes' thread counts, in the
 order of those bits; and <out>/foldsim_sim.vh, their number for the kernel.
+With FoldScout's run-time inputs both also describe those (`foldscout` and
+FOLDSIM_CFG_*: each input's kind, bits, legal values and default, and the
+frame at each combination of counts) for the kernel's configuration
+registers and a host.
 """
 import argparse
 import collections
@@ -39,6 +43,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 # Passes each model gets before it is threaded: state no output observes
 # (foldsim-remove-dead-state: an unconnected counter and its cone), register constants, shared
@@ -106,6 +111,19 @@ def run(cmd, check=True, **kw):
     return subprocess.run(cmd, check=check, text=True, **kw)
 
 
+def run_why(cmd):
+    """A step that may fail: run as run(check=False), its output passed through; and, when it fails, the reason
+    the compiler gave (its first `error:` message, without the location) for the caller's refusal, so a
+    refusal by name is not hidden behind the step's summary."""
+    r = run(cmd, check=False, capture_output=True)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    if not r.returncode:
+        return r, ''
+    m = re.search(r'error: (.*)', r.stderr)
+    return r, f' ({m.group(1).strip()})' if m else ''
+
+
 def publish(src, public):
     """The design with only the `public` modules public."""
     s = re.sub(r'hw\.module @', 'hw.module private @', src)
@@ -125,6 +143,114 @@ INNER = 'inner:'
 # `--class-at TAG@nest:GLOB`: the class's own instances are searched too, so a
 # class may hold classes (an arbiter whose per-output buffers are a class).
 NEST = 'nest:'
+
+
+def count_read_first(text, top, counts, nest=False):
+    """FoldScout, a run-time count's form: the models of `--runtime-counts`
+    whose shape qualifies have their last instance (in the order of the names,
+    a run of digits a number, as the count takes them) read first
+    (foldsim-fold-static count-read-first): it is numbered second, so every
+    count keeps it, and at a count n it stands for instance n - 1, reading the
+    last of the others kept, where the design's instance n - 1 reads instance
+    n - 2. What reads the last instance then reads one place at every count:
+    the schedule evaluates it first, as in the design built for n alone, and
+    the rest of the count runs during the environment's round trip, in the
+    model's own copies (no instance more).
+
+    A shape qualifies by the design's structure alone: one model (not models
+    in lock step), a module of the design (not a --class-at class), not
+    nested (`nest`), every count at least 2 (at 1 the one instance would be
+    the first and the last), its instances under one parent, where logic
+    other than the model reads the last instance (else nothing waits for it)
+    and reads no other instance that some count leaves out (those reads
+    would need an instance for every count), and no input of the last
+    instance a constant of its own (each unit's number wired in: it would
+    have to follow the count). Any other shape keeps the count's one form as
+    it is, the reason printed. Returns the qualifying models."""
+    lines = text.split('\n')
+    span, last = {}, None
+    for i, line in enumerate(lines):
+        m = re.match(r'  hw\.module (?:private )?@([\w$.]+)\(', line)
+        if m:
+            span[m.group(1)] = [i, None]
+            last = m.group(1)
+        elif line == '  }' and last and span[last][1] is None:
+            span[last][1] = i
+    body = {mod: [(i, m.group(1), m.group(3)) for i in range(s, e) for m in [INSTANCE.search(lines[i])] if m]
+            for mod, (s, e) in span.items() if e is not None}
+
+    def paths(mod, path, model, found):
+        for i, name, callee in body.get(mod, ()):
+            p = f'{path}.{name}' if path else name
+            if callee == model:
+                found.append((p, mod, path, i))
+            else:
+                paths(callee, p, model, found)
+        return found
+
+    def key(name):
+        return [(int(t) + 1, '') if t.isdigit() else (0, t) for t in re.findall(r'\d+|\D+', name)]
+
+    def shape(entry):
+        """None where the entry qualifies, else the reason it does not."""
+        head, eq, listed = entry.partition('=')
+        model, _, least = head.partition(':')
+        if nest:
+            return 'the counts are nested'
+        if '+' in model:
+            return 'models counted in lock step'
+        if model not in span:
+            return 'the model is not a module of the design (a class of --class-at)'
+        found = sorted(paths(top, '', model, []), key=lambda f: key(f[0]))
+        least = int(least or 1)
+        if eq:
+            _, _, pairs = listed.partition('@')
+            served = [pair.split('=') for pair in pairs.split('/')]
+            served = [c for *_, c in served]
+        else:
+            served = [str(n) for n in range(least, len(found) + 1)]
+        if least < 2 or any(not c.isdigit() or int(c) < 2 for c in served):
+            return 'a count of 1 is served (the one instance would be the first and the last)'
+        if len(found) < 3:
+            return 'two instances: nothing moves'
+        if any(int(c) > len(found) for c in served) or least > len(found):
+            return 'a count of more than its instances (refused as it is)'
+        if len({(mod, path) for _, mod, path, _ in found}) != 1:
+            return 'its instances are under several parents'
+        s, e = span[found[0][1]]
+        parent = lines[s:e + 1]
+        rows = [i - s for _, _, _, i in found]
+
+        # What each instance gives (its op's results) and whether a line that is not an instance of
+        # the model reads it.
+        def read_outside(row):
+            lhs = parent[row].split('= hw.instance')[0] if '= hw.instance' in parent[row] else ''
+            names = [n.split(':')[0] for n in re.findall(r'%[\w.$-]+(?::\d+)?', lhs)]
+            if not names:
+                return False
+            use = re.compile('|'.join(re.escape(n) + r'(?![\w.$-])' for n in names))
+            return any(use.search(line) for k, line in enumerate(parent) if k not in rows)
+        if not read_outside(rows[-1]):
+            return 'nothing outside the model reads the last instance'
+        if any(read_outside(row) for row in rows[least - 1:-1]):
+            return 'logic outside the model reads instances that a count leaves out'
+        consts = dict(re.findall(r'^\s*(%[\w.$#-]+) = hw\.constant (-?\w+)', '\n'.join(parent), re.M))
+        ops = [dict(re.findall(r'(\w+): (%[\w.$#-]+):', parent[row][INSTANCE.search(parent[row]).end():]
+                               .split(') ->')[0])) for row in rows]
+        for name, value in ops[-1].items():
+            if value in consts and any(consts.get(o.get(name)) != consts[value] for o in ops[least - 1:]):
+                return f"input '{name}' of the last instance is a constant of its own"
+        return None
+
+    models = []
+    for entry in counts.split(','):
+        why = shape(entry)
+        if why:
+            print(f"foldsim: runtime count {entry.partition('=')[0]}: the last instance is not read first: {why}",
+                  file=sys.stderr)
+        else:
+            models.append(entry.partition('=')[0].partition(':')[0])
+    return models
 
 
 def class_at(text, top, specs):
@@ -454,6 +580,291 @@ def rewrite_sources(files, rewrites, outdir):
     return out
 
 
+def check_jobs():
+    """(FoldScout, FOLDSCOUT_CHECK_JOBS: the checks of the values, several at a time --
+    foldscout_jobs.py.) (spawn, ordered): spawn(cmd) runs one foldsim-opt command with its output
+    captured; ordered(fn, items) is [fn(item) for item in items], which it also is one at a time."""
+    try:
+        import foldscout_jobs
+    except ImportError:
+        foldscout_jobs = None
+    if foldscout_jobs is not None and foldscout_jobs.parallel():
+        return (lambda cmd: _spawn_long(cmd, spawn=foldscout_jobs.run)), foldscout_jobs.ordered
+    return (lambda cmd: subprocess.run(cmd, text=True, capture_output=True)), lambda fn, items: [fn(x) for x in items]
+
+
+def check_sizes(a, foldsim_opt, flat, passes, out):
+    """--runtime-sizes: every value checked before anything is built from the
+    generalized models, as foldscout checks it. The generalized models
+    (<out>/models.mlir, written here: what every fold of this run reads)
+    with a value's constants bound (foldsim-bind-sizes), brought to the bits
+    that value needs (foldsim-narrow-widths), must be the models the design
+    elaborates at that value, narrowed alike (foldsim-same-model). The
+    elaboration is this design's own models without the generalization at
+    its own value, the models given at each other listed value, and, for a
+    value of --runtime-sizes-extra (which comes with numbers alone), the
+    design elaborated here with --define PARAM=<value> before this run's
+    own definitions. The parameter must be a macro this run defines first
+    at its own value (--define PARAM=<value>), and not one the source list
+    defines, or the value would not be the design's there: refused. Any
+    difference refuses the build, with the value and what differs; a
+    condition the comparison rests on (a memory's rows rounded up) is
+    reported."""
+    # (FoldScout, --runtime-sizes-shown: foldscout checked every value on the
+    # generalized models it made of the same files, and compares the models
+    # written here with those once this run ends, removing the simulator if
+    # they are others: the same check of the same models is not made again
+    # here. The models are written, nothing else.)
+    if getattr(a, 'runtime_sizes_shown', False):
+        if make_models(a, foldsim_opt, flat, passes + OPTIMIZE, out('models.mlir'), check=False,
+                       extra=[NO_OP_DUMP]).returncode:
+            sys.exit('foldsim: --runtime-sizes: the models not generalized: no simulator built')
+        print('foldsim: --runtime-sizes: the models generalized; every value\'s check is the caller\'s, which '
+              'compares the models built with the models it checked (--runtime-sizes-shown)', file=sys.stderr)
+        return
+    # (Several parameters, each with its models: each spec checked in turn.)
+    for spec in a.runtime_sizes.split(';'):
+        check_sizes_of(a, foldsim_opt, flat, passes, out, spec)
+
+
+def check_sizes_of(a, foldsim_opt, flat, passes, out, spec):
+    """check_sizes, for one parameter's spec. Beside a count listed on the
+    parameter's input (--runtime-counts MODEL:MIN=PORT@...: foldscout's
+    count whose models follow it), a model's ports may have fewer bits and
+    other names at a smaller value (--runtime-sizes-ports): the bound model
+    is brought to the design's ports there first (foldsim-fit-ports: an
+    input read with zeros above the design's bits, an output shown bounded
+    by them). Inputs mapped for each instance (--runtime-instance-inputs)
+    are no part of this check: the models are compared before the map,
+    whose rows foldscout reads off the netlists."""
+    m = re.fullmatch(r'([\w$.+]+):(\w+)=(\d+):(.+)', spec)
+    models, param, value = m.group(1).split('+'), m.group(2), int(m.group(3))
+    files = {int(v): f for v, f in (x.split('=', 1) for x in m.group(4).split(','))}
+    extras = sorted({int(x.split(':')[1]) for x in getattr(a, 'runtime_sizes_extra', '').split(',')
+                     if x and x.split(':')[0] in models})
+    # (Values the caller checked by what they compute -- foldscout's one
+    # lane, where the design has no lane cell to compare models with.)
+    done = {int(v) for v in getattr(a, 'runtime_sizes_checked', '').split(',') if v}
+    extras = [v for v in extras if v not in done]
+    renames = [x.split(':', 2) for x in getattr(a, 'runtime_sizes_ports', '').split(',') if x]
+    # (Also beside a count on an input of its own, where no constant follows
+    # the parameter and the models' ports alone do: the ports named.)
+    fits = bool(re.search(r'=\w+@', getattr(a, 'runtime_counts', '') or '')) or bool(renames) \
+        or getattr(a, 'runtime_sizes_fit', False)
+    mapped = bool(getattr(a, 'runtime_instance_inputs', ''))
+    for v in [value] + extras:
+        if v in files or (v == value and v in extras):
+            sys.exit(f'--runtime-sizes: {param}={v} is given twice')
+    # The design this run elaborates is at <value>, and another value is
+    # elaborated by a definition before this run's: the first definition of
+    # a macro is the one taken, and the source list's come first.
+    listed = []
+    if a.srcs:
+        read_srcs(a.srcs, listed, [], [])
+    first = lambda defs: next((d[2:].partition('=')[2] for d in defs if d[2:].partition('=')[0] == param), None)
+    # (A source list that defines it at <value> -- sources preprocessed with
+    # the configuration, as Vortex's flow writes them -- is this design's
+    # value, and does when no other value is elaborated here: every other
+    # value's models given.)
+    if first(listed) is not None and (extras or first(listed) != str(value)):
+        sys.exit(f'foldsim: --runtime-sizes: the source list defines {param}: no other value of it can be '
+                 'elaborated: no simulator built')
+    if first(listed) is None and first(['-D' + d for d in a.define]) != str(value):
+        sys.exit(f'foldsim: --runtime-sizes {param}={value}: the design is not elaborated at {param}={value} '
+                 f'(--define {param}={value} first): no simulator built')
+    work = out('sizes')
+    os.makedirs(work, exist_ok=True)
+    at = lambda f: os.path.join(work, f)
+    sized = out('models.mlir')
+    if run([foldsim_opt, flat, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(passes + OPTIMIZE)})',
+            '-o', sized], check=False).returncode:
+        sys.exit(f'foldsim: --runtime-sizes: {", ".join(models)} not generalized over {param}: '
+                 'no simulator built')
+    if mapped or getattr(a, 'sizes_indexed', None):
+        # (The generalized models before any input is mapped, their reads
+        # one-hot: what is checked.)
+        sized = at('sized.mlir')
+        run([foldsim_opt, flat, NO_OP_DUMP,
+             f'--pass-pipeline=builtin.module({",".join(passes + a.sizes_checked)})', '-o', sized])
+    if getattr(a, 'sizes_indexed', None):
+        # The models built, with their reads made indexed selects: the
+        # models checked (foldscout_function.indexed_reads).
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import foldscout_function
+        differs = foldscout_function.indexed_reads(foldsim_opt, sized, a.sizes_indexed, at('sized_indexed.mlir'),
+                                                   at('indexed'))
+        if differs:
+            sys.exit('foldsim: --runtime-sizes: the models with indexed selects are not the models checked: '
+                     + differs[0] + ': no simulator built')
+    # This design's models as elaborated: its own value's.
+    files[value] = at(f'{param}_{value}.mlir')
+    run([foldsim_opt, flat, f'--pass-pipeline=builtin.module({",".join(passes + a.sizes_plain)})',
+         '-o', files[value]])
+    failed = {}
+    # A value without models: the design elaborated at it, as foldscout does.
+    for v in extras:
+        d = at(f'{param}_{v}')
+        # (The first definition of a macro is the one taken: the value's,
+        # then this run's own, the manifest's among them.)
+        cmd = [sys.executable, os.path.realpath(__file__), '--define', f'{param}={v}',
+               *(x for d1 in a.define for x in ('--define', d1)), *sys.argv[1:], '--static', '--models-only',
+               '--runtime-sizes', '', '--runtime-sizes-extra', '', '--runtime-sizes-ports', '',
+               '--runtime-sizes-checked', '',
+               '--runtime-instance-inputs', '', '--out', d]
+        print('+', ' '.join(cmd), file=sys.stderr)
+        r = subprocess.run(cmd, text=True, capture_output=True)
+        if r.returncode:
+            failed[v] = [f'the design does not elaborate with --define {param}={v}',
+                         *r.stderr.strip().splitlines()[-3:]]
+        files[v] = os.path.join(d, 'models.mlir')
+    normal = 'canonicalize,foldsim-sort,cse'
+    narrow = ','.join(f'foldsim-narrow-widths{{model={mm}}}' for mm in models)
+    # (Each value's check reads the generalized models and writes its own files: the values' several
+    # at a time, reported in the values' order as one at a time.)
+    spawn, ordered = check_jobs()
+
+    def check_value(v):
+        """(why `v` is refused or None, whether held by what it computes, the conditions)."""
+        fail = None
+        ref, bound, conditions = at(f'{param}_{v}_narrowed.mlir'), at(f'{param}_{v}_bound.mlir'), set()
+        functional = False
+        bind = ','.join(f'foldsim-bind-sizes{{model={mm} value={v}}}' for mm in models)
+        same = ','.join(f'foldsim-same-model{{model={mm} with={ref}}}' for mm in models)
+        fit = ''
+        # (At this design's own value too where ports were widened for the
+        # others: --runtime-sizes-widen.)
+        if (fits and v != value) or (v == value and getattr(a, 'runtime_sizes_widen', '')):
+            for outputs in ('', ' outputs'):
+                for mm in models:
+                    mine = [x[2] for x in renames if x[0] == mm and x[1] == str(v)]
+                    names = ','.join(x for x in mine if '=' in x and not x.endswith('!'))
+                    # (PORT=NAME!: an output to an instance the count leaves
+                    # out at this value: no port of the design there; PORT
+                    # alone: a port absent there, an input nothing may read.)
+                    gone = ','.join(x.split('=')[0] for x in mine if x.endswith('!') or '=' not in x)
+                    fit += (f'foldsim-fit-ports{{model={mm} with={files[v]}'
+                            + (f' ports={names}' if names else '') + (f' left={gone}' if gone else '')
+                            + outputs + '},')
+                fit += 'canonicalize,'
+        pack = (''.join(f'foldsim-pack-arrays{{model={mm} like={sized}}},' for mm in models) + 'canonicalize,'
+                if getattr(a, 'runtime_widths', False) else '')
+        for src, pipe, dst in ((files[v], f'{pack}{narrow},{normal}', ref),
+                               (sized, f'{bind},canonicalize,{fit}{narrow},{normal},{same}', bound)):
+            r = spawn([foldsim_opt, src, NO_OP_DUMP, f'--pass-pipeline=builtin.module({pipe})', '-o', dst])
+            # (Both elaborations' warnings, as foldscout collects them.)
+            conditions.update(re.sub(r'^.*?: warning: (foldsim-[\w-]+: )?', '', l)
+                              for l in r.stderr.splitlines() if ': warning: ' in l)
+            if not r.returncode and dst == ref:
+                # (The value's own models in the form they are compared in --
+                # packed, split and narrowed by the rewrites that made the
+                # generalized models -- shown the models elaborated, by what
+                # they compute: foldscout_function.same_form.)
+                import foldscout_function
+                times = {}
+                differs = foldscout_function.same_form(foldsim_opt, src, ref, models, at(f'{param}_{v}_form'),
+                                                       pack.rstrip(','), conditions=conditions, times=times)
+                with open(out('check_times.txt'), 'a') as f:
+                    f.write(f'form {param}={v}: {times.get("form", 0):.2f} s ('
+                            + ', '.join(times.get('form by function', [])) + ')\n')
+                if differs:
+                    fail = ['the value\'s own models in the form they are compared in (packed, narrowed) are '
+                            'not the models elaborated there:'] + differs
+                    break
+            if r.returncode:
+                fail = [re.sub(r'^.*?: (error|note): ', '', l) for l in r.stderr.splitlines()
+                             if re.search(r': (error|note): ', l) and 'see current operation' not in l] \
+                            or [r.stderr.strip()[-400:] or 'foldsim-opt failed']
+                # (--runtime-widths: two forms of one function, as the
+                # canonicalizer left them: the same check by what the two
+                # compute, foldsim-equiv -- the pipeline up to the first
+                # model's foldsim-same-model, every model's after it.)
+                if getattr(a, 'runtime_widths', False) and dst == bound and \
+                        any('foldsim-same-model' in l for l in fail):
+                    import foldscout_function
+                    # (Every model's foldsim-same-model left out, not only
+                    # the last: one that is not the same by form is
+                    # compared by function with the others.)
+                    r = spawn([foldsim_opt, src, NO_OP_DUMP,
+                               f'--pass-pipeline=builtin.module({pipe[:pipe.index(",foldsim-same-model")]})',
+                               '-o', dst])
+                    differs = r.returncode or foldscout_function.same_function(
+                        foldsim_opt, bound, ref, models, at(f'{param}_{v}_function'), conditions=conditions)
+                    if not differs:
+                        fail = None
+                        functional = True
+                        continue
+                    if differs is not True and not isinstance(differs, int):
+                        fail += ['nor by what it computes: ' + x for x in differs[:4]]
+                break
+        return fail, functional, conditions
+
+    todo = [v for v in sorted(files, reverse=True) if v not in failed]
+    results = dict(zip(todo, ordered(check_value, todo)))
+    for v in todo:
+        fail, functional, conditions = results[v]
+        if fail is not None:
+            failed[v] = fail
+        else:
+            print(f'foldsim: --runtime-sizes: {param}={v}: {", ".join(models)} with the constants of {v} '
+                  f'bound: the design\'s at {param}={v}'
+                  + (' (elaborated here)' if v in extras else '')
+                  + (' (by what it computes: foldsim-equiv)' if functional else ''), file=sys.stderr)
+            for c in sorted(conditions):
+                print(f'foldsim:     on a condition not checked: {c} (undefined in the design)',
+                      file=sys.stderr)
+    if failed:
+        for v in sorted(failed, reverse=True):
+            print(f'foldsim: --runtime-sizes: {param}={v}: refused: the generalized model is not the '
+                  'design\'s:', file=sys.stderr)
+            for line in failed[v][:8]:
+                print('foldsim:     ' + line, file=sys.stderr)
+        # Nothing is left to build from, nor an earlier run's simulator.
+        for f in ('models.mlir', 'foldsim_sim.sv', 'foldsim_sim.mlir', 'schedule.txt'):
+            if os.path.exists(out(f)):
+                os.remove(out(f))
+        sys.exit(f'foldsim: --runtime-sizes: {param} does not act as a size at '
+                 + ', '.join(f'{param}={v}' for v in sorted(failed)) + ': no simulator built')
+
+
+def rewrite_checked(foldsim_opt, what, before, after, work, out, like=True):
+    """(FoldScout) A rewrite of the design that runs before the per-value
+    checks -- which compare what it made at one value with what it made at
+    another, and so cannot see it -- checked on its own: the design `after`
+    it must be the design `before` it, module by module, by text or by what
+    each module computes (foldscout_function.same_design). `before` is what
+    plain FoldSim elaborates at this value, or a design checked against that
+    in turn. Any difference refuses the build."""
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import foldscout_function
+    times = {}
+    t0 = time.time()
+    # (The same two files shown once a foldscout run: foldscout_function.shown.)
+    record, keep = foldscout_function.shown(foldsim_opt, what, (before, after), repr(like),
+                                            by=os.path.realpath(__file__))
+    if record is not None:
+        differs, by_function = [], record['by_function']
+    else:
+        differs = foldscout_function.same_design(foldsim_opt, before, after, work, like=like, times=times)
+        by_function = times.pop('by function', [])
+        if not differs:
+            keep(dict(by_function=by_function))
+    with open(out('check_times.txt'), 'a') as f:
+        f.write(f'{what}: {time.time() - t0:.2f} s ('
+                + ('shown before' if record is not None else ', '.join(f'{k} {v:.2f}' for k, v in times.items()))
+                + (f'; by function: {", ".join(by_function)}' if by_function else '') + ')\n')
+    if differs:
+        print(f'foldsim: {what}: refused: the design rewritten is not the design before it:', file=sys.stderr)
+        for line in differs[:8]:
+            print('foldsim:     ' + line, file=sys.stderr)
+        for f in ('models.mlir', 'foldsim_sim.sv', 'foldsim_sim.mlir', 'schedule.txt'):
+            if os.path.exists(out(f)):
+                os.remove(out(f))
+        sys.exit(f'foldsim: {what}: the design it made is not the design it was given: no simulator built')
+    print(f'foldsim: {what}: the design it made is the design before it, module by module'
+          + (f' ({", ".join(by_function)} by what they compute: foldsim-equiv)' if by_function else ''),
+          file=sys.stderr)
+
+
 def snapshot_spec(a, out):
     """--snapshot with spec groups (--axi-spec, --spec-groups): <out>/snapshot_spec.json for the tools that drive
     the simulator and the design apart (foldsim_snapshot.py, foldsim_replay.cpp): each group's select output, its
@@ -585,6 +996,1021 @@ def snapshot_bits(foldsim_opt, flat, pipeline, out, top, flat_passes):
         json.dump(info, f)
 
 
+def steps_checked(a, foldsim_opt, flat, pipeline, out):
+    """(FoldScout) The rewrites of the netlist and its models that run once
+    the models are cut and before the per-value checks read them -- wiring
+    moved into a model (foldsim-model-wiring), the selected value of an
+    enable tied in the netlist (foldsim-tie-selector) -- checked each on its
+    own: the design right after the step must be the design right before
+    it. Both with every model inlined in its module again (and the class
+    that gives the selected value in the modules that read it), then module
+    by module, by text or by what each module computes with its instances
+    open (foldscout_function.same_design): a module instantiated many times
+    is compared once. The per-value checks compare what such a step made at
+    one value with what it made at another, and so cannot see a mistake of
+    it. Any difference refuses the build."""
+    steps = [(i, re.match(r'(foldsim-[\w-]+)', p).group(1)) for i, p in enumerate(pipeline)
+             if p.startswith(('foldsim-model-wiring{', 'foldsim-tie-selector{'))]
+    # (An option of the cut itself, the models' outputs taken whole
+    # (foldsim-extract-models whole-inputs): the design cut with it against
+    # the design cut without it, likewise.)
+    whole = r' whole-inputs=[^ }]*'
+    cut = [i for i, p in enumerate(pipeline) if p.startswith(('foldsim-extract-models{', 'foldsim-fuse-models{'))]
+    if any(re.search(whole, p) for p in pipeline):
+        steps.insert(0, (cut[-1] + 1, 'whole-inputs'))
+    if not steps:
+        return
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import foldscout_function
+    work = out('steps')
+    os.makedirs(work, exist_ok=True)
+    at, src = 0, flat
+    for i, what in steps:
+        t0 = time.time()
+        before, after = (os.path.join(work, f'{what}_{x}.mlir') for x in ('before', 'after'))
+        todo = ((pipeline[at:i], src, before), (pipeline[i:i + 1], before, after))
+        if what == 'whole-inputs':
+            todo = (([re.sub(whole, '', p) for p in pipeline[:i]], flat, before), (pipeline[:i], flat, after))
+        for pipe, x, y in todo:
+            if pipe:
+                run([foldsim_opt, x, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipe)})', '-o', y])
+            else:
+                shutil.copyfile(x, y)
+        # (An array read at an index that can pass its length is undefined
+        # in the design: zeros in both, said as a condition, as the form's
+        # check has it -- foldsim-pad-array-reads.)
+        conditions, padded, inlined = set(), [], []
+        for f in (before, after):
+            padded.append(f[:-len('.mlir')] + '_padded.mlir')
+            r = run([foldsim_opt, f, NO_OP_DUMP, '--pass-pipeline=builtin.module(foldsim-pad-array-reads)',
+                     '-o', padded[-1]], capture_output=True)
+            conditions.update(re.sub(r'^.*?: warning: (foldsim-[\w-]+: )?', '', l)
+                              for l in r.stderr.splitlines() if ': warning: ' in l)
+        # (The outputs taken whole: the cut without it reads a class's
+        # constant bits as constants, which holds of the class, not of any
+        # module in its instance's place -- the two as one module each,
+        # every module inlined in the top: foldscout_function.same_function.)
+        # (The same two designs shown once a foldscout run: foldscout_function.shown.)
+        record, keep = foldscout_function.shown(foldsim_opt, 'step ' + what, padded, a.top,
+                                                by=os.path.realpath(__file__))
+        for f in padded if what != 'whole-inputs' and record is None else ():
+            with open(f + '.in', 'w') as g:
+                g.write(re.sub(r'hw\.module @(foldscout_sel_)', r'hw.module private @\1', open(f).read()))
+            inlined.append(f[:-len('.mlir')] + '_inlined.mlir')
+            run([foldsim_opt, f + '.in', NO_OP_DUMP,
+                 '--pass-pipeline=builtin.module(symbol-dce,hw-flatten-modules,symbol-dce)', '-o', inlined[-1]])
+            os.remove(f + '.in')
+        times, whole = {}, what == 'whole-inputs'
+        if record is not None:
+            differs, whole = [], record['whole']
+            conditions.update(record['conditions'])
+            times['by function'] = record['by_function']
+        elif not whole:
+            differs = foldscout_function.same_design(foldsim_opt, inlined[0], inlined[1], os.path.join(work, what),
+                                                     like=False, times=times, ordered=True)
+            # (A step that moves wiring across a module's ports -- into the
+            # model of the module that reads it -- leaves no module the one
+            # it was: the two as one module each, likewise.)
+            whole = bool(differs)
+        if whole and record is None:
+            differs = foldscout_function.same_function(foldsim_opt, padded[1], padded[0], [a.top],
+                                                       os.path.join(work, what + '_whole'), conditions=conditions,
+                                                       inside=('logic',), ordered=True)
+            times['by function'] = [a.top]
+        by_function = times.pop('by function', [])
+        if record is None and not differs:
+            keep(dict(whole=whole, conditions=sorted(conditions), by_function=by_function))
+        with open(out('check_times.txt'), 'a') as f:
+            f.write(f'{what}: {time.time() - t0:.2f} s ('
+                    + ('shown before' if record is not None else ', '.join(f'{k} {v:.2f}' for k, v in times.items()))
+                    + (f'; by function: {", ".join(by_function)}' if by_function else '') + ')\n')
+        if differs:
+            print(f'foldsim: {what}: refused: the design it made is not the design before it:', file=sys.stderr)
+            for line in differs[:8]:
+                print('foldsim:     ' + line, file=sys.stderr)
+            for f in ('models.mlir', 'foldsim_sim.sv', 'foldsim_sim.mlir', 'schedule.txt'):
+                if os.path.exists(out(f)):
+                    os.remove(out(f))
+            sys.exit(f'foldsim: {what}: the design it made is not the design it was given: no simulator built')
+        print(f'foldsim: {what}: the design it made is the design before it, '
+              + ('module by module with the models inlined' if not whole else 'every module inlined in the top')
+              + (f' ({", ".join(by_function)} by what they compute: foldsim-equiv)' if by_function else ''),
+              file=sys.stderr)
+        for c in sorted(conditions):
+            print(f'foldsim:     on a condition not checked: {c} (undefined in the design)', file=sys.stderr)
+        at, src = (i, after) if what == 'whole-inputs' else (i + 1, after)
+
+
+def starts_checked(a, foldsim_opt, sim_input, pipeline, out):
+    """(FoldScout) The rewrite of the models that runs AFTER the per-value
+    checks, inside foldsim-fold-static before anything is scheduled -- an
+    early output whose first value follows a run-time key written XOR that
+    value and read XORed back by the key (RuntimeStarts.cpp) -- checked on
+    its own. The step is run alone on the models the fold is given
+    (foldsim-keyed-starts); then both designs, before and after it, are
+    written with every run-time input listed by a key read from its table
+    and the key an input of the top (foldsim-read-keys), every module
+    inlined, and the one after must compute what the one before does
+    (foldscout_function.same_function: foldsim-equiv). The keys are free
+    inputs, so that is the design at every combination of keys; the
+    per-value checks showed the design before the step, bound at a value,
+    to be that value's own. Any difference refuses the build.
+
+    Returns the fold's input and the pipeline from the fold on (the models
+    written first where the pipeline made them on the way). What the fold
+    makes of the models -- the schedule, the links' first frame -- is no
+    design of the same cycle and is not shown here (foldscout_gate.py runs
+    it against the RTL at every value)."""
+    fold_at = next((i for i, step in enumerate(pipeline) if step.startswith('foldsim-fold-static{')), None)
+    listed = getattr(a, 'runtime_inputs', '') or ''
+    if fold_at is None or not (listed or getattr(a, 'runtime_sizes', '') or getattr(a, 'runtime_enables', '')
+                               or getattr(a, 'runtime_instance_inputs', '')):
+        return sim_input, pipeline
+    work = out('steps')
+    os.makedirs(work, exist_ok=True)
+    if fold_at:
+        models = os.path.join(work, 'fold_models.mlir')
+        run([foldsim_opt, sim_input, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipeline[:fold_at])})',
+             '-o', models])
+        sim_input, pipeline = models, pipeline[fold_at:]
+    if not listed and 'foldsim.runtime_inputs' not in open(sim_input).read():
+        return sim_input, pipeline
+    t0 = time.time()
+    inputs = f'{{inputs={listed}}}' if listed else ''
+    after = os.path.join(work, 'keyed-starts_after.mlir')
+    def refused(why):
+        for f in ('models.mlir', 'foldsim_sim.sv', 'foldsim_sim.mlir', 'schedule.txt'):
+            if os.path.exists(out(f)):
+                os.remove(out(f))
+        sys.exit(f'foldsim: keyed-starts: {why}: no simulator built')
+    r = run([foldsim_opt, sim_input, NO_OP_DUMP, f'--pass-pipeline=builtin.module(foldsim-keyed-starts{inputs})',
+             '-o', after], check=False, capture_output=True)
+    n = re.search(r'foldsim-keyed-starts: (\d+) outputs rewritten', r.stderr)
+    if r.returncode or not n:
+        sys.stderr.write(r.stderr)
+        refused('the step did not run alone')
+    if not int(n.group(1)):
+        return sim_input, pipeline
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import foldscout_function
+    conditions, keyed = set(), []
+    for f in (sim_input, after):
+        keyed.append(os.path.join(work, 'keyed-starts_' + ('before' if f == sim_input else 'after') + '_keys.mlir'))
+        r = run([foldsim_opt, f, NO_OP_DUMP,
+                 f'--pass-pipeline=builtin.module(foldsim-pad-array-reads,foldsim-read-keys{inputs})',
+                 '-o', keyed[-1]], check=False, capture_output=True)
+        # (Two tables of one port with other keys: the fold refuses that itself, by name.)
+        if r.returncode and 'lists other keys than another' in r.stderr:
+            return sim_input, pipeline
+        if r.returncode:
+            sys.stderr.write(r.stderr)
+            refused('the design is not written by its keys (foldsim-read-keys), so the step is not shown')
+        conditions.update(re.sub(r'^.*?: warning: (foldsim-[\w-]+: )?', '', l)
+                          for l in r.stderr.splitlines() if ': warning: ' in l)
+    differs = foldscout_function.same_function(foldsim_opt, keyed[1], keyed[0], [a.top],
+                                               os.path.join(work, 'keyed-starts'), conditions=conditions,
+                                               ordered=True)
+    with open(out('check_times.txt'), 'a') as f:
+        f.write(f'keyed-starts: {time.time() - t0:.2f} s ({n.group(1)} outputs; by function: {a.top})\n')
+    if differs:
+        print('foldsim: keyed-starts: refused: the design it made is not the design before it at every key:',
+              file=sys.stderr)
+        for line in differs[:8]:
+            print('foldsim:     ' + line, file=sys.stderr)
+        refused('the design it made is not the design it was given')
+    print(f'foldsim: keyed-starts: {n.group(1)} outputs written XOR their first value: the design it made is the '
+          f'design before it at every key, every module inlined in the top ({a.top} by what it computes: '
+          'foldsim-equiv)', file=sys.stderr)
+    for c in sorted(conditions):
+        print(f'foldsim:     on a condition not checked: {c} (undefined in the design)', file=sys.stderr)
+    return sim_input, pipeline
+
+
+# The normal form two designs are compared in (FoldScout's check of an enable):
+# what nothing reads gone, the ops in the order a walk from the outputs finds
+# them.
+ENABLE_NORMAL = ('canonicalize,hw.module(foldsim-remove-dead-state),canonicalize,cse,foldsim-sort,'
+                 'foldsim-canonical-order')
+
+
+def module_texts(text):
+    """{name: text} of an MLIR file's hw.modules (and its other ops by line)."""
+    mods, name, body = {}, None, []
+    for line in text.splitlines():
+        m = re.match(r'  hw\.module (?:private )?@([\w$.]+)\(', line)
+        if m and name is None:
+            name, body = m.group(1), [line]
+        elif name is not None:
+            body.append(line)
+            if line == '  }':
+                mods[name], name = body, None
+        elif line.startswith('  ') and line.strip():
+            mods.setdefault('<top-level>', []).append(line)
+    return mods
+
+
+def unite_enables(a, foldsim_opt, flat, out):
+    """--runtime-enables: this design (flat but for its classes, at its own
+    value) united with every other value's (foldsim-union-alternatives),
+    then every value checked before anything is built from it: the united
+    design with that value selected (foldsim-bind-alternative) must print as
+    the design elaborated at that value does, both in the same normal form
+    (ENABLE_NORMAL, inner symbols dropped). The parameter must be a macro
+    this run defines at its own value. Any difference refuses the build,
+    with the value, the module and the first lines that differ. Returns the
+    modules of the united design besides the top (its classes: every value's,
+    and the selector foldscout_sel_<PARAM>), and adds the selector's
+    run-time input (param_<PARAM>, a key a value) to --runtime-inputs."""
+    m = re.fullmatch(r'(\w+)=(\d+):(\d+=[^,]+(?:,\d+=[^,]+)*)', a.runtime_enables)
+    if not m:
+        sys.exit(f'--runtime-enables {a.runtime_enables}: not PARAM=VALUE:V=FLAT.MLIR,...')
+    if not a.static:
+        sys.exit('--runtime-enables needs --static')
+    # A united instance whose input differs between values reads a select of each value's drives, by the
+    # selector class's late output: with --stage-levels the instance's class is a staged reader that selects
+    # between late links, which FoldSim's staged read registers time wrongly (a completed build whose values
+    # differ at one value of the enable; the same on plain RTL of that shape). Refused until that is exact.
+    # (FOLDSIM_ENABLES_STAGED: built all the same, for a test that the values then differ.)
+    if (getattr(a, 'stage_levels', 0) or getattr(a, 'stage_levels_class', '')) and not os.environ.get('FOLDSIM_ENABLES_STAGED'):
+        sys.exit('foldsim: --runtime-enables with --stage-levels: refused: a staged class that selects between '
+                 'late links (an enable\'s select of each value\'s drives) reads a stale value; exact without '
+                 '--stage-levels: no simulator built')
+    param, value = m.group(1), int(m.group(2))
+    files = {}
+    # (A file may name this run's own definitions, {NAME}: foldscout's designs at the counts elaborated here.)
+    defs = dict(d.partition('=')[::2] for d in a.define)
+    for x in m.group(3).split(','):
+        v, f = x.split('=', 1)
+        try:
+            f = re.sub(r'\{(\w+)\}', lambda n: defs[n.group(1)], f)
+        except KeyError as e:
+            sys.exit(f'--runtime-enables: {f} names {e}, which this run does not define')
+        if int(v) in files or int(v) == value:
+            sys.exit(f'--runtime-enables: {param}={v} is given twice')
+        files[int(v)] = f
+    listed = []
+    if a.srcs:
+        read_srcs(a.srcs, listed, [], [])
+    first = lambda defs: next((d[2:].partition('=')[2] for d in defs if d[2:].partition('=')[0] == param), None)
+    # (Sources preprocessed with the configuration define it themselves: the
+    # driver that wrote them elaborated this value, and the others' designs
+    # are given.)
+    # (Several parameters as one enable, <A>__<B>...: the value is a combination's number, which
+    # foldscout gives; each parameter must be one this run defines.)
+    parts = param.split('__') if '__' in param else [param]
+    if len(parts) > 1:
+        missing = [p for p in parts if not any(d.partition('=')[0] == p for d in a.define)
+                   and not any(d[2:].partition('=')[0] == p for d in listed)]
+        if missing:
+            sys.exit(f'foldsim: --runtime-enables {param}: {", ".join(missing)} not defined here: no simulator built')
+    elif first(listed) is None and first(['-D' + d for d in a.define]) != str(value):
+        sys.exit(f'foldsim: --runtime-enables {param}={value}: the design is not elaborated at '
+                 f'{param}={value} (--define {param}={value} first): no simulator built')
+    work = out('enables')
+    os.makedirs(work, exist_ok=True)
+    at = lambda f: os.path.join(work, f)
+    own = at(f'{param}_{value}.mlir')
+    with open(own, 'w') as f:
+        f.write(open(flat).read())
+    files[value] = own
+    # (FOLDSCOUT_PR: the class's backends are one interface -- the same ports, names, directions and
+    # widths at every value -- or no region of one static part can hold each of them.)
+    if getattr(a, 'reconfigurable', ''):
+        # Backends whose outputs are the same but whose inputs differ: each given the inputs the others have and it
+        # lacks, unread, driven with zeros at its instances (foldsim-pad-inputs): one interface, the static part
+        # driving every backend's inputs. (The union's check at each value is then against that value's design so
+        # padded: the same circuit, an input more that nothing reads.)
+        for v in sorted(files):
+            others = ','.join(files[w] for w in sorted(files) if w != v)
+            padded = at(f'{param}_{v}_padded.mlir')
+            r = run([foldsim_opt, files[v], NO_OP_DUMP, '--pass-pipeline=builtin.module(foldsim-pad-inputs{'
+                     f'module={a.reconfigurable} like={others}}})', '-o', padded], check=False,
+                    capture_output=True)
+            if r.returncode:
+                why = [l.split('error: ', 1)[-1] for l in r.stderr.splitlines() if 'error' in l][:2]
+                sys.exit(f'foldsim: --reconfigurable {a.reconfigurable}: refused: the backend at {param}={v}: '
+                         + '; '.join(why or ['foldsim-pad-inputs failed']))
+            for line in r.stderr.splitlines():
+                if line.startswith('foldsim-pad-inputs: '):
+                    print(f'foldsim: --reconfigurable: {param}={v}: {line[len("foldsim-pad-inputs: "):]}', file=sys.stderr)
+            files[v] = padded
+        own = files[value]
+        sigs = {}
+        for v, f in sorted(files.items()):
+            m = re.search(r'^  hw\.module (?:private )?@' + re.escape(a.reconfigurable) + r'\((.*?)\)(?: attributes \{.*\})? \{$',
+                          open(f).read(), re.M)
+            if not m:
+                sys.exit(f'foldsim: --reconfigurable {a.reconfigurable}: no class {a.reconfigurable} at {param}={v} '
+                         '(each value must have the class, in one of its backends)')
+            sigs[v] = [p.strip() for p in m.group(1).split(', ')]
+        base = sigs[value]
+        name = lambda p: re.sub(r'^(in|out|inout) %?', '', p).split(' :')[0]
+        for v, sig in sorted(sigs.items()):
+            if sorted(sig) != sorted(base):
+                mine, theirs = {name(p): p for p in base}, {name(p): p for p in sig}
+                diff = ([f'{mine[n]} only at {param}={value}' for n in mine if n not in theirs] +
+                        [f'{theirs[n]} only at {param}={v}' for n in theirs if n not in mine] +
+                        [f'{mine[n]} at {param}={value}, {theirs[n]} at {param}={v}' for n in mine
+                         if n in theirs and mine[n] != theirs[n]])
+                sys.exit(f'foldsim: --reconfigurable {a.reconfigurable}: refused: the backend at {param}={v} is not the '
+                         f'interface of the one at {param}={value}: ' + ('; '.join(diff[:6]) or 'the ports in another order'))
+    variants = ','.join(f'{v}={f}' for v, f in files.items() if v != value)
+    # (Checked as the pass makes it, each value's logic over the state they share apart; the
+    # canonicalizer then makes one of what the values compute alike, a rewrite the check need not
+    # see: its forms depend on what else reads a value, so the united text would differ from each
+    # value's own where nothing it computes does.)
+    united = at('united.mlir')
+    # (FoldScout, beside a count: what the union made at the count's largest value, made here too.)
+    follow = ''
+    if getattr(a, 'runtime_enables_follow', ''):
+        made = json.load(open(a.runtime_enables_follow)).get('modules', [])
+        names = [m['split'] for m in made if 'split' in m] + [m['module'] for m in made if m.get('united')]
+        if names:
+            follow = ' follow=' + ','.join(names)
+        # (And the state the values kept apart there, kept apart here: the pass reads the report.)
+        if any(m.get('apart') for m in made):
+            follow += ' follow-state=' + os.path.abspath(a.runtime_enables_follow)
+    r = run([foldsim_opt, own, NO_OP_DUMP,
+             f'--pass-pipeline=builtin.module(foldsim-union-alternatives{{param={param} value={value} '
+             f'variants={variants} top={a.top} report={out("enables.json")}{follow}}})', '-o', united],
+            check=False)
+    if r.returncode:
+        sys.exit(f'foldsim: --runtime-enables: the values of {param} not united: no simulator built')
+    # (Each value's check reads the united design and writes its own files: several at a time.)
+    spawn, ordered = check_jobs()
+
+    def check_value(v):
+        """Why the united design with `v` selected is not the design at `v`, if so."""
+        mine, ref = at(f'{param}_{v}_selected.mlir'), at(f'{param}_{v}_normal.mlir')
+        bind = f'foldsim-bind-alternative{{param={param} value={v} strip-syms}}'
+        for src, dst in ((files[v], ref), (united, mine)):
+            r = spawn([foldsim_opt, src, NO_OP_DUMP,
+                       f'--pass-pipeline=builtin.module({bind},{ENABLE_NORMAL},{bind},{ENABLE_NORMAL})',
+                       '-o', dst])
+            if r.returncode:
+                return [l for l in r.stderr.strip().splitlines() if 'error' in l][:4] or ['foldsim-opt failed']
+        # (A constant is named for its value and has no operands: where the canonical order puts it
+        # is no part of the circuit. Constants compared as a set, the rest line by line.)
+        def placed(mods):
+            out = {}
+            for name, lines in mods.items():
+                consts = sorted(l for l in lines if re.match(r'\s+%c[\w-]* = hw\.constant ', l))
+                out[name] = [l for l in lines if not re.match(r'\s+%c[\w-]* = hw\.constant ', l)] + consts
+            return out
+        want, got = placed(module_texts(open(ref).read())), placed(module_texts(open(mine).read()))
+        diffs = []
+        for name in sorted(set(want) | set(got)):
+            if name not in got:
+                diffs.append(f'{name}: not in the united design at {param}={v}')
+            elif name not in want:
+                diffs.append(f'{name}: in the united design at {param}={v}, not in the design there')
+            elif want[name] != got[name]:
+                line = next((i for i, (x, y) in enumerate(zip(want[name], got[name])) if x != y),
+                            min(len(want[name]), len(got[name])))
+                diffs.append(f'{name}: differs at line {line + 1}: '
+                             f'`{(want[name] + [""])[line].strip()[:120]}` in the design, '
+                             f'`{(got[name] + [""])[line].strip()[:120]}` united')
+        return diffs
+
+    todo = sorted(files)
+    failed = {}
+    # (The same designs united and checked once a foldscout run -- at a point, again where foldscout
+    # decides more of the models there, and in the build: foldscout_function.shown.)
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import foldscout_function
+    given = [files[v] for v in todo]
+    record, keep = foldscout_function.shown(foldsim_opt, 'union-alternatives', [united] + given, f'{param} {todo}',
+                                            by=os.path.realpath(__file__))
+    for v, diffs in zip(todo, ordered(check_value, todo) if record is None else [[]] * len(todo)):
+        if diffs:
+            failed[v] = diffs
+        else:
+            print(f'foldsim: --runtime-enables: {param}={v}: the united design with {v} selected is the design '
+                  f'elaborated at {param}={v}', file=sys.stderr)
+    if failed:
+        for v in sorted(failed):
+            print(f'foldsim: --runtime-enables: {param}={v}: refused: the united design is not the design\'s:',
+                  file=sys.stderr)
+            for line in failed[v][:8]:
+                print('foldsim:     ' + line, file=sys.stderr)
+        for f in ('models.mlir', 'foldsim_sim.sv', 'foldsim_sim.mlir', 'schedule.txt'):
+            if os.path.exists(out(f)):
+                os.remove(out(f))
+        sys.exit(f'foldsim: --runtime-enables: {param} at ' + ', '.join(f'{param}={v}' for v in sorted(failed))
+                 + ': no simulator built')
+    if record is None:
+        keep({})
+    united_shown = record is not None
+    # (In order of what each op reads first: cse merges an op of two values once its operands are
+    # merged, so a cone the values compute alike over their shared state is one only when visited
+    # after what it reads.)
+    # (Then the selects moved to where the values differ, foldsim-share-alternatives: a cone the values
+    # compute alike but for one operand is one cone over that operand's select. The same kind of rewrite:
+    # sound of any select, after the check.)
+    run([foldsim_opt, united, NO_OP_DUMP,
+         '--pass-pipeline=builtin.module(canonicalize,foldsim-sort,cse,canonicalize,foldsim-sort,cse,canonicalize,'
+         f'foldsim-share-alternatives{{param={param}}},canonicalize,foldsim-sort,cse,canonicalize)', '-o', flat])
+    # What is built, and what every later check takes for the design, is the united design after these
+    # rewrites: each value checked again on it. With the value selected it must be the design elaborated at
+    # that value, module by module: by its text where the canonicalizer leaves it the same, else by what the
+    # module computes (foldsim-equiv, its instances open).
+
+    def check_shared(v):
+        import foldscout_function
+        mine, ref = at(f'{param}_{v}_shared.mlir'), at(f'{param}_{v}_normal.mlir')
+        bind = f'foldsim-bind-alternative{{param={param} value={v} strip-syms}}'
+        # (The design at the value in its normal form: the check above wrote it, where it ran.)
+        for src, dst in ((flat, mine), *([(files[v], ref)] if united_shown else [])):
+            r = spawn([foldsim_opt, src, NO_OP_DUMP,
+                       f'--pass-pipeline=builtin.module({bind},{ENABLE_NORMAL},{bind},{ENABLE_NORMAL})', '-o', dst])
+            if r.returncode:
+                return [l for l in r.stderr.strip().splitlines() if 'error' in l][:4] or ['foldsim-opt failed'], []
+        want, got = module_texts(open(ref).read()), module_texts(open(mine).read())
+        names = [n for n in want if n != '<top-level>']
+        gone = [f'{n}: not in the united design at {param}={v}' for n in names if n not in got] \
+            + [f'{n}: in the united design at {param}={v}, not in the design there' for n in got
+               if n not in want]
+        if gone:
+            return gone, []
+        constants = lambda lines: sorted(l for l in lines if re.match(r'\s+%c[\w-]* = hw\.constant ', l))
+        rest = lambda lines: [l for l in lines if not re.match(r'\s+%c[\w-]* = hw\.constant ', l)]
+        differ = [n for n in names if rest(want[n]) != rest(got[n]) or constants(want[n]) != constants(got[n])]
+        if not differ:
+            return [], []
+        work = at(f'{param}_{v}_function')
+        os.makedirs(work, exist_ok=True)
+        opened = []
+        for src, name in ((mine, 'shared_open.mlir'), (ref, 'design_open.mlir')):
+            dst = os.path.join(work, name)
+            r = spawn([foldsim_opt, src, NO_OP_DUMP, '--pass-pipeline=builtin.module(foldsim-open-instances)',
+                       '-o', dst])
+            if r.returncode:
+                return [r.stderr.strip()[-300:] or 'foldsim-open-instances failed'], []
+            opened.append(dst)
+        return foldscout_function.same_function(foldsim_opt, opened[0], opened[1], differ, work, fields=True), differ
+
+    t0 = time.time()
+    by_function = {}
+    record, keep = foldscout_function.shown(foldsim_opt, 'share-alternatives', [flat] + given, f'{param} {todo}',
+                                            by=os.path.realpath(__file__))
+    if record is not None:
+        by_function = {int(v): d for v, d in record['by_function'].items()}
+    for v, (diffs, differ) in zip(todo, ordered(check_shared, todo) if record is None else ()):
+        if diffs:
+            failed[v] = diffs
+        elif differ:
+            by_function[v] = differ
+    if record is None and not failed:
+        keep(dict(by_function=by_function))
+    with open(out('check_times.txt'), 'a') as f:
+        f.write(f'share-alternatives: {time.time() - t0:.2f} s (' + ('shown before; ' if record is not None else '')
+                + '; '.join(f'{param}={v} by function: {", ".join(d)}' for v, d in by_function.items()) + ')\n')
+    if failed:
+        for v in sorted(failed):
+            print(f'foldsim: --runtime-enables: {param}={v}: refused: the united design with what the values '
+                  'compute alike built once (foldsim-share-alternatives) is not the design\'s:', file=sys.stderr)
+            for line in failed[v][:8]:
+                print('foldsim:     ' + line, file=sys.stderr)
+        for f in ('models.mlir', 'foldsim_sim.sv', 'foldsim_sim.mlir', 'schedule.txt'):
+            if os.path.exists(out(f)):
+                os.remove(out(f))
+        sys.exit(f'foldsim: --runtime-enables: {param} at ' + ', '.join(f'{param}={v}' for v in sorted(failed))
+                 + ': no simulator built')
+    print(f'foldsim: --runtime-enables: {param}: what the values compute alike built once: with each value '
+          'selected still the design elaborated there'
+          + (' (' + '; '.join(f'{param}={v}: {", ".join(d)} by what they compute' for v, d in by_function.items())
+             + ')' if by_function else ''), file=sys.stderr)
+    # (FOLDSIM_PROFILE: an observer of a united module that some values' designs have and others lack is held
+    # at zero while one that lacks it is selected -- its field reports nothing there, and a backend's region
+    # (--reconfigurable) keeps its own observers alone; foldsim-observer-values. Every check above strips
+    # observers, so none changes.)
+    if getattr(a, 'profile', False):
+        # (Written beside and moved over it: foldsim-opt reads its input mapped, and writing over it in place
+        # truncates what it reads -- a bus error on a large design.)
+        r = run([foldsim_opt, flat, NO_OP_DUMP, '--pass-pipeline=builtin.module(foldsim-observer-values{'
+                 f'param={param} values={",".join(f"{v}={files[v]}" for v in sorted(files))} '
+                 f'report={out("observer_values.json")}}})', '-o', flat + '.held'], check=False, capture_output=True)
+        if not r.returncode:
+            os.replace(flat + '.held', flat)
+        if r.returncode:
+            sys.exit('foldsim: --profile: ' + (r.stderr.strip().splitlines() or ['foldsim-observer-values failed'])[-1])
+        for line in r.stderr.splitlines():
+            if line.startswith('foldsim-observer-values: '):
+                print('foldsim: --profile: ' + line[len('foldsim-observer-values: '):], file=sys.stderr)
+    keys = sorted(files)
+    # (FOLDSCOUT_PR --reserve-values: values of no backend yet, keys of the table and the guard all the same,
+    # so a later backend's region fits this static part: --static-part.)
+    keys = sorted(set(keys) | set(reserved_values(a)))
+    table = '/'.join(f'{k}={k}' for k in keys)
+    # (The top's own logic reads it from the selector class; once the models are cut the selector
+    # is taken out and that input listed as the top model's own run-time input: foldsim-tie-selector.)
+    # (Before a size's generalization, where --runtime-sizes added one: the generalized model then
+    # keeps the selected value's input beside the size's, and foldsim-bind-sizes binds the size's alone.
+    # The plain models the size is checked against are tied likewise, and so are the generalized
+    # models checked (sizes_checked: the built models' pipeline before their reads are indexed).)
+    reserve = ','.join(map(str, reserved_values(a)))
+    tie = [f'foldsim-tie-selector{{param={param}' + (f' reserve={reserve}' if reserve else '') + '}',
+           'canonicalize', 'foldsim-sort', 'cse']
+    plain = getattr(a, 'sizes_plain', None)
+    if plain is not None:
+        OPTIMIZE[len(plain):len(plain)] = tie
+        checked = getattr(a, 'sizes_checked', None)
+        if checked is not None:
+            checked[len(plain):len(plain)] = tie
+        plain.extend(tie)
+    else:
+        OPTIMIZE.extend(tie)
+    entries = []
+    # (Each united class takes the selected value on its input foldscout_<PARAM>, tied to this
+    # value's in every instance: the same simulator input feeds it.)
+    # (A class that holds classes is a netlist once cut: its own logic, the model <class>_model, reads
+    # the input.)
+    for mod in json.load(open(out('enables.json')))['modules']:
+        if mod.get('united') and mod['module'] != a.top:
+            model = mod['module'] + ('_model' if mod.get('instances') else '')
+            entries.append(f'{model}:foldscout_{param}=param_{param}@{table}')
+    a.runtime_inputs = ','.join(x for x in (getattr(a, 'runtime_inputs', ''), *entries) if x)
+    # (The fold leaves out the positions of an unselected value's instances: the port that selects.)
+    a.runtime_enable_port = f'param_{param}'
+    # (FOLDSCOUT_MULTISCHED --multi-schedule: the fold once a value of these.)
+    a.enable_values = (param, value, keys)
+    text = open(flat).read()
+    return [n for n in re.findall(r'^  hw\.module (?:private )?@([\w$.]+)\(', text, re.M) if n != a.top]
+
+
+def reserved_values(a):
+    """FOLDSCOUT_PR --reserve-values V,..: the values of the enable a later backend may take."""
+    got = getattr(a, 'reserve_values', '') or ''
+    try:
+        return sorted({int(v) for v in got.split(',') if v.strip()})
+    except ValueError:
+        sys.exit(f'foldsim: --reserve-values {got}: a list of integers')
+
+
+def reconfig_regions(a, foldsim_opt, tool, sim, out):
+    """FOLDSCOUT_PR --reconfigurable CLASS: the union's simulator cut at the class's copy modules
+    (foldsim-reconfig-region; <CLASS>_static, and <CLASS>_copy<j>_static with --copies): <out>/foldsim_sim.sv
+    the static part (the copies external), and each value's region, the copies alone with their select fixed
+    and what the other values compute taken out. Every region has the static part's ports for each copy
+    (checked here) and the union's timing; each value's exactness is the union's (--runtime-enables checked
+    it before the build)."""
+    m = re.fullmatch(r'(\w+)=(\d+):(\d+=[^,]+(?:,\d+=[^,]+)*)', a.runtime_enables)
+    param = m.group(1)
+    values = sorted({int(m.group(2))} | {int(e.split('=', 1)[0]) for e in m.group(3).split(',')})
+    cls = a.reconfigurable
+    select, port = f'foldscout_{param}', f'param_{param}'
+    sim_text = open(sim).read()
+    copies = re.findall(r'^  hw\.module (?:private )?@(' + re.escape(cls) + r'(?:_copy\d+)?_static)\(', sim_text, re.M)
+    if not copies:
+        sys.exit(f'foldsim: --reconfigurable {cls}: no copy module {cls}_static in the simulator')
+    cut = lambda mod, keep: f'foldsim-reconfig-region{{module={mod} input={select} port={port} keep={keep}}}'
+    static_mlir = out('foldsim_sim_static.mlir')
+    run([foldsim_opt, sim, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(cut(c, "static") for c in copies)})',
+         '-o', static_mlir])
+    run([tool('firtool'), '--format=mlir', static_mlir,
+         '--add-vivado-ram-address-conflict-synthesis-bug-workaround', '-o', out('foldsim_sim.sv')])
+    # Each copy instance a hierarchy of its own through synthesis and implementation, its ports kept: the cell
+    # a reconfigurable partition becomes (the DFX flow's child RP), whatever a backend leaves unread or constant.
+    text = open(out('foldsim_sim.sv')).read()
+    text, kept = re.subn(r'^(\s*)((?:' + '|'.join(map(re.escape, copies)) + r') \w+ \()', r'\1(* keep_hierarchy = "yes", '
+                         r'dont_touch = "true" *)\n\1\2', text, flags=re.M)
+    open(out('foldsim_sim.sv'), 'w').write(text)
+    # --static-part: this build's static part must be the earlier one's, bit for bit (then every region of
+    # either build fits it: each region is exact against its own union, cut from one static netlist).
+    old_part = getattr(a, 'static_part', '')
+    if old_part:
+        # (Compared without the locators firtool writes, the files' paths, which differ from build to build.)
+        netlist = lambda f: ([re.sub(r'\s*// \S+\.mlir:\d+:\d+.*$', '', l) for l in open(f).read().splitlines()]
+                             if os.path.exists(f) else [])
+        mine, theirs = netlist(out('foldsim_sim.sv')), netlist(os.path.join(old_part, 'foldsim_sim.sv'))
+        if mine != theirs:
+            import difflib
+            diff = [l for l in difflib.unified_diff(theirs, mine, 'old', 'new', n=0, lineterm='')
+                    if l[:1] in '+-' and l[:3] not in ('+++', '---')]
+            # (Nothing of this build left to be taken for a region of the old static part.)
+            for f in ('foldsim_sim.sv', 'reconfig.json'):
+                if os.path.exists(out(f)):
+                    os.remove(out(f))
+            shutil.rmtree(out('regions'), ignore_errors=True)
+            sys.exit(f'foldsim: --static-part {old_part}: refused: this build\'s static part is not that one '
+                     f'({len(diff)} lines differ, first: {diff[:1]}): the new backend changes what stays on the FPGA '
+                     f'(its schedule, the logic that follows the value outside {cls}, or its observers beyond the old '
+                     'row: --profile-spare): rebuild the static part')
+    def sig(text, mod):
+        m = re.search(r'hw\.module(?:\.extern)?(?: private)? @' + re.escape(mod) + r'\((.*?)\)(?: attributes|\s*\{|\n)',
+                      text)
+        return m.group(1) if m else None
+    static_text = open(static_mlir).read()
+    regions = []
+    for v in values:
+        d = out(os.path.join('regions', cls, f'{param}_{v}'))
+        os.makedirs(d, exist_ok=True)
+        files, modules, regs, mems = [], [], 0, 0
+        for c in copies:
+            rm = os.path.join(d, f'{c}.mlir')
+            run([foldsim_opt, sim, NO_OP_DUMP, '--pass-pipeline=builtin.module(' + cut(c, 'region').replace('}', f' value={v}}}')
+                 + ',hw.module(canonicalize,foldsim-remove-dead-state,canonicalize),cse)', '-o', rm])
+            got, want = sig(open(rm).read(), c), sig(static_text, c)
+            if got != want:
+                sys.exit(f'foldsim: --reconfigurable {cls}: the region of {param}={v} has other ports than the '
+                         f'static part\'s {c}:\n  {got}\n  {want}')
+            sv = os.path.join(d, f'{c}.sv')
+            run([tool('firtool'), '--format=mlir', rm,
+                 '--add-vivado-ram-address-conflict-synthesis-bug-workaround', '-o', sv])
+            # The region's own modules (its memories) prefixed by the copy's name: one name space with the
+            # static part, whatever region is loaded beside it.
+            text = open(sv).read()
+            own = [n for n in re.findall(r'^module (\w+)\(', text, re.M) if n != c]
+            for n in own:
+                text = re.sub(r'\b' + re.escape(n) + r'\b', f'{c}__{n}', text)
+            open(sv, 'w').write(text)
+            mlir = open(rm).read()
+            files.append(os.path.relpath(sv, out('')))
+            modules += [c] + [f'{c}__{n}' for n in own]
+            regs += len(re.findall(r'= seq\.firreg ', mlir))
+            mems += len(re.findall(r'= seq\.firmem ', mlir))
+        regions.append({'value': v, 'sv': files, 'modules': modules, 'registers': regs, 'memories': mems})
+    instances = {c: re.findall(r'hw\.instance "([^"]+)"(?: sym @\S+)? @' + re.escape(c) + r'\(', static_text)
+                 for c in copies}
+    with open(out('reconfig.json'), 'w') as f:
+        json.dump({'class': cls, 'copies': instances, 'param': param, 'port': port,
+                   'guard': f'{port}_unlisted', 'static': 'foldsim_sim.sv', 'regions': regions,
+                   'reserved': reserved_values(a),
+                   # (A region's profile stream is decoded with the JSON of the build that made it: two later builds
+                   # against one static part each lay out their own new observers in its spare.)
+                   **({'profile_json': os.path.abspath(out('foldsim_sim.json'))} if getattr(a, 'profile', False) else {}),
+                   **({'static_part': os.path.abspath(old_part)} if old_part else {})}, f, indent=1)
+    print(f'foldsim: --reconfigurable {cls}: the static part in {out("foldsim_sim.sv")} (copies '
+          f'{", ".join(f"{c} x{len(i)}" for c, i in instances.items())}), a region a value of {param}: ' +
+          ', '.join(f'{r["value"]} ({r["registers"]} registers, {r["memories"]} memories)' for r in regions),
+          file=sys.stderr)
+
+
+def schedule_profile(step, out, n, path=None):
+    """FOLDSCOUT_MULTISCHED with --profile: the fold `step` of schedule `n` writes its profile sources to a file of
+    its own (`path`, by default <out>/profile_sources_s<n>.json; united by unite_schedule_profiles), and with
+    --profile-self numbers
+    its self record (profile-schedule=<n>: the record's `schedule` field, the selected schedule's in the united
+    simulator)."""
+    if ' profile-report=' not in step:
+        return step
+    path = path or out(f'profile_sources_s{n}.json')
+    step = re.sub(r' profile-report=\S+?(?=[ }])', f' profile-report={path}', step)
+    if re.search(r' profile-self(?=[ }])', step):
+        step = step[:-1] + f' profile-schedule={n}}}'
+    return step
+
+
+def unite_schedule_profiles(a, out, schedules, port, paths=None, merged=False):
+    """FOLDSCOUT_MULTISCHED with --profile: the schedules' profile sources (schedule_profile's files) as the united
+    simulator's <out>/profile_sources.json. Its outputs are the selected schedule's simulator's (foldsim-union-
+    schedules), so a run's stream is that schedule's: the observers' sources must be one for every schedule (the
+    stream does not say whose an observer's row is), else refused by name. The self record (--profile-self) says
+    its schedule (`schedule`), so each schedule's own accounting is kept: `self.schedules`, a schedule each
+    ({schedule, port, keys, others, ii, copies, configs}: `others`, the schedule of every key no other lists), each
+    configuration named as its schedule's run (the enable's value=<key>, or schedule=<n> of a group of keys).
+    `schedules`: [(n, keys, others, name part)]; `paths`: schedule -> its file. `merged`: the observers' sources
+    are <out>/profile_sources.json already (--multi-schedule: the longest value's, merged by presence in main),
+    so only the self record is united here."""
+    texts = {}
+    for n, _, _, _ in schedules:
+        path = paths[n] if paths else out(f'profile_sources_s{n}.json')
+        if not os.path.exists(path):
+            sys.exit(f'foldsim: --profile with several schedules: schedule {n} wrote no profile sources')
+        texts[n] = json.load(open(path))
+    first = schedules[0][0]
+    if merged:
+        base = {k: v for k, v in json.load(open(out('profile_sources.json'))).items() if k != 'self'}
+    else:
+        base = {k: v for k, v in texts[first].items() if k != 'self'}
+    for n, _, _, _ in ([] if merged else schedules[1:]):
+        mine = {k: v for k, v in texts[n].items() if k != 'self'}
+        if mine != base:
+            what = sorted(k for k in set(mine) | set(base) if mine.get(k) != base.get(k))
+            sys.exit(f'foldsim: --profile with several schedules ({port}): the schedules\' observers differ (schedule '
+                     f'{first} and {n}: {", ".join(what)}): not supported (a run\'s stream is the selected '
+                     'schedule\'s, and its rows do not say whose; one set of sources is decoded)')
+    prof = dict(base)
+    if 'self' in texts[first]:
+        common = ('id', 'kind', 'words', 'fields', 'width', 'values')
+        head = {k: texts[first]['self'][k] for k in common if k in texts[first]['self']}
+        prof['self'] = dict(head, port=port, schedules=[])
+        for n, keys, others, part in schedules:
+            me = texts[n].get('self')
+            if me is None or {k: me[k] for k in common if k in me} != head or me.get('schedule') != n:
+                sys.exit(f'foldsim: --profile-self with several schedules ({port}): schedule {n}\'s self record is '
+                         'not of the others\' layout: not supported')
+            configs = []
+            for c in me['configs']:
+                name = c['name'] if part in c['name'].split(';') else \
+                    (part if c['name'] == '-' else f'{c["name"]};{part}')
+                configs.append(dict(c, name=name))
+            prof['self']['schedules'].append({'schedule': n, 'keys': [int(k) for k in keys], 'others': others,
+                                              'ii': me['ii'], 'copies': me['copies'], 'configs': configs})
+    with open(out('profile_sources.json'), 'w') as f:
+        json.dump(prof, f)
+
+
+def multi_schedule(a, foldsim_opt, sim_input, pipeline, sim, out):
+    """FOLDSCOUT_MULTISCHED --multi-schedule: the simulator of a run-time enable
+    with each value scheduled on its own. The models are made once; the fold
+    (and what follows it in `pipeline`) runs once a value of the enable, with
+    enable-schedule=<key>: that value's instances alone, each model's late
+    outputs as the model bound at that value computes them, so that value's
+    own frame (<out>/schedule_<PARAM>_<KEY>.txt). foldsim-union-schedules
+    then unites the values' simulators (the copies one where the values'
+    agree; each value's sequencer and links; the outputs the selected
+    value's, by param_<PARAM>). schedule.txt: each value's frame, then each
+    value's report."""
+    param, value, keys = a.enable_values
+    fold_at = next(i for i, step in enumerate(pipeline) if step.startswith('foldsim-fold-static{'))
+    if fold_at:
+        models = out('models_enables.mlir')
+        run([foldsim_opt, sim_input, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipeline[:fold_at])})',
+             '-o', models])
+        sim_input, pipeline = models, pipeline[fold_at:]
+    fold = pipeline[0]
+    # (The state planner's report and its refold are the one-schedule build's: not asked for here.)
+    fold = re.sub(r' state-scratch-report=\S+?(?=[ }])', '', fold)
+    files, frames, reports, unforwarded, steps = {}, {}, {}, set(), {}
+    for k in keys:
+        rep = out(f'schedule_{param}_{k}.txt')
+        step = re.sub(r' report=\S+?(?=[ }])', f' report={rep}', fold)
+        if ' report=' not in step:
+            step = step[:-1] + f' report={rep}}}'
+        step = step[:-1] + f' enable-schedule={k}}}'
+        # (FOLDSIM_PROFILE: each value's own profile report, merged below: the instances each value has.)
+        step = schedule_profile(step, out, k, out(f'profile_sources_{param}_{k}.json'))
+        # (A fixed design's value: its instances, all of them, with no count.)
+        if str(k) in getattr(a, 'enable_fixed', '').split(','):
+            step = re.sub(r' (runtime-counts|count-read-first)=\S+?(?=[ }])', '', step)
+        files[k] = out(f'foldsim_sim_{param}_{k}.mlir')
+        r, why = run_why([foldsim_opt, sim_input, NO_OP_DUMP,
+                          f'--pass-pipeline=builtin.module({",".join([step] + pipeline[1:])})', '-o', files[k]])
+        if r.returncode:
+            # (A read forwarded past a wire may be one the fold refuses -- a counted instance reading a
+            # later one, which the instance between them made a read of its own: the value folded as the
+            # netlist has it.)
+            step = step[:-1] + ' enable-schedule-forward=false}'
+            unforwarded.add(k)
+            print(f'foldsim: --multi-schedule: {param}={k}: not scheduled with reads forwarded past wires: '
+                  'folded without', file=sys.stderr)
+            r, why = run_why([foldsim_opt, sim_input, NO_OP_DUMP,
+                              f'--pass-pipeline=builtin.module({",".join([step] + pipeline[1:])})', '-o', files[k]])
+        if r.returncode:
+            sys.exit(f'foldsim: --multi-schedule: {param}={k} not scheduled{why}: no simulator built')
+        steps[k] = step
+        reports[k] = open(rep).read()
+        ii = re.search(r'II = (\d+)', reports[k])
+        frames[k] = int(ii.group(1)) if ii else 0
+        # (Reads forwarded past an instance that is a wire at the value change which producer each
+        # reader waits for, which can place otherwise: the value folded again without, the shorter kept;
+        # at the same frame, without -- the netlist as the other values have it, whose state and links
+        # the united simulator then shares more of.)
+        if re.search(r'^enable-schedule: \d+ outputs that are wires', reports[k], re.M):
+            alt = out(f'foldsim_sim_{param}_{k}.noforward.mlir')
+            arep = rep + '.noforward'
+            astep = step.replace(f' report={rep}', f' report={arep}')[:-1] + ' enable-schedule-forward=false}'
+            # (--profile: its sources to a file of their own, the kept fold's taken.)
+            prof = out(f'profile_sources_{param}_{k}.json')
+            astep = astep.replace(f' profile-report={prof}', f' profile-report={prof}.noforward')
+            r = run([foldsim_opt, sim_input, NO_OP_DUMP,
+                     f'--pass-pipeline=builtin.module({",".join([astep] + pipeline[1:])})', '-o', alt], check=False)
+            aii = re.search(r'II = (\d+)', open(arep).read()) if not r.returncode and os.path.exists(arep) else None
+            if aii and int(aii.group(1)) <= frames[k]:
+                print(f'foldsim: --multi-schedule: {param}={k}: II {aii.group(1)} without reads forwarded past '
+                      f'wires (with: {frames[k]}): kept', file=sys.stderr)
+                os.replace(alt, files[k])
+                os.replace(arep, rep)
+                if os.path.exists(prof + '.noforward'):
+                    os.replace(prof + '.noforward', prof)
+                steps[k] = astep.replace(f' report={arep}', f' report={rep}').replace(
+                    f' profile-report={prof}.noforward', f' profile-report={prof}')
+                unforwarded.add(k)
+                reports[k] = open(rep).read()
+                frames[k] = int(aii.group(1))
+            else:
+                for f in (alt, arep, prof + '.noforward'):
+                    if os.path.exists(f):
+                        os.remove(f)
+    # (One sequencer: a value whose frame takes a narrower position counter than the longest value's is
+    # folded again with the longest's width, so that the values' positions are one register and their
+    # tables are read alike in the united simulator; its frame is unchanged.)
+    most = max(frames.values())
+    for k in keys:
+        if frames[k] and frames[k].bit_length() < most.bit_length():
+            step = steps[k][:-1] + f' enable-schedule-frame={most}}}'
+            run([foldsim_opt, sim_input, NO_OP_DUMP,
+                 f'--pass-pipeline=builtin.module({",".join([step] + pipeline[1:])})', '-o', files[k]])
+    variants = ','.join(f'{k}={files[k]}' for k in keys if k != value)
+    r, why = run_why([foldsim_opt, files[value], NO_OP_DUMP,
+                      f'--pass-pipeline=builtin.module(foldsim-union-schedules{{param={param} value={value} '
+                      f'variants={variants} port=param_{param} report={out("schedules.json")}}},'
+                      f'canonicalize,foldsim-sort,cse)', '-o', sim])
+    if r.returncode:
+        sys.exit(f'foldsim: --multi-schedule: the values\' simulators of {param} not united{why}: no simulator built')
+    # (FOLDSIM_PROFILE: the base profile report, the value's with the most instances; the others' merged by
+    # presence where the JSON is written.)
+    reps = {k: out(f'profile_sources_{param}_{k}.json') for k in keys}
+    reps = {k: f for k, f in reps.items() if os.path.exists(f)}
+    if reps:
+        size = lambda f: sum(len(s.get('instances', [])) for s in json.load(open(f))['sources'])
+        shutil.copyfile(max(reps.values(), key=size), out('profile_sources.json'))
+    # The modes of the union's timing (flow/v80/key_modes.tcl): a mode a united value, the simulator's register
+    # of the selected schedule at it.
+    with open(out('schedules.json')) as f:
+        united = json.load(f).get('values', [])
+    if getattr(a, 'profile', False):
+        unite_schedule_profiles(a, out, [(k, [k], False, f'value={k}') for k in keys], f'param_{param}',
+                                {k: out(f'profile_sources_{param}_{k}.json') for k in keys}, merged=True)
+    with open(out('foldsim_modes.txt'), 'w') as f:
+        f.write('# Generated by foldsim (--multi-schedule). Do not edit. Read by flow/v80/key_modes.tcl.\n')
+        for k in united:
+            f.write(f'mode param_{param} = {k}\nselect foldscout_schedule_{param} {k}\nkey param_{param} {k}\n')
+    most = max(frames.values())
+    # (The SLR check refolds the longest value's schedule: schedule.txt's II.)
+    longest = next(k for k in keys if frames[k] == most)
+    a.multi_schedule_longest = f' enable-schedule={longest}' + (' enable-schedule-forward=false'
+                                                                 if longest in unforwarded else '')
+    with open(out('schedule.txt'), 'w') as f:
+        f.write(f'foldsim-fold-static: II = {most}\n')
+        f.write(f'separate schedules (FOLDSCOUT_MULTISCHED) param_{param}: '
+                + ', '.join(f'{k}: II {frames[k]}' for k in keys) + '\n')
+        for k in keys:
+            f.write(f'\n== param_{param} = {k}\n{reports[k]}')
+    print(f'foldsim: --multi-schedule: param_{param}: '
+          + ', '.join(f'{k}: II {frames[k]}' for k in keys), file=sys.stderr)
+
+
+def key_schedules(a, foldsim_opt, sim_input, pipeline, sim, out):
+    """FOLDSCOUT_MULTISCHED --key-schedules: a schedule a group of a run-time
+    port's keys, beside the one schedule of every key. The models are made
+    once. The fold runs once with no group (every key's schedule, exact at
+    every key) and once a group with schedule-keys=<port>=<keys>: each model's
+    late outputs as its run-time inputs' values over the group's keys make
+    them, a count listed on the port at the group's counts alone
+    (<out>/schedule_keys_<G>.txt; 0: every key's). The instances a group's
+    counts leave out stay in its design, so that its copies are every key's,
+    and are laid out of its frame, which is that of its instances alone (the
+    fold's, at positions every count leaves out). A group whose schedule is
+    not shorter at its counts than every key's is left out: its keys keep
+    that one. Every fold builds a class's copy for the least state gap and
+    the shortest frame of any of the schedules, so that the copy is one
+    module in all of them and foldsim-union-schedules keeps it one; the
+    simulators are united as --multi-schedule unites an enable's values', the
+    group selected by the first port's key (no input is added)."""
+    groups = [[]]
+    for text in a.key_schedules.split('|'):
+        ports = []
+        for part in text.strip().split(';'):
+            port, _, keys = part.strip().partition('=')
+            if not re.fullmatch(r'\w+', port) or not re.fullmatch(r'\d+(/\d+)*', keys):
+                sys.exit(f'foldsim: --key-schedules: \'{part}\' is not <port>=<key>/<key>...')
+            ports.append((port, keys.split('/')))
+        groups.append(ports)
+    port = groups[1][0][0]
+    select = {}
+    for g, ports in enumerate(groups):
+        if not g:
+            continue
+        if ports[0][0] != port:
+            sys.exit(f'foldsim: --key-schedules: every group lists the keys of {port} first (the port that selects)')
+        for k in ports[0][1]:
+            if k in select:
+                sys.exit(f'foldsim: --key-schedules: {port} = {k} is in two groups')
+            select[k] = g
+    fold_at = next(i for i, step in enumerate(pipeline) if step.startswith('foldsim-fold-static{'))
+    if fold_at:
+        models = out('models_keys.mlir')
+        run([foldsim_opt, sim_input, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipeline[:fold_at])})',
+             '-o', models])
+        sim_input, pipeline = models, pipeline[fold_at:]
+    fold = re.sub(r' state-scratch-report=\S+?(?=[ }])', '', pipeline[0])
+    keyed = lambda g: (' schedule-keys=' + ','.join(f'{p}={"/".join(ks)}' for p, ks in groups[g])) \
+        if groups[g] else ''
+    name = lambda g: f'{port} = {"/".join(groups[g][0][1])}' if g else 'every key'
+
+    def step_of(g, more):
+        rep = out(f'schedule_keys_{g}.txt')
+        step = re.sub(r' report=\S+?(?=[ }])', f' report={rep}', fold)
+        if ' report=' not in step:
+            step = step[:-1] + f' report={rep}}}'
+        return rep, schedule_profile(step[:-1] + keyed(g) + more + '}', out, g)
+    # The counts the port's keys list (a count listed on the port that selects), for the groups' frames.
+    counts = {}
+    m = re.search(r'runtime-counts=\S*?=' + re.escape(port) + r'@([\d=/]+)', fold)
+    if m:
+        counts = dict(row.split('=') for row in m.group(1).split('/'))
+
+    def frames_at(text, keys):
+        """The schedule's frames at the counts of `keys` (every line of each count), or its II."""
+        at = sorted({counts[k] for k in keys if k in counts}, key=int)
+        lines = [int(f) for c in at for f in re.findall(rf'count {c}: frame (\d+)', text)]
+        ii = re.search(r'II = (\d+)', text)
+        return lines or [int(ii.group(1)) if ii else 0]
+    # Each schedule first, without a simulator: the groups kept, and the copies' shape.
+    gaps, shortest, texts = {}, 0, {}
+    shorter = lambda x, y: len(x) == len(y) and all(p <= q for p, q in zip(x, y)) and sum(x) < sum(y)
+
+    def scheduled(g):
+        rep, step = step_of(g, ' schedule-only')
+        r, why = run_why([foldsim_opt, sim_input, NO_OP_DUMP, f'--pass-pipeline=builtin.module({step})', '-o',
+                          os.devnull])
+        if r.returncode:
+            sys.exit(f'foldsim: --key-schedules: {name(g)} not scheduled{why}: no simulator built')
+        return open(rep).read()
+    for g in range(len(groups)):
+        texts[g] = scheduled(g)
+    kept = [0]
+    for g in range(1, len(groups)):
+        own, every = frames_at(texts[g], groups[g][0][1]), frames_at(texts[0], groups[g][0][1])
+        if shorter(own, every):
+            kept.append(g)
+        else:
+            print(f'foldsim: --key-schedules: {name(g)}: its own schedule is not shorter at its keys '
+                  f'({"/".join(map(str, own))} against {"/".join(map(str, every))}): every key\'s kept there',
+                  file=sys.stderr)
+            os.remove(out(f'schedule_keys_{g}.txt'))
+    if len(kept) < 2:
+        print('foldsim: --key-schedules: no group\'s own schedule is shorter: one schedule', file=sys.stderr)
+        os.replace(out('schedule_keys_0.txt'), out('schedule.txt'))
+        run([foldsim_opt, sim_input, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipeline)})', '-o', sim])
+        return
+    for g in kept:
+        for cls, gap in re.findall(r'^  (\S+) x\d+ .*?state gap (-?\d+)', texts[g], re.M):
+            gaps[cls] = min(gaps.get(cls, int(gap)), int(gap))
+        for n in re.findall(r'(?:II =|: frame) (\d+)', texts[g]):
+            shortest = min(shortest or int(n), int(n))
+    # (A ring where every kept schedule passes the copy's instances in a ring order.)
+    rings = None
+    for g in kept:
+        m = re.search(r'^  copy rings:(.*)$', texts[g], re.M)
+        mine = set(m.group(1).split()) if m else set()
+        rings = mine if rings is None else rings & mine
+    shape = (' copy-state-gaps=' + ','.join(f'{n}:{g}' for n, g in sorted(gaps.items())) if gaps else '') \
+        + (' copy-rings=' + ','.join(sorted(rings)) if gaps and rings else '') + f' copy-frame={shortest}'
+    files, frames, reports, steps = {}, {}, {}, {}
+    for g in kept:
+        rep, step = step_of(g, shape)
+        files[g] = out(f'foldsim_sim_keys_{g}.mlir')
+        r, why = run_why([foldsim_opt, sim_input, NO_OP_DUMP,
+                          f'--pass-pipeline=builtin.module({",".join([step] + pipeline[1:])})', '-o', files[g]])
+        if r.returncode:
+            sys.exit(f'foldsim: --key-schedules: {name(g)} not built with the copies of every schedule{why}: '
+                     'no simulator built')
+        steps[g] = step
+        reports[g] = open(rep).read()
+        ii = re.search(r'II = (\d+)', reports[g])
+        frames[g] = int(ii.group(1)) if ii else 0
+    # (One sequencer: the position counter as wide as the longest schedule's, as --multi-schedule.)
+    most = max(frames.values())
+    for g in frames:
+        if frames[g] and frames[g].bit_length() < most.bit_length():
+            step = steps[g][:-1] + f' enable-schedule-frame={most}}}'
+            run([foldsim_opt, sim_input, NO_OP_DUMP,
+                 f'--pass-pipeline=builtin.module({",".join([step] + pipeline[1:])})', '-o', files[g]])
+    variants = ','.join(f'{g}={files[g]}' for g in kept if g)
+    table = '/'.join(f'{k}={g if g in kept else 0}' for k, g in select.items())
+    r, why = run_why([foldsim_opt, files[0], NO_OP_DUMP,
+                      f'--pass-pipeline=builtin.module(foldsim-union-schedules{{param=KEYS_{port} value=0 '
+                      f'variants={variants} port={port} select={table} report={out("schedules.json")}}},'
+                      f'canonicalize,foldsim-sort,cse)', '-o', sim])
+    if r.returncode:
+        sys.exit(f'foldsim: --key-schedules: the schedules\' simulators of {port} not united{why}: no simulator built')
+    if getattr(a, 'profile', False):
+        # (Every schedule's keys: a kept group's own; every key's (0) those of the groups not kept, and any key
+        # no group lists.)
+        for g in range(1, len(groups)):
+            if g not in kept and os.path.exists(out(f'profile_sources_s{g}.json')):
+                os.remove(out(f'profile_sources_s{g}.json'))
+        unite_schedule_profiles(a, out, [(g, groups[g][0][1] if g else [k for k, h in select.items() if h not in kept],
+                                          not g, f'schedule={g}') for g in kept], port)
+    # The modes of the union's timing (flow/v80/key_modes.tcl): the value the simulator's register of the selected
+    # schedule holds, and the keys each kept schedule serves. Every other key's are known where the port lists its
+    # keys as a count's; else that mode names none.
+    with open(out('foldsim_modes.txt'), 'w') as f:
+        f.write('# Generated by foldsim (--key-schedules). Do not edit. Read by flow/v80/key_modes.tcl.\n')
+        own = {k for g in kept if g for k in groups[g][0][1]}
+        for g in kept:
+            f.write(f'mode {name(g)}\n')
+            f.write(f'select foldscout_schedule_KEYS_{port} {g}\n')
+            if g:
+                for p, ks in groups[g]:
+                    f.write(f'key {p} {" ".join(ks)}\n')
+            elif counts:
+                f.write(f'key {port} {" ".join(k for k in sorted(set(counts) | set(select), key=int) if k not in own)}\n')
+    # (The SLR check refolds every key's schedule: the copies are its.)
+    a.multi_schedule_longest = shape
+    # (A group's frame: the longest any of its counts runs -- its fold's II also holds the positions of the
+    # instances its counts leave out, which no count runs.)
+    runs = {g: max(frames_at(reports[g], groups[g][0][1])) if g else frames[g] for g in kept}
+    with open(out('schedule.txt'), 'w') as f:
+        f.write(f'foldsim-fold-static: II = {max(runs.values())}\n')
+        f.write('separate schedules (FOLDSCOUT_MULTISCHED, a group of keys each) '
+                + ', '.join(f'{name(g)}: II {runs[g]}' for g in kept) + '\n')
+        for g in kept:
+            f.write(f'\n== {name(g)}\n{reports[g]}')
+    print('foldsim: --key-schedules: ' + ', '.join(f'{name(g)}: II {runs[g]}' for g in kept), file=sys.stderr)
 
 
 def frame_options(a):
@@ -645,6 +2071,15 @@ def frame_options(a):
         fold += ' bubbles'
     if getattr(a, 'profile', False):
         fold += f' profile profile-report={os.path.join(a.out, "profile_sources.json")}'
+        # (FOLDSCOUT_PR spare lanes: the class's row ends in zero bits for a later backend's observers; a later
+        # build against that static part keeps its row, new fields in the spare.)
+        if getattr(a, 'profile_spare', ''):
+            fold += f' profile-spare={a.reconfigurable}:{a.profile_spare}'
+        if getattr(a, 'static_part', ''):
+            fold += f' profile-layout={os.path.abspath(os.path.join(a.static_part, "profile_sources.json"))}'
+        # (FOLDSCOUT_PR pin cut: the class's tap valid, instance and target cycle kept in the static part.)
+        if getattr(a, 'profile_static_tick', False):
+            fold += f' profile-static-tick={a.reconfigurable}'
         if getattr(a, 'profile_self', False):
             fold += f' profile-self profile-tick-bits={getattr(a, "profile_tick_bits", 16)}'
         # (C2 cost cut (c): the classes whose observers are kept in one row an instance.)
@@ -680,6 +2115,18 @@ def frame_options(a):
                 fold += f' trace-delta-bits={a.trace_delta_bits}'
         elif getattr(a, 'trace_batch', None) is not None or getattr(a, 'trace_delta_bits', None) is not None:
             sys.exit('foldsim: --trace-batch and --trace-delta-bits go with --trace-compact')
+    if getattr(a, 'runtime_counts', ''):
+        fold += f' runtime-counts={a.runtime_counts}'
+    if getattr(a, 'count_read_first', None):
+        fold += f' count-read-first={",".join(a.count_read_first)}'
+    if getattr(a, 'runtime_latencies', ''):
+        fold += f' runtime-latencies={a.runtime_latencies}'
+    if getattr(a, 'runtime_chains', ''):
+        fold += f' runtime-chains={a.runtime_chains}'
+    if getattr(a, 'runtime_inputs', ''):
+        fold += f' runtime-inputs={a.runtime_inputs}'
+    if getattr(a, 'runtime_enable_port', ''):
+        fold += f' runtime-enable={a.runtime_enable_port}'
     if getattr(a, 'ready_ahead', False):
         fold += ' ready-ahead'
     if getattr(a, 'advance_partials', False):
@@ -3324,14 +4771,149 @@ def build_parser():
                          'environment input under --slr-group-env (the first in the level, kept whole; the second '
                          'replicated into each SLR group that reads it), the room compare after them; the term then '
                          'asks for six entries more (fold-static room-regions)')
+    ap.add_argument('--runtime-latencies', default='', metavar='MODEL:K:MIN,...',
+                    help='with --static: folded pipelines (fold<K> of MODEL) whose latency is a run-time '
+                         'input of the simulator (latency_<model>_fold<K>), from MIN to the design\'s '
+                         '(foldsim-fold-static runtime-latencies)')
+    ap.add_argument('--runtime-chains', default='', metavar='MODEL:C:MIN,...',
+                    help='with --static: reset shift chains (group C of MODEL) whose depth is a run-time '
+                         'input of the simulator (latency_<model>_chain<C>), from MIN to the design\'s '
+                         '(foldsim-fold-static runtime-chains)')
+    ap.add_argument('--runtime-inputs', default='', metavar='MODEL:INPUT[=PORT][@KEY=VALUE/...],...',
+                    help='with --static: model inputs tied to a constant in the design that an input PORT of '
+                         'the simulator feeds instead, held from before the target\'s reset: its value, or '
+                         'with a list the key (a parameter\'s value) whose listed value the input takes '
+                         '(foldsim-fold-static runtime-inputs)')
+    ap.add_argument('--runtime-sizes', default='', metavar='MODEL[+MODEL...]:PARAM=VALUE:V=MODELS.MLIR,...',
+                    help='with --static: MODEL as one model for several values of the size parameter PARAM '
+                         '(a depth, a number of entries): this design\'s (at VALUE, as --define sets it) and '
+                         'those of the other values V, each from the models `--models-only` wrote at it. The '
+                         'constants that follow the parameter become run-time inputs, fed from the '
+                         'simulator\'s input param_<PARAM> (foldsim-generalize-sizes; <out>/sizes_<MODEL>.json). '
+                         'Every value is checked before anything is scheduled or built: the generalized model '
+                         'with its constants bound must be the model the design elaborates there, or the build '
+                         'is refused with what differs (<out>/sizes)')
+    ap.add_argument('--runtime-sizes-extra', default='', metavar='MODEL:V:INPUT=NUMBER,...',
+                    help='with --runtime-sizes: more values V of the parameter, each with the number every '
+                         'run-time input of MODEL takes there (foldsim-generalize-sizes extra): values without '
+                         'an elaboration of the same logic to generalize from. Each is checked against the '
+                         'design elaborated here with --define PARAM=V')
+    ap.add_argument('--runtime-sizes-checked', default='', metavar='V,...',
+                    help='with --runtime-sizes-extra: values its caller checked otherwise (foldscout: a '
+                         "count's point with one lane, checked by what it computes), not elaborated here")
+    ap.add_argument('--runtime-sizes-shown', action='store_true', help=argparse.SUPPRESS)
+    ap.add_argument('--runtime-widths', action='store_true',
+                    help='with --runtime-sizes: the models generalized with run-time widths '
+                         '(foldsim-generalize-sizes select: arrays packed into words, values of another '
+                         'shape at a place in classes selected by a run-time flag); each value checked '
+                         'against its own models packed alike')
+    ap.add_argument('--runtime-sizes-ports', default='', metavar='MODEL:V:PORT=NAME,...',
+                    help='with --runtime-sizes: ports of MODEL that have another name in the models of '
+                         'value V (foldsim-generalize-sizes ports): the model of a netlist that holds '
+                         'counted instances names its ports for them, which a count moves. PORT=NAME!: '
+                         'an output to an instance that the count leaves out at V (no port of the design '
+                         'there: taken as NAME for the one model, and not compared at V). PORT alone (with '
+                         '--runtime-widths): a port the models of V do not have (a lane\'s port that the count '
+                         'leaves out there): gated off at V, and refused where the model bound at V reads it')
+    ap.add_argument('--runtime-sizes-fit', action='store_true',
+                    help='with --runtime-sizes and --runtime-widths: the models\' ports have other bits at '
+                         'another value (a size alone, no count beside it): the check of each value brings '
+                         'the bound model to the ports of that value\'s design (foldsim-fit-ports)')
+    ap.add_argument('--runtime-sizes-widen', default='', metavar='MODULE:PORT=BITS,...',
+                    help='with --runtime-sizes and --runtime-widths: ports that have more bits at another '
+                         'value than at this one, the largest (a width that falls as the parameter grows), '
+                         'and the most bits of each: every port on its link is given them '
+                         '(foldsim-widen-ports) before the models are generalized, so that the one simulator '
+                         'has the widest link. foldscout passes it, from each value\'s design.')
+    ap.add_argument('--runtime-instance-inputs', default='', metavar='MODEL:INPUT=PORT:CONSTANT@KEY=VALUE/...,...',
+                    help='inputs of MODEL that the netlist ties to a constant of each instance, and to another '
+                         'at another value of a parameter (foldsim-map-input): the instances tied to CONSTANT '
+                         'read VALUE at the parameter\'s value KEY, which the simulator\'s input PORT carries. '
+                         'One entry a constant; the same keys in every entry, the built value\'s first. '
+                         'foldscout passes it, having checked each value on the design elaborated there.')
+    ap.add_argument('--runtime-enables', default='', metavar='PARAM=VALUE:V=FLAT.MLIR,...',
+                    help='with --static: the design at every listed value of the enable PARAM (a parameter '
+                         'that flips a generate condition: a unit present or absent, another body, other '
+                         'ports) in one simulator, the value a run-time input param_<PARAM>: this design (at '
+                         'VALUE, as --define sets it) and those of the other values V, each the flat.mlir a '
+                         'run of the same options with --alternative-of PARAM wrote at it. Modules the same '
+                         'at every value stay one; the others are built for every value, the selected one\'s '
+                         'outputs read (foldsim-union-alternatives; <out>/enables.json). Every value is '
+                         'checked before anything is scheduled or built: the united design at that value '
+                         'must be the design elaborated there, or the build is refused with what differs '
+                         '(<out>/enables)')
+    ap.add_argument('--runtime-enables-follow', default='', metavar='ENABLES.JSON',
+                    help='FoldScout, with --runtime-enables beside a count: the union report (enables.json) of '
+                         'the count\'s largest value; each module united there is united here, each split there '
+                         'split so here, so that the united design at every value of the count is the largest\'s '
+                         'with instances left out (foldscout passes it)')
+    ap.add_argument('--multi-schedule', action='store_true',
+                    help='FOLDSCOUT_MULTISCHED (separate schedules for run-time enables; a foldsim built with cmake '
+                         '-DFOLDSCOUT_MULTISCHED=ON): with --runtime-enables, each value of the enable scheduled on '
+                         'its own, its own frame, in the one simulator: the fold once a value '
+                         '(foldsim-fold-static enable-schedule), from the same united models, then the '
+                         'values\' simulators united (foldsim-union-schedules): the copies one, each value\'s '
+                         'sequencer and links, the selected value\'s outputs (<out>/schedule_<PARAM>_<V>.txt)')
+    ap.add_argument('--reserve-values', default='', metavar='V,..',
+                    help='FOLDSCOUT_PR, with --reconfigurable: values of the enable no backend has yet, listed in '
+                         'the static part\'s key table and guard all the same, so that a backend made later for one '
+                         'of them is built as a region of THIS static part (--static-part); the simulator holds no '
+                         'frame at such a value until a region of it is loaded (the guard)')
+    ap.add_argument('--static-part', default='', metavar='OUT',
+                    help='FOLDSCOUT_PR, with --reconfigurable: the output directory of an earlier build whose static '
+                         'part stays on the FPGA; this build (its values and --reserve-values making the same key '
+                         'table) is refused unless its static part is that one, bit for bit; then each of its '
+                         'regions fits the old static part, beside the regions built with it')
+    ap.add_argument('--reconfigurable', default='', metavar='CLASS',
+                    help='FOLDSCOUT_PR (a class\'s backends as reconfigurable regions; a foldsim built with '
+                         'cmake -DFOLDSCOUT_PR=ON): with --runtime-enables whose values are implementations '
+                         'of the class CLASS of one interface (its backends: --class-backends, or one module of '
+                         'other bodies), the simulator is built once as the union, then cut at the class\'s copy: '
+                         '<out>/foldsim_sim.sv is the part that stays on the FPGA for every backend (the copy '
+                         'module external), <out>/regions/<CLASS>/<PARAM>_<V>/<CLASS>_static.sv the copy of each '
+                         'backend alone (the union\'s with the value fixed), all of the same ports and timing '
+                         '(<out>/reconfig.json). While the loaded region is not the backend param_<PARAM> holds, '
+                         'no frame starts and param_<PARAM>_unlisted is high')
+    ap.add_argument('--class-backends', default='', metavar='CLASS=MODULE,...',
+                    help='FoldScout, with --runtime-enables (and --alternative-of): the modules MODULE are '
+                         'implementations of the class CLASS (the same ports and widths), elaborated in its '
+                         'place at some values of the enable: each is renamed CLASS before the union, so the '
+                         'values\' bodies are one class; a module whose ports differ from CLASS\'s is refused '
+                         'by name')
+    ap.add_argument('--key-schedules', default='', metavar='PORT=K/K..[;PORT=K/..]|...',
+                    help='FOLDSCOUT_MULTISCHED (a build switch, cmake -DFOLDSCOUT_MULTISCHED=ON: a shorter frame at some keys for the logic of one '
+                         'more sequencer and set of links a group): a schedule of its own for each group of a '
+                         'run-time port\'s keys given (groups apart by |; a group lists the keys of the port that '
+                         'selects first, then of any other port whose keys go with them). Each group is folded with '
+                         'foldsim-fold-static schedule-keys -- late outputs as the group\'s keys make them, a count '
+                         'listed on the port at the group\'s counts alone, the instances they leave out kept in their '
+                         'copies and laid out of the frame -- and the groups\' simulators are united '
+                         '(foldsim-union-schedules select), the group taken from the port\'s key')
+    ap.add_argument('--enable-fixed', default='', metavar='K,...',
+                    help='FoldScout, with --runtime-enables and --multi-schedule: the keys of the enable whose '
+                         'design is a fixed one (foldscout\'s alternatives of a count, <NAME>_ALT): their schedules '
+                         'take no run-time count -- every instance of the value is its design\'s')
+    ap.add_argument('--alternative-of', default='', metavar='PARAM',
+                    help='this run elaborates one value of the enable PARAM (--runtime-enables): a class '
+                         'that the design does not have at this value is left out of it')
     ap.add_argument('--models-only', action='store_true',
                     help='with --static: stop once the netlist and its models are cut and optimized '
-                         '(<out>/models.mlir), before the fold')
+                         '(<out>/models.mlir), before the fold (foldsim_scout.py compares a design\'s '
+                         'models at two values of a parameter)')
     ap.add_argument('--models', default='', metavar='MODELS.MLIR',
                     help='with --static: fold this netlist and its models (as --models-only writes them, '
                          'edited or written by hand) instead of the ones cut from the sources, which still '
                          'name the design (its checks, the snapshot map\'s names): a form of the fold no '
                          'design reaches through the front end, reached in a test')
+    ap.add_argument('--runtime-counts', default='', metavar='MODEL:MIN[=PORT@KEY=COUNT/...],...',
+                    help='with --static: models whose instance count is a run-time input of the '
+                         'simulator (count_<model>), from MIN to the design\'s instances of it; the '
+                         'simulator then matches the design built with that many; or, listed, the '
+                         'count for each key that the simulator\'s input PORT carries (a parameter\'s '
+                         'value, as the run-time inputs of --runtime-sizes follow it). Copies of the model '
+                         '(--copies) are taken; with --nest, the count of a model under a class of '
+                         'several instances is of each parent\'s children (foldsim-fold-static '
+                         'runtime-counts)')
     ap.add_argument('--profile', action='store_true',
                     help='with --static (FOLDSIM_PROFILE): build the observers\' taps and their drain. '
                          'Observers (counters of events and other state the target cannot read: registers '
@@ -3386,6 +4968,23 @@ def build_parser():
                          'record\'s queue of a copy holds (a power of two; default 64). Without '
                          '--profile-stall a full queue drops the record, and the next entry of that source says '
                          'so (foldsim_trace.py refuses to date records after a loss)')
+    ap.add_argument('--profile-spare', default='', metavar='BITS',
+                    help='FOLDSCOUT_PR spare lanes, with --profile, --reconfigurable CLASS and --reserve-values: the '
+                         'class\'s row of observers ends in BITS zero bits (the JSON\'s spare): a backend made later '
+                         '(--static-part) keeps every field of this row where it is and puts observers of its own '
+                         'there (refused by name beyond them; decode a region\'s stream with the JSON of the build '
+                         'that made it: two later builds against one static part each lay out their own observers in '
+                         'the spare). Costs BITS more on the cut between the static part '
+                         'and the region, in each drain queue entry and in the stream')
+    ap.add_argument('--profile-static-tick', action='store_true',
+                    help='FOLDSCOUT_PR pin cut, with --profile and --reconfigurable CLASS: the class\'s profile tap '
+                         'gives its row alone; the state pass\'s valid, its instance and each instance\'s target '
+                         'cycle (obs_valid, obs_inst, obs_tick) are kept in the static part, which sees the passes '
+                         '(the copy\'s state3/inst3), so they no longer cross the cut (1 + log2(instances) + 16 '
+                         'pins less with the default tick). The stream is the same. The static part keeps a store of '
+                         'the target cycles, an entry an instance; every region and the static part are built with it '
+                         'or all without (--static-part refuses a mix by name). Refused by name for a class whose '
+                         'state passes are not the slot\'s (paged, PP, rings, pass split, idle skip)')
     ap.add_argument('--profile-row-store', action='append', metavar='GLOB[:block|ultra]',
                     help='with --profile: the classes (globs on the model\'s name) whose observers are kept in one '
                          'row an instance of one memory, block RAM unless ultra is given, written whole at each '
@@ -3417,7 +5016,9 @@ def build_parser():
                     help='with --profile: the simulator\'s own host cycles by cause (a position of a frame, '
                          'idle for an input\'s token or for an output\'s room, a bubble), one more record '
                          'of the profile stream at the start of each sampled frame (foldsim-fold-static '
-                         'profile-self)')
+                         'profile-self). With --multi-schedule or --key-schedules (FOLDSCOUT_MULTISCHED) the '
+                         'record says its schedule and each schedule is accounted with its own frame, copies and '
+                         'configurations (the JSON\'s profile.self.schedules); a run\'s stream is one key\'s')
     ap.add_argument('--no-profile-check', action='store_true', help=argparse.SUPPRESS)
     ap.add_argument('--profile-tick-bits', type=int, default=16, metavar='N',
                     help='with --profile: the bits of each model\'s target-cycle counter (1 to 20): two '
@@ -4243,6 +5844,34 @@ def build_parser():
                          "memory endpoints do in the host cycle they finish a target cycle); the frame starts on "
                          "it, so the environment's round trip is a host cycle shorter. An endpoint that leaves "
                          "_soon low is still exact (foldsim-fold-static announced-env)")
+    ap.add_argument('--split-struct-ports', action='store_true',
+                    help='(FoldScout) every port of struct type of a class, input or output, one port per leaf '
+                         'field by name, before the models are cut (foldsim-split-wired-outputs structs): a '
+                         'record between two models is a port a field, each its own width\'s, where a word\'s '
+                         'fields move with the widths of the others')
+    ap.add_argument('--split-wired-outputs', default='', metavar='MODULE:PORT,...',
+                    help='(FoldScout) these output ports, each put together by wiring from several values (a '
+                         'word of a class\'s results, an array of packed structs), one port per field, before the '
+                         'models are cut (foldsim-split-wired-outputs): fields whose widths follow a parameter '
+                         'at different rates move in the word, and each field alone is its width\'s')
+    ap.add_argument('--model-wiring-reader', action='store_true',
+                    help='with --model-wiring: the wiring made in the reader where the instance is the only '
+                         'one of its module (foldsim-model-wiring reader): producer to reader, no pass of the '
+                         'holder\'s model between')
+    ap.add_argument('--whole-inputs', default='', metavar='INSTANCE_PORT,...',
+                    help='(FoldScout) these outputs of the classes\' instances (<instance>_<port>, as the '
+                         'parent\'s model names its input for them) are taken whole by the parent\'s model, '
+                         'the bits that are constants in the class with them (foldsim-extract-models '
+                         'whole-inputs): which bits are constants follows a parameter, and an input per run of '
+                         'the others would be other ports at another value')
+    ap.add_argument('--model-wiring', default='', metavar='MODULE:CLASS:PORT,...',
+                    help='FoldScout: in MODULE, the input PORT of every instance of CLASS is made in '
+                         'MODULE\'s model, not wired in its netlist (foldsim-model-wiring): wiring that '
+                         'follows a parameter, which the size path then generalizes')
+    ap.add_argument('--widen-ports', default='', metavar='MODULE:PORT=BITS,...',
+                    help='FoldScout: the port PORT of MODULE, with the whole link it is on, is an integer of '
+                         'BITS bits, the design\'s bits its low ones (foldsim-widen-ports): a port that has '
+                         'more bits at a smaller value of a parameter than at the largest')
     ap.add_argument('--lane-scan', action='store_true',
                     help='fold the top\'s per-child glue: the instances of each class with at least '
                          '--lane-scan-min instances in the top (or of --lane-scan-modules) are lanes; '
@@ -4253,6 +5882,11 @@ def build_parser():
                     help='with --lane-scan: the lane modules (default: every module with enough instances)')
     ap.add_argument('--lane-scan-min', type=int, default=4, metavar='N',
                     help='with --lane-scan: the fewest instances that make lanes (default %(default)s)')
+    ap.add_argument('--relay-broadcasts', action='store_true',
+                    help='FoldScout: an output of one instance that every instance of a class reads (a '
+                         "chain's end read back by every lane) passes through the parent's model, so "
+                         'that under a run-time count the parent reads the last instance kept and no '
+                         'instance reads one left out (foldsim-extract-models relay-broadcasts)')
     ap.add_argument('--zero-latency-chains', action='store_true',
                     help='with --zero-latency-links: every late link, chaining across models within '
                          'a host cycle as the native design does within a cycle')
@@ -4449,6 +6083,54 @@ def build_parser():
     return ap
 
 
+# FoldScout's run-time inputs of the simulator, as the kernel's configuration
+# registers number their kinds (shell/rtl/foldsim_regs.vh FOLDSIM_CFG_KIND_*).
+FOLDSCOUT_KINDS = ('count', 'latency', 'chain', 'size', 'input')
+
+
+def foldscout_inputs(sim_text, ports, schedule):
+    """foldsim_sim.json's `foldscout` from the simulator's `foldsim.runtime` and
+    `foldsim.runtime_frames` (foldsim-fold-static): each run-time input of the
+    simulator in port order -- its name, bits, kind, what it feeds, its legal
+    values (least and most; a size's listed keys) and its reset default (the
+    design as elaborated, the built maximum) -- and the frame (host cycles a
+    target cycle) at the built maximum and at each combination of counts.
+    None without run-time inputs."""
+    rt = re.search(r'foldsim\.runtime = \[(.*?)\]', sim_text)
+    if not rt:
+        return None
+    width = {p['name']: p['width'] for p in ports if p['dir'] == 'in'}
+    order = [p['name'] for p in ports]
+    inputs = []
+    for e in re.findall(r'"([^"]*)"', rt.group(1)):
+        kind, name, what, least, most, init, *values = e.split(':')
+        if name not in width:
+            sys.exit(f'foldsim: the run-time input {name} is no input of the simulator')
+        if width[name] > 32:
+            sys.exit(f'foldsim: the run-time input {name} has {width[name]} bits: the kernel\'s configuration '
+                     'registers take at most 32')
+        x = {'name': name, 'width': width[name], 'kind': kind, 'of': what.split('+'),
+             'min': int(least), 'max': int(most), 'default': int(init)}
+        if values:
+            x['values'] = sorted(int(v) for v in values[0].split('/'))
+        inputs.append(x)
+    inputs.sort(key=lambda x: order.index(x['name']))
+    ii = re.search(r'II = (\d+)', open(schedule).read()) if os.path.exists(schedule) else None
+    out = {'inputs': inputs, 'frame': int(ii.group(1)) if ii else None, 'frames': []}
+    counted = [x['of'][0] for x in inputs if x['kind'] == 'count']
+    # (The fold lists the counts in its own order, the models' as given.)
+    fr = re.search(r'foldsim\.runtime_frames = \[(.*?)\]', sim_text)
+    # (Every counted model, those counted by another's input or listed on a
+    # parameter's among them.)
+    names = re.search(r'foldsim\.runtime_counted = \[(.*?)\]', sim_text)
+    models = re.findall(r'"([^"]*)"', names.group(1)) if names else counted
+    for e in re.findall(r'"([^"]*)"', fr.group(1)) if fr else []:
+        counts, frame = e.split(':')
+        by = dict(zip(models, (int(n) for n in counts.split(','))))
+        out['frames'].append({'counts': by, 'frame': int(frame)})
+    return out
+
+
 # FOLDSIM_PROFILE: the models this run wrote from its netlist, by path: the netlist's digest, the
 # pipeline and the models' digest. The profile check takes the build's own models when they are still what
 # that pipeline made of that netlist (both digests), instead of making them again; any other content (a later
@@ -4526,7 +6208,9 @@ def profile_plain_start(a, foldsim_opt, flat, passes, out):
 
 def plain_passes(ps):
     """FOLDSIM_PROFILE: a pipeline as the build without --profile runs it: no pass that makes or keeps
-    observers (lifted counters, structural events, the observers' check)."""
+    observers (lifted counters, structural events, the observers' check), and each value's models a
+    size is generalized over the value's plain models (models_plain.mlir beside its models.mlir, which a
+    --models-only --profile run writes)."""
     profile_only = ('foldsim-observers', 'foldsim-lift-counters', 'foldsim-profile-structural')
     out = []
     for p in ps:
@@ -4536,7 +6220,16 @@ def plain_passes(ps):
             continue
         if p.startswith(profile_only):
             continue
-        out.append(p.replace('foldsim-remove-dead-state{keep-observers}', 'foldsim-remove-dead-state'))
+        p = p.replace('foldsim-remove-dead-state{keep-observers}', 'foldsim-remove-dead-state')
+        if p.startswith('foldsim-generalize-sizes{'):
+            def own(m):
+                f = os.path.join(os.path.dirname(m.group(2)), 'models_plain.mlir')
+                if not os.path.exists(f):
+                    sys.exit(f'foldsim: --profile: the plain models of {m.group(2)} ({f}, written by its '
+                             '--models-only --profile run) are missing: the build\'s check needs them')
+                return m.group(1) + f
+            p = re.sub(r'((?:variants=|,)\d+=)([^,} ]*models\.mlir)', own, p)
+        out.append(p)
     return out
 
 
@@ -4548,7 +6241,7 @@ def order_free(text):
     result's place; a port: its name), so two modules compare equal whatever order their operations are in;
     and whether a loop of operations is left that neither state nor an instance cuts (a combinational one, or
     through a memory's read port), or two states of one name: such a module's digests do not determine it, and
-    the caller refuses it (never taken as the same unchecked). A value read
+    the caller checks it by what it computes instead (never taken as the same unchecked). A value read
     by several operations is shared, not a loop."""
     import collections, hashlib
     ref = re.compile(r'%[\w$.\-]+(?:#\d+)?')
@@ -4563,32 +6256,6 @@ def order_free(text):
             at = None
         elif at:
             at[2].append(line)
-    # (An input a module never reads does not change what an instance of it computes: its operand is no part
-    # of the instance, written %unread on either side, and a constant left read by nothing is dropped. The
-    # build without --profile may tie such an input to a constant where the profile side, whose observers
-    # read it before they were stripped, still passes the parent's value.)
-    unread = {}
-    for name, header, lines in modules:
-        body = '\n'.join(lines)
-        unread[name] = {p for p in re.findall(r'\bin (%[\w$.\-]+) :', header)
-                        if not re.search(re.escape(p) + r'(?![\w$.\-#])', body)}
-    for i, (name, header, lines) in enumerate(modules):
-        lines = list(lines)
-        for j, line in enumerate(lines):
-            inst = re.search(r'hw\.instance "[^"]+" @([\w$.]+)\(', line)
-            for p in unread.get(inst.group(1), ()) if inst else ():
-                line = re.sub(r'(\(|, )' + re.escape(p[1:]) + r': %[\w$.\-]+(?:#\d+)?:',
-                              lambda m: m.group(1) + p[1:] + ': %unread:', line, count=1)
-            lines[j] = line
-        while True:
-            used = collections.Counter(r for line in lines for r in ref.findall(line))
-            dead = [j for j, line in enumerate(lines)
-                    if re.match(r'\s*(%[\w$.\-]+) = hw\.constant ', line)
-                    and used[re.match(r'\s*(%[\w$.\-]+)', line).group(1)] == 1]
-            if not dead:
-                break
-            lines = [line for j, line in enumerate(lines) if j not in dead]
-        modules[i] = (name, header, lines)
     for name, header, lines in modules:
         defs, ops, keys = {}, [], {}
         cyclic = [False]
@@ -4692,26 +6359,56 @@ def order_free(text):
     return mods
 
 
-def profile_same(foldsim_opt, profile, plain, profile_file=None, plain_file=None, work=None):
+def size_variant_dirs(passes):
+    """The directories of the values a pipeline's foldsim-generalize-sizes generalizes over (each value's
+    X/models.mlir, X/models_plain.mlir), in order, each once."""
+    dirs = []
+    for p in passes:
+        if p.startswith('foldsim-generalize-sizes{'):
+            for f in re.findall(r'(?:variants=|,)\d+=([^,} ]*models(?:_plain)?\.mlir)', p):
+                if os.path.dirname(f) not in dirs:
+                    dirs.append(os.path.dirname(f))
+    return dirs
+
+
+def profile_same(foldsim_opt, profile, plain, profile_file, plain_file, work):
     """FOLDSIM_PROFILE: the profile check's two texts, not the same text: (why, how) -- why they are not the
     same models (None if they are), how they were shown the same. The two built along other ways (the plain
     side with no profiling pass) may hold the same circuits with their operations in another order, which
     the sort keeps: each module's operations compared as a multiset, each with its operands by what they are
-    (order_free). A module that differs so, or whose digests do not determine it (a loop no state or
-    instance cuts, two states of one name not told apart), refuses."""
+    (order_free). A module that differs so may still be one function in two forms: the canonicalizer's
+    rewrites do not meet at one form from every order (an extract of a mux of constants pushed through on
+    one side, kept whole on the other). Such a module is checked by what it computes (foldscout_function's
+    same_function: foldsim-equiv, its inputs and its registers' states the same by name, each output and
+    next value the same at every assignment, a solver deciding); one not shown the same refuses."""
     canon = [order_free(t) for t in (profile, plain)]
-    loops = sorted({m for side in canon for m, (_, _, cyc) in side.items() if cyc})
+    # (A module with a loop no state or instance cuts, or with two states of one name, is not determined by
+    # its digests: checked by what it computes, as one that differs.)
+    loops = [m for side in canon for m, (_, _, cyc) in side.items() if cyc]
     if canon[0] == canon[1] and not loops:
         return None, ', the same circuits with their operations in another order'
     names = sorted(set(canon[0]) | set(canon[1]))
     only = [m for m in names if (m in canon[0]) != (m in canon[1])]
     if only:
         return f'{only[0]}: a module of one side alone', None
-    differ = [m for m in names if canon[0][m] != canon[1][m]]
-    if differ:
-        return f'{", ".join(differ)}: not the same operations', None
-    return (f'{", ".join(loops)}: the same text but in another order, and the order-free comparison does not '
-            'determine it (a loop no state or instance cuts, or two states of one name not told apart)'), None
+    differ = [m for m in names if canon[0][m] != canon[1][m] or m in loops]
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import foldscout_function
+    conditions = set()
+    why = foldscout_function.same_function(foldsim_opt, profile_file, plain_file, differ, work,
+                                           conditions=conditions)
+    if why:
+        return f'{", ".join(differ)}: not the same operations, nor shown to compute the same: ' + \
+            '; '.join(why[:5]), None
+    # (The two sides are one design with and without profiling: what the plain side computes is not
+    # undefined anywhere the profile side defines it, so a condition the solver could not check -- a
+    # memory's rows only one side has -- is a difference, not a gap in the design: refused.)
+    if conditions:
+        return (f'{", ".join(differ)}: shown to compute the same only on a condition not checked: '
+                + '; '.join(sorted(conditions)[:5])), None
+    shutil.rmtree(work, ignore_errors=True)
+    return None, (f', {", ".join(differ)} in another form of the same function, shown by what '
+                  'it computes (foldsim-equiv)')
 
 
 def profile_check(a, foldsim_opt, tool, flat, passes, out):
@@ -4721,7 +6418,7 @@ def profile_check(a, foldsim_opt, tool, flat, passes, out):
     # its RTL name again once the observers are stripped.)
     strip = 'foldsim-strip-observers' + (f'{{names={out("profile_events.json")}}}'
                                          if os.path.exists(out('profile_events.json')) else '')
-    # (Each side's models made once. The profile side: the build's own models (models.mlir) when they
+    # (each side's models made once. The profile side: the build's own models (models.mlir) when they
     # are still what passes + OPTIMIZE made of this netlist, its observers stripped -- the models the
     # simulator is built from; else made here. The plain side: started beside the build
     # (profile_plain_start) when the netlist is still the one it read; else made here. Either way the
@@ -4758,7 +6455,8 @@ def profile_check(a, foldsim_opt, tool, flat, passes, out):
         texts.append(open(models).read())
     how = ''
     if texts[0] != texts[1]:
-        why, how = profile_same(foldsim_opt, *texts)
+        why, how = profile_same(foldsim_opt, *texts, out('profile_check_profile.mlir'),
+                                out('profile_check_plain.mlir'), out('profile_check_equiv'))
         if why is not None:
             sys.exit('foldsim: --profile: the models without their observers are NOT the models of the build '
                      f'without --profile ({why}): compare {out("profile_check_profile.mlir")} and '
@@ -4768,6 +6466,56 @@ def profile_check(a, foldsim_opt, tool, flat, passes, out):
     for name in ('profile', 'plain'):
         os.remove(out(f'profile_check_{name}.mlir'))
     shutil.rmtree(reports, ignore_errors=True)
+
+
+def write_foldscout_vh(f, scout):
+    """foldsim_sim.vh's FOLDSIM_CFG_*: the run-time inputs for the kernel's
+    configuration registers (shell/rtl/foldsim_cfg.sv) -- each input's name,
+    bits, kind, legal values and default, the same packed by input (input i
+    at bits [i*W +: W], W the field's width) for the block's parameters, the
+    simulator's ports bound to the block's values (FOLDSIM_CFG_SIM_PORTS(v):
+    input i at v[32*i +: bits]) -- and the frames."""
+    xs = scout['inputs']
+    if len(xs) > 64:
+        sys.exit(f'foldsim: {len(xs)} run-time inputs: the configuration registers take at most 64')
+    listed = [v for x in xs for v in x.get('values', [])]
+    if len(listed) > 256:
+        sys.exit(f'foldsim: {len(listed)} listed values of run-time inputs: the configuration registers list '
+                 'at most 256')
+    f.write('// FoldScout\'s run-time inputs of the simulator (foldsim_sim.json `foldscout`), in port order,\n'
+            '// for the kernel\'s configuration registers (foldsim_cfg.sv). Kinds: 0 count, 1 latency, 2 chain,\n'
+            '// 3 size (a key: one of the values listed), 4 input; MIN..MAX the legal values (a size: also\n'
+            '// listed), DEFAULT the design as elaborated (the built maximum).\n')
+    f.write(f'`define FOLDSIM_CFG_COUNT {len(xs)}\n')
+    voff = []
+    for i, x in enumerate(xs):
+        voff.append(sum(len(y.get('values', [])) for y in xs[:i]))
+        f.write(f'`define FOLDSIM_CFG_{i}_NAME "{x["name"]}"\n')
+        for key, v in (('W', x['width']), ('KIND', FOLDSCOUT_KINDS.index(x['kind'])), ('MIN', x['min']),
+                       ('MAX', x['max']), ('DEFAULT', x['default']), ('NVALUES', len(x.get('values', [])))):
+            f.write(f'`define FOLDSIM_CFG_{i}_{key} {v}\n')
+        if x.get('values'):
+            f.write(f'`define FOLDSIM_CFG_{i}_VALUES {", ".join(str(v) for v in x["values"])}\n')
+    packed = lambda w, vs: '{' + ', '.join(f"{w}'d{v}" for v in reversed(vs)) + '}'
+    f.write(f'`define FOLDSIM_CFG_WIDTH {packed(8, [x["width"] for x in xs])}\n')
+    f.write(f'`define FOLDSIM_CFG_KIND {packed(4, [FOLDSCOUT_KINDS.index(x["kind"]) for x in xs])}\n')
+    for key in ('min', 'max', 'default'):
+        f.write(f'`define FOLDSIM_CFG_{key.upper()} {packed(32, [x[key] for x in xs])}\n')
+    f.write(f'`define FOLDSIM_CFG_NVALUES {packed(8, [len(x.get("values", [])) for x in xs])}\n')
+    f.write(f'`define FOLDSIM_CFG_VOFF {packed(8, voff)}\n')
+    f.write(f'`define FOLDSIM_CFG_NV_TOTAL {len(listed)}\n')
+    f.write(f'`define FOLDSIM_CFG_VALUES {packed(32, listed or [0])}\n')
+    f.write('`define FOLDSIM_CFG_SIM_PORTS(v) '
+            + ' '.join(f'.{x["name"]} (v[{32 * i} +: {x["width"]}]),' for i, x in enumerate(xs)) + '\n')
+    # The frames: at the built maximum, and at each combination of counts (in
+    # foldsim_sim.json's order), so that a host can predict a configuration's speed.
+    if scout['frame']:
+        f.write(f'`define FOLDSIM_CFG_FRAME {scout["frame"]}\n')
+    if scout['frames']:
+        f.write(f'`define FOLDSIM_CFG_FRAMES {len(scout["frames"])}\n')
+        for k, fr in enumerate(scout['frames']):
+            f.write(f'`define FOLDSIM_CFG_FRAME_{k} {fr["frame"]}  // '
+                    + ', '.join(f'{m} {n}' for m, n in fr['counts'].items()) + '\n')
 
 
 def main():
@@ -4790,6 +6538,158 @@ def main():
     here = os.path.dirname(os.path.realpath(__file__))
     foldsim_bin = a.foldsim_bin or (here if os.path.exists(os.path.join(here, 'foldsim-opt')) else '')
     foldsim_opt = os.path.join(foldsim_bin, 'foldsim-opt') if foldsim_bin else 'foldsim-opt'
+    # FoldScout's options: refused by name before anything is elaborated if this foldsim-opt is
+    # built without it (cmake -DFOLDSCOUT_ENABLE=ON), whose passes and fold options then refuse.
+    scout = [f'--{o.replace("_", "-")}' for o in ('runtime_counts', 'runtime_latencies', 'runtime_chains',
+                                                   'runtime_inputs', 'runtime_sizes', 'runtime_sizes_extra',
+                                                   'runtime_sizes_ports', 'runtime_widths', 'runtime_instance_inputs',
+                                                   'runtime_enables', 'runtime_enables_follow', 'alternative_of', 'enable_fixed',
+                                                   'reconfigurable', 'reserve_values', 'static_part', 'profile_spare',
+                                                   'profile_static_tick', 'class_backends',
+                                                   'widen_ports', 'runtime_sizes_widen', 'runtime_sizes_fit')
+             if getattr(a, o, '')]
+    if scout:
+        try:
+            r = subprocess.run([foldsim_opt, '-', NO_OP_DUMP, '--pass-pipeline=builtin.module(foldsim-canonical-order)',
+                                '-o', os.devnull], input='module {}\n', text=True, capture_output=True)
+        except OSError:
+            r = None
+        if r and "FoldScout's" in r.stderr:
+            sys.exit(f'foldsim: {", ".join(scout)}: FoldScout\'s, which this foldsim is built without '
+                     '(cmake -DFOLDSCOUT_ENABLE=ON)')
+    # (Options foldsim gained after FoldScout was built, which FoldScout has not been tested with:
+    # refused by name with its options, at any value but the default.)
+    if scout:
+        untested = [f'--{o.replace("_", "-")}' for o in (
+            'class_auto', 'go_partials', 'pp_dirty_writeback', 'pp_idle_skip', 'link_engines',
+            'link_pending_counts', 'stream_masters', 'stream_master_bits', 'stream_move_bits',
+            'stream_stripe', 'pp_chunk_columns', 'pp_chunk_min_columns', 'slr_cross_cofactor',
+            'slr_cross_select', 'slr_group_outputs', 'slr_env_home', 'slr_sll_measured',
+            'csf_mailbox_hbm_budget')
+            if getattr(a, o, None) not in (None, ap.get_default(o))]
+        if untested:
+            sys.exit(f'foldsim: {", ".join(scout)} with {", ".join(untested)}: not supported '
+                     '(not tested with FoldScout)')
+    # FOLDSCOUT_MULTISCHED's option likewise (cmake -DFOLDSCOUT_MULTISCHED=ON, an extension of FoldScout).
+    if getattr(a, 'multi_schedule', False) or getattr(a, 'key_schedules', ''):
+        try:
+            r = subprocess.run([foldsim_opt, '-', NO_OP_DUMP, '--pass-pipeline=builtin.module(foldsim-union-schedules)',
+                                '-o', os.devnull], input='module {}\n', text=True, capture_output=True)
+        except OSError:
+            r = None
+        if r and "FOLDSCOUT_MULTISCHED's" in r.stderr:
+            if not getattr(a, 'multi_schedule', False):
+                sys.exit('foldsim: --key-schedules: FOLDSCOUT_MULTISCHED\'s (separate schedules), '
+                         'which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)')
+            sys.exit('foldsim: --multi-schedule: FOLDSCOUT_MULTISCHED\'s (separate schedules for run-time enables), '
+                     'which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)')
+        # (Without --runtime-enables it changes nothing: foldscout passes it to each value's own runs.
+        # With run-time counts, latencies, chains, sizes or widths each value's fold carries them as a
+        # fold without the enable does -- its count tables, its frame at each combination --, and the
+        # values' simulators are united with each value's tables beside its sequencer.)
+    # FOLDSCOUT_PR's option likewise (cmake -DFOLDSCOUT_PR=ON, an extension of FoldScout).
+    if getattr(a, 'reconfigurable', ''):
+        try:
+            r = subprocess.run([foldsim_opt, '-', NO_OP_DUMP, '--pass-pipeline=builtin.module(foldsim-reconfig-region)',
+                                '-o', os.devnull], input='module {}\n', text=True, capture_output=True)
+        except OSError:
+            r = None
+        if r and "FOLDSCOUT_PR's" in r.stderr:
+            sys.exit('foldsim: --reconfigurable: FOLDSCOUT_PR\'s (a class\'s backends as reconfigurable '
+                     'regions), which this foldsim is built without (cmake -DFOLDSCOUT_PR=ON)')
+        if not getattr(a, 'runtime_enables', '') or not a.static:
+            sys.exit('foldsim: --reconfigurable needs --static and --runtime-enables (the backends, the values '
+                     'of an enable)')
+        if a.reconfigurable not in a.classes:
+            sys.exit(f'foldsim: --reconfigurable {a.reconfigurable}: not one of the classes')
+        if getattr(a, 'multi_schedule', False):
+            sys.exit('foldsim: --reconfigurable with --multi-schedule: not supported (not tested together)')
+    if getattr(a, 'profile_spare', ''):
+        if not re.fullmatch(r'[1-9]\d*', a.profile_spare):
+            sys.exit(f'foldsim: --profile-spare {a.profile_spare}: a number of bits')
+        if not getattr(a, 'profile', False) or not getattr(a, 'reconfigurable', ''):
+            sys.exit('foldsim: --profile-spare needs --profile and --reconfigurable (FOLDSCOUT_PR)')
+        if getattr(a, 'static_part', ''):
+            sys.exit('foldsim: --profile-spare with --static-part: the spare is the static part\'s (its build\'s '
+                     '--profile-spare)')
+    if getattr(a, 'profile_static_tick', False) and (not getattr(a, 'profile', False) or
+                                                     not getattr(a, 'reconfigurable', '')):
+        sys.exit('foldsim: --profile-static-tick needs --profile and --reconfigurable (FOLDSCOUT_PR)')
+    if getattr(a, 'static_part', '') and getattr(a, 'profile', False) and \
+            not os.path.exists(os.path.join(a.static_part, 'profile_sources.json')):
+        sys.exit(f'foldsim: --static-part {a.static_part}: built without --profile; this build with it would not be '
+                 'its static part')
+    for o in ('reserve_values', 'static_part'):
+        if getattr(a, o, '') and not getattr(a, 'reconfigurable', ''):
+            sys.exit(f'foldsim: --{o.replace("_", "-")} needs --reconfigurable (FOLDSCOUT_PR)')
+    if getattr(a, 'reconfigurable', ''):
+        listed = re.findall(r'(?:^\w+=|:|,)(\d+)', a.runtime_enables)
+        both = sorted(set(map(int, listed)) & set(reserved_values(a)))
+        if both:
+            sys.exit(f'foldsim: --reserve-values: {",".join(map(str, both))} already a value of --runtime-enables')
+        if getattr(a, 'static_part', '') and os.path.exists(a.out) and os.path.samefile(a.static_part, a.out):
+            sys.exit(f'foldsim: --static-part {a.static_part} is this build\'s --out: the static part to keep would be '
+                     'overwritten before it is compared; build into another directory')
+        if getattr(a, 'static_part', '') and not os.path.exists(os.path.join(a.static_part, 'reconfig.json')):
+            sys.exit(f'foldsim: --static-part {a.static_part}: no reconfig.json there (the output of a --reconfigurable build)')
+    if getattr(a, 'runtime_sizes_extra', '') and not getattr(a, 'runtime_sizes', ''):
+        sys.exit('--runtime-sizes-extra needs --runtime-sizes')
+    # A model generalized over a size parameter (FoldScout): once the models are cut and optimized,
+    # before anything reads them.
+    if getattr(a, 'runtime_sizes', ''):
+        # (Several parameters, each with its models: the specs separated by `;`.)
+        sizes = [re.fullmatch(r'([\w$.+]+):(\w+)=(\d+):(\d+=[^,]+(?:,\d+=[^,]+)*)', spec)
+                 for spec in a.runtime_sizes.split(';')]
+        if not all(sizes):
+            sys.exit(f'--runtime-sizes {a.runtime_sizes}: not MODEL[+MODEL...]:PARAM=VALUE:V=FILE,...')
+        if not a.static:
+            sys.exit('--runtime-sizes needs --static')
+        os.makedirs(a.out, exist_ok=True)
+        extras = [x.split(':', 1) for x in getattr(a, 'runtime_sizes_extra', '').split(',') if x]
+        renames = [x.split(':', 1) for x in getattr(a, 'runtime_sizes_ports', '').split(',') if x]
+        a.sizes_plain = list(OPTIMIZE)
+        # (Ports of more bits at another value than at this one, the largest: the most, along
+        # their links, before the models are generalized over them.)
+        if getattr(a, 'runtime_sizes_widen', ''):
+            OPTIMIZE.extend([f'foldsim-widen-ports{{ports={a.runtime_sizes_widen}}}',
+                             'canonicalize', 'foldsim-sort', 'cse'])
+        for m, model in [(m, model) for m in sizes for model in m.group(1).split('+')]:
+            extra = ','.join(x[1] for x in extras if x[0] == model)
+            ports = ','.join(x[1].rstrip('!') for x in renames if x[0] == model and '=' in x[1])
+            # (MODEL:V:PORT, no name: a port the model at V does not have.)
+            absent = ','.join(x[1] for x in renames if x[0] == model and '=' not in x[1])
+            OPTIMIZE.append(f'foldsim-generalize-sizes{{model={model} param={m.group(2)} value={m.group(3)} '
+                            f'variants={m.group(4)}' + (f' extra={extra}' if extra else '')
+                            + (f' ports={ports}' if ports else '')
+                            + (f' absent={absent}' if absent else '')
+                            # (Words whose fields move with the parameter kept spread,
+                            # `layout`, as foldscout checked the models; FOLDSCOUT_LAYOUT=0:
+                            # low-packed.)
+                            + (' select=true' + (' layout=true' if os.environ.get('FOLDSCOUT_LAYOUT', '1') != '0'
+                                                 else '')
+                               if getattr(a, 'runtime_widths', False) else '')
+                            + ' indexed-reads=false'
+                            + f' report={os.path.join(a.out, f"sizes_{model}.json")}}}')
+        OPTIMIZE.extend(['canonicalize', 'foldsim-sort', 'cse'])
+        # (The models checked: their reads by a run-time index one-hot; made
+        # indexed selects after, the two shown the same models by the check.)
+        a.sizes_checked = list(OPTIMIZE)
+        a.sizes_indexed = [model for m in sizes for model in m.group(1).split("+")]
+        OPTIMIZE.extend([f'foldsim-indexed-reads{{model={model}}}' for model in a.sizes_indexed]
+                        + ['canonicalize', 'foldsim-sort', 'cse'])
+    if getattr(a, 'runtime_instance_inputs', ''):
+        mapped = collections.OrderedDict()
+        for spec in a.runtime_instance_inputs.split(','):
+            m = re.fullmatch(r'([\w$.]+):([\w$.]+)=(\w+):(\d+@\d+=\d+(?:/\d+=\d+)*)', spec)
+            if not m:
+                sys.exit(f'--runtime-instance-inputs {spec}: not MODEL:INPUT=PORT:CONSTANT@KEY=VALUE/...')
+            mapped.setdefault(m.group(1, 2, 3), []).append(m.group(4))
+        if not a.static:
+            sys.exit('--runtime-instance-inputs needs --static')
+        for (model, name, port), rows in mapped.items():
+            OPTIMIZE.append(f'foldsim-map-input{{model={model} input={name} port={port} '
+                            f'values={",".join(rows)}}}')
+        OPTIMIZE.extend(['canonicalize', 'foldsim-sort', 'cse'])
     dead_state = 'foldsim-remove-dead-state'
     # FOLDSIM_PROFILE's options: refused by name if this foldsim-opt is built without it
     # (cmake -DFOLDSIM_PROFILE=ON). With them, each model's observers are checked (the target reads
@@ -4807,6 +6707,13 @@ def main():
         a.profile = True
     if not 1 <= getattr(a, 'profile_width', 16) <= 64:
         sys.exit('foldsim: --profile-width is 1 to 64')
+    # (C15 under FOLDSCOUT_MULTISCHED, --profile-self with --multi-schedule or --key-schedules: each schedule's fold
+    # builds its own self record, numbered (profile-schedule); the united simulator's outputs are the selected
+    # schedule's, so its record is that schedule's, decoded with that schedule's accounting (unite_schedule_profiles).)
+    if getattr(a, 'hold_at', False) and (getattr(a, 'multi_schedule', False) or getattr(a, 'key_schedules', '')):
+        # (C10: the hold is at one sequencer's frame boundary; a schedule a key has its own.)
+        sys.exit('foldsim: --hold-at with --multi-schedule or --key-schedules: not supported (a schedule a key '
+                 'has its own sequencer; the hold at one frame boundary is not built for them)')
     without_profile = []
 
     def built_without_profile():
@@ -4944,6 +6851,32 @@ def main():
         run([foldsim_opt, design, '--foldsim-black-boxes', '-o', design + '.tmp'])
         os.replace(design + '.tmp', design)
 
+    # FoldScout, --class-backends CLASS=MODULE,...: each backend module elaborated here stands for the class
+    # (renamed CLASS, its instances too), so every value's body of the class is one class to the union.
+    if getattr(a, 'class_backends', ''):
+        cls, sep, mods = a.class_backends.partition('=')
+        if not sep or not re.fullmatch(r'[\w$.]+', cls) or not all(re.fullmatch(r'[\w$.]+', m) for m in mods.split(',')):
+            sys.exit(f'--class-backends {a.class_backends}: not CLASS=MODULE,...')
+        text = open(design).read()
+        here = set(re.findall(r'^  hw\.module (?:private )?@([\w$.]+)\(', text, re.M))
+        found = [m for m in mods.split(',') if m in here]
+        if found and cls in here:
+            sys.exit(f'foldsim: --class-backends: {cls} and its backend {found[0]} both elaborated here: a backend '
+                     'replaces the class, it is not beside it')
+        if len(found) > 1:
+            sys.exit(f'foldsim: --class-backends: backends {", ".join(found)} of {cls} both elaborated here')
+        if found:
+            m = found[0]
+            text = re.sub(r'(hw\.module (?:private )?@)' + re.escape(m) + r'\(', r'\g<1>' + cls + '(', text)
+            text = re.sub(r'(hw\.instance "[^"]+"(?: sym @\S+)? @)' + re.escape(m) + r'\(', r'\g<1>' + cls + '(', text)
+            with open(design, 'w') as f:
+                f.write(text)
+            print(f'foldsim: --class-backends: {m} elaborated here, as {cls}', file=sys.stderr)
+    # FoldScout: a counted model's last instance read first where the shape
+    # qualifies (before --class-at: a class of it is no module of the design).
+    a.count_read_first = []
+    if getattr(a, 'runtime_counts', '') and a.static:
+        a.count_read_first = count_read_first(open(design).read(), a.top, a.runtime_counts, a.nest)
     if a.class_at:
         specs = []
         for spec in a.class_at:
@@ -4979,6 +6912,15 @@ def main():
     if any(len(g) != 2 for g in groups):
         sys.exit('a fused class is two modules, A+B')
     modules = [m for c in a.classes for m in c.split('+')]
+    # (FoldScout, one value of an enable: a class the design has not at this
+    # value is left out of it; the united design has it from another value.)
+    if getattr(a, 'alternative_of', '') or getattr(a, 'runtime_enables', ''):
+        here = set(re.findall(r'^  hw\.module (?:private )?@([\w$.]+)\(', open(design).read(), re.M))
+        absent = [m for m in modules if m not in here]
+        if absent:
+            print(f'foldsim: {", ".join(absent)}: not in the design at this value (left out)', file=sys.stderr)
+            a.classes = [c for c in a.classes if not set(c.split('+')) & set(absent)]
+            modules = [m for m in modules if m not in absent]
 
     # Registers reset asynchronously are stepped a target cycle at a time.
     if 'reset async' in open(design).read():
@@ -5063,6 +7005,26 @@ def main():
         for cell in re.findall(r'^outline-scopes: cell (\S+) ', r.stderr, re.M):
             modules.append(cell)
             a.classes.append(cell)
+    # (FoldScout: outputs put together by wiring whose fields move between values, a port a field. Before
+    # the run-time enable's union: every value's design is split alike, as --alternative-of's is.)
+    if getattr(a, 'split_wired_outputs', '') or getattr(a, 'split_struct_ports', False):
+        spec = ' '.join(([f'ports={a.split_wired_outputs}'] if getattr(a, 'split_wired_outputs', '') else [])
+                        + ([f'structs={",".join(modules)}'] if getattr(a, 'split_struct_ports', False) else []))
+        r = run([foldsim_opt, flat, '--pass-pipeline=builtin.module(foldsim-split-wired-outputs'
+                 f'{{{spec}}},canonicalize,cse)', '-o', flat + '.swo'],
+                check=False, capture_output=True)
+        sys.stderr.write(r.stderr)
+        if r.returncode:
+            sys.exit('foldsim: split-wired-outputs failed')
+        # (It runs before every per-value check, which see it on both sides: the design with its ports
+        # cut shown the design before the cut, here.)
+        rewrite_checked(foldsim_opt, 'split-wired-outputs', flat, flat + '.swo', out('split'), out)
+        os.replace(flat + '.swo', flat)
+    # FoldScout's run-time enable: every value's design united, each value checked.
+    if getattr(a, 'runtime_enables', ''):
+        added = unite_enables(a, foldsim_opt, flat, out)
+        modules += [m for m in added if m not in modules]
+        a.classes = a.classes + [m for m in added if m not in a.classes]
     text = open(flat).read()
 
     # Each module with class instances, innermost first, becomes a netlist.
@@ -5080,6 +7042,12 @@ def main():
             order.append(m)
     visit(a.top)
     unused = classes - seen
+    if unused and getattr(a, 'alternative_of', ''):
+        print(f'foldsim: {", ".join(sorted(unused))}: not instantiated at this value (left out)', file=sys.stderr)
+        a.classes = [c for c in a.classes if not set(c.split('+')) & unused]
+        modules = [m for m in modules if m not in unused]
+        classes -= unused
+        unused = set()
     if unused:
         sys.exit(f'classes not in {a.top}: {" ".join(sorted(unused))}')
     # Without classes, the target is a netlist of its own logic alone.
@@ -5096,9 +7064,13 @@ def main():
         if not getattr(a, 'profile', False):
             sys.exit('foldsim: ' + ('--lift-counters' if getattr(a, 'lift_counters', None) else '--split-counters')
                      + ' needs --profile')
+        # (Under a run-time enable: foldsim-observer-values' report, so a counter of only some values is held at
+        # zero at the others as an observer is, and a watched one refused.)
+        held = out('observer_values.json')
         # (--split-counters: a counter per child of each named counter; without --lift-counters, nothing else.)
         split = ','.join(x.strip() for x in (getattr(a, 'split_counters', None) or '').split(',') if x.strip())
         passes.insert(0, 'foldsim-lift-counters{' + {'watch': 'watch ', 'cut': 'cut '}.get(a.lift_counters, '')
+                      + (f'values={held} ' if getattr(a, 'runtime_enable_port', '') and os.path.exists(held) else '')
                       + (f'split={split} ' if split else '')
                       + ('split-only ' if not getattr(a, 'lift_counters', None) else '')
                       + f'report={out("profile_events.json")}}}')
@@ -5126,10 +7098,22 @@ def main():
             if a.absorb_register_logic:
                 exclusive += f' absorb-register-logic={a.absorb_register_logic}'
         direct = ' direct-outputs' if getattr(a, 'direct_outputs', False) else ''
+        if getattr(a, 'relay_broadcasts', False):
+            direct += ' relay-broadcasts'
+        # (FoldScout: models' outputs taken whole, their constant bits with them.)
+        if getattr(a, 'whole_inputs', ''):
+            direct += f' whole-inputs={a.whole_inputs}'
         passes.append(f'foldsim-extract-models{{module={m}{models} netlist absorb-logic={ABSORB_LOGIC}{exclusive}{direct}}}')
         fused = [g for g in groups if set(g) <= children[m]]
         if fused:
             passes.append(f'foldsim-fuse-models{{module={m} groups={",".join("+".join(g) for g in fused)}}}')
+    # (FoldScout: instance inputs whose wiring follows a parameter, made in their module's model.)
+    if getattr(a, 'model_wiring', ''):
+        passes.append(f'foldsim-model-wiring{{inputs={a.model_wiring}'
+                      + (' reader' if getattr(a, 'model_wiring_reader', False) else '') + '}')
+    # (FoldScout: links that have more bits at a smaller value of a parameter, at the most bits.)
+    if getattr(a, 'widen_ports', ''):
+        passes.append(f'foldsim-widen-ports{{ports={a.widen_ports}}}')
     for g in groups:
         if not any(set(g) <= children[m] for m in order):
             sys.exit(f'{"+".join(g)}: not instantiated by the same module')
@@ -5268,9 +7252,10 @@ def main():
         sys.exit('--models needs --static')
     # (Not where a choice is made of the cut models before the fold: those would not be the fold's.)
     if getattr(a, 'models', '') and (a.copies == 'auto' or a.slr_groups or a.page == 'auto' or a.state == 'auto'
-                                     ):
+                                     or getattr(a, 'runtime_sizes', '') or getattr(a, 'runtime_instance_inputs', '')
+                                     or getattr(a, 'key_schedules', '') or getattr(a, 'multi_schedule', False)):
         sys.exit('foldsim: --models with a choice made of the cut models (--copies, --page or --state auto, SLR '
-                 'groups): not built')
+                 'groups, run-time sizes or instance inputs, several schedules): not built')
     if getattr(a, 'domain_merge_lut', 0) and not getattr(a, 'physical_domains', False):
         sys.exit('--domain-merge-lut needs --physical-domains')
     # The SLR check's region (--region): the check runs on every static fold's netlist (--slr-policy).
@@ -5279,13 +7264,27 @@ def main():
         fold = f'module={a.top} sim=foldsim_sim report={out("schedule.txt")}'
         if a.region_bits:
             fold += f' region-bits={a.region_bits}'
+        # (--runtime-sizes: every value checked before a schedule, a choice
+        # of copies or a simulator is made of the generalized models.)
         # (FOLDSIM_PROFILE: the check's plain side starts now, beside the rest.)
         if (getattr(a, 'profile', False) and not getattr(a, 'no_profile_check', False)
-                and not a.models_only and not a.schedule_only):
+                and not getattr(a, 'models_only', False) and not a.schedule_only):
             profile_plain_start(a, foldsim_opt, flat, passes, out)
-        if a.models_only:
-            # (The netlist and its models, cut and optimized, and nothing of the fold: --models reads them back.)
+        # (FoldScout's own steps among these, each shown the design before it.)
+        steps_checked(a, foldsim_opt, flat, passes + list(getattr(a, 'sizes_plain', None) or OPTIMIZE), out)
+        if getattr(a, 'runtime_sizes', ''):
+            check_sizes(a, foldsim_opt, flat, passes, out)
+        if getattr(a, 'models_only', False):
+            # (foldsim_scout.py: the netlist and its models at one value of a
+            # parameter, compared with the same at another: nothing
+            # of the fold is asked for.)
             make_models(a, foldsim_opt, flat, passes + OPTIMIZE, out('models.mlir'))
+            # (FOLDSIM_PROFILE: and the models as the build without --profile has them, for the check of a
+            # build whose sizes are generalized over these models: plain_passes.)
+            if getattr(a, 'profile', False) and not getattr(a, 'no_profile_check', False):
+                run([foldsim_opt, flat, NO_OP_DUMP,
+                     f'--pass-pipeline=builtin.module({",".join(plain_passes(passes) + plain_passes(OPTIMIZE))})',
+                     '-o', out('models_plain.mlir')])
             return
         if a.schedule_only:
             models = out('models.mlir')
@@ -5331,7 +7330,11 @@ def main():
             fold = choose_state(a, foldsim_opt, flat, passes, out, fold)
         if getattr(a, 'physical_domains', False) and getattr(a, 'domain_merge_lut', 0) > 0:
             fold += domain_merge(a, foldsim_opt, flat, passes, fold, out)
-        if a.slr_groups or region:
+        # (--runtime-sizes: the simulator is built from <out>/models.mlir, the generalized models
+        # check_sizes wrote and checked, which foldscout checks against the ones it validated;
+        # --runtime-instance-inputs: from the models with the inputs mapped, likewise.)
+        sized = bool(getattr(a, 'runtime_sizes', '') or getattr(a, 'runtime_instance_inputs', ''))
+        if a.slr_groups or region or sized:
             if a.copies != 'auto':
                 make_models(a, foldsim_opt, flat, passes + OPTIMIZE, out('models.mlir'))
             if a.slr_groups:
@@ -5351,7 +7354,7 @@ def main():
         roms = ([f'hw.module(foldsim-table-roms{{min-depth={a.table_roms_min_depth} min-bits={a.table_roms}}})']
                 if getattr(a, 'table_roms', 0) else [])
         if getattr(a, 'snapshot', False) or getattr(a, 'snapshot_port', False) or getattr(a, 'snapshot_restore', False):
-            snapshot_bits(foldsim_opt, flat, passes + OPTIMIZE, out, a.top,
+            snapshot_bits(foldsim_opt, flat, passes + list(getattr(a, 'sizes_plain', None) or OPTIMIZE), out, a.top,
                           flat_passes)
             if getattr(a, 'spec_groups', ''):
                 snapshot_spec(a, out)
@@ -5359,21 +7362,21 @@ def main():
         if getattr(a, 'snapshot_own_ports', False) and not getattr(a, 'snapshot_port', False):
             sys.exit('foldsim: --snapshot-own-ports needs --snapshot-port')
         if getattr(a, 'snapshot_port', False):
-            if a.copies == 'auto':
-                sys.exit('foldsim: --snapshot-port with --copies auto: not built yet')
+            if a.copies == 'auto' or getattr(a, 'key_schedules', '') or getattr(a, 'multi_schedule', False):
+                sys.exit('foldsim: --snapshot-port with --copies auto or several schedules: not built yet')
             # (With --profile the words go on the profile stream, kind 6: the kernel's path to the host.)
             stream = f' profile={os.path.abspath(out("profile_sources.json"))}' if getattr(a, 'profile', False) else ''
             own = ' own-ports=true' if getattr(a, 'snapshot_own_ports', False) else ''
             port = [f'foldsim-snapshot-port{{map={os.path.abspath(out("snapshot_map.json"))} '
                     f'layout={os.path.abspath(out("snapshot_port.json"))}{stream}{own}}}']
         if getattr(a, 'snapshot_restore', False):
-            if a.copies == 'auto':
-                sys.exit('foldsim: --snapshot-restore with --copies auto: not built yet')
+            if a.copies == 'auto' or getattr(a, 'key_schedules', '') or getattr(a, 'multi_schedule', False):
+                sys.exit('foldsim: --snapshot-restore with --copies auto or several schedules: not built yet')
             port += [f'foldsim-snapshot-restore{{map={os.path.abspath(out("snapshot_map.json"))} '
                      f'layout={os.path.abspath(out("snapshot_restore.json"))}}}']
         pipeline = passes + OPTIMIZE + [f'foldsim-fold-static{{{fold}}}'] + merge + [SPLIT, replicate] + roms + port + [
                                         'canonicalize', 'foldsim-sort', 'cse']
-        if a.copies == 'auto' or a.slr_groups or region:
+        if a.copies == 'auto' or a.slr_groups or region or sized:
             sim_input = out('models.mlir')
             pipeline = pipeline[len(passes) + len(OPTIMIZE):]
         if getattr(a, 'models', ''):
@@ -5385,8 +7388,19 @@ def main():
         pipeline = passes + OPTIMIZE + [f'foldsim-compose{{{compose}}}', SPLIT,
                                         'canonicalize', 'foldsim-sort', 'cse']
     sim = out('foldsim_sim.mlir')
-    run([foldsim_opt, sim_input, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipeline)})',
-         '-o', sim])
+    # (FoldScout: the fold's own rewrite of the models, which runs after the per-value checks, shown the
+    # design before it at every key.)
+    if a.static:
+        sim_input, pipeline = starts_checked(a, foldsim_opt, sim_input, pipeline, out)
+    if getattr(a, 'key_schedules', '') and a.static:
+        if getattr(a, 'multi_schedule', False):
+            sys.exit('foldsim: --key-schedules with --multi-schedule: one of them')
+        key_schedules(a, foldsim_opt, sim_input, pipeline, sim, out)
+    elif getattr(a, 'multi_schedule', False) and a.static:
+        multi_schedule(a, foldsim_opt, sim_input, pipeline, sim, out)
+    else:
+        run([foldsim_opt, sim_input, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipeline)})',
+             '-o', sim])
     if a.static and os.path.exists(out('state_scratch.json')):
         pipeline = scratch_as_built(a, foldsim_opt, sim_input, pipeline, sim, out)
     if a.static and getattr(a, 'link_kind_cost', False) and not getattr(a, 'link_kind_others', ''):
@@ -5403,6 +7417,8 @@ def main():
     # Vivado, which otherwise leaves a read colliding with a write undefined.
     run([tool('firtool'), '--format=mlir', sim,
          '--add-vivado-ram-address-conflict-synthesis-bug-workaround', '-o', out('foldsim_sim.sv')])
+    if getattr(a, 'reconfigurable', ''):
+        reconfig_regions(a, foldsim_opt, tool, sim, out)
 
     if a.sll_check and not region:
         sys.exit('--sll-check needs --static and a region (--region or --slr-region)')
@@ -5635,15 +7651,51 @@ def main():
         sched = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
         stream_master_of(info, sched, a.stream_masters, getattr(a, 'stream_move_bits', 0) or 32,
                          getattr(a, 'stream_stripe', 0) or 1)
+    scout = foldscout_inputs(sim_text, info['ports'], out('schedule.txt'))
+    if scout:
+        info['foldscout'] = scout
     # FOLDSIM_PROFILE: the profile stream's sources (foldsim-fold-static profile-report), each field with what
     # the passes that made its observer recorded (<out>/profile_events.json, by name), and the longest sampling
     # period (log2) at which no accumulator can wrap twice between two samples: its bits less its largest
     # increment's, the target-cycle counter's at most.
     if getattr(a, 'profile', False) and os.path.exists(out('profile_sources.json')):
         prof = json.load(open(out('profile_sources.json')))
+        # (FOLDSCOUT_MULTISCHED --multi-schedule: each value's fold wrote its own report, of that value's
+        # instances alone; the base is the longest value's. An instance some values lack is present at the
+        # others only (as a single schedule's `present` says). Its row index is its place in the base's list:
+        # a value's list must be the base's first instances, or the rows of the values would not agree.)
+        if getattr(a, 'multi_schedule', False) and getattr(a, 'enable_values', None):
+            param, _, keys = a.enable_values
+            by_key = {k: json.load(open(out(f'profile_sources_{param}_{k}.json'))) for k in keys
+                      if os.path.exists(out(f'profile_sources_{param}_{k}.json'))}
+            for src in prof['sources']:
+                if src.get('kind') not in (1, 2) or 'present' in src:
+                    continue
+                have = []
+                for k, rep in sorted(by_key.items()):
+                    mine = next((t for t in rep['sources'] if t.get('class') == src.get('class')
+                                 and t.get('copy') == src.get('copy') and t.get('kind') == src.get('kind')
+                                 and t.get('record') == src.get('record')), None)
+                    insts = mine['instances'] if mine else []
+                    if insts != src['instances'][:len(insts)]:
+                        sys.exit(f'foldsim: --profile with --multi-schedule: {src.get("class")}: the instances of '
+                                 f'{param}={k} ({", ".join(insts)}) are not the first of the longest value\'s '
+                                 f'({", ".join(src["instances"])}): rows of the values would not agree; not '
+                                 'supported yet')
+                    have.append((k, len(insts)))
+                if any(n < len(src['instances']) for _, n in have):
+                    src['present'] = [{'counts': [], 'values': [k for k, n in have if n > i]}
+                                      for i in range(len(src['instances']))]
+        if getattr(a, 'profile_spare', '') and not any(src.get('spare') for src in prof['sources']
+                                                       if src.get('class') == a.reconfigurable):
+            sys.exit(f'foldsim: --profile-spare: {a.reconfigurable} has no observer in any backend, so no row of its '
+                     'own to keep a spare in: not supported (give one backend an observer)')
         events = {}
-        own = set()
-        for d in [out('')]:
+        # (Under run-time sizes the models are generalized over each value's (foldsim-generalize-sizes'
+        # variants): an observer of another value's design -- a counter in a generate branch the largest value
+        # does not take -- is in that value's reports alone. This build's own first, then each value's.)
+        variants, own = size_variant_dirs(passes + OPTIMIZE), set()
+        for d in [out('')] + variants:
             for f in ('profile_events.json', 'profile_structural.json'):  # (C1 / C5, and C4's)
                 if os.path.exists(os.path.join(d, f)):
                     # (By module and name: two classes may hold observers of one name. A root model is
@@ -5658,8 +7710,8 @@ def main():
         def event_of(cls, name):
             return (events.get((cls, name)) or events.get((cls.removesuffix('_model'), name))
                     or events.get(name, {}))
-        # (A lifted register of a struct type that a pass split into a register per field -- named
-        # <name>.<field>: each its own field of the row -- is described by the register's record,
+        # (A lifted register of a struct type that a pass split into a register per field -- foldsim-generalize-
+        # sizes names them <name>.<field>: each its own field of the row -- is described by the register's record,
         # the field by the record's counting field of that path.)
         for src in prof['sources']:
             for fld in src['fields']:
@@ -5691,6 +7743,41 @@ def main():
                     next((q for (m, r), q in prints.items() if r == t['record']), None)
                 if p_:
                     t['print'] = {k: p_[k] for k in ('task', 'src', 'pieces', 'fields')}
+        # (FoldScout's run-time enable: the input of the selected value, for --value, whether or not the value
+        # leaves an instance out; and each field of an observer some values have, those values -- the field is
+        # zero, and not the RTL's, at the others: foldsim-observer-values.)
+        if getattr(a, 'runtime_enable_port', '') and 'value_input' not in prof:
+            prof['value_input'] = a.runtime_enable_port
+        if getattr(a, 'runtime_enable_port', '') and os.path.exists(out('observer_values.json')):
+            # (Each value's report under run-time sizes too, the values of one name united: a field is left
+            # out only at an enable value no size's design has it at.)
+            held, regs = {}, {}
+            for d in [out('')] + variants:
+                if not os.path.exists(os.path.join(d, 'observer_values.json')):
+                    continue
+                report = json.load(open(os.path.join(d, 'observer_values.json')))
+                for into, of in ((held, report['modules']), (regs, report.get('registers', {}))):
+                    for m, names in of.items():
+                        for n, vs in names.items():
+                            into.setdefault(m, {})[n] = sorted(set(into.get(m, {}).get(n, [])) | set(vs))
+            for src in prof['sources']:
+                mine = held.get(src['class']) or held.get(src['class'].removesuffix('_model')) or {}
+                for fld in src['fields']:
+                    if fld['name'] in mine:
+                        fld['values'] = mine[fld['name']]
+                        continue
+                    # (A lifted counter of a register only some values' designs have: the RTL's at those values
+                    # alone. A dead one (cnt) is held at zero at the others by foldsim-lift-counters{values}, as
+                    # an observer is; a watched one (reg) is the target's own register, not held: at the others its
+                    # body runs on the selected body's inputs and nothing reads it, so the field is left out there.)
+                    e = event_of(src['class'], fld.get('split_from', fld['name']))
+                    if e.get('source') == 'lifted' and e.get('rtl') in regs.get(e.get('module'), {}):
+                        fld['values'] = regs[e['module']][e['rtl']]
+                        fld['held'] = e.get('kind') == 'cnt'
+                    # (A child's counter of such a counter: held at zero at the others as the counter's would be.)
+                    elif e.get('source') == 'split' and e.get('split_of') in regs.get(e.get('module'), {}):
+                        fld['values'] = regs[e['module']][e['split_of']]
+                        fld['held'] = True
         # A lifted counter no source holds was lost on the way (a pass that rebuilt its register).
         held = {fld.get('split_from', fld['name']) for src in prof['sources'] for fld in src['fields']}
         gone = sorted({e['rtl'] if e.get('source') == 'lifted' else f"{e['split_of']} ({e['child']}'s)"
@@ -5873,6 +7960,8 @@ def main():
                 for g, v in enumerate(info.get('vmem_groups', [])):
                     f.write(f'`define FOLDSIM_VMEM_G{g}_BYTES 64\'h{v["bytes"]:x}\n')
             f.write(f'`define FOLDSIM_VMEM_BYTES 64\'h{info["vmem_bytes"]:x}\n')
+        if scout:
+            write_foldscout_vh(f, scout)
         # (FOLDSIM_PROFILE, --profile: the simulator's prof_* ports, prof_mask and prof_phase this many bits; the
         # kernel's profile registers, shell/rtl/foldsim_prof.sv.)
         if info.get('profile'):
@@ -5915,7 +8004,9 @@ def main():
         # else warn.
         os.makedirs(out('sll'), exist_ok=True)
         r = run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'foldsim_sll_check.py'),
-                 a.out, '--models', out('models.mlir'), '--fold-options', sll_fold, '--foldsim-opt', foldsim_opt,
+                 a.out, '--models', out('models.mlir'), '--fold-options',
+                 sll_fold + getattr(a, 'multi_schedule_longest', ''),
+                 '--foldsim-opt', foldsim_opt,
                  '--slr-region', region, '--out', out('sll'), '--json', out('sll/sll.json'),
                  '--slr-policy', a.slr_policy, '--vmem-engines', a.vmem_engines],
                 check=False, capture_output=True)
