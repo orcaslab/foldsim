@@ -52,8 +52,8 @@ LOOPI2 = '''    %i.q = hw.instance "i" @N(clk: %clk: !seq.clock, d: %0: i8) -> (
     hw.output %i.q : i8
 '''
 # A value read twice in one cone (%0 by %1 and by %2): shared, no loop. In this order the digest of %2 meets
-# %0 again while it is still pending beside %1 -- no loop either (the check flagged it as one, and refused
-# every such module of a large design).
+# %0 again while it is still pending beside %1 -- no loop either (the check flagged it as one, and every such
+# module of a large design went to foldsim-equiv).
 SHARED = '''    %r = seq.firreg %2 clock %clk {name = "r"} : i8
     %0 = comb.xor %a, %r : i8
     %1 = comb.and %0, %a : i8

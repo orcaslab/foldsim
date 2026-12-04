@@ -1,0 +1,34 @@
+# REQUIRES: verilator, profile, foldscout, foldscout_multisched
+# FOLDSIM_PROFILE under FOLDSCOUT_MULTISCHED --key-schedules (a schedule a group of a count's keys) WITHOUT
+# --profile-self: the observers alone (Driver/Inputs/count_arbiter with PROF_OBS: in each RdyUnit an accumulator of
+# its takes and its count's high-water mark, written by hand). Every key's schedule (II 4) serves N = 2, 3 and the
+# group's own (II 3) N = 4..8; the run at each N (3, 5, 8: both schedules) reports at every sampled target cycle
+# the observers of the RTL elaborated at that N, and none of a unit past N.
+# A design with no observer and no --profile-self has nothing to profile: refused by name with the compiler's
+# reason (it was "not built with the copies of every schedule" alone, the reason hidden).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: not foldscout --param N=2..8 --runtime-widths --define GW=3 --define RK_AT=3 --define RKID --env-sinks gv,gidx,gdata,go --copies RdyUnit:8 --interleave-copies --key-schedules 'param_N=2/3|param_N=4/5/6/7/8' --srcs ref.f --top RdyTop --out %t/none --profile RdyUnit > %t/none.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/none.log
+# RUN: foldscout --param N=2..8 --runtime-widths --define GW=3 --define RK_AT=3 --define RKID --define PROF_OBS --env-sinks gv,gidx,gdata,go --copies RdyUnit:8 --interleave-copies --key-schedules 'param_N=2/3|param_N=4/5/6/7/8' --srcs ref.f --top RdyTop --out %t/k --profile RdyUnit > %t/k.log 2>&1
+# RUN: FileCheck %s --check-prefix=KPLAN < %t/k.log
+# RUN: mkdir -p %t/k/n3 && %foldsim_tools/foldsim_profile.py refgen --json %t/k/foldsim_sim.json --counts RdyUnit=3 --rename 'g_(\d+)=g[\1]' --target target -o %t/k/n3/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DTOP=RdyTop -DGW=3 -DRK_AT=3 -DRKID -DPROF_OBS '-DCOUNT=,.param_N(3)' -DPROFILE -DREF_DUMP -I%t/k/n3 -Mdir %t/k/n3/obj %S/Inputs/tb_arbiter.sv ref.sv %t/k/foldsim_sim.sv > %t/k/n3/build.log 2>&1
+# RUN: %t/k/n3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 +mask=7 +dir=%t/k/n3 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts RdyUnit=3 --json %t/k/foldsim_sim.json %t/k/n3/profile.hex -o %t/k/n3/sim.csv
+# RUN: env LC_ALL=C sort %t/k/n3/ref.csv | cmp - %t/k/n3/sim.csv
+# RUN: test -s %t/k/n3/sim.csv
+# RUN: mkdir -p %t/k/n5 && %foldsim_tools/foldsim_profile.py refgen --json %t/k/foldsim_sim.json --counts RdyUnit=5 --rename 'g_(\d+)=g[\1]' --target target -o %t/k/n5/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DTOP=RdyTop -DGW=3 -DRK_AT=3 -DRKID -DPROF_OBS '-DCOUNT=,.param_N(5)' -DPROFILE -DREF_DUMP -I%t/k/n5 -Mdir %t/k/n5/obj %S/Inputs/tb_arbiter.sv ref.sv %t/k/foldsim_sim.sv > %t/k/n5/build.log 2>&1
+# RUN: %t/k/n5/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=30 +mask=7 +dir=%t/k/n5 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts RdyUnit=5 --json %t/k/foldsim_sim.json %t/k/n5/profile.hex -o %t/k/n5/sim.csv
+# RUN: env LC_ALL=C sort %t/k/n5/ref.csv | cmp - %t/k/n5/sim.csv
+# RUN: test -s %t/k/n5/sim.csv
+# RUN: mkdir -p %t/k/n8 && %foldsim_tools/foldsim_profile.py refgen --json %t/k/foldsim_sim.json --counts RdyUnit=8 --rename 'g_(\d+)=g[\1]' --target target -o %t/k/n8/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DTOP=RdyTop -DGW=3 -DRK_AT=3 -DRKID -DPROF_OBS '-DCOUNT=,.param_N(8)' -DPROFILE -DREF_DUMP -I%t/k/n8 -Mdir %t/k/n8/obj %S/Inputs/tb_arbiter.sv ref.sv %t/k/foldsim_sim.sv > %t/k/n8/build.log 2>&1
+# RUN: %t/k/n8/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=30 +mask=7 +dir=%t/k/n8 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts RdyUnit=8 --json %t/k/foldsim_sim.json %t/k/n8/profile.hex -o %t/k/n8/sim.csv
+# RUN: env LC_ALL=C sort %t/k/n8/ref.csv | cmp - %t/k/n8/sim.csv
+# RUN: test -s %t/k/n8/sim.csv
+# NONE: foldsim: --key-schedules: every key not built with the copies of every schedule (profile: no observer in any model
+# KPLAN: foldsim: --key-schedules: every key: II 4, param_N = 4/5/6/7/8: II 3
+# KMATCH: MATCH N={{[358]}}: 2999 target cycles ({{[0-9]+}} with a grant) in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0

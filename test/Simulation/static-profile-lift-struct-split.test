@@ -1,0 +1,43 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE: --lift-counters with --split-counters, the two together
+# (Driver/Inputs/prof_childsum with STRUCT). Top's ps is a dead register of
+# a struct type whose fields sum the children's events. --lift-counters
+# lifts each counting field whole, a field of the profile at its bits of
+# the RTL's (rtl_field, rtl_lsb). Top.total and Mid.busy, integer counters,
+# are split into a counter per child beside it. Every field is exact
+# against the RTL at each sampled target cycle, the split ones against the
+# bench's own count of each child's events (SPLIT_REF). The frame is the
+# frame without --profile. A split of ps, or of one of its fields, is
+# refused by name: no child's share of a field is kept.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_childsum
+# RUN: foldsim --srcs top.f --top Top --out %t/plain --static --define STRUCT Leaf Mid > %t/plain.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/plain/schedule.txt | head -1 > %t/plain.ii
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --profile --lift-counters dead --split-counters Top.total,Mid.busy --define STRUCT Leaf Mid > %t/s.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/s/schedule.txt | head -1 | cmp - %t/plain.ii
+# RUN: FileCheck %s --check-prefix=CHECKED < %t/s.log
+# RUN: %python -c "import json,sys; [print(f['label'], f['kind'], f.get('rtl', '-'), f.get('rtl_field', '-'), f.get('rtl_lsb', '-'), f['width'], f.get('split_of', '-'), f.get('child', '-')) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields']]" %t/s/foldsim_sim.json | FileCheck %s --check-prefix=FIELDS
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s/foldsim_sim.json --rename '(m\d)_logic=\1' --target target -o %t/s/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DSTRUCT -DSPLIT_REF -I%t/s -Mdir %t/s/obj %S/Inputs/tb_prof_late.sv top.sv %t/s/foldsim_sim.sv > %t/s/build.log 2>&1
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=20 +mask=3 +dir=%t/s | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s/foldsim_sim.json %t/s/profile.hex -o %t/s/sim.csv
+# RUN: env LC_ALL=C sort %t/s/ref.csv | cmp - %t/s/sim.csv
+# RUN: grep ',ps.hits,cnt,' %t/s/sim.csv | grep -c -v ',0$'
+# RUN: %python %S/Inputs/split_sums.py %t/s/sim.csv logic total total_m0,total_m1,total_l 16 | FileCheck %s --check-prefix=SUMS
+# RUN: not foldsim --srcs top.f --top Top --out %t/r1 --static --profile --lift-counters dead --split-counters Top.ps --define STRUCT Leaf Mid > %t/r1.log 2>&1
+# RUN: FileCheck %s --check-prefix=WHOLE < %t/r1.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r2 --static --profile --lift-counters dead --split-counters Top.ps.hits --define STRUCT Leaf Mid > %t/r2.log 2>&1
+# RUN: FileCheck %s --check-prefix=FIELD < %t/r2.log
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# CHECKED: profile check: observers removed, the models are the build's without --profile
+# FIELDS-DAG: ps.hits cnt ps hits 5 7 - -
+# FIELDS-DAG: ps.miss cnt ps miss 0 5 - -
+# FIELDS-DAG: total_m0 cnt - - - 4 total m0
+# FIELDS-DAG: total_m1 cnt - - - 4 total m1
+# FIELDS-DAG: total_l cnt - - - 4 total l
+# FIELDS-DAG: busy_a cnt - - - 10 busy a
+# FIELDS-DAG: busy_b cnt - - - 10 busy b
+# FIELDS-NOT: ps cnt
+# SUMS: total = total_m0 + total_m1 + total_l (mod 16) at {{[0-9]+}} samples
+# WHOLE: error: foldsim-lift-counters split: Top.ps cannot be split into its children's counters: it is of type !hw.struct<hits: i7, miss: i5> (a register of an aggregate type is not split; --lift-counters lifts its counting fields whole)
+# FIELD: error: foldsim-lift-counters split: Top.ps.hits cannot be split into its children's counters: it is a field of ps, a register of type '!hw.struct<hits: i7, miss: i5>' (a field of an aggregate is not split; --lift-counters lifts its counting fields whole)

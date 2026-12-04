@@ -1,0 +1,227 @@
+# REQUIRES: verilator, profile, foldscout, foldscout_multisched
+# FOLDSIM_PROFILE --profile-self (C15) under FOLDSCOUT_MULTISCHED: per key and
+# per schedule. The united simulator's outputs are the selected schedule's
+# simulator's (foldsim-union-schedules), so its self record is that
+# schedule's own; each schedule's fold numbers its record (profile-schedule:
+# the field `schedule`, a constant there, the selected one's in the union) and
+# gives it one layout (config and changes always), and the JSON's
+# self.schedules keeps each schedule's frame, copies and configurations. A
+# run is one key's (the key changes only in the simulator's reset, which
+# restarts the counters): each run's stream is accounted with its schedule's
+# tables, exact against the simulator's own signals in Verilator
+# (prof_self_ref.py --per-run: a reference a run), at every record
+# (prof_self_check.py: the causes sum to the host cycles, busy = frames x the
+# key's own frame, each copy's derived host cycles close, every cause equal
+# to the reference, each copy's state passes equal to its control's count).
+#
+# - Driver/Inputs/ssrt_order, --multi-schedule over E = 0, 1, 2 (frames 4, 8,
+#   4): one run switched through every key twice, each segment's stream
+#   apart. R's copy, which only E = 2 has, is `foreign` at E = 0 and 1:
+#   the union drives it by E = 2's controls alone (it passes, on no instance
+#   of the run's target), so every position of its frames is that, none the
+#   run's state, ready, absent or ii_limited. With bubbles and
+#   --profile-stall (trace).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/ssrt_order
+# RUN: foldsim --srcs top.f --top Top --out %t/a0 --static --models-only --alternative-of E --define E=0 P Q R > %t/a0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a1 --static --models-only --alternative-of E --define E=1 P Q R > %t/a1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --define E=2 --runtime-enables E=2:0=%t/a0/flat.mlir,1=%t/a1/flat.mlir --multi-schedule --profile --profile-self P Q R > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DE=0 -Mdir %t/r0 %S/Inputs/tb_enable_ref.sv top.sv > %t/r0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DE=1 -Mdir %t/r1 %S/Inputs/tb_enable_ref.sv top.sv > %t/r1.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DE=2 -Mdir %t/r2 %S/Inputs/tb_enable_ref.sv top.sv > %t/r2.log 2>&1
+# RUN: %t/r0/Vtb_enable_ref +seed=0 +out=%t/f_0_0.txt > /dev/null
+# RUN: %t/r1/Vtb_enable_ref +seed=1 +out=%t/f_1_1.txt > /dev/null
+# RUN: %t/r2/Vtb_enable_ref +seed=2 +out=%t/f_2_2.txt > /dev/null
+# RUN: %t/r0/Vtb_enable_ref +seed=3 +out=%t/f_0_3.txt > /dev/null
+# RUN: %t/r1/Vtb_enable_ref +seed=4 +out=%t/f_1_4.txt > /dev/null
+# RUN: %t/r2/Vtb_enable_ref +seed=5 +out=%t/f_2_5.txt > /dev/null
+# RUN: %python %S/Inputs/prof_self_ref.py %t/s --per-run seg -o %t/s/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_E -DPARAM_W=2 -DPROFILE -DSELF_REF -I%t/s -Mdir %t/t %S/Inputs/tb_enable.sv %t/s/foldsim_sim.sv > %t/t.log 2>&1
+# RUN: %t/t/Vtb +verilator+rand+reset+2 +segments=6 +v0=0 +ref0=%t/f_0_0.txt +s0=0 +v1=1 +ref1=%t/f_1_1.txt +s1=1 +v2=2 +ref2=%t/f_2_2.txt +s2=2 +v3=1 +ref3=%t/f_1_4.txt +s3=4 +v4=0 +ref4=%t/f_0_3.txt +s4=3 +v5=2 +ref5=%t/f_2_5.txt +s5=5 +stall=30 +pstall=40 +mask=15 +dir=%t/s | FileCheck %s --check-prefix=SEG
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/s/foldsim_sim.json %t/s/profile_0.hex -o %t/s/full_0.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/s/foldsim_sim.json %t/s/profile_1.hex -o %t/s/full_1.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/s/foldsim_sim.json %t/s/profile_2.hex -o %t/s/full_2.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/s/foldsim_sim.json %t/s/profile_3.hex -o %t/s/full_3.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/s/foldsim_sim.json %t/s/profile_4.hex -o %t/s/full_4.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/s/foldsim_sim.json %t/s/profile_5.hex -o %t/s/full_5.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/s/full_0.csv 4 --json %t/s/foldsim_sim.json --config value=0 --ref %t/s/self_ref_0.txt | FileCheck %s --check-prefix=SELF
+# RUN: %python %S/Inputs/prof_self_check.py %t/s/full_1.csv 8 --json %t/s/foldsim_sim.json --config value=1 --ref %t/s/self_ref_1.txt | FileCheck %s --check-prefix=SELF
+# RUN: %python %S/Inputs/prof_self_check.py %t/s/full_2.csv 4 --json %t/s/foldsim_sim.json --config value=2 --ref %t/s/self_ref_2.txt | FileCheck %s --check-prefix=SELF
+# RUN: %python %S/Inputs/prof_self_check.py %t/s/full_3.csv 8 --json %t/s/foldsim_sim.json --config value=1 --ref %t/s/self_ref_3.txt | FileCheck %s --check-prefix=SELF
+# RUN: %python %S/Inputs/prof_self_check.py %t/s/full_4.csv 4 --json %t/s/foldsim_sim.json --config value=0 --ref %t/s/self_ref_4.txt | FileCheck %s --check-prefix=SELF
+# RUN: %python %S/Inputs/prof_self_check.py %t/s/full_5.csv 4 --json %t/s/foldsim_sim.json --config value=2 --ref %t/s/self_ref_5.txt | FileCheck %s --check-prefix=SELF
+# RUN: %foldsim_tools/foldsim_profile.py self --json %t/s/foldsim_sim.json %t/s/profile_0.hex | FileCheck %s --check-prefix=TABLE0
+# RUN: %foldsim_tools/foldsim_profile.py self --json %t/s/foldsim_sim.json %t/s/profile_1.hex | FileCheck %s --check-prefix=TABLE1
+# RUN: %foldsim_tools/foldsim_profile.py self --json %t/s/foldsim_sim.json %t/s/profile_2.hex | FileCheck %s --check-prefix=TABLE2
+# A stream of two runs (two keys) is refused by name.
+# RUN: cat %t/s/profile_0.hex %t/s/profile_1.hex > %t/s/two.hex
+# RUN: not %foldsim_tools/foldsim_profile.py decode --json %t/s/foldsim_sim.json %t/s/two.hex -o %t/s/two.csv 2>&1 | FileCheck %s --check-prefix=TWO
+# The same with bubbles and --profile-stall, every frame sampled, the stream
+# held often: no record lost, the profile's own hold counted as trace.
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --define E=2 --runtime-enables E=2:0=%t/a0/flat.mlir,1=%t/a1/flat.mlir --multi-schedule --bubbles --profile --profile-self --profile-stall P Q R > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/b/schedule.txt
+# RUN: %python %S/Inputs/prof_self_ref.py %t/b --per-run seg -o %t/b/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_E -DPARAM_W=2 -DPROFILE -DBUBBLES -DPROF_HOLD -DSELF_REF -I%t/b -Mdir %t/tb %S/Inputs/tb_enable.sv %t/b/foldsim_sim.sv > %t/tb.log 2>&1
+# RUN: %t/tb/Vtb +verilator+rand+reset+2 +verilator+seed+4 +segments=3 +v0=2 +ref0=%t/f_2_5.txt +s0=5 +v1=0 +ref1=%t/f_0_0.txt +s1=0 +v2=1 +ref2=%t/f_1_4.txt +s2=4 +stall=20 +pstall=85 +bubble=20 +mask=0 +dir=%t/b | FileCheck %s --check-prefix=BSEG
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/b/foldsim_sim.json %t/b/profile_0.hex -o %t/b/full_0.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/b/foldsim_sim.json %t/b/profile_1.hex -o %t/b/full_1.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/b/foldsim_sim.json %t/b/profile_2.hex -o %t/b/full_2.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/b/full_0.csv 4 --json %t/b/foldsim_sim.json --config value=2 --ref %t/b/self_ref_0.txt | FileCheck %s --check-prefix=SELF --check-prefix=BTRACE
+# RUN: %python %S/Inputs/prof_self_check.py %t/b/full_1.csv 4 --json %t/b/foldsim_sim.json --config value=0 --ref %t/b/self_ref_1.txt | FileCheck %s --check-prefix=SELF --check-prefix=BTRACE
+# RUN: %python %S/Inputs/prof_self_check.py %t/b/full_2.csv 8 --json %t/b/foldsim_sim.json --config value=1 --ref %t/b/self_ref_2.txt | FileCheck %s --check-prefix=SELF --check-prefix=BTRACE
+#
+# - Driver/Inputs/enable_count through foldscout: a run-time count (N = 1..4
+#   leaves) beside the enable (BUF = 0, 1), --multi-schedule: each value's
+#   schedule with a frame at each count (BUF = 0: 7..10; BUF = 1: 5); the
+#   configurations named with their value; Buf's copy, which only BUF = 1
+#   has, is foreign at BUF = 0.
+# RUN: cd %S/../Driver/Inputs/enable_count
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --multi-schedule --srcs top.f --top Top --out %t/c --profile --profile-self Leaf Buf > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=CPLAN < %t/c/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DN=4 -DBUF=1 -Mdir %t/cr41 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr41.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DN=2 -DBUF=0 -Mdir %t/cr20 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr20.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DN=1 -DBUF=1 -Mdir %t/cr11 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr11.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DN=3 -DBUF=0 -Mdir %t/cr30 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr30.log 2>&1
+# RUN: %t/cr41/Vtb_enable_ref +seed=0 +out=%t/c_41.txt > /dev/null
+# RUN: %t/cr20/Vtb_enable_ref +seed=1 +out=%t/c_20.txt > /dev/null
+# RUN: %t/cr11/Vtb_enable_ref +seed=2 +out=%t/c_11.txt > /dev/null
+# RUN: %t/cr30/Vtb_enable_ref +seed=3 +out=%t/c_30.txt > /dev/null
+# RUN: %python %S/Inputs/prof_self_ref.py %t/c --per-run seg -o %t/c/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BUF -DPARAM_W=1 -DCOUNT_PORT=count_Leaf -DCOUNT_W=3 -DPROFILE -DSELF_REF -I%t/c -Mdir %t/cs %S/Inputs/tb_enable.sv %t/c/foldsim_sim.sv > %t/cs.log 2>&1
+# RUN: %t/cs/Vtb +verilator+rand+reset+2 +segments=4 +v0=1 +n0=4 +ref0=%t/c_41.txt +s0=0 +v1=0 +n1=2 +ref1=%t/c_20.txt +s1=1 +v2=1 +n2=1 +ref2=%t/c_11.txt +s2=2 +v3=0 +n3=3 +ref3=%t/c_30.txt +s3=3 +stall=30 +pstall=30 +mask=7 +dir=%t/c | FileCheck %s --check-prefix=CSEG
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/c/foldsim_sim.json %t/c/profile_0.hex -o %t/c/full_0.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/c/foldsim_sim.json %t/c/profile_1.hex -o %t/c/full_1.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/c/foldsim_sim.json %t/c/profile_2.hex -o %t/c/full_2.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/c/foldsim_sim.json %t/c/profile_3.hex -o %t/c/full_3.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/c/full_0.csv 5 --json %t/c/foldsim_sim.json --config 'Leaf=4;value=1' --ref %t/c/self_ref_0.txt | FileCheck %s --check-prefix=SELF
+# RUN: %python %S/Inputs/prof_self_check.py %t/c/full_1.csv 8 --json %t/c/foldsim_sim.json --config 'Leaf=2;value=0' --ref %t/c/self_ref_1.txt | FileCheck %s --check-prefix=SELF
+# RUN: %python %S/Inputs/prof_self_check.py %t/c/full_2.csv 5 --json %t/c/foldsim_sim.json --config 'Leaf=1;value=1' --ref %t/c/self_ref_2.txt | FileCheck %s --check-prefix=SELF
+# RUN: %python %S/Inputs/prof_self_check.py %t/c/full_3.csv 9 --json %t/c/foldsim_sim.json --config 'Leaf=3;value=0' --ref %t/c/self_ref_3.txt | FileCheck %s --check-prefix=SELF
+# RUN: %foldsim_tools/foldsim_profile.py self --json %t/c/foldsim_sim.json %t/c/profile_1.hex | FileCheck %s --check-prefix=CTABLE
+#
+# - Driver/Inputs/count_arbiter through foldscout, --key-schedules (a schedule
+#   a group of the count's keys, selected by param_N): every key's schedule
+#   (4) serves N = 2, 3, the group's (3) N = 4..8; each run checked at its
+#   key against the RTL built there. Then --count-schedules each over N = 2,
+#   3, 7 with two units a copy: a group's fold lays the instances its counts
+#   never run out of its frame (N = 2: II 10, a frame of 4), so the frame a
+#   run's busy host cycles are T times is its configuration's, not the II.
+# RUN: cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldscout --param N=2..8 --runtime-widths --define GW=3 --define RK_AT=3 --define RKID --env-sinks gv,gidx,gdata,go --copies RdyUnit:8 --interleave-copies --key-schedules 'param_N=2/3|param_N=4/5/6/7/8' --srcs ref.f --top RdyTop --out %t/k --profile --profile-self RdyUnit > %t/k.log 2>&1
+# RUN: FileCheck %s --check-prefix=KPLAN < %t/k/schedule.txt
+# RUN: %python %S/Inputs/prof_self_ref.py %t/k -o %t/k/self_ref.svh
+# RUN: mkdir -p %t/k/n3
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DTOP=RdyTop -DGW=3 -DRK_AT=3 -DRKID '-DCOUNT=,.param_N(3)' -DPROFILE -DSELF_REF -I%t/k -Mdir %t/k/n3/obj %S/Inputs/tb_arbiter.sv ref.sv %t/k/foldsim_sim.sv > %t/k/n3/build.log 2>&1
+# RUN: %t/k/n3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 +pstall=30 +mask=7 +dir=%t/k/n3 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/k/foldsim_sim.json %t/k/n3/profile.hex -o %t/k/n3/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/k/n3/full.csv 4 --json %t/k/foldsim_sim.json --config 'RdyUnit=3;schedule=0' --ref %t/k/n3/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: mkdir -p %t/k/n5
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -DTOP=RdyTop -DGW=3 -DRK_AT=3 -DRKID '-DCOUNT=,.param_N(5)' -DPROFILE -DSELF_REF -I%t/k -Mdir %t/k/n5/obj %S/Inputs/tb_arbiter.sv ref.sv %t/k/foldsim_sim.sv > %t/k/n5/build.log 2>&1
+# RUN: %t/k/n5/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=30 +pstall=30 +mask=7 +dir=%t/k/n5 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/k/foldsim_sim.json %t/k/n5/profile.hex -o %t/k/n5/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/k/n5/full.csv 3 --json %t/k/foldsim_sim.json --config 'RdyUnit=5;schedule=2' --ref %t/k/n5/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: mkdir -p %t/k/n8
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DTOP=RdyTop -DGW=3 -DRK_AT=3 -DRKID '-DCOUNT=,.param_N(8)' -DPROFILE -DSELF_REF -I%t/k -Mdir %t/k/n8/obj %S/Inputs/tb_arbiter.sv ref.sv %t/k/foldsim_sim.sv > %t/k/n8/build.log 2>&1
+# RUN: %t/k/n8/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=30 +pstall=30 +mask=7 +dir=%t/k/n8 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/k/foldsim_sim.json %t/k/n8/profile.hex -o %t/k/n8/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/k/n8/full.csv 3 --json %t/k/foldsim_sim.json --config 'RdyUnit=8;schedule=2' --ref %t/k/n8/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define GW=3 --define RK_AT=2 --env-sinks gv,gidx,gdata,go --copies RdyUnit:2 --interleave-copies --count-schedules each --srcs ref.f --top RdyTop --out %t/e --profile --profile-self RdyUnit > %t/e.log 2>&1
+# RUN: FileCheck %s --check-prefix=EPLAN < %t/e/schedule.txt
+# RUN: %python %S/Inputs/prof_self_ref.py %t/e -o %t/e/self_ref.svh
+# RUN: mkdir -p %t/e/n2
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DTOP=RdyTop -DGW=3 -DRK_AT=2 '-DCOUNT=,.param_N(2)' -DPROFILE -DSELF_REF -I%t/e -Mdir %t/e/n2/obj %S/Inputs/tb_arbiter.sv ref.sv %t/e/foldsim_sim.sv > %t/e/n2/build.log 2>&1
+# RUN: %t/e/n2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=30 +pstall=30 +mask=7 +dir=%t/e/n2 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/e/foldsim_sim.json %t/e/n2/profile.hex -o %t/e/n2/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/e/n2/full.csv 4 --json %t/e/foldsim_sim.json --config 'RdyUnit=2;schedule=1' --ref %t/e/n2/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: mkdir -p %t/e/n3
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DTOP=RdyTop -DGW=3 -DRK_AT=2 '-DCOUNT=,.param_N(3)' -DPROFILE -DSELF_REF -I%t/e -Mdir %t/e/n3/obj %S/Inputs/tb_arbiter.sv ref.sv %t/e/foldsim_sim.sv > %t/e/n3/build.log 2>&1
+# RUN: %t/e/n3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 +pstall=30 +mask=7 +dir=%t/e/n3 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/e/foldsim_sim.json %t/e/n3/profile.hex -o %t/e/n3/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/e/n3/full.csv 5 --json %t/e/foldsim_sim.json --config 'RdyUnit=3;schedule=2' --ref %t/e/n3/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: mkdir -p %t/e/n7
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DTOP=RdyTop -DGW=3 -DRK_AT=2 '-DCOUNT=,.param_N(7)' -DPROFILE -DSELF_REF -I%t/e -Mdir %t/e/n7/obj %S/Inputs/tb_arbiter.sv ref.sv %t/e/foldsim_sim.sv > %t/e/n7/build.log 2>&1
+# RUN: %t/e/n7/obj/Vtb +verilator+rand+reset+2 +verilator+seed+7 +stall=30 +pstall=30 +mask=7 +dir=%t/e/n7 | FileCheck %s --check-prefix=KMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/e/foldsim_sim.json %t/e/n7/profile.hex -o %t/e/n7/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/e/n7/full.csv 9 --json %t/e/foldsim_sim.json --config 'RdyUnit=7;schedule=0' --ref %t/e/n7/self_ref.txt | FileCheck %s --check-prefix=SELF
+#
+# - Driver/Inputs/prof_enable, --multi-schedule over BUF = 0, 1 (II 4, 5):
+#   Buf has one instance at BUF = 0, two at 1, so the values' observers
+#   differ; the rows' sources are merged by presence (the longest value's,
+#   each instance present at the values that have it:
+#   static-profile-multisched.test), the self record is each value's own. At
+#   both values the rows equal the unfolded RTL's (beside the self records)
+#   and the self records are exact. Here the union keeps the values'
+#   sequencers apart (pos3 and pos3_0, the record's moment likewise), each
+#   value's records its own; the reference reads the selected value's.
+# RUN: cd %S/../Driver/Inputs/prof_enable
+# RUN: foldsim --srcs top.f --top Top --out %t/en0 --static --profile --models-only --alternative-of BUF --define BUF=0 --define DUO=1 Prod Buf Cons > %t/en0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/en --static --profile --profile-self --define BUF=1 --define DUO=1 --runtime-enables BUF=1:0=%t/en0/flat.mlir --multi-schedule Prod Buf Cons > %t/en.log 2>&1
+# RUN: FileCheck %s --check-prefix=ELOG < %t/en.log
+# RUN: %python %S/Inputs/prof_self_ref.py %t/en -o %t/en/self_ref.svh
+# RUN: mkdir -p %t/en/v0 %t/en/v1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/en/foldsim_sim.json --value 0 --target target -o %t/en/v0/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=0 -DDUO=1 '-DEXTRA_PORTS=.param_BUF(0),' -DSELF_REF -I%t/en/v0 -I%t/en -Mdir %t/en/v0/obj %S/Inputs/tb_prof_late.sv top.sv %t/en/foldsim_sim.sv > %t/en/v0/build.log 2>&1
+# RUN: %t/en/v0/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=40 +dir=%t/en/v0 | FileCheck %s --check-prefix=EMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/en/foldsim_sim.json %t/en/v0/profile.hex | grep -v ',self,' > %t/en/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/en/v0/ref.csv | cmp - %t/en/v0/sim.csv
+# RUN: test -s %t/en/v0/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/en/foldsim_sim.json %t/en/v0/profile.hex -o %t/en/v0/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/en/v0/full.csv 4 --json %t/en/foldsim_sim.json --config value=0 --ref %t/en/v0/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/en/foldsim_sim.json --value 1 --target target -o %t/en/v1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=1 -DDUO=1 '-DEXTRA_PORTS=.param_BUF(1),' -DSELF_REF -I%t/en/v1 -I%t/en -Mdir %t/en/v1/obj %S/Inputs/tb_prof_late.sv top.sv %t/en/foldsim_sim.sv > %t/en/v1/build.log 2>&1
+# RUN: %t/en/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=3 +phase=1 +stall=20 +dir=%t/en/v1 | FileCheck %s --check-prefix=EMATCH
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/en/foldsim_sim.json %t/en/v1/profile.hex | grep -v ',self,' > %t/en/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/en/v1/ref.csv | cmp - %t/en/v1/sim.csv
+# RUN: grep -c g_buf %t/en/v1/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/en/foldsim_sim.json %t/en/v1/profile.hex -o %t/en/v1/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/en/v1/full.csv 5 --json %t/en/foldsim_sim.json --config value=1 --ref %t/en/v1/self_ref.txt | FileCheck %s --check-prefix=SELF
+#
+# Refused by name: the fold's profile-schedule without profile-self; and,
+# under --key-schedules (whose schedules' observer sources are not merged by
+# presence), schedules whose observers' sources differ -- a run's stream is
+# the selected schedule's and a row does not say whose. No build here reaches
+# the latter (a count's key groups share the copies and their instances;
+# --key-schedules over an enable is refused before the profile), so the
+# uniting step is called on two such reports directly.
+# RUN: mkdir -p %t/ku
+# RUN: not %python -c "import importlib.util as u, json, sys; L = u.spec_from_file_location('fs', sys.argv[1], loader=__import__('importlib.machinery').machinery.SourceFileLoader('fs', sys.argv[1])); f = u.module_from_spec(L); L.loader.exec_module(f); d = sys.argv[2]; json.dump({'sources': [{'class': 'A', 'instances': ['a0']}]}, open(d + '/profile_sources_s0.json', 'w')); json.dump({'sources': [{'class': 'A', 'instances': ['a0', 'a1']}]}, open(d + '/profile_sources_s1.json', 'w')); f.unite_schedule_profiles(None, lambda n: d + '/' + n, [(0, [], True, 'schedule=0'), (1, [2], False, 'schedule=1')], 'param_N')" %foldsim_tools/foldsim %t/ku 2>&1 | FileCheck %s --check-prefix=KREFUSE
+# RUN: not foldsim-opt %t/en/models.mlir '--pass-pipeline=builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim profile profile-schedule=1})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOSELF
+# PLAN: II = 8
+# PLAN-NEXT: separate schedules (FOLDSCOUT_MULTISCHED) param_E: 0: II 4, 1: II 8, 2: II 4
+# SEG: MATCH segment 0 at 0: {{.*}} lost 0
+# SEG: MATCH segment 1 at 1: {{.*}} lost 0
+# SEG: MATCH segment 2 at 2: {{.*}} lost 0
+# SEG: MATCH segment 3 at 1: {{.*}} lost 0
+# SEG: MATCH segment 4 at 0: {{.*}} lost 0
+# SEG: MATCH segment 5 at 2: {{.*}} lost 0
+# BSEG: MATCH segment 0 at 2: {{.*}} lost 0
+# BSEG: MATCH segment 1 at 0: {{.*}} lost 0
+# BSEG: MATCH segment 2 at 1: {{.*}} lost 0
+# SELF: records; last T
+# BTRACE-SAME: 'bubble': {{[1-9][0-9]*}}, 'trace': {{[1-9][0-9]*}}
+# SELF-SAME: closure+busy==II*T OK ; reference at
+# TABLE0: config,copy,frames,frame,host_cycles,busy
+# TABLE0: value=0,(simulator),{{[0-9]+}},4,
+# TABLE0: value=0,R,{{[0-9]+}},4,{{[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+}},0,0,0,0,{{[1-9][0-9]*}},
+# TABLE1: config,copy,frames,frame,host_cycles,busy
+# TABLE1: value=1,(simulator),{{[0-9]+}},8,
+# TABLE1: value=1,R,{{[0-9]+}},8,{{[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+}},0,0,0,0,{{[1-9][0-9]*}},
+# TABLE2: config,copy,frames,frame,host_cycles,busy
+# TABLE2: value=2,(simulator),{{[0-9]+}},4,
+# TABLE2: value=2,R,{{[0-9]+}},4,{{[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+}},{{[1-9][0-9]*}},{{[0-9]+}},0,{{[0-9]+}},0,
+# TWO: a self record of schedule 1 at T {{[0-9]+}} after records of schedule 0
+# CPLAN: separate schedules (FOLDSCOUT_MULTISCHED) param_BUF: 0: II 10, 1: II 5
+# CSEG: MATCH segment 0 at 1: {{.*}} lost 0
+# CSEG: MATCH segment 1 at 0: {{.*}} lost 0
+# CSEG: MATCH segment 2 at 1: {{.*}} lost 0
+# CSEG: MATCH segment 3 at 0: {{.*}} lost 0
+# CTABLE: config,copy,frames,frame,host_cycles,busy,wait_input,wait_output,idle,bubble,memory,trace,state,ready,absent,ii_limited,foreign,host_per_target
+# CTABLE: Leaf=2;value=0,Buf,{{[0-9]+}},8,{{[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+,[0-9]+}},0,0,0,0,{{[1-9][0-9]*}},
+# KPLAN: separate schedules (FOLDSCOUT_MULTISCHED, a group of keys each) every key: II 4, param_N = 4/5/6/7/8: II 3
+# EPLAN: separate schedules (FOLDSCOUT_MULTISCHED, a group of keys each) every key: II 9, param_N = 2: II 4, param_N = 3: II 5
+# KMATCH: MATCH N={{[0-9]}}: {{.*}} lost 0
+# ELOG: foldsim: --multi-schedule: param_BUF: 0: II 4, 1: II 5
+# EMATCH: MATCH
+# EMATCH-SAME: lost 0
+# NOSELF: profile-schedule needs profile-self
+# KREFUSE: foldsim: --profile with several schedules (param_N): the schedules' observers differ (schedule 0 and 1: sources): not supported

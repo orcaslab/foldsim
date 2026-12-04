@@ -56,7 +56,8 @@ namespace foldsim {
 
 inline constexpr llvm::StringLiteral kObserverPrefix = "foldsim_obs_";
 /// The inner symbol's prefix that keeps an observer register from the
-/// canonicalizer before foldsim-observers, which takes it off.
+/// canonicalizer between foldsim-generalize-sizes and foldsim-observers,
+/// which takes it off.
 inline constexpr llvm::StringLiteral kObserverPin = "foldsim_obs_pin";
 /// The attribute an observer wire carries, so that no pass folds it away.
 inline constexpr llvm::StringLiteral kObserverWireAttr = "foldsim_obs";

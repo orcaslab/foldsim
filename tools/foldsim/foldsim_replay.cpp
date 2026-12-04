@@ -272,7 +272,7 @@ static uint64_t num(const std::string &hex) { uint64_t v = 0; for (char c : hex)
 // the simulator has been idle +settle=<n> host cycles; there every register and memory of the simulator is
 // written to +dump=<file> (its state after F target cycles) and, with +snap=<file>, the simulator's own
 // readout engine is run (its 64-bit words, a line each); then the run goes on to +cycles=<T>.
-// +set=<input>=<hex>,...: inputs held the whole run (foldsim_snapshot.py --set).
+// +set=<input>=<hex>,...: inputs held the whole run (a run-time count or size).
 // Device memory (the simulator's vm<k>_ ports): a model of rows {instance, row} as the benches' (tb_vmem_multi:
 // a host cycle's read and write of a row in its read-during-write order, a write by its byte enables), each
 // read answered +vmlo=<n> to +vmhi=<n> host cycles later, `free` zero on +vmfull=<percent> of the host cycles;
@@ -380,7 +380,7 @@ static int simulator(VTOP *top, const std::string &topName, vpiHandle topScope) 
   // restore's prime cycle.
   std::vector<Chan> primes = chans(arg("prime").empty() ? "" : arg("prime") + ":1");
   PortRef *clk = h("hostClock"), *rst = h("hostReset"), *adv = h("advance", false);
-  // +set=<input>=<hex>,...: inputs held at a value the whole run (foldsim_snapshot.py --set).
+  // +set=<input>=<hex>,...: inputs held at a value the whole run (a run-time count or size).
   {
     std::string spec = arg("set");
     for (size_t at = 0; at < spec.size();) {

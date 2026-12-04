@@ -7,6 +7,8 @@
 # is 0 (no read before its entry was final). One copy (L = 2, the default) with stalls and a held stream; two copies
 # with bubbles (L = 1). Staged (--stage-levels 1 and 2) and state-in-ram-pp copies. The frame is the plain build's
 # (II 10 one copy, 9 two copies; checked by hand).
+# Under run-time counts, a run-time enable, and both (present.sv; at the end): exact against the models built at
+# every count and value, the ring over the instances present there.
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --define GLOBAL --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
 # RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
@@ -58,5 +60,166 @@
 # RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pp/foldsim_sim.json %t/pp/profile.hex -o %t/pp/sim.csv
 # RUN: env LC_ALL=C sort %t/pp/ref.csv | cmp - %t/pp/sim.csv
 # RUN: grep gw_late %t/pp/sim.csv | FileCheck %s --check-prefix=LATE0
+# Run-time counts and a run-time enable (Driver/Inputs/trigger/present.sv): the ring closes a cycle when the instances
+# PRESENT at the run's counts and value have given it (the JSON's `present` rules), so it ranges over exactly the
+# instances the RTL built at those counts and that value has. At each count and value the decoded stream equals the
+# models built at it (--models-only), with the ring the bench computes over the instances they have (GW_NO<i>: one
+# they have not), and no instance reads early (gw_late 0).
+# Counts: the chain built at 4 leaves, two copies interleaved, run at every count 1-4.
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/present.sv --top Top --out %t/cnt --static --profile --runtime-counts Leaf:1 --copies Leaf:2 --interleave-copies Leaf > %t/cnt.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/cnt.log
+# RUN: mkdir -p %t/cnt/n1 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define NLEAF=1 --top Top --out %t/cnt/n1/models --static --profile --models-only Leaf > %t/cnt/n1/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/cnt/foldsim_sim.json --counts Leaf=1 --target target -o %t/cnt/n1/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/cnt/n1/ref.svh > %t/cnt/n1/ref_dump.svh
+# RUN: firtool --format=mlir %t/cnt/n1/models/models.mlir --preserve-values=named -o %t/cnt/n1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=1 -DGW_NO1 -DGW_NO2 -DGW_NO3 -I%t/cnt/n1 -Mdir %t/cnt/n1/obj %S/Inputs/tb_prof_events.sv %t/cnt/n1/target.sv %t/cnt/foldsim_sim.sv > %t/cnt/n1/build.log 2>&1
+# RUN: %t/cnt/n1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=3 +phase=1 +stall=30 +dir=%t/cnt/n1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=1 --json %t/cnt/foldsim_sim.json %t/cnt/n1/profile.hex -o %t/cnt/n1/sim.csv
+# RUN: env LC_ALL=C sort %t/cnt/n1/ref.csv | cmp - %t/cnt/n1/sim.csv
+# RUN: test -s %t/cnt/n1/sim.csv
+# RUN: grep gw_late %t/cnt/n1/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/cnt/n2 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define NLEAF=2 --top Top --out %t/cnt/n2/models --static --profile --models-only Leaf > %t/cnt/n2/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/cnt/foldsim_sim.json --counts Leaf=2 --target target -o %t/cnt/n2/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/cnt/n2/ref.svh > %t/cnt/n2/ref_dump.svh
+# RUN: firtool --format=mlir %t/cnt/n2/models/models.mlir --preserve-values=named -o %t/cnt/n2/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=2 -DGW_NO2 -DGW_NO3 -I%t/cnt/n2 -Mdir %t/cnt/n2/obj %S/Inputs/tb_prof_events.sv %t/cnt/n2/target.sv %t/cnt/foldsim_sim.sv > %t/cnt/n2/build.log 2>&1
+# RUN: %t/cnt/n2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +mask=3 +phase=1 +stall=30 +dir=%t/cnt/n2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=2 --json %t/cnt/foldsim_sim.json %t/cnt/n2/profile.hex -o %t/cnt/n2/sim.csv
+# RUN: env LC_ALL=C sort %t/cnt/n2/ref.csv | cmp - %t/cnt/n2/sim.csv
+# RUN: test -s %t/cnt/n2/sim.csv
+# RUN: grep gw_late %t/cnt/n2/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/cnt/n3 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define NLEAF=3 --top Top --out %t/cnt/n3/models --static --profile --models-only Leaf > %t/cnt/n3/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/cnt/foldsim_sim.json --counts Leaf=3 --target target -o %t/cnt/n3/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/cnt/n3/ref.svh > %t/cnt/n3/ref_dump.svh
+# RUN: firtool --format=mlir %t/cnt/n3/models/models.mlir --preserve-values=named -o %t/cnt/n3/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=3 -DGW_NO3 -I%t/cnt/n3 -Mdir %t/cnt/n3/obj %S/Inputs/tb_prof_events.sv %t/cnt/n3/target.sv %t/cnt/foldsim_sim.sv > %t/cnt/n3/build.log 2>&1
+# RUN: %t/cnt/n3/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=3 +phase=1 +stall=30 +dir=%t/cnt/n3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=3 --json %t/cnt/foldsim_sim.json %t/cnt/n3/profile.hex -o %t/cnt/n3/sim.csv
+# RUN: env LC_ALL=C sort %t/cnt/n3/ref.csv | cmp - %t/cnt/n3/sim.csv
+# RUN: test -s %t/cnt/n3/sim.csv
+# RUN: grep gw_late %t/cnt/n3/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/cnt/n4 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define NLEAF=4 --top Top --out %t/cnt/n4/models --static --profile --models-only Leaf > %t/cnt/n4/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/cnt/foldsim_sim.json --counts Leaf=4 --target target -o %t/cnt/n4/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/cnt/n4/ref.svh > %t/cnt/n4/ref_dump.svh
+# RUN: firtool --format=mlir %t/cnt/n4/models/models.mlir --preserve-values=named -o %t/cnt/n4/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=4 -I%t/cnt/n4 -Mdir %t/cnt/n4/obj %S/Inputs/tb_prof_events.sv %t/cnt/n4/target.sv %t/cnt/foldsim_sim.sv > %t/cnt/n4/build.log 2>&1
+# RUN: %t/cnt/n4/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=3 +phase=1 +stall=30 +dir=%t/cnt/n4 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=4 --json %t/cnt/foldsim_sim.json %t/cnt/n4/profile.hex -o %t/cnt/n4/sim.csv
+# RUN: env LC_ALL=C sort %t/cnt/n4/ref.csv | cmp - %t/cnt/n4/sim.csv
+# RUN: test -s %t/cnt/n4/sim.csv
+# RUN: grep gw_late %t/cnt/n4/sim.csv | FileCheck %s --check-prefix=LATE0
+# Counts with three copies interleaved and bubbles, at 2 and 4.
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/present.sv --top Top --out %t/c3b --static --profile --bubbles --runtime-counts Leaf:1 --copies Leaf:3 --interleave-copies Leaf > %t/c3b.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/c3b.log
+# RUN: mkdir -p %t/c3b/n2 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define NLEAF=2 --top Top --out %t/c3b/n2/models --static --profile --models-only Leaf > %t/c3b/n2/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/c3b/foldsim_sim.json --counts Leaf=2 --target target -o %t/c3b/n2/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/c3b/n2/ref.svh > %t/c3b/n2/ref_dump.svh
+# RUN: firtool --format=mlir %t/c3b/n2/models/models.mlir --preserve-values=named -o %t/c3b/n2/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DBUBBLES -DCOUNT_LEAF=2 -DGW_NO2 -DGW_NO3 -I%t/c3b/n2 -Mdir %t/c3b/n2/obj %S/Inputs/tb_prof_events.sv %t/c3b/n2/target.sv %t/c3b/foldsim_sim.sv > %t/c3b/n2/build.log 2>&1
+# RUN: %t/c3b/n2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+12 +mask=7 +bubble=50 +stall=20 +dir=%t/c3b/n2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=2 --json %t/c3b/foldsim_sim.json %t/c3b/n2/profile.hex -o %t/c3b/n2/sim.csv
+# RUN: env LC_ALL=C sort %t/c3b/n2/ref.csv | cmp - %t/c3b/n2/sim.csv
+# RUN: test -s %t/c3b/n2/sim.csv
+# RUN: grep gw_late %t/c3b/n2/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/c3b/n4 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define NLEAF=4 --top Top --out %t/c3b/n4/models --static --profile --models-only Leaf > %t/c3b/n4/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/c3b/foldsim_sim.json --counts Leaf=4 --target target -o %t/c3b/n4/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/c3b/n4/ref.svh > %t/c3b/n4/ref_dump.svh
+# RUN: firtool --format=mlir %t/c3b/n4/models/models.mlir --preserve-values=named -o %t/c3b/n4/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DBUBBLES -DCOUNT_LEAF=4 -I%t/c3b/n4 -Mdir %t/c3b/n4/obj %S/Inputs/tb_prof_events.sv %t/c3b/n4/target.sv %t/c3b/foldsim_sim.sv > %t/c3b/n4/build.log 2>&1
+# RUN: %t/c3b/n4/obj/Vtb +verilator+rand+reset+0 +verilator+seed+14 +mask=7 +bubble=50 +stall=20 +dir=%t/c3b/n4 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=4 --json %t/c3b/foldsim_sim.json %t/c3b/n4/profile.hex -o %t/c3b/n4/sim.csv
+# RUN: env LC_ALL=C sort %t/c3b/n4/ref.csv | cmp - %t/c3b/n4/sim.csv
+# RUN: test -s %t/c3b/n4/sim.csv
+# RUN: grep gw_late %t/c3b/n4/sim.csv | FileCheck %s --check-prefix=LATE0
+# An enable: leaves 2 and 3 only at BIG = 1 (a second copy holds them), with bubbles, at both values.
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/present.sv --define EN --define BIG=0 --top Top --out %t/en0 --static --profile --models-only --alternative-of BIG Leaf > %t/en0.log 2>&1
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/present.sv --define EN --define BIG=1 --top Top --out %t/en --static --profile --copies Leaf:2 --bubbles --runtime-enables BIG=1:0=%t/en0/flat.mlir Leaf > %t/en.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/en.log
+# RUN: mkdir -p %t/en/v0 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define EN --define BIG=0 --top Top --out %t/en/v0/models --static --profile --models-only Leaf > %t/en/v0/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/en/foldsim_sim.json --value 0 --target target -o %t/en/v0/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/en/v0/ref.svh > %t/en/v0/ref_dump.svh
+# RUN: firtool --format=mlir %t/en/v0/models/models.mlir --preserve-values=named -o %t/en/v0/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DBUBBLES -DGW_NO2 -DGW_NO3 '-DEXTRA_PORTS=.param_BIG(0),' -I%t/en/v0 -Mdir %t/en/v0/obj %S/Inputs/tb_prof_events.sv %t/en/v0/target.sv %t/en/foldsim_sim.sv > %t/en/v0/build.log 2>&1
+# RUN: %t/en/v0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=3 +bubble=50 +stall=20 +dir=%t/en/v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/en/foldsim_sim.json %t/en/v0/profile.hex -o %t/en/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/en/v0/ref.csv | cmp - %t/en/v0/sim.csv
+# RUN: test -s %t/en/v0/sim.csv
+# RUN: grep gw_late %t/en/v0/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/en/v1 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define EN --define BIG=1 --top Top --out %t/en/v1/models --static --profile --models-only Leaf > %t/en/v1/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/en/foldsim_sim.json --value 1 --target target -o %t/en/v1/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.g_big\.l\([23]\)\./target.g_big_l\1./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/en/v1/ref.svh > %t/en/v1/ref_dump.svh
+# RUN: firtool --format=mlir %t/en/v1/models/models.mlir --preserve-values=named -o %t/en/v1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DBUBBLES -DGW_P2=target.g_big_l2 -DGW_P3=target.g_big_l3 '-DEXTRA_PORTS=.param_BIG(1),' -I%t/en/v1 -Mdir %t/en/v1/obj %S/Inputs/tb_prof_events.sv %t/en/v1/target.sv %t/en/foldsim_sim.sv > %t/en/v1/build.log 2>&1
+# RUN: %t/en/v1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=3 +bubble=50 +stall=20 +dir=%t/en/v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/en/foldsim_sim.json %t/en/v1/profile.hex -o %t/en/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/en/v1/ref.csv | cmp - %t/en/v1/sim.csv
+# RUN: test -s %t/en/v1/sim.csv
+# RUN: grep gw_late %t/en/v1/sim.csv | FileCheck %s --check-prefix=LATE0
+# Both: a count of the chain (3 leaves, two copies interleaved) and an enable of a second class with the same trigger
+# (Tail, at BIG = 1 only), at every count 1-3 and both values.
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/present.sv --define BOTH --define NLEAF=3 --define BIG=0 --top Top --out %t/bo0 --static --profile --models-only --alternative-of BIG Leaf Tail > %t/bo0.log 2>&1
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/present.sv --define BOTH --define NLEAF=3 --define BIG=1 --top Top --out %t/bo --static --profile --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 --runtime-enables BIG=1:0=%t/bo0/flat.mlir Leaf Tail > %t/bo.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/bo.log
+# RUN: mkdir -p %t/bo/n1v0 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define BOTH --define NLEAF=1 --define BIG=0 --top Top --out %t/bo/n1v0/models --static --profile --models-only Leaf > %t/bo/n1v0/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/bo/foldsim_sim.json --counts Leaf=1 --value 0 --target target -o %t/bo/n1v0/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/bo/n1v0/ref.svh > %t/bo/n1v0/ref_dump.svh
+# RUN: firtool --format=mlir %t/bo/n1v0/models/models.mlir --preserve-values=named -o %t/bo/n1v0/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=1 -DGW_NO1 -DGW_NO2 -DGW_NO3 '-DEXTRA_PORTS=.param_BIG(0),' -I%t/bo/n1v0 -Mdir %t/bo/n1v0/obj %S/Inputs/tb_prof_events.sv %t/bo/n1v0/target.sv %t/bo/foldsim_sim.sv > %t/bo/n1v0/build.log 2>&1
+# RUN: %t/bo/n1v0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+22 +mask=3 +phase=1 +stall=30 +dir=%t/bo/n1v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=1 --value 0 --json %t/bo/foldsim_sim.json %t/bo/n1v0/profile.hex -o %t/bo/n1v0/sim.csv
+# RUN: env LC_ALL=C sort %t/bo/n1v0/ref.csv | cmp - %t/bo/n1v0/sim.csv
+# RUN: test -s %t/bo/n1v0/sim.csv
+# RUN: grep gw_late %t/bo/n1v0/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/bo/n1v1 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define BOTH --define NLEAF=1 --define BIG=1 --top Top --out %t/bo/n1v1/models --static --profile --models-only Leaf Tail > %t/bo/n1v1/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/bo/foldsim_sim.json --counts Leaf=1 --value 1 --target target -o %t/bo/n1v1/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.g_tail\.t\./target.g_tail_t./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/bo/n1v1/ref.svh > %t/bo/n1v1/ref_dump.svh
+# RUN: firtool --format=mlir %t/bo/n1v1/models/models.mlir --preserve-values=named -o %t/bo/n1v1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=1 -DGW_NO1 -DGW_NO2 -DGW_P3=target.g_tail_t '-DEXTRA_PORTS=.param_BIG(1),' -I%t/bo/n1v1 -Mdir %t/bo/n1v1/obj %S/Inputs/tb_prof_events.sv %t/bo/n1v1/target.sv %t/bo/foldsim_sim.sv > %t/bo/n1v1/build.log 2>&1
+# RUN: %t/bo/n1v1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+23 +mask=3 +phase=1 +stall=30 +dir=%t/bo/n1v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=1 --value 1 --json %t/bo/foldsim_sim.json %t/bo/n1v1/profile.hex -o %t/bo/n1v1/sim.csv
+# RUN: env LC_ALL=C sort %t/bo/n1v1/ref.csv | cmp - %t/bo/n1v1/sim.csv
+# RUN: test -s %t/bo/n1v1/sim.csv
+# RUN: grep gw_late %t/bo/n1v1/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/bo/n2v0 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define BOTH --define NLEAF=2 --define BIG=0 --top Top --out %t/bo/n2v0/models --static --profile --models-only Leaf > %t/bo/n2v0/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/bo/foldsim_sim.json --counts Leaf=2 --value 0 --target target -o %t/bo/n2v0/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/bo/n2v0/ref.svh > %t/bo/n2v0/ref_dump.svh
+# RUN: firtool --format=mlir %t/bo/n2v0/models/models.mlir --preserve-values=named -o %t/bo/n2v0/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=2 -DGW_NO2 -DGW_NO3 '-DEXTRA_PORTS=.param_BIG(0),' -I%t/bo/n2v0 -Mdir %t/bo/n2v0/obj %S/Inputs/tb_prof_events.sv %t/bo/n2v0/target.sv %t/bo/foldsim_sim.sv > %t/bo/n2v0/build.log 2>&1
+# RUN: %t/bo/n2v0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+24 +mask=3 +phase=1 +stall=30 +dir=%t/bo/n2v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=2 --value 0 --json %t/bo/foldsim_sim.json %t/bo/n2v0/profile.hex -o %t/bo/n2v0/sim.csv
+# RUN: env LC_ALL=C sort %t/bo/n2v0/ref.csv | cmp - %t/bo/n2v0/sim.csv
+# RUN: test -s %t/bo/n2v0/sim.csv
+# RUN: grep gw_late %t/bo/n2v0/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/bo/n2v1 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define BOTH --define NLEAF=2 --define BIG=1 --top Top --out %t/bo/n2v1/models --static --profile --models-only Leaf Tail > %t/bo/n2v1/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/bo/foldsim_sim.json --counts Leaf=2 --value 1 --target target -o %t/bo/n2v1/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.g_tail\.t\./target.g_tail_t./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/bo/n2v1/ref.svh > %t/bo/n2v1/ref_dump.svh
+# RUN: firtool --format=mlir %t/bo/n2v1/models/models.mlir --preserve-values=named -o %t/bo/n2v1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=2 -DGW_NO2 -DGW_P3=target.g_tail_t '-DEXTRA_PORTS=.param_BIG(1),' -I%t/bo/n2v1 -Mdir %t/bo/n2v1/obj %S/Inputs/tb_prof_events.sv %t/bo/n2v1/target.sv %t/bo/foldsim_sim.sv > %t/bo/n2v1/build.log 2>&1
+# RUN: %t/bo/n2v1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+25 +mask=3 +phase=1 +stall=30 +dir=%t/bo/n2v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=2 --value 1 --json %t/bo/foldsim_sim.json %t/bo/n2v1/profile.hex -o %t/bo/n2v1/sim.csv
+# RUN: env LC_ALL=C sort %t/bo/n2v1/ref.csv | cmp - %t/bo/n2v1/sim.csv
+# RUN: test -s %t/bo/n2v1/sim.csv
+# RUN: grep gw_late %t/bo/n2v1/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/bo/n3v0 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define BOTH --define NLEAF=3 --define BIG=0 --top Top --out %t/bo/n3v0/models --static --profile --models-only Leaf > %t/bo/n3v0/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/bo/foldsim_sim.json --counts Leaf=3 --value 0 --target target -o %t/bo/n3v0/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/bo/n3v0/ref.svh > %t/bo/n3v0/ref_dump.svh
+# RUN: firtool --format=mlir %t/bo/n3v0/models/models.mlir --preserve-values=named -o %t/bo/n3v0/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=3 -DGW_NO3 '-DEXTRA_PORTS=.param_BIG(0),' -I%t/bo/n3v0 -Mdir %t/bo/n3v0/obj %S/Inputs/tb_prof_events.sv %t/bo/n3v0/target.sv %t/bo/foldsim_sim.sv > %t/bo/n3v0/build.log 2>&1
+# RUN: %t/bo/n3v0/obj/Vtb +verilator+rand+reset+0 +verilator+seed+26 +mask=3 +phase=1 +stall=30 +dir=%t/bo/n3v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=3 --value 0 --json %t/bo/foldsim_sim.json %t/bo/n3v0/profile.hex -o %t/bo/n3v0/sim.csv
+# RUN: env LC_ALL=C sort %t/bo/n3v0/ref.csv | cmp - %t/bo/n3v0/sim.csv
+# RUN: test -s %t/bo/n3v0/sim.csv
+# RUN: grep gw_late %t/bo/n3v0/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: mkdir -p %t/bo/n3v1 && foldsim --src %S/../Driver/Inputs/trigger/present.sv --define BOTH --define NLEAF=3 --define BIG=1 --top Top --out %t/bo/n3v1/models --static --profile --models-only Leaf Tail > %t/bo/n3v1/models.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/bo/foldsim_sim.json --counts Leaf=3 --value 1 --target target -o %t/bo/n3v1/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.g_tail\.t\./target.g_tail_t./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/bo/n3v1/ref.svh > %t/bo/n3v1/ref_dump.svh
+# RUN: firtool --format=mlir %t/bo/n3v1/models/models.mlir --preserve-values=named -o %t/bo/n3v1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DCOUNT_LEAF=3 -DGW_P3=target.g_tail_t '-DEXTRA_PORTS=.param_BIG(1),' -I%t/bo/n3v1 -Mdir %t/bo/n3v1/obj %S/Inputs/tb_prof_events.sv %t/bo/n3v1/target.sv %t/bo/foldsim_sim.sv > %t/bo/n3v1/build.log 2>&1
+# RUN: %t/bo/n3v1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+27 +mask=3 +phase=1 +stall=30 +dir=%t/bo/n3v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --counts Leaf=3 --value 1 --json %t/bo/foldsim_sim.json %t/bo/n3v1/profile.hex -o %t/bo/n3v1/sim.csv
+# RUN: env LC_ALL=C sort %t/bo/n3v1/ref.csv | cmp - %t/bo/n3v1/sim.csv
+# RUN: test -s %t/bo/n3v1/sim.csv
+# RUN: grep gw_late %t/bo/n3v1/sim.csv | FileCheck %s --check-prefix=LATE0
 # CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
 # LATE0-NOT: gw_late,acc,{{[1-9]}}
+# SAME: profile check: observers removed, the models are the build's without --profile

@@ -1,9 +1,9 @@
-// A chain of `N leaves (4 by default),
-// each an accumulator of its input, with observers written by hand (as Driver/Inputs/prof_late/top.sv's): in each
+// A chain of `N leaves (4 by default; the RTL of a run-time count n at N = n)
+// as cfg_kernel/count_acc.sv's, with observers written by hand (as Driver/Inputs/prof_late/top.sv's): in each
 // leaf an accumulator of an event and a high-water mark of its output, and an
 // accumulator in the top, each gated by the target's reset. The target reads
 // none of them. The design behind the control endpoint of shell-profile.test
-// (prof_kernel/kern.sv). With TRACE (shell-trace.test, C6) the leaves and the
+// (cfg_kernel/kern.sv). With TRACE (shell-trace.test, C6) the leaves and the
 // top also mark trace records by attribute; with PRINT (shell-print.test, C9) they print by $display.
 // HOSTWIN (shell-profile-host.test, C7): in each leaf a window of target cycles the host sets (foldsim_cycles =
 // "host", the kernel's PROF_HIN registers) gating an event count and a maximum. ASSERT (C9, with

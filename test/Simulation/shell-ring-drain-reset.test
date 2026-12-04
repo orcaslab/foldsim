@@ -9,8 +9,8 @@
 # equal Verilator's for the RTL per cycle and instance, as run 1's (shell-print.test.py).
 # RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
 # RUN: foldsim --srcs prof_chain.f --top Kern --out %t/st --static --profile --profile-stall --bubbles --profile-ring --profile-prints --define PRINT --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/st.log 2>&1
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/st -o %t/st/kernel_srcs.f
 # The ring master is gated: its drain gate is in the AFU, and the drain gate's files are in the kernel's sources.
 # RUN: FileCheck %s --check-prefix=AFU < %t/st/foldsim_afu.sv

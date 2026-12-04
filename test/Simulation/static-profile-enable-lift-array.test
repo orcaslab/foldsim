@@ -1,0 +1,39 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE: static-profile-enable-lift.test with AUXARR: ALT = 1's body
+# also has a dead counter (late) whose register's cone has a packed-array
+# register (pipe, a VX_pipe_register-shaped delay, !hw.array<1xi2> in the
+# flat netlist). Lifted with the counter as its aux register, it is held at
+# zero at the other value like the counter (foldsim-lift-counters once built
+# that zero as an integer constant of the register's type and aborted on an
+# array). Exact at both values.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_enable_lift
+# RUN: foldsim --srcs top.f --top Top --out %t/b0 --static --profile --lift-counters watch --models-only --alternative-of ALT --define ALT=0 --define AUXARR Unit > %t/b0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --profile --lift-counters watch --define ALT=1 --define AUXARR --runtime-enables ALT=1:0=%t/b0/flat.mlir Unit > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/b.log
+# RUN: %python -c "import json,sys; [print(f['label'], f['kind'], f.get('values'), f.get('held')) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields']]" %t/b/foldsim_sim.json | FileCheck %s --check-prefix=FIELDS
+# RUN: mkdir -p %t/b/v0 && %foldsim_tools/foldsim_profile.py refgen --json %t/b/foldsim_sim.json --value 0 --target target -o %t/b/v0/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DAUXARR -DALT=0 '-DEXTRA_PORTS=.param_ALT(0),' -I%t/b/v0 -Mdir %t/b/v0/obj %S/Inputs/tb_prof_late.sv top.sv %t/b/foldsim_sim.sv > %t/b/v0/build.log 2>&1
+# RUN: %t/b/v0/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=20 +dir=%t/b/v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/b/foldsim_sim.json %t/b/v0/profile.hex -o %t/b/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/b/v0/ref.csv | cmp - %t/b/v0/sim.csv
+# RUN: grep -c ',g_b_preads,cnt,' %t/b/v0/sim.csv
+# RUN: not grep ',g_a_' %t/b/v0/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/b/foldsim_sim.json %t/b/v0/profile.hex -o %t/b/v0/all.csv
+# (The dead counter of ALT = 1's body, held at zero while 0 is selected: zero in every row of the whole stream.)
+# RUN: %python -c "import sys; print(max(int(l.split(',')[-1]) for l in open(sys.argv[1]) if ',g_a_reads,' in l) == 0)" %t/b/v0/all.csv | FileCheck %s --check-prefix=COUNTS
+# RUN: mkdir -p %t/b/v1 && %foldsim_tools/foldsim_profile.py refgen --json %t/b/foldsim_sim.json --value 1 --target target -o %t/b/v1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DAUXARR -DALT=1 '-DEXTRA_PORTS=.param_ALT(1),' -I%t/b/v1 -Mdir %t/b/v1/obj %S/Inputs/tb_prof_late.sv top.sv %t/b/foldsim_sim.sv > %t/b/v1/build.log 2>&1
+# RUN: %t/b/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/b/v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/b/foldsim_sim.json %t/b/v1/profile.hex -o %t/b/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/b/v1/ref.csv | cmp - %t/b/v1/sim.csv
+# RUN: grep -c ',g_a_reads,cnt,' %t/b/v1/sim.csv
+# RUN: grep -c ',g_a_late,cnt,' %t/b/v1/sim.csv
+# RUN: not grep ',g_b_' %t/b/v1/sim.csv
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SAME: foldsim: profile check: observers removed, the models are the build's without --profile
+# FIELDS-DAG: g_a_late cnt [1] True
+# FIELDS-DAG: g_a_reads cnt [1] True
+# FIELDS-DAG: g_b_preads cnt [0] True
+# FIELDS-DAG: g_a_perf reg [1] False
+# COUNTS: True

@@ -10,7 +10,7 @@
 // STOP (C9, --profile-assert-stop with --profile-stall): the simulator holds itself (prof_hold, ANDed into
 // `advance` as the kernel does) once an assert fails (prof_assert); the bench waits for the hold, lets the stream
 // drain, and prints STOPPED with the output tokens taken. TRACE: the trace records on (trace_enable, C6 / C9 prints).
-// GLOBAL under run-time counts or a run-time enable: the ring ORs the instances
+// GLOBAL under run-time counts or a run-time enable (Driver/Inputs/trigger/present.sv): the ring ORs the instances
 // the target has, GW_P0..GW_P3 their paths (target.u_<i>_l by default), GW_NO<i> one it has not; COUNT_LEAF the
 // count the simulator runs at (count_Leaf), EXTRA_PORTS any other run-time input ('.param_BIG(0),').
 module tb;

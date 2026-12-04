@@ -1,0 +1,78 @@
+# foldsim_profile_search.py (FOLDSIM_PROFILE, C14): profile-guided choice of the next configuration, and its evaluation by
+# replay over a complete space.
+#
+# Random spaces with known truth (1 to 3 parameters of 2 to 4 values, numbers or names in a listed order; 1 or 2
+# stall classes per parameter on 1 to 3 instances; separable spaces, where the stalls fall strictly toward each
+# parameter's relieving end, and rugged ones): the first proposal from every start, the best configuration, the
+# exhaustive position, the random-order expectation; in separable spaces the policy reaches the best from every
+# start after exactly (distance + 1) configurations; propose mode on each prefix of a replayed path proposes the
+# path's next configuration (the policy sees only what it has run).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/profile/search_sweep.py %foldsim_tools %t/sweep --seeds 12 | FileCheck %s --check-prefix=SWEEP
+# SWEEP-NOT: DIFFERS
+# SWEEP: search sweep: 24 of 24 cases exact
+#
+# By hand. Space n in 1, 2, 4 and m in a, b; class alu (relieved by m up) listed before mem (n up); the objective
+# is the summed stall rate, min. Runs of 1000 target cycles; stall_mem = 300, 200, 100 at n = 1, 2, 4 and
+# stall_alu = 150, 50 at m = a, b (except where a case says otherwise).
+# RUN: printf '[[parameter]]\nname = "n"\nvalues = [1, 2, 4]\n[[parameter]]\nname = "m"\nvalues = ["a", "b"]\n' > %t/space.toml
+# RUN: printf '[objective]\nevents = ":stall_"\nsense = "min"\n' >> %t/space.toml
+# RUN: printf '[[map]]\nname = "alu"\nevents = ":stall_alu$"\nparameter = "m"\ndirection = "up"\n' >> %t/space.toml
+# RUN: printf '[[map]]\nname = "mem"\nevents = ":stall_mem$"\nparameter = "n"\ndirection = "up"\n' >> %t/space.toml
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/h
+# RUN: cp %t/h %t/n1a.csv && printf 'n=1;m=a,1000,M,0,top/mem,,stall_mem,acc,300\nn=1;m=a,1000,A,0,top/alu,,stall_alu,acc,150\n' >> %t/n1a.csv
+# RUN: cp %t/h %t/n1b.csv && printf 'n=1;m=b,1000,M,0,top/mem,,stall_mem,acc,300\nn=1;m=b,1000,A,0,top/alu,,stall_alu,acc,50\n' >> %t/n1b.csv
+# RUN: cp %t/h %t/n2a.csv && printf 'n=2;m=a,1000,M,0,top/mem,,stall_mem,acc,200\nn=2;m=a,1000,A,0,top/alu,,stall_alu,acc,150\n' >> %t/n2a.csv
+# RUN: cp %t/h %t/n2b.csv && printf 'n=2;m=b,1000,M,0,top/mem,,stall_mem,acc,200\nn=2;m=b,1000,A,0,top/alu,,stall_alu,acc,50\n' >> %t/n2b.csv
+# RUN: cp %t/h %t/n4a.csv && printf 'n=4;m=a,1000,M,0,top/mem,,stall_mem,acc,100\nn=4;m=a,1000,A,0,top/alu,,stall_alu,acc,150\n' >> %t/n4a.csv
+# RUN: cp %t/h %t/n4b.csv && printf 'n=4;m=b,1000,M,0,top/mem,,stall_mem,acc,100\nn=4;m=b,1000,A,0,top/alu,,stall_alu,acc,50\n' >> %t/n4b.csv
+#
+# From n=1;m=a alone: mem has 300 of the 450 stall cycles: raise n.
+# RUN: python3 %foldsim_tools/foldsim_profile_search.py %t/n1a.csv --space %t/space.toml | FileCheck %s --check-prefix=P1
+# P1: next: n=2;m=a
+# P1-NEXT: from n=1;m=a (best so far): mem has stall share 0.6667 (sensitivity 0); move n up
+# With n=4;m=a run as well, the best so far is n=4;m=a (250): alu has 150 of 250: raise m.
+# RUN: python3 %foldsim_tools/foldsim_profile_search.py %t/n1a.csv %t/n4a.csv --space %t/space.toml | FileCheck %s --check-prefix=P2
+# P2: next: n=4;m=b
+# P2-NEXT: from n=4;m=a (best so far): alu has stall share 0.6 (sensitivity 0); move m up
+# Equal shares: the sensitivity seen so far decides (mem moved by 0.05 between n=1 and n=2; alu never moved), not
+# the order in the file (alu first).
+# RUN: cp %t/h %t/t1.csv && printf 'n=1;m=a,1000,M,0,top/mem,,stall_mem,acc,200\nn=1;m=a,1000,A,0,top/alu,,stall_alu,acc,200\n' >> %t/t1.csv
+# RUN: cp %t/h %t/t2.csv && printf 'n=2;m=a,1000,M,0,top/mem,,stall_mem,acc,150\nn=2;m=a,1000,A,0,top/alu,,stall_alu,acc,150\n' >> %t/t2.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_search.py %t/t1.csv %t/t2.csv --space %t/space.toml | FileCheck %s --check-prefix=TIE
+# TIE: next: n=4;m=a
+# TIE-NEXT: from n=2;m=a (best so far): mem has stall share 0.5 (sensitivity 0.05); move n up
+# At the top of both parameters no class has a move.
+# RUN: python3 %foldsim_tools/foldsim_profile_search.py %t/n4b.csv --space %t/space.toml | FileCheck %s --check-prefix=NONE
+# NONE: next: none
+# NONE-NEXT: from n=4;m=b (best so far): no class has a move (mem: n has no value above 4; alu: m has no value above b)
+#
+# Replay over the complete space: best n=4;m=b (stall rate 0.15), last in the space's order; a random order
+# expects it at (6 + 1) / 2. From n=1;m=a the policy runs n=1;m=a, n=2;m=a, n=4;m=a, n=4;m=b.
+# RUN: python3 %foldsim_tools/foldsim_profile_search.py %t/n*.csv --space %t/space.toml --replay --start 'n=1;m=a' | FileCheck %s --check-prefix=REP
+# REP: replay: 6 configurations; best n=4;m=b (objective 0.15, min)
+# REP-NEXT: exhaustive sweep (space order): the best at position 6 of 6; random order: expected position 3.5 (7/2)
+# REP-NEXT: policy from n=1;m=a: reaches the best after 4 configurations: n=1;m=a -> n=2;m=a -> n=4;m=a -> n=4;m=b
+# RUN: python3 %foldsim_tools/foldsim_profile_search.py %t/n*.csv --space %t/space.toml --replay --all-starts --csv %t/all.csv | FileCheck %s --check-prefix=ALL
+# ALL: policy from each of the 6 starts: reaches the best from 6; visits to the best: mean 2.5, worst 4
+# RUN: FileCheck %s --check-prefix=CSV < %t/all.csv
+# CSV: start,reached,visits,path,exhaustive_position,random_expected
+# CSV: n=4;m=b,yes,1,n=4;m=b,6,3.5
+#
+# Refused by name.
+# RUN: not python3 %foldsim_tools/foldsim_profile_search.py %t/n1a.csv %t/n2a.csv --space %t/space.toml --replay --all-starts 2>&1 | FileCheck %s --check-prefix=MISS
+# MISS: --replay needs every configuration of the space: 4 of 6 missing (n=1;m=b, n=2;m=b, n=4;m=a, n=4;m=b)
+# RUN: not python3 %foldsim_tools/foldsim_profile_search.py %t/n*.csv --space %t/space.toml --replay 2>&1 | FileCheck %s --check-prefix=START
+# START: --replay needs --start CONFIG or --all-starts
+# RUN: cp %t/h %t/bad.csv && printf 'n=3;m=a,1000,M,0,top/mem,,stall_mem,acc,1\n' >> %t/bad.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_search.py %t/bad.csv --space %t/space.toml 2>&1 | FileCheck %s --check-prefix=VAL
+# VAL: configuration 'n=3;m=a': n=3 is not a value of the space (1,2,4)
+# RUN: cp %t/h %t/keys.csv && printf 'n=1,1000,M,0,top/mem,,stall_mem,acc,1\n' >> %t/keys.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_search.py %t/keys.csv --space %t/space.toml 2>&1 | FileCheck %s --check-prefix=KEYS
+# KEYS: configuration 'n=1' names n; the space has m,n
+# RUN: cp %t/h %t/noobj.csv && printf 'n=1;m=a,1000,M,0,top/mem,,busy,acc,1\n' >> %t/noobj.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_search.py %t/noobj.csv --space %t/space.toml 2>&1 | FileCheck %s --check-prefix=OBJ
+# OBJ: no objective event at configuration n=1;m=a
+# RUN: sed 's/parameter = "n"/parameter = "k"/' %t/space.toml > %t/badmap.toml
+# RUN: not python3 %foldsim_tools/foldsim_profile_search.py %t/n1a.csv --space %t/badmap.toml 2>&1 | FileCheck %s --check-prefix=MAP
+# MAP: map mem: no parameter 'k' in the space

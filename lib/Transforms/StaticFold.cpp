@@ -328,6 +328,15 @@ struct Class {
   };
   SmallVector<ObsField> obsFields;
   unsigned obsRowBits = 0, obsTickBits = 0;
+  /// FOLDSCOUT_PR spare lanes: the row's zero bits at its top, for a later
+  /// backend's own fields (`profile-spare`, `profile-layout`).
+  unsigned obsSpareLsb = 0, obsSpareBits = 0;
+  /// FOLDSCOUT_PR pin cut (`profile-static-tick`): the tap gives its row and
+  /// what follows it alone; obs_valid is state3 `obsValidDelay` host cycles
+  /// on (its last register reset by the observers' reset), obs_inst inst3
+  /// `obsInstDelay` on, and the target cycle is kept in the top.
+  bool obsStaticTick = false;
+  unsigned obsValidDelay = 0, obsInstDelay = 0;
   /// C6: its trace records' wires (`trv`, `trf`), in the order of the tap's
   /// output `obs_live` (the last one; by name, from bit 0): what each
   /// carries in the instance's target cycle of the state pass.
@@ -761,6 +770,11 @@ public:
   std::string profileReport;
   /// FOLDSCOUT_PR spare lanes (`profile-spare`, `profile-layout`).
   std::string profileSpare, profileLayout;
+#ifdef FOLDSIM_PROFILE
+  /// FOLDSCOUT_PR pin cut (`profile-static-tick`): the classes whose tap's
+  /// valid, instance and target cycle the top computes (no copy outputs).
+  std::string profileStaticTick;
+#endif
   /// `profile-row-store` (C2 cost cut (c)): GLOB[:block|ultra] specs. The
   /// observers of a class whose model matches are packed into one row an
   /// instance of one memory (block RAM unless `ultra` is given), instead of
@@ -829,6 +843,12 @@ public:
   /// C7 v2b: each global trigger's state, a placeholder wire of the
   /// simulator the drain drives (its ring), by trigger name.
   std::map<std::string, hw::WireOp> ginWires;
+  /// runtime-counts / runtime-enable: each counted model's count (by
+  /// runtimeCounts' order) and the selected value's key number, as buildSim
+  /// registers them, for the drain (a global trigger's ring closes a cycle
+  /// when the instances present at them have given it: the C11 present rule).
+  SmallVector<Value> drainCountValue;
+  Value drainEnableAt;
 #endif
   LogicalResult buildProfileDrain(hw::HWModuleOp sim, ArrayRef<hw::InstanceOp> copies);
   /// `profile-self`: the JSON's `self` (the record's fields, and what the
@@ -1877,8 +1897,22 @@ private:
   LogicalResult resolveRuntimeEnable();
 #ifdef FOLDSIM_PROFILE
   /// The copy's observer row (`got`, by name, in the state's order) laid out:
+  /// `placed` each field's bits by its lsb; cls.obsFields, obsRowBits and the
+  /// spare set (`profile-spare`, `profile-layout`).
   LogicalResult layoutRow(Class &cls, ArrayRef<std::pair<std::string, Value>> got,
                           std::map<unsigned, Value> &placed);
+  /// Whether `profile-static-tick` lists the class (a copy goes by its
+  /// class's name).
+  bool staticTickOf(const Class &cls) const {
+    StringRef of = cls.splitFrom >= 0 ? StringRef(classes[cls.splitFrom].name) : StringRef(cls.name);
+    for (StringRef rest = profileStaticTick; !rest.empty();) {
+      auto [one, after] = rest.split(',');
+      rest = after;
+      if (one.trim() == of)
+        return true;
+    }
+    return false;
+  }
 #endif
   /// Whether `counts` holds a selected value (its key's number, last).
   bool withEnable(ArrayRef<unsigned> counts) const {
@@ -15681,6 +15715,135 @@ static bool inCone(Operation *op) {
   return ns == "comb" || ns == "hw";
 }
 
+#ifdef FOLDSIM_PROFILE
+/// FOLDSIM_PROFILE: the ops of `body` that only observers read: the
+/// observers, then each op of logic all of whose users are among them.
+static DenseSet<Operation *> observerOnlyOps(Block *body) {
+  DenseSet<Operation *> only;
+  SmallVector<Operation *> work;
+  for (auto &op : *body)
+    if (foldsim::isObserver(&op)) {
+      only.insert(&op);
+      work.push_back(&op);
+    }
+  while (!work.empty()) {
+    Operation *op = work.pop_back_val();
+    for (Value operand : op->getOperands()) {
+      auto *def = operand.getDefiningOp();
+      if (!def || only.contains(def) || def->getBlock() != body || !inCone(def))
+        continue;
+      if (llvm::all_of(def->getUsers(), [&](Operation *u) { return only.contains(u); })) {
+        only.insert(def);
+        work.push_back(def);
+      }
+    }
+  }
+  return only;
+}
+
+/// FOLDSIM_PROFILE with `runtime-latencies` (C11): an observer may read a
+/// pipeline whose latency is a run-time input only where the target does,
+/// at its last stage. A stage inside it has no place that follows the
+/// latency (the design at a latency l has l stages, and which of them the
+/// observer's read is depends on how the RTL indexes it), and the folded
+/// copy keeps no inner stage as state; an observer's read there would also
+/// make the model's pipelines other than the build's without --profile.
+/// The pipelines are those of the model without its observers (a clone,
+/// stripped), so that they are the plain build's; an observer that reads a
+/// bit of one of their registers at a stage before the last is refused by
+/// name.
+static LogicalResult checkObserversOfRuntimePipelines(hw::HWModuleOp model,
+                                                      StringRef name) {
+  auto *body = model.getBodyBlock();
+  auto only = observerOnlyOps(body);
+  if (only.empty())
+    return success();
+  for (Operation *op : only)
+    for (Operation *user : op->getUsers())
+      if (!only.contains(user))
+        return success(); // (the target reads an observer: refused elsewhere)
+  // The model without its observers, beside it for the analysis.
+  OpBuilder ob(model);
+  ob.setInsertionPointAfter(model);
+  auto copy = cast<hw::HWModuleOp>(ob.clone(*model.getOperation()));
+  copy.setSymName((model.getSymName() + "__foldsim_profile_plain").str());
+  llvm::scope_exit drop([&] { copy.erase(); });
+  // (The copy's registers in order are the model's: each copy's own.)
+  DenseMap<Operation *, Operation *> originalOf;
+  for (auto [mine, theirs] : llvm::zip(body->getOps<seq::FirRegOp>(),
+                                       copy.getBodyBlock()->getOps<seq::FirRegOp>()))
+    originalOf[theirs] = mine;
+  auto copyOnly = observerOnlyOps(copy.getBodyBlock());
+  for (Operation *op : copyOnly)
+    op->dropAllReferences();
+  for (Operation *op : copyOnly)
+    op->erase();
+  ImplicitLocOpBuilder cb(copy.getLoc(), copy.getBodyBlock()->getTerminator());
+  foldsim::PipelineAnalysis plain(copy);
+  if (failed(plain.run(cb)))
+    return success(); // (reported again by the fold's own analysis)
+  // Each register's bits by stage, in the pipelines, by the model's register.
+  DenseMap<Operation *, std::pair<SmallVector<unsigned>, SmallVector<unsigned>>> stages;
+  for (auto &reg : plain.registers)
+    if (auto *mine = originalOf.lookup(reg.reg.getOperation()))
+      stages[mine] = {SmallVector<unsigned>(reg.layer), SmallVector<unsigned>(reg.pipeline)};
+  // The observer an op only observers read feeds.
+  auto observerOf = [&](Operation *op) -> Operation * {
+    SmallVector<Operation *> work{op};
+    DenseSet<Operation *> seen;
+    while (!work.empty()) {
+      Operation *at = work.pop_back_val();
+      if (foldsim::isObserver(at))
+        return at;
+      if (seen.insert(at).second)
+        for (Operation *u : at->getUsers())
+          work.push_back(u);
+    }
+    return op;
+  };
+  for (auto reg : body->getOps<seq::FirRegOp>()) {
+    auto it = stages.find(reg.getOperation());
+    if (it == stages.end() || foldsim::isObserver(reg))
+      continue;
+    auto &[layer, pipeline] = it->second;
+    for (OpOperand &use : reg.getResult().getUses()) {
+      Operation *user = use.getOwner();
+      if (!only.contains(user))
+        continue;
+      unsigned lo = 0, n = layer.size();
+      // (Its bits read: an extract's, an array element's at a constant
+      // index; any other read, all of them.)
+      if (auto ex = dyn_cast<comb::ExtractOp>(user)) {
+        lo = ex.getLowBit();
+        n = hw::getBitWidth(ex.getType());
+      } else if (auto get = dyn_cast<hw::ArrayGetOp>(user)) {
+        APInt index;
+        if (matchPattern(get.getIndex(), m_ConstantInt(&index))) {
+          n = hw::getBitWidth(get.getType());
+          lo = unsigned(index.getZExtValue()) * n;
+        }
+      }
+      for (unsigned bit = lo; bit < lo + n && bit < layer.size(); ++bit) {
+        if (!layer[bit] || layer[bit] >= plain.pipelines[pipeline[bit]].layers)
+          continue;
+        auto *obs = observerOf(user);
+        StringRef obsName = isa<hw::WireOp>(obs)     ? *cast<hw::WireOp>(obs).getName()
+                            : isa<seq::FirRegOp>(obs) ? cast<seq::FirRegOp>(obs).getName()
+                                                      : StringRef("?");
+        return obs->emitError("profile: ")
+               << name << ": observer '" << obsName << "' reads register '" << reg.getName()
+               << "' (bit " << bit << "), stage " << layer[bit] << " of "
+               << plain.pipelines[pipeline[bit]].layers
+               << " of a pipeline whose latency is a run-time input (runtime-latencies): "
+                  "a stage inside it has no place that follows the latency, and the folded "
+                  "copy keeps none as state; not exact, so refused (an observer may read "
+                  "the pipeline's last stage, as the target does)";
+      }
+    }
+  }
+  return success();
+}
+#endif
 
 /// Folds the fixed-latency pipelines of `model`, of `threads` instances, as
 /// `foldsim-fame5` does: an unthreaded copy of each on the host clock, fed the
@@ -21803,6 +21966,8 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
         if (auto wire = dyn_cast<hw::WireOp>(op);
             wire && foldsim::observerOf(&op)->kind == "gin") {
           // C7 v2b: a global trigger's state: an input of the copy. (Each
+          // cycle closes when every instance present at the run's counts and
+          // value has given it: buildProfileDrain.)
           cls.obsGin.push_back({wire.getName()->str(), hw::getBitWidth(wire.getType())});
           continue;
         }
@@ -23023,6 +23188,26 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
           Operation *heldNext = hold(ValueRange{next});
           if (obs->kind == "tick") {
             obsTick = heldNext;
+            // `profile-static-tick`: the top counts the state passes, so the
+            // tick must be the model's own count of one (foldsim-observers'),
+            // its next value itself plus one whatever the cycle.
+            if (staticTickOf(cls)) {
+              auto add = reg.getNext().getDefiningOp<comb::AddOp>();
+              APInt one;
+              bool countsOne = add && !reg.getReset() && add.getNumOperands() == 2 &&
+                               ((add.getOperand(0) == reg.getResult() &&
+                                 matchPattern(add.getOperand(1), m_ConstantInt(&one))) ||
+                                (add.getOperand(1) == reg.getResult() &&
+                                 matchPattern(add.getOperand(0), m_ConstantInt(&one)))) &&
+                               one.isOne();
+              if (!countsOne)
+                return reg.emitError("profile-static-tick: ")
+                       << cls.name << ": its target cycle '" << reg.getName()
+                       << "' is not a count of one at every cycle (the design's own tick, or one "
+                          "held): the top cannot keep it; build without --profile-static-tick";
+            }
+          }
+          else if (obs->sampled()) {
             obsRow.push_back({reg.getName().str(), heldNext});
             sampled = true;
           } else
@@ -25340,6 +25525,58 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     };
     SmallVector<std::pair<StringAttr, Value>> tap;
     SmallVector<Value> held;
+    // FOLDSCOUT_PR pin cut (`profile-static-tick`): the tap's valid and
+    // instance are the copy's state3 and inst3 through registers alone (each
+    // a host cycle; checked here, so the top's copies of them are the same
+    // bits), and its tick counts the instance's state passes from the reset
+    // on (its next value itself plus one, checked with the state), which the
+    // top counts as well: none of the three leaves the copy, and the copy's
+    // tick, read by nothing then, is dead (a region drops it).
+    if (staticTickOf(cls)) {
+      StringRef why = cls.page ? "paged" : cls.pp ? "PP" : cls.ringTurns ? "rings under counts"
+                    : cls.passSplit ? "pass split" : cls.idleTracked ? "pp-idle-skip" : "";
+      if (!why.empty())
+        return copy.emitError("profile-static-tick: ")
+               << cls.name << ": " << why
+               << " (its state passes are not the slot's alone): not supported; build without "
+                  "--profile-static-tick";
+      // (The registers from a port to `v`, none with a reset or a preset.)
+      auto delayFrom = [&](Value v, Value port) -> std::optional<unsigned> {
+        unsigned n = 0;
+        for (; v != port; ++n) {
+          auto r = v.getDefiningOp<seq::FirRegOp>();
+          if (!r || r.getReset() || r.getPreset() || r.getClk() != hostClock || n > 64)
+            return std::nullopt;
+          v = r.getNext();
+        }
+        return n;
+      };
+      auto validAt = delayFrom(region.state, body->getArgument(1));
+      auto instAt = threads > 1 ? delayFrom(region.inst, body->getArgument(2)) : std::optional<unsigned>(0);
+      if (!validAt || !instAt)
+        return copy.emitError("profile-static-tick: ")
+               << cls.name << ": the state pass's " << (validAt ? "instance" : "valid")
+               << " is not the copy's " << (validAt ? "inst3" : "state3")
+               << " through registers alone: the top cannot give it; build without "
+                  "--profile-static-tick";
+      release(obsTick, held);
+      cls.obsTickBits = hw::getBitWidth(held[0].getType());
+      // (The tap's own register on top.)
+      cls.obsStaticTick = true;
+      cls.obsValidDelay = *validAt + 1;
+      cls.obsInstDelay = *instAt + 1;
+    } else {
+      tap.push_back({b.getStringAttr("obs_valid"),
+                     seq::FirRegOp::create(b, region.state, hostClock,
+                                           b.getStringAttr("obs_valid_q"),
+                                           body->getArgument(cls.obsResetArg),
+                                           hw::ConstantOp::create(b, i1, 0))});
+      if (threads > 1)
+        tap.push_back({b.getStringAttr("obs_inst"), tapReg(region.inst, "obs_inst_q")});
+      release(obsTick, held);
+      cls.obsTickBits = hw::getBitWidth(held[0].getType());
+      tap.push_back({b.getStringAttr("obs_tick"), tapReg(asBits(b, held[0]), "obs_tick_q")});
+    }
     SmallVector<std::pair<std::string, Value>> got;
     for (auto &[name, heldNext] : obsRow) {
       SmallVector<Value> v;
@@ -25360,6 +25597,9 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       release(entry.second, h);
     }
     // The row: the fields one after another from bit 0, in the state's order
+    // of names. FOLDSCOUT_PR spare lanes: `profile-spare` ends a class's row
+    // in zero bits; `profile-layout` (the static part's build's sources) keeps
+    // that row: each field it lists at its bits, a new one in its spare.
     std::map<unsigned, Value> placed;
     if (failed(layoutRow(cls, got, placed)))
       return failure();
@@ -25737,16 +25977,68 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     return comb::ICmpOp::create(b, comb::ICmpPredicate::eq, x, y);
   };
   // A copy's tap: its state pass's valid, instance and target cycle, and the
+  // index of its next output (the row's, or what follows it). FOLDSCOUT_PR
+  // pin cut (`profile-static-tick`): the three built here, beside the copy,
+  // the same bits as its tap would give: the valid and instance its state3
+  // and inst3 through the tap's delays (buildCopy checked them), the valid's
+  // last register reset as the tap's is (the observers' reset is the
+  // simulator's); each instance's target cycle in a store of the top, zero
+  // at the reset's sweep as an observer's store of the copy is (marked
+  // cleared: clearMemories sweeps it with them; one instance: a register of
+  // the reset), one more at each of its state passes. The store is read a
+  // host cycle ahead, at the next pass's instance, into a register, the
+  // write of this host cycle forwarded: the count is there at the valid.
   struct Tap {
     Value valid, inst, tick;
     unsigned next;
   };
+  std::map<unsigned, Tap> taps;
   auto tapOf = [&](unsigned c) -> Tap {
     auto &cls = classes[c];
     hw::InstanceOp copy = copies[c];
     unsigned out = unsigned(cls.obsOut);
+    if (!cls.obsStaticTick) {
+      Tap tap;
+      tap.valid = copy.getResult(out++);
+      tap.inst = cls.threads() > 1 ? copy.getResult(out++) : Value();
+      tap.tick = copy.getResult(out++);
+      tap.next = out;
+      return tap;
+    }
+    if (auto it = taps.find(c); it != taps.end())
+      return it->second;
+    std::string prefix = "prof_" + cls.name + "_tap_";
+    auto delay = [&](Value v, unsigned n, const Twine &name) {
+      for (unsigned k = 1; k <= n; ++k)
+        v = reg(v, name + Twine(k));
+      return v;
+    };
     Tap tap;
     tap.next = out;
+    tap.valid = resetReg(delay(copy.getOperand(1), cls.obsValidDelay - 1, prefix + "state"),
+                         prefix + "valid");
+    auto tickNext = edges.get(tickType);
+    if (cls.threads() == 1) {
+      Value count = resetReg(tickNext, prefix + "tick");
+      tap.tick = comb::AddOp::create(b, count, constant(tickBits, 1));
+      tickNext.setValue(comb::MuxOp::create(b, tap.valid, tap.tick, count));
+    } else {
+      Value ahead = delay(copy.getOperand(2), cls.obsInstDelay - 1, prefix + "inst");
+      tap.inst = reg(ahead, prefix + "inst");
+      auto memType = seq::FirMemType::get(context, cls.threads(), tickBits, 1);
+      auto store = seq::FirMemOp::create(
+          b, memType, /*readLatency=*/0, /*writeLatency=*/1, seq::RUW::Undefined,
+          seq::WUW::Undefined, b.getStringAttr(prefix + "ticks"), hw::InnerSymAttr{},
+          seq::FirMemInitAttr{}, StringAttr{}, Attribute{});
+      store->setAttr("foldsim.cleared", b.getUnitAttr());
+      Value read = seq::FirMemReadOp::create(b, store, ahead, hostClock, constant(1, 1));
+      Value count = reg(tickNext, prefix + "count");
+      tap.tick = comb::AddOp::create(b, count, constant(tickBits, 1));
+      tickNext.setValue(comb::MuxOp::create(
+          b, comb::AndOp::create(b, tap.valid, eq(tap.inst, ahead)), tap.tick, read));
+      seq::FirMemWriteOp::create(b, store, tap.inst, hostClock, tap.valid, tap.tick, Value{});
+    }
+    taps[c] = tap;
     return tap;
   };
   // The sampling's inputs, held by the host while the target runs.
@@ -25761,6 +26053,9 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     return netlist.emitError("profile: more than 4096 sources (copies with observers and "
                              "their trace records)");
   unsigned selBits = std::max(1u, llvm::Log2_32_Ceil(allSources));
+  // (The self record: at most ten fields of 32 bits; eleven with
+  // profile-schedule's `schedule`.)
+  unsigned mostWords = profileSelf ? (profileSchedule >= 0 ? 7 : 6) : 1;
   for (unsigned c : sources)
     mostWords = std::max(mostWords, 1 + (classes[c].obsRowBits + 63) / 64);
   for (auto &trace : traces)
@@ -25799,6 +26094,8 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     unsigned idxBits = threads > 1 ? llvm::Log2_32_Ceil(threads) : 0;
     Value atSample = eq(comb::AndOp::create(b, comb::XorOp::create(b, tick, phase), mask),
                         constant(tickBits, 0));
+    // (`force`: a sample whatever T, the self record's at a changed
+    // configuration.)
     if (force)
       atSample = comb::OrOp::create(b, atSample, force);
     Value sample = trace ? valid
@@ -26133,8 +26430,15 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
   // with no room for its requests). The causes are registered first (the
   // counters end no path of the frame's decision).
   // A copy's own host cycles are not counted: they are the schedule's (its
+  // passes at each position of the frame, the positions a configuration
+  // leaves out), so the host derives them from the frames of each
+  // configuration (the JSON's `self.copies` and `self.configs`). For that,
+  // the record says the configuration of the frames before it, and a frame
+  // that starts at another configuration than the frame before is sampled
+  // whatever T (and counted: `changes`, so a lost one is found).
   std::optional<Backedge> selfHold;
   SmallVector<std::string> selfFields;
+  bool selfConfig = false;
   if (profileSelf) {
     auto counter = [&](Value event, const Twine &name, unsigned width) -> Value {
       auto next = edges.get(b.getIntegerType(width));
@@ -26188,10 +26492,53 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     Value startingQ1 = resetReg(selfAcct.starting, "prof_self_starting_q");
     Value startingQ = resetReg(startingQ1, "prof_self_starting_q2");
     Value frames = counter(startingQ, "prof_self_frames", tickBits);
+    Value force;
+    // (profile-schedule: the fields of a configuration whatever the counts,
+    // index 0 where none: every schedule's record one layout.)
+    Value config = selfAcct.config;
+    if (!config && profileSchedule >= 0)
+      config = constant(1, 0);
+    if (config) {
+      // The configuration of the frames before this one (the first frame's
+      // own: the host cycles before it are of it), and whether this one's
+      // differs; from the frame's start registered (off its decision).
+      selfConfig = true;
+      unsigned cb = hw::getBitWidth(config.getType());
+      if (cb > 31)
+        return netlist.emitError("profile-self: a configuration index of more than 31 bits");
+      Value cfgQ = reg(config, "prof_self_config_q");
+      auto curNext = edges.get(config.getType());
+      Value cur = resetReg(curNext, "prof_self_config");
+      auto seenNext = edges.get(i1);
+      Value seen = resetReg(seenNext, "prof_self_seen");
+      curNext.setValue(comb::MuxOp::create(b, startingQ1, cfgQ, cur));
+      seenNext.setValue(comb::OrOp::create(b, seen, startingQ1));
+      Value changed = andOf(andOf(startingQ1, seen),
+                            comb::ICmpOp::create(b, comb::ICmpPredicate::ne, cfgQ, cur));
+      force = resetReg(changed, "prof_self_changed");
+      Value before = reg(comb::MuxOp::create(b, seen, cur, cfgQ), "prof_self_config_before");
+      // ([31] the record is a changed configuration's, [30:0] the index.)
+      fields.push_back(b.createOrFold<comb::ConcatOp>(
+          ValueRange{force, zext(before, 31)}));
+      selfFields.push_back("config");
+      // Changes so far, this record's own included.
+      Value changes = counter(force, "prof_self_changes", 32);
+      fields.push_back(comb::AddOp::create(b, changes, zext(force, 32)));
+      selfFields.push_back("changes");
+    }
+    if (profileSchedule >= 0) {
+      // (The schedule's number: a constant here, the selected schedule's in
+      // the united simulator, whose outputs are that schedule's.)
+      if (profileSchedule > INT32_MAX)
+        return netlist.emitError("profile-schedule: a number of more than 31 bits");
+      fields.push_back(constant(32, uint64_t(profileSchedule)));
+      selfFields.push_back("schedule");
+    }
     // (A concatenation's first operand is its high bits.)
     std::reverse(fields.begin(), fields.end());
     if (failed(addSource(unsigned(sources.size()), 5, "prof_self_", 1, startingQ, Value(), frames,
                          b.createOrFold<comb::ConcatOp>(fields), 32 * fields.size(), false,
+                         force)))
       return failure();
   }
   // C7 v2b: each global trigger G, its ring: W entries {tag, armed} by
@@ -26201,6 +26548,11 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
   // ORs its start/stop (its `trg` wires on obs_live) into the conditions of
   // T mod W and counts once; when all instances have given cycle D's
   // (D: the next cycle to close), a(D+1) is written with its tag and D
+  // advances. With run-time counts or a run-time enable "all" is the
+  // instances present at the run's counts and value (the JSON's `present`
+  // rule, countActive): an instance left out has no state pass, so it gives
+  // no cycle and is not waited for, as the RTL built at those counts has
+  // no such instance. A pass W cycles or more ahead of D would reuse an
   // entry: the sticky `prof_trg_late` (each instance also counts its own
   // early reads, <G>_late). The ring is the copies' `gin` input (its
   // placeholder).
@@ -26216,6 +26568,35 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     struct Feed { Value valid, entry, start, stop, ahead; };
     SmallVector<Feed> feeds;
     uint64_t total = 0;
+    // (Each instance of a feeding copy that the counts or value can leave
+    // out: whether it is present, from the run's registered counts/value.)
+    SmallVector<Value> presentBits;
+    auto presentOf = [&](unsigned c0, unsigned i0) -> Value {
+      Value has;
+      auto both = [&](Value x) { has = has ? Value(comb::AndOp::create(b, has, x)) : x; };
+      if (drainEnableAt && enableMasked(int(c0))) {
+        uint64_t mask = this->enable.of[c0][i0];
+        Value bit = constant(1, 0);
+        for (unsigned k = 0, e = this->enable.keys.size(); k < e; ++k)
+          if ((mask >> k) & 1)
+            bit = comb::OrOp::create(b, bit, eq(drainEnableAt, constant(this->enable.bits, k)));
+        both(bit);
+      }
+      for (unsigned at = c0, inst = i0;;) {
+        if (countedBy[at] >= 0) {
+          auto &rc = runtimeCounts[countedBy[at]];
+          Value n = drainCountValue[countedBy[at]];
+          uint64_t pos = countNumber[at][inst] % rc.max;
+          both(comb::ICmpOp::create(b, comb::ICmpPredicate::ult,
+                                    hw::ConstantOp::create(b, n.getType(), pos), n));
+        }
+        auto &up = classes[at];
+        if ((countedBy[at] < 0 && countedUnder[at] < 0) || up.parent < 0 || up.parentInst.empty())
+          break;
+        std::tie(at, inst) = countParent(at, inst);
+      }
+      return has ? has : constant(1, 1);
+    };
     for (auto [c, cls] : llvm::enumerate(classes)) {
       if (cls.obsOut < 0 || !cls.obsLiveBits)
         continue;
@@ -26238,6 +26619,9 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
       if (starts.empty() && stops.empty())
         continue;
       total += cls.threads();
+      if (!runtimeCounts.empty() || this->enable.on)
+        for (unsigned i = 0; i < cls.threads(); ++i)
+          presentBits.push_back(presentOf(unsigned(c), i));
       auto anyOf = [&](SmallVector<Value> &xs) -> Value {
         return xs.empty() ? constant(1, 0)
                           : xs.size() == 1 ? xs[0] : Value(comb::OrOp::create(b, xs, false));
@@ -26275,7 +26659,16 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
         v = comb::MuxOp::create(b, eq(idx, constant(ib, e)), xs[e], v);
       return v;
     };
+    // Close cycle D when all its passes are in: every instance's, or with
+    // run-time counts or a value those present (their number, a sum of
+    // registered bits: the counts and value are held over the run).
     Value all = constant(cntBits, total);
+    if (!presentBits.empty()) {
+      Value sum = constant(cntBits, 0);
+      for (Value p : presentBits)
+        sum = comb::AddOp::create(b, sum, zext(p, cntBits));
+      all = reg(sum, "prof_" + g + "_present");
+    }
     Value closing = eq(pick(count, doneIdx), all);
     Value armedD = comb::ExtractOp::create(b, i1, pick(ring, doneIdx), 0);
     Value armedNext = comb::AndOp::create(b, comb::OrOp::create(b, armedD, pick(cond, doneIdx)),
@@ -26694,6 +27087,40 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
             std::to_string(1 + (cls.obsRowBits + 63) / 64) + ",\n   \"instances\": [";
     for (auto [i, inst] : llvm::enumerate(cls.instances))
       text += std::string(i ? ", " : "") + quoted(inst.getInstanceName());
+    // FoldScout: the instances a run-time count or a selected value leaves
+    // out have no state pass, so no row and no count. As rules, an instance
+    // each: the least count of each counted model it needs (its own and its
+    // containers'), and the values (keys) that have it.
+    if (!runtimeCounts.empty() || this->enable.on) {
+      text += "],\n   \"present\": [";
+      for (unsigned i = 0; i < cls.threads(); ++i) {
+        std::string least;
+        for (unsigned at = c, inst = i;;) {
+          if (countedBy[at] >= 0) {
+            auto &rc = runtimeCounts[countedBy[at]];
+            least += std::string(least.empty() ? "" : ", ") + "[" +
+                     quoted(classes[runtimeCounts[rc.with >= 0 ? rc.with : countedBy[at]].cls].name) +
+                     ", " + std::to_string(countNumber[at][inst] % rc.max + 1) + "]";
+          }
+          auto &up = classes[at];
+          if ((countedBy[at] < 0 && countedUnder[at] < 0) || up.parent < 0 || up.parentInst.empty())
+            break;
+          std::tie(at, inst) = countParent(at, inst);
+        }
+        text += std::string(i ? ", " : "") + "{\"counts\": [" + least + "]";
+        if (this->enable.on && c < this->enable.of.size() && i < this->enable.of[c].size()) {
+          text += ", \"values\": [";
+          bool first = true;
+          for (auto [k, key] : llvm::enumerate(this->enable.keys))
+            if ((this->enable.of[c][i] >> k) & 1) {
+              text += std::string(first ? "" : ", ") + std::to_string(key);
+              first = false;
+            }
+          text += "]";
+        }
+        text += "}";
+      }
+    }
     text += "],\n   \"fields\": [";
     for (auto [f, field] : llvm::enumerate(cls.obsFields)) {
       auto name = *foldsim::parseObserver(field.name);
@@ -26703,6 +27130,14 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
               ", \"width\": " + std::to_string(field.width) + "}";
     }
     text += "]";
+    // (FOLDSCOUT_PR spare lanes: the row's zero bits left for a later backend.)
+    if (cls.obsSpareBits)
+      text += ",\n   \"spare\": {\"lsb\": " + std::to_string(cls.obsSpareLsb) +
+              ", \"width\": " + std::to_string(cls.obsSpareBits) + "}";
+    // (FOLDSCOUT_PR pin cut: the tap's valid, instance and target cycle kept
+    // in the top, for a later build against this static part.)
+    if (cls.obsStaticTick)
+      text += ",\n   \"static_tick\": true";
     text += "}";
     uint64_t bits = cls.obsRowBits + tickBits;
     stateBits += bits * cls.threads();
@@ -26723,6 +27158,9 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     text += "]";
   }
   if (profileSelf)
+    text += selfReport(unsigned(sources.size()), selfFields, selfConfig, quoted);
+  if (this->enable.on)
+    text += ", \"value_input\": " + quoted(this->enable.port);
   // C6: the trace records' sources (kind 2), in the stream's same numbering.
   if (!traces.empty()) {
     text += ",\n \"trace_depth\": " + std::to_string(traceDepth);
@@ -26788,14 +27226,26 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
 /// copy's host cycles are derived from on the host, exactly: the frame's
 /// positions (`ii`), each copy's passes at them (`slots`: [position,
 /// instance, "s" state | "r" ready | "sr" both, 1 when the pass is the frame
+/// before's]), and by configuration (`configs`, by the record's index: the
+/// run-time counts and the selected value) the frame (positions kept) and
+/// each copy's host cycles a frame: [its state passes, ready passes only,
+/// passes of instances the configuration leaves out (`absent`: their
+/// positions kept for other copies or other instances), positions with no
 /// pass of the copy (`idle`: the frame is longer than the copy's own
 /// work)]. A position of a frame is one host cycle of every copy, so a
+/// copy's host cycles are its counts a frame times the frames of each
+/// configuration, plus the record's causes when no position moves.
+std::string StaticFolder::selfReport(unsigned id, ArrayRef<std::string> fields, bool config,
                                      llvm::function_ref<std::string(StringRef)> quoted) {
   std::string text = ",\n \"self\": {\"id\": " + std::to_string(id) + ", \"kind\": 5, \"words\": " +
                      std::to_string(1 + (32 * fields.size() + 63) / 64) + ", \"fields\": [";
   for (auto [k, f] : llvm::enumerate(fields))
     text += std::string(k ? ", " : "") + quoted(f);
   text += "], \"width\": 32";
+  if (profileSchedule >= 0)
+    text += ", \"values\": [\"config\", \"schedule\"], \"schedule\": " + std::to_string(profileSchedule);
+  else if (config)
+    text += ", \"values\": [\"config\"]";
   text += ", \"ii\": " + std::to_string(ii) + ",\n  \"copies\": [";
   SmallVector<unsigned> built;
   for (auto [c, cls] : llvm::enumerate(classes))
@@ -26822,7 +27272,56 @@ LogicalResult StaticFolder::buildProfileDrain(hw::HWModuleOp sim,
     text += "]}";
   }
   text += "],\n  \"configs\": [";
+  std::vector<SmallVector<unsigned, 2>> combos = countCombinations;
+  if (combos.empty())
+    combos.push_back({});
+  for (auto [n, counts] : llvm::enumerate(combos)) {
+    unsigned index = counts.empty() ? 0 : countIndex(counts);
+    llvm::BitVector kept(ii, true);
+    if (!counts.empty() && index < countSkips.size())
+      for (auto [from, to] : countSkips[index])
+        kept.reset(from, to);
+    // (Named as foldsim_profile.py names a run's: model=count;...;value=key.)
+    SmallVector<std::string> parts;
+    for (auto [k, rc] : llvm::enumerate(runtimeCounts))
+      if (rc.with < 0 && k < counts.size())
+        parts.push_back(classes[rc.cls].name + "=" + std::to_string(counts[k]));
+    llvm::sort(parts);
+    if (withEnable(counts))
+      parts.push_back("value=" + std::to_string(enable.keys[counts.back()]));
+    text += std::string(n ? ", " : "") + "\n   {\"index\": " + std::to_string(index) +
+            ", \"name\": " + quoted(parts.empty() ? "-" : llvm::join(parts, ";")) +
+            ", \"frame\": " + std::to_string(kept.count()) + ", \"copies\": [";
+    // (Overlapped frames: of those, the passes in slots past the frame --
+    // the frame before's, run in this one's time -- as state, ready, absent.
+    // The first frame since the reset has no frame before: none of them runs
+    // there (`primed`), so the host counts them `fill` in that frame alone.)
+    std::string tails;
+    bool anyTail = false;
+    for (auto [k, c] : llvm::enumerate(built)) {
+      unsigned state = 0, ready = 0, absent = 0, idle = 0;
+      unsigned tailState = 0, tailReady = 0, tailAbsent = 0;
+      for (unsigned p : kept.set_bits()) {
+        auto &e = frameAt[c][p];
+        if (!e.runs())
+          ++idle;
+        else if (!counts.empty() && !countActive(c, e.inst, counts))
+          ++absent, tailAbsent += e.tail;
+        else if (e.state)
+          ++state, tailState += e.tail;
+        else
+          ++ready, tailReady += e.tail;
+      }
+      anyTail |= tailState || tailReady || tailAbsent;
+      text += std::string(k ? ", " : "") + "[" + std::to_string(state) + ", " +
+              std::to_string(ready) + ", " + std::to_string(absent) + ", " + std::to_string(idle) + "]";
+      tails += std::string(k ? ", " : "") + "[" + std::to_string(tailState) + ", " +
+               std::to_string(tailReady) + ", " + std::to_string(tailAbsent) + "]";
     }
+    text += "]";
+    if (anyTail)
+      text += ", \"tails\": [" + tails + "]";
+    text += "}";
   }
   return text + "]}";
 }
@@ -29736,10 +30235,159 @@ void StaticFolder::padNeverRun(Choice &best) {
 #endif
 
 #ifdef FOLDSIM_PROFILE
+/// A name as the profile report writes it (`quoted`'s characters).
+static std::string asWrittenName(StringRef name) {
+  std::string out;
+  for (char ch : name)
+    out += ch == kPathSeparator ? '/' : ch == '"' || ch == '\\' ? '_' : ch;
+  return out;
+}
+
 LogicalResult StaticFolder::layoutRow(Class &cls, ArrayRef<std::pair<std::string, Value>> got,
                                       std::map<unsigned, Value> &placed) {
+  StringRef of = cls.splitFrom >= 0 ? StringRef(classes[cls.splitFrom].name) : StringRef(cls.name);
+  // `profile-spare` CLASS:BITS,..: this class's.
+  std::optional<unsigned> spare;
+  for (StringRef rest = profileSpare; !rest.empty();) {
+    auto [one, after] = rest.split(',');
+    rest = after;
+    auto [name, bits] = one.trim().split(':');
+    unsigned n;
+    if (bits.getAsInteger(10, n))
+      return netlist.emitError("profile-spare: '") << one << "': CLASS:BITS";
+    if (name == of)
+      spare = n;
+  }
+  // `profile-layout`: the static part's build's sources, this copy's row.
+  const llvm::json::Object *old = nullptr;
+  std::optional<llvm::json::Value> doc;
+  if (!profileLayout.empty()) {
+    auto buf = llvm::MemoryBuffer::getFile(profileLayout);
+    if (!buf)
+      return netlist.emitError("profile-layout: cannot read '") << profileLayout << "'";
+    auto parsed = llvm::json::parse((*buf)->getBuffer());
+    if (!parsed) {
+      llvm::consumeError(parsed.takeError());
+      return netlist.emitError("profile-layout: '") << profileLayout << "' is not JSON";
+    }
+    doc = std::move(*parsed);
+    if (auto *top = doc->getAsObject())
+      if (auto *sources = top->getArray("sources"))
+        for (auto &src : *sources)
+          if (auto *o = src.getAsObject())
+            if (o->getString("copy") == StringRef(asWrittenName(cls.name)) &&
+                o->getInteger("kind") == 1)
+              old = o;
+  }
+  if (!old && !profileLayout.empty() && !got.empty())
+    return netlist.emitError("profile-layout: ")
+           << cls.name << ": no row of this copy in " << profileLayout
+           << " (the static part's build had no observer in it): rebuild the static part";
+  if (!old) {
+    // Packed from bit 0; then the spare.
+    for (auto &[name, bits] : got) {
+      unsigned width = hw::getBitWidth(bits.getType());
+      cls.obsFields.push_back({name, width, cls.obsRowBits});
+      placed[cls.obsRowBits] = bits;
+      cls.obsRowBits += width;
+    }
+    if (spare && *spare) {
+      cls.obsSpareLsb = cls.obsRowBits;
+      cls.obsSpareBits = *spare;
+      cls.obsRowBits += *spare;
+    }
+    return success();
+  }
+  if (spare)
+    return netlist.emitError("profile: ")
+           << cls.name << ": profile-spare with profile-layout: the spare is the static part's ("
+           << profileLayout << ")";
+  // (FOLDSCOUT_PR pin cut: a region's tap has the static part's ports, so it
+  // keeps its valid, instance and target cycle where that one does.)
+  if (old->getBoolean("static_tick").value_or(false) != staticTickOf(cls))
+    return netlist.emitError("profile-static-tick: ")
+           << cls.name << ": the static part (" << profileLayout << ") was built "
+           << (staticTickOf(cls) ? "without" : "with")
+           << " it, so its copy's tap " << (staticTickOf(cls) ? "gives" : "does not give")
+           << " obs_valid, obs_inst and obs_tick: build this region "
+           << (staticTickOf(cls) ? "without" : "with") << " --profile-static-tick, or rebuild the static part";
+  // The old row: its fields at their bits, its width; a field it lacks in the
+  // spare it left, from its lsb.
+  auto rowBits = old->getInteger("row_bits");
+  const llvm::json::Object *oldSpare = old->getObject("spare");
+  unsigned spareLsb = oldSpare ? unsigned(oldSpare->getInteger("lsb").value_or(0)) : 0;
+  unsigned spareBits = oldSpare ? unsigned(oldSpare->getInteger("width").value_or(0)) : 0;
+  if (!rowBits)
+    return netlist.emitError("profile-layout: ") << cls.name << ": no row_bits";
+  cls.obsRowBits = unsigned(*rowBits);
+  // (The old row checked: each field whole, inside the row, apart from the
+  // others and from the spare.)
+  llvm::StringMap<std::pair<unsigned, unsigned>> at;
+  SmallVector<std::pair<unsigned, unsigned>> spans;
+  if (spareBits)
+    spans.push_back({spareLsb, spareBits});
+  if (auto *fields = old->getArray("fields"))
+    for (auto &f : *fields) {
+      auto *o = f.getAsObject();
+      auto name = o ? o->getString("name") : std::nullopt;
+      auto lsb = o ? o->getInteger("lsb") : std::nullopt;
+      auto width = o ? o->getInteger("width") : std::nullopt;
+      if (!name || !lsb || !width || *lsb < 0 || *width <= 0 || !at.insert({*name, {unsigned(*lsb), unsigned(*width)}}).second)
+        return netlist.emitError("profile-layout: ")
+               << cls.name << ": a field of " << profileLayout << " without its name, lsb and width, or twice";
+      spans.push_back({unsigned(*lsb), unsigned(*width)});
+    }
+  llvm::sort(spans);
+  for (auto [k, span] : llvm::enumerate(spans))
+    if (span.first + span.second > cls.obsRowBits ||
+        (k + 1 < spans.size() && span.first + span.second > spans[k + 1].first))
+      return netlist.emitError("profile-layout: ")
+             << cls.name << ": the fields of " << profileLayout << " overlap or pass the row's "
+             << cls.obsRowBits << " bits";
+  SmallVector<std::string> fresh;
+  // (The JSON's names as the report writes them.)
   for (auto &[name, bits] : got) {
     unsigned width = hw::getBitWidth(bits.getType());
+    auto it = at.find(asWrittenName(name));
+    if (it == at.end()) {
+      fresh.push_back(name);
+      cls.obsFields.push_back({name, width, spareLsb});
+      placed[spareLsb] = bits;
+      spareLsb += width;
+      continue;
+    }
+    if (it->second.second != width)
+      return netlist.emitError("profile: ")
+             << cls.name << ": observer " << name << " is " << width
+             << " bits, the static part's row has it in " << it->second.second
+             << " (" << profileLayout << "): rebuild the static part";
+    cls.obsFields.push_back({name, width, it->second.first});
+    placed[it->second.first] = bits;
+    at.erase(it);
+  }
+  if (!at.empty())
+    return netlist.emitError("profile: ")
+           << cls.name << ": observer " << at.begin()->first()
+           << " of the static part's row is none of this build's (" << profileLayout
+           << "): list every value of the static part's build again";
+  unsigned used = 0;
+  for (auto &f : cls.obsFields)
+    if (llvm::is_contained(fresh, f.name))
+      used += f.width;
+  if (used > spareBits) {
+    std::string names;
+    for (auto &n : fresh)
+      names += (names.empty() ? "" : ", ") + n;
+    return netlist.emitError("profile: ")
+           << cls.name << ": observers " << names << " need " << used
+           << " bits, the static part's spare has " << spareBits
+           << " (--profile-spare): rebuild the static part";
+  }
+  cls.obsSpareLsb = spareLsb;
+  cls.obsSpareBits = spareBits - used;
+  llvm::sort(cls.obsFields, [](auto &x, auto &y) { return x.lsb < y.lsb; });
+  return success();
+}
 #endif
 
 LogicalResult StaticFolder::resolveRuntimeEnable() {
@@ -32763,6 +33411,10 @@ LogicalResult StaticFolder::buildSim() {
     enableAt = reg(k, enable.port + "_value");
     countAt = countAt ? Value(b.createOrFold<comb::ConcatOp>(enableAt, countAt)) : enableAt;
   }
+#ifdef FOLDSIM_PROFILE
+  drainCountValue.assign(countValue.begin(), countValue.end());
+  drainEnableAt = enableAt;
+#endif
   // `rows`: by combination's index (those of no combination never read).
   auto countTable = [&](ArrayRef<uint64_t> rows, unsigned width,
                         const Twine &name) -> Value {
@@ -32886,6 +33538,7 @@ LogicalResult StaticFolder::buildSim() {
       selfAcct.memoryReady = hw::WireOp::create(b, Value(virtualReady),
                                                 b.getStringAttr("prof_self_memory_ready"));
     }
+    selfAcct.config = countAt;
   }
 #endif
   Value posDN = nextPosition(posD);
@@ -34386,6 +35039,56 @@ LogicalResult StaticFolder::buildSim() {
     // Staged, one instance: its inputs' captures at each pass's read.
     if (cls.stageCapture)
       atInput("read3", readControls[c].read3);
+#ifdef FOLDSIM_PROFILE
+    // FOLDSIM_PROFILE: the observers' reset, the simulator's.
+    if (cls.obsResetArg >= 0)
+      atInput("obs_reset", hostReset);
+    // (`profile-row-read`: the readout's select and address, the drain's,
+    // set when it is built.)
+    if (cls.obsRdArg >= 0) {
+      atInput("obs_rd_on", hw::ConstantOp::create(b, b.getI1Type(), 0));
+      atInput("obs_rd_addr", hw::ConstantOp::create(b, b.getIntegerType(20), 0));
+    }
+    // C7 host windows: the class's `hin` values, its bits of the simulator's
+    // input `prof_hin` (registered; one field a name, over all classes).
+    if (cls.obsHinArg >= 0) {
+      if (!hinValue) {
+        unsigned bits = 0;
+        for (auto &other : classes)
+          for (auto &[name, width] : other.obsHin) {
+            auto [it, fresh] = hinLayout.try_emplace(name, bits, width);
+            if (fresh)
+              bits += width;
+            else if (it->second.second != width)
+              return netlist.emitError("profile: host value '")
+                     << name << "' of two widths";
+          }
+        Value in = sim.appendInput("prof_hin", b.getIntegerType(bits)).second;
+        hinValue = seq::FirRegOp::create(b, in, hostClock, b.getStringAttr("prof_hin_q"));
+      }
+      SmallVector<Value> parts;
+      for (auto &[name, width] : llvm::reverse(cls.obsHin))
+        parts.push_back(b.createOrFold<comb::ExtractOp>(
+            b.getIntegerType(width), hinValue, hinLayout[name].first));
+      atInput("obs_hin", b.createOrFold<comb::ConcatOp>(parts));
+    }
+    // C7 v2b: each global trigger's state, from its placeholder (the drain's
+    // ring), whatever path of the class holds it.
+    if (cls.obsGinArg >= 0) {
+      SmallVector<Value> parts;
+      for (auto &[name, width] : llvm::reverse(cls.obsGin)) {
+        std::string g = foldsim::parseObserver(name)->label;
+        auto [it, fresh] = ginWires.try_emplace(g, hw::WireOp());
+        if (fresh)
+          it->second = hw::WireOp::create(b, hw::ConstantOp::create(b, b.getIntegerType(width), 0),
+                                          b.getStringAttr("prof_gin_" + g));
+        else if (hw::getBitWidth(it->second.getType()) != width)
+          return netlist.emitError("profile: global trigger '") << g << "' of two widths";
+        parts.push_back(it->second);
+      }
+      atInput("obs_gin", b.createOrFold<comb::ConcatOp>(parts));
+    }
+#endif
     llvm::sort(lasts, [](auto &x, auto &y) { return x.first < y.first; });
     for (auto &[j, v] : lasts)
       operands.insert(operands.begin() + std::min<size_t>(j, operands.size()), v);
@@ -45916,6 +46619,13 @@ LogicalResult StaticFolder::run() {
       chains.run();
       chainsBefore = chains.signature();
     }
+#ifdef FOLDSIM_PROFILE
+    if (profile && cls.threads() > 1 &&
+        llvm::any_of(runtimeLatencies,
+                     [&](const RuntimeLatency &rl) { return rl.model == modelOf(cls); }) &&
+        failed(checkObserversOfRuntimePipelines(cls.model, cls.name)))
+      return failure();
+#endif
     if (cls.threads() > 1 &&
         failed(foldPipelines(cls.model, cls.threads(), foldStoreRam, levels,
                              cls.folding, inHbm, foldStoreStream, runtimeDepth)))
@@ -46062,6 +46772,9 @@ LogicalResult StaticFolder::run() {
     if (!slrOf.empty())
       return netlist.emitError("profile-row-read with SLR groups: their sequencers read `advance` "
                                "two host cycles late (not built)");
+    if (!runtimeCounts.empty() || enable.on)
+      return netlist.emitError("profile-row-read with run-time counts or enables: the walk would "
+                               "read the rows of instances the run leaves out (not built)");
   }
 #endif
   for (auto &cls : classes)
@@ -46263,6 +46976,9 @@ void FoldStaticPass::runOnOperation() {
     top.emitError("profile-schedule needs profile-self");
     return signalPassFailure();
   }
+#ifdef FOLDSIM_PROFILE
+  folder.profileSchedule = profileSchedule;
+#endif
   if (enableSchedule >= 0 && runtimeEnable.empty()) {
     top.emitError("enable-schedule needs runtime-enable");
     return signalPassFailure();
@@ -46348,6 +47064,9 @@ void FoldStaticPass::runOnOperation() {
 #ifdef FOLDSIM_PROFILE
   folder.profile = profile;
   folder.profileReport = profileReport;
+  folder.profileSpare = profileSpare;
+  folder.profileLayout = profileLayout;
+  folder.profileStaticTick = profileStaticTick;
   folder.profileRowStore.assign(profileRowStore.begin(), profileRowStore.end());
   folder.profileRowRead = profileRowRead;
   folder.profileSelf = profileSelf;

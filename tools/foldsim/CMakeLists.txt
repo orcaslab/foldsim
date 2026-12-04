@@ -46,7 +46,8 @@ if(FOLDSIM_PROFILE)
   install(TARGETS foldsim_profile_stacks_core RUNTIME DESTINATION bin)
 endif()
 # ... and counter samples (profile.csv) as tables by RTL path, per-instance heatmaps and a cycle-accounting view.
-foreach(t foldsim_profile_table.py foldsim_profile_heatmap.py foldsim_profile_topdown.py)
+foreach(t foldsim_profile_table.py foldsim_profile_heatmap.py foldsim_profile_topdown.py foldsim_profile_matrix.py
+          foldsim_profile_search.py foldsim_profile_sweep.py)
   configure_file(${t} ${CMAKE_BINARY_DIR}/bin/${t} COPYONLY)
   install(PROGRAMS ${t} DESTINATION bin)
 endforeach()

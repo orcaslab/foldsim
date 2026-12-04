@@ -3,7 +3,7 @@
 // register beside it, so the snapshot names it), a 160-bit
 // shift-xor under an enable and a 13-bit sum (state in RAM, or pages on or off chip), and a pipeline of five
 // stages under an enable (a folded pipeline, its store in device memory with fold-store-hbm), each stage after
-// the first mapping zero to zero; and an observer in the top. The design behind the control endpoint (prof_kernel/kern.sv). No reset: run
+// the first mapping zero to zero; and an observer in the top. The design behind the control endpoint (cfg_kernel/kern.sv). No reset: run
 // with the registers and RAM rows zero at start, as the kernel's simulator starts.
 `ifndef N
 `define N 4

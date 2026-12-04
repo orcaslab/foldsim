@@ -89,6 +89,10 @@
 
 #include "SplitWords.h"
 #include "foldsim/Passes.h"
+#ifdef FOLDSIM_PROFILE
+#include "foldsim/Observers.h"
+#include "llvm/ADT/StringSet.h"
+#endif
 #include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/HW/HWTypes.h"
@@ -699,6 +703,13 @@ struct ArrayPacker {
           !(isMemoryEffectFree(&op) && op.getNumResults() > 0 &&
             !isa<seq::FirRegOp, seq::FirMemOp, seq::FirMemReadOp, hw::InstanceOp>(op)))
         todo.push_back(&op);
+#ifdef FOLDSIM_PROFILE
+    // (FOLDSIM_PROFILE: a sampled observer's element -- a lifted counter of
+    // a struct type, a field each -- is the profile's, whatever reads it.)
+    for (auto *op : mine)
+      if (auto obs = foldsim::observerOf(op); obs && obs->sampled())
+        todo.push_back(op);
+#endif
     for (auto *op : todo)
       live.insert(op);
     while (!todo.empty()) {
@@ -4265,8 +4276,91 @@ bool Generalizer::run() {
     }
     results.push_back(made);
   }
+#ifdef FOLDSIM_PROFILE
+  // FOLDSIM_PROFILE: an observer (foldsim/Observers.h) is state no output
+  // reads, by definition: each is a root as an output is, the register of
+  // its name at the values that have it. A value whose model has observers
+  // (its target-cycle counter: it was built with them) but not this one --
+  // logic a generate keeps at other sizes only, or a register the value's
+  // passes made a constant: an event that never happens there -- counts
+  // nothing: with `select` (a node of some values), a sampled observer is
+  // held at zero there (its next and reset values `present ? v : 0`,
+  // `present` a run-time bit); without, refused by name. A value's model
+  // with no observers at all (built without them) is refused by name.
+  SmallVector<Tuple> heldAt;
+  {
+    auto observer = [](Operation *op) {
+      auto name = foldsim::observerOf(op);
+      return isa<seq::FirRegOp>(op) && name && name->kind != "tick";
+    };
+    SmallVector<bool> profiled;
+    for (unsigned e = 0; e < E(); ++e)
+      profiled.push_back(e == 0 || llvm::any_of(ops[e], [](Operation *op) {
+                           auto name = foldsim::observerOf(op);
+                           return name && name->kind == "tick";
+                         }));
+    llvm::StringSet<> seen;
+    SmallVector<std::string> names;
+    // (A model built without its observers -- the build's check of a
+    // profile build -- takes none of the values' models': see below.)
+    for (unsigned e = 0; e < E() && llvm::any_of(ops[0], foldsim::isObserver); ++e)
+      for (auto *op : ops[e])
+        // (A target-cycle counter: the base's, where it has one -- a value's
+        // own is made afresh by foldsim-observers once generalized.)
+        if ((observer(op) || (e == 0 && foldsim::isObserver(op) && isa<seq::FirRegOp>(op))) &&
+            !stateOf[e].count(op) && seen.insert(stateKey[e][op]).second)
+          names.push_back(stateKey[e][op]);
+    for (auto &key : names) {
+      root = "observer '" + key + "'";
+      Tuple t;
+      bool some = false;
+      for (unsigned e = 0; e < E(); ++e) {
+        auto it = stateNamed[e].find(key);
+        if (it == stateNamed[e].end() || !it->second || !foldsim::isObserver(it->second)) {
+          // (Without `select` a node is of every value: it is refused.)
+          if (!profiled[e] || !select)
+            return fail(param + "=" + Twine(keys[e]) + ": no observer '" + key + "' (an observer of a "
+                        "model with run-time sizes must be at every value" +
+                        (profiled[e] ? "; with select, held at zero there)" : ")"));
+          t.push_back(Value());
+          some = true;
+          continue;
+        }
+        t.push_back(it->second->getResult(0));
+      }
+      if (!generate(t))
+        return false;
+      if (some && foldsim::observerOf(peel(present(t)[0]).getDefiningOp())->sampled())
+        heldAt.push_back(t);
+    }
+  }
+#endif
   if (!finishPending())
     return false;
+#ifdef FOLDSIM_PROFILE
+  for (auto &t : heldAt) {
+    auto reg = memo.at(keyOf(t)).getDefiningOp<seq::FirRegOp>();
+    if (!reg)
+      return fail("an observer held at zero at some values is no register once generalized");
+    at.clear();
+    SmallVector<APInt> flags;
+    for (unsigned e = 0; e < E(); ++e) {
+      at.push_back(e);
+      flags.push_back(APInt(1, bool(t[e])));
+    }
+    ++gates;
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(output);
+    Value flag = runtime(flags, 1, "present");
+    auto bits = unsigned(hw::getBitWidth(reg.getType()));
+    Value zero = constant(APInt::getZero(bits));
+    if (zero.getType() != reg.getType())
+      zero = hw::BitcastOp::create(b, reg.getType(), zero);
+    reg.getNextMutable().assign(comb::MuxOp::create(b, flag, reg.getNext(), zero));
+    if (reg.getResetValue())
+      reg.getResetValueMutable().assign(comb::MuxOp::create(b, flag, reg.getResetValue(), zero));
+  }
+#endif
   // State that no output reads through the same places: the elaborations
   // differ in it.
   for (unsigned e = 0; e < E(); ++e)
@@ -4274,6 +4368,18 @@ bool Generalizer::run() {
       if ((isa<seq::FirRegOp, seq::FirMemOp, seq::FirMemWriteOp, hw::InstanceOp>(op) ||
            op->getNumResults() == 0) &&
           !stateOf[e].count(op)) {
+#ifdef FOLDSIM_PROFILE
+        // (A value's model as it was folded alone has its target-cycle
+        // counter; this one gets its own once it is generalized:
+        // foldsim-observers.)
+        if (auto name = foldsim::observerOf(op); name && name->kind == "tick" && e > 0)
+          continue;
+        // (And a model built without its observers -- the build's check of
+        // a profile build, plain foldsim-remove-dead-state -- is compared
+        // with the values' models less theirs.)
+        if (e > 0 && foldsim::isObserver(op) && llvm::none_of(ops[0], foldsim::isObserver))
+          continue;
+#endif
         root = "the outputs";
         std::string text;
         llvm::raw_string_ostream os(text);
@@ -5029,6 +5135,24 @@ void GeneralizeSizesPass::runOnOperation() {
   dropMootMasks(base, g.inputs, unsigned(g.keys.size()));
   if (indexed)
     indexedReads(base);
+#ifdef FOLDSIM_PROFILE
+  // FOLDSIM_PROFILE: a sampled observer or watched register the generalized
+  // logic shows a constant -- a counter whose event no value of the range
+  // has, which each value's model kept as the register -- is the register
+  // still, so that its field is in the row (zero) as at each value: an
+  // inner symbol keeps it from the canonicalizer until foldsim-observers
+  // takes the symbol off (foldsim::kObserverPin).
+  {
+    unsigned n = 0;
+    base.walk([&](seq::FirRegOp reg) {
+      auto obs = foldsim::observerOf(reg);
+      if (reg.getInnerSymAttr() || !((obs && obs->sampled()) || foldsim::watchedOf(reg)))
+        return;
+      reg.setInnerSymAttr(hw::InnerSymAttr::get(
+          StringAttr::get(&getContext(), (foldsim::kObserverPin + Twine(n++)).str())));
+    });
+  }
+#endif
   unsigned elaborated = g.E();
   // The inputs' tables, for the fold; the instances tied to this value's.
   SmallVector<Attribute> entries;

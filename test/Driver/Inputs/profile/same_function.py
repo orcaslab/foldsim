@@ -1,6 +1,6 @@
 """The profile check's last comparison (foldsim.profile_same): a module the order-free comparison finds not
-the same is refused by name, even one function in another form (an xor against an or of two ands, which the
-canonicalizer leaves as it is); the same operations in another order pass."""
+the same may be one function in another form, which the canonicalizer leaves as it is (an xor against an or
+of two ands): shown the same by what it computes. A module that computes otherwise is refused, by name."""
 import importlib.machinery, importlib.util, os, sys, tempfile
 tools = sys.argv[1]
 loader = importlib.machinery.SourceFileLoader('foldsim_driver', tools + '/foldsim')
@@ -33,7 +33,7 @@ B = A.replace('    %0 = comb.xor %a, %r : i1', FORM)
 cases = {'reordered': (A.replace('''    %0 = comb.xor %a, %r : i1
     %r = seq.firreg''', '''    %r = seq.firreg''').replace('    %1 = comb.and', '    %0 = comb.xor %a, %r : i1\n    %1 = comb.and'),
                        True),
-         'other form': (B, False),
+         'other form': (B, True),
          'other function': (B.replace('%0 = comb.or %p, %q', '%0 = comb.and %p, %q'), False),
          'other port': (A.replace('in %b : i1, out y', 'in %c : i1, out y').replace('%r, %b', '%r, %c'), False)}
 work = tempfile.mkdtemp()

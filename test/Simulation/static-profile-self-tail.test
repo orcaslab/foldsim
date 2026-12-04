@@ -1,0 +1,72 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE --profile-self (C15) with overlapped frames (--modulo): a
+# slot past the frame runs in the next frame's time, for the frame before
+# it, so the first frame since the reset has no frame before and none of its
+# tail passes runs (the simulator's `primed`). Each copy's host cycles are
+# derived on the host from the schedule; the JSON's self.configs then carry
+# each copy's tail passes (`tails`: state, ready, absent), which the host
+# counts `fill` in the run's first frame alone (a position the overlap
+# leaves empty), not as passes. Exact against the simulator's own signals in
+# Verilator (prof_self_ref.py; prof_self_check.py: closure, busy = frames x
+# frame, every cause, and each copy's derived state passes equal to its
+# state control's count at one lead, at every record).
+# Driver/Inputs/prof_tail: count_tail's chain with a reset, two copies of
+# the leaf; the second copy's last two leaves and the Sink run in the next
+# frame's first positions.
+# - one schedule, bubbles: two runs.
+# - the same with nested sequencers (--nest).
+# - a run-time count (least 2) under --profile-stall, the count changed twice
+#   in the run (12 -> 3 -> 7): each configuration's own frame and tail passes,
+#   the first frame's of the configuration it ran at.
+# The observers' samples are the target's at every sampled cycle but the
+# last (no frame follows the last to run its tail passes: +phase=1 keeps
+# cycle 400 out of the samples).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_tail
+# RUN: foldsim --srcs top.f --top Top --out %t/m --static --modulo --copies Leaf:2 --bubbles --profile --profile-self Leaf Tap Sink > %t/m.log 2>&1
+# RUN: %python -c "import json,sys; me=json.load(open(sys.argv[1]))['profile']['self']; print('TAIL', sum(s[3] for c in me['copies'] for s in c['slots']), [c.get('tails') for c in me['configs']])" %t/m/foldsim_sim.json | FileCheck %s --check-prefix=JSON
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/m/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/m/ref_dump.svh
+# RUN: %python %S/Inputs/prof_self_ref.py %t/m -o %t/m/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSELF_REF -I%t/m -Mdir %t/m/obj %S/Inputs/tb_prof_late.sv top.sv %t/m/foldsim_sim.sv > %t/m/build.log 2>&1
+# RUN: %t/m/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +mask=3 +phase=1 +bubble=30 +dir=%t/m | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/m/foldsim_sim.json %t/m/profile.hex | grep -v ',self,' > %t/m/sim.csv
+# RUN: env LC_ALL=C sort %t/m/ref.csv | cmp - %t/m/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/m/foldsim_sim.json %t/m/profile.hex -o %t/m/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/m/full.csv %t/m/schedule.txt --json %t/m/foldsim_sim.json --ref %t/m/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: FileCheck %s --check-prefix=FILL < %t/m/full.csv
+# RUN: %foldsim_tools/foldsim_profile.py self --json %t/m/foldsim_sim.json %t/m/profile.hex | FileCheck %s --check-prefix=TABLE
+# RUN: %t/m/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +mask=0 +bubble=60 +burst=6 +stall=30 +dir=%t/m | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/m/foldsim_sim.json %t/m/profile.hex -o %t/m/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/m/full.csv %t/m/schedule.txt --json %t/m/foldsim_sim.json --ref %t/m/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: foldsim --srcs top.f --top Top --out %t/n --static --modulo --nest --copies Leaf:2 --bubbles --profile --profile-self Leaf Tap Sink > %t/n.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/n/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/n/ref_dump.svh
+# RUN: %python %S/Inputs/prof_self_ref.py %t/n -o %t/n/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSELF_REF -I%t/n -Mdir %t/n/obj %S/Inputs/tb_prof_late.sv top.sv %t/n/foldsim_sim.sv > %t/n/build.log 2>&1
+# RUN: %t/n/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=3 +phase=1 +bubble=40 +burst=4 +dir=%t/n | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/n/foldsim_sim.json %t/n/profile.hex | grep -v ',self,' > %t/n/sim.csv
+# RUN: env LC_ALL=C sort %t/n/ref.csv | cmp - %t/n/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/n/foldsim_sim.json %t/n/profile.hex -o %t/n/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/n/full.csv %t/n/schedule.txt --json %t/n/foldsim_sim.json --ref %t/n/self_ref.txt | FileCheck %s --check-prefix=SELF
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --modulo --copies Leaf:2 --bubbles --profile --profile-self --profile-stall --runtime-counts Leaf:2 Leaf Tap Sink > %t/c.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/c/foldsim_sim.json --counts Leaf=12 --rename 'g_(\d+)=g[\1]' --target target -o %t/c/ref_dump.svh
+# RUN: %python %S/Inputs/prof_self_ref.py %t/c -o %t/c/self_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCOUNT_LEAF=12 -DCOUNT_SWITCH -DBUBBLES -DPROF_HOLD -DSELF_REF -I%t/c -Mdir %t/c/obj %S/Inputs/tb_prof_late.sv top.sv %t/c/foldsim_sim.sv > %t/c/build.log 2>&1
+# RUN: %t/c/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +mask=0 +bubble=10 +pstall=90 +sw=100 +to=3 +to2=7 +dir=%t/c | FileCheck %s --check-prefix=SW
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/c/foldsim_sim.json %t/c/profile.hex -o %t/c/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/c/full.csv %t/c/schedule.txt --json %t/c/foldsim_sim.json --ref %t/c/self_ref.txt | FileCheck %s --check-prefix=SELF --check-prefix=TRACE
+# RUN: %foldsim_tools/foldsim_profile.py self --json %t/c/foldsim_sim.json %t/c/profile.hex | FileCheck %s --check-prefix=CTABLE
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# JSON: TAIL 3 [{{\[\[}}0, 0, 0], [1, 0, 0], [0, 0, 0], [0, 0, 0], [2, 0, 0]]]
+# SELF: records; last T
+# TRACE-SAME: 'trace': {{[1-9][0-9]*}}, 'changes': 2}
+# SELF-SAME: closure+busy==II*T OK ; reference at
+# FILL-DAG: -,{{[0-9]+}},Sink,Sink,-,(self)/Sink,fill,self,1
+# FILL-DAG: -,{{[0-9]+}},Leaf,Leaf_copy1,-,(self)/Leaf_copy1,fill,self,2
+# FILL-DAG: -,{{[0-9]+}},Leaf,Leaf,-,(self)/Leaf,fill,self,0
+# TABLE: config,copy,frames,frame,host_cycles,busy,wait_input,wait_output,idle,bubble,memory,trace,state,ready,absent,ii_limited,fill,host_per_target
+# TABLE: -,Sink,{{[0-9]+}},10,{{[0-9,]+}},{{[0-9]+}},0,0,{{[0-9]+}},1,
+# SW: SWITCHED 2 times
+# SW-SAME: lost 0
+# CTABLE: config,copy,frames,frame,host_cycles,busy,wait_input,wait_output,idle,bubble,memory,trace,state,ready,absent,ii_limited,fill,host_per_target
+# CTABLE-DAG: Leaf=12,Sink,100,12,{{[0-9,]+}},99,0,0,1100,1,
+# CTABLE-DAG: Leaf=3,Sink,100,10,{{[0-9,]+}},100,0,0,900,0,

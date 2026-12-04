@@ -3,7 +3,7 @@
 
 Simulates classes of instances (hierarchical RTL paths) with events of every sampled kind (acc with increments
 up to max_inc, a histogram's bins, val, max), cycle by cycle, samples them at random target cycles into a
-profile.csv of docs/profiling.md ("The CSV"), optionally over several runs (the config column) that leave
+profile.csv of docs/profiling.md, "The CSV", optionally over several FoldScout configurations that leave
 instances out ("absent"), and writes the truth: the count of every counting event in every sample interval
 (summed from the simulated increments, not differenced from the samples) and every event's last value.
 

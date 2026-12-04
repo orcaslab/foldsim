@@ -5,7 +5,8 @@
 # equals Verilator's output of the RTL (Driver/Inputs/assert/tb_ref.sv +marks, the same stimulus), stdout ($display,
 # $write) and stderr ($fwrite to 80000002) apart, cycle by cycle (by_cycle.py: a cycle's lines sorted, the order of
 # two instances' prints in one cycle being the simulator's own). One copy, two copies; bubbles, stalls and a held
-# stream (--profile-stall: no record lost).
+# stream (--profile-stall: no record lost). And under a run-time instance count (Driver/Inputs/assert/count.sv with
+# PRINTS, built at N = 8, two interleaved copies, run at 3 and 8: the RTL at N = n prints the same).
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/rtl %S/../Driver/Inputs/print/top.sv %S/../Driver/Inputs/assert/tb_ref.sv > %t/rtl.log 2>&1
 # RUN: %t/rtl/Vtb +marks > %t/rtl.out 2> %t/rtl.err
@@ -41,5 +42,21 @@
 # RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/two/prints.csv --fd - | diff - %t/vl.out
 # RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/two/prints.csv --fd 80000002 | diff - %t/vl.err
 #
+# RUN: foldsim --src %S/../Driver/Inputs/assert/count.sv --define PRINTS --define N=8 --top Top --out %t/cnt --static --bubbles --profile --profile-prints --profile-stall --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf > %t/cnt.log 2>&1
+# RUN: mkdir -p %t/cnt/n3 && cp %S/../Driver/Inputs/assert/no_dump.svh %t/cnt/n3/ref_dump.svh
+# RUN: %verilator --binary --timing --no-assert -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DPRINTS -DTRACE -DMARKS -DN=3 -DCOUNT_LEAF=3 -I%t/cnt/n3 -Mdir %t/cnt/n3/obj %S/Inputs/tb_prof_late.sv %S/../Driver/Inputs/assert/count.sv %t/cnt/foldsim_sim.sv > %t/cnt/n3/build.log 2>&1
+# RUN: %t/cnt/n3/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=7 +bubble=50 +stall=20 +dir=%t/cnt/n3 > %t/cnt/n3/run.txt 2>&1
+# RUN: FileCheck %s --check-prefix=LATE < %t/cnt/n3/run.txt
+# RUN: %foldsim_tools/foldsim_trace.py prints --json %t/cnt/foldsim_sim.json %t/cnt/n3/profile.hex -o %t/cnt/n3/prints.csv
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py vl %t/cnt/n3/run.txt > %t/cnt/n3/vl.txt
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/cnt/n3/prints.csv | diff - %t/cnt/n3/vl.txt
+# RUN: test -s %t/cnt/n3/vl.txt
+# RUN: mkdir -p %t/cnt/n8 && cp %S/../Driver/Inputs/assert/no_dump.svh %t/cnt/n8/ref_dump.svh
+# RUN: %verilator --binary --timing --no-assert -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DPRINTS -DTRACE -DMARKS -DN=8 -DCOUNT_LEAF=8 -I%t/cnt/n8 -Mdir %t/cnt/n8/obj %S/Inputs/tb_prof_late.sv %S/../Driver/Inputs/assert/count.sv %t/cnt/foldsim_sim.sv > %t/cnt/n8/build.log 2>&1
+# RUN: %t/cnt/n8/obj/Vtb +verilator+rand+reset+0 +verilator+seed+8 +mask=7 +bubble=50 +stall=20 +dir=%t/cnt/n8 > %t/cnt/n8/run.txt 2>&1
+# RUN: FileCheck %s --check-prefix=LATE < %t/cnt/n8/run.txt
+# RUN: %foldsim_tools/foldsim_trace.py prints --json %t/cnt/foldsim_sim.json %t/cnt/n8/profile.hex -o %t/cnt/n8/prints.csv
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py vl %t/cnt/n8/run.txt > %t/cnt/n8/vl.txt
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/cnt/n8/prints.csv | diff - %t/cnt/n8/vl.txt
 # CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
 # LATE: MATCH 396 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0

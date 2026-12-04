@@ -1,0 +1,90 @@
+# REQUIRES: verilator, profile, foldscout
+# C10-D through the kernel: snapshots of the fold's other store forms, as a runtime would take them, with
+# device memory answering late. snap_forms.sv's chain (Inputs/prof_kernel, behind the control endpoint: a RAM read
+# through a register, a 160-bit shift-xor and a 13-bit sum, a five-stage pipeline under an enable; an observer in
+# the top) built with --profile, --hold-at and --snapshot-port (the readout on the profile stream, records of kind 6)
+# in four forms:
+# - pages off chip (--page 2, pages=hbm): the pages in device memory, the pending writes in registers;
+# - state in RAM, one instance a row (Leaf::1; --profile-stall, so that the counter rows sampled at every target
+#   cycle hold the target rather than be lost);
+# - the folded pipeline's store in device memory (fold-store-hbm; --modulo --min-ii 8, as the fold refuses its
+#   results landing past the next state pass at II 5);
+# - a run-time count (Leaf:1 at 2 instances, pages=hbm), the configuration applied by the host (--cfg 0=2).
+# The emulation's device memory answers 300 host cycles late, up to 60 later, and holds its ready low 30% of the
+# time on the virtual memories' masters. The host (shell/test/foldsim_snap) at each F, held: drains the virtual
+# memories' controllers (the region placed again where it is: every request taken answered, dirty rows written back),
+# reads out the on-chip state (PROF_SNAP_CTRL) and reads the region (vmem_<k>.bin). snap_replay.py: each snapshot,
+# its device memory from the region read, is the RTL's state at F (STATE-MATCH, the RAM rows its memory words),
+# replays to the next F (REPLAY-MATCH, end STATE-MATCH) and ends in the kernel's own readout there (SIM-STATE-MATCH);
+# and differs from the RTL one cycle either side (OFF-BY-ONE-MISMATCH).
+# Without the region's read, a simulator that keeps state in device memory is refused by name (DEVREF).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+#
+# Pages off chip.
+# RUN: foldsim --srcs snap_forms.f --top Kern --out %t/h2 --static --profile --bubbles --hold-at --snapshot-port --env-sinks host_rsp_valid,host_rsp_data,running --page 2 --storage Leaf:pages=hbm Leaf > %t/h2.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/h2 -o %t/h2/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/h2 -o %t/h2/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/h2 -o %t/h2/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/h2/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_snap/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_VMEM_COUNT=1" --Mdir %t/h2/obj -o ../host > %t/h2/build.log 2>&1
+# RUN: mkdir -p %t/h2/run
+# RUN: env FOLDSIM_EMUL_MEM_LATENCY=300 FOLDSIM_EMUL_MEM_JITTER=60 FOLDSIM_EMUL_STALL=30 FOLDSIM_EMUL_STALL_FROM=1 %t/h2/host %t/h2/run --at +40,+77,+150 --mask 0 2>&1 | FileCheck %s --check-prefixes=HOST,DEV
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/h2 --work %t/h2/r --run %t/h2/run/run.txt --stream %t/h2/run/profile.bin -f snap_forms.f | FileCheck %s --check-prefix=REPLAY -DREGS=29 -DWORDS=64
+# (The same run without the region's read.)
+# RUN: mkdir -p %t/h2/nodev && cp %t/h2/run/run.txt %t/h2/nodev/
+# RUN: not %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/h2 --work %t/h2/rn --run %t/h2/nodev/run.txt --stream %t/h2/run/profile.bin -f snap_forms.f | FileCheck %s --check-prefix=DEVREF
+#
+# State in RAM, one instance a row.
+# RUN: foldsim --srcs snap_forms.f --top Kern --out %t/r1 --static --profile --profile-stall --bubbles --hold-at --snapshot-port --env-sinks host_rsp_valid,host_rsp_data,running --state-in-ram Leaf::1 Leaf > %t/r1.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/r1 -o %t/r1/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/r1 -o %t/r1/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/r1 -o %t/r1/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/r1/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_snap/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/r1/obj -o ../host > %t/r1/build.log 2>&1
+# RUN: mkdir -p %t/r1/run
+# RUN: env FOLDSIM_EMUL_MEM_LATENCY=300 FOLDSIM_EMUL_MEM_JITTER=60 FOLDSIM_EMUL_STALL=30 FOLDSIM_EMUL_STALL_FROM=1 %t/r1/host %t/r1/run --at +40,+77,+150 --mask 0 2>&1 | FileCheck %s --check-prefix=HOST
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/r1 --work %t/r1/r --run %t/r1/run/run.txt --stream %t/r1/run/profile.bin -f snap_forms.f | FileCheck %s --check-prefix=REPLAY -DREGS=29 -DWORDS=64
+#
+# The folded pipeline's store in device memory.
+# RUN: foldsim --srcs snap_forms.f --top Kern --out %t/fh --static --profile --bubbles --hold-at --snapshot-port --env-sinks host_rsp_valid,host_rsp_data,running --fold-store-hbm 1 --state-scratch-bits 0 --modulo --min-ii 8 Leaf > %t/fh.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/fh -o %t/fh/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/fh -o %t/fh/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/fh -o %t/fh/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/fh/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_snap/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_VMEM_COUNT=1" --Mdir %t/fh/obj -o ../host > %t/fh/build.log 2>&1
+# RUN: mkdir -p %t/fh/run
+# RUN: env FOLDSIM_EMUL_MEM_LATENCY=300 FOLDSIM_EMUL_MEM_JITTER=60 FOLDSIM_EMUL_STALL=30 FOLDSIM_EMUL_STALL_FROM=1 %t/fh/host %t/fh/run --at +40,+77,+150 --mask 0 2>&1 | FileCheck %s --check-prefixes=HOST,DEV
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/fh --work %t/fh/r --run %t/fh/run/run.txt --stream %t/fh/run/profile.bin -f snap_forms.f | FileCheck %s --check-prefix=REPLAY -DREGS=29 -DWORDS=64
+#
+# A run-time count, 2 instances (the RTL elaborated at N = 2).
+# RUN: foldsim --srcs snap_forms.f --top Kern --out %t/c --static --profile --bubbles --hold-at --snapshot-port --env-sinks host_rsp_valid,host_rsp_data,running --runtime-counts Leaf:1 --page 2 --storage Leaf:pages=hbm Leaf > %t/c.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/c -o %t/c/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/c -o %t/c/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/c -o %t/c/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/c/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_snap/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_VMEM_COUNT=1" --Mdir %t/c/obj -o ../host > %t/c/build.log 2>&1
+# RUN: mkdir -p %t/c/run
+# RUN: env FOLDSIM_EMUL_MEM_LATENCY=300 FOLDSIM_EMUL_MEM_JITTER=60 FOLDSIM_EMUL_STALL=30 FOLDSIM_EMUL_STALL_FROM=1 %t/c/host %t/c/run --at +40,+77,+150 --mask 0 --cfg 0=2 2>&1 | FileCheck %s --check-prefixes=HOST,DEV,CFG
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/c --work %t/c/r --run %t/c/run/run.txt --stream %t/c/run/profile.bin -f snap_forms.f --define N=2 --set count_Leaf=2 | FileCheck %s --check-prefix=REPLAY -DREGS=19 -DWORDS=32
+#
+# HOST: HOLD_CTRL 0x4 (present 1), SNAP_CTRL 0x4 (present 1)
+# CFG: configuration input 0 = 2
+# DEV: device memory: 4096 bytes of virtual memories
+# HOST: at [[F1:[0-9]+]]: held, frames [[F1]] then [[F1]] (exact); readout done
+# HOST-NEXT: at [[F2:[0-9]+]]: held, frames [[F2]] then [[F2]] (exact); readout done
+# HOST-NEXT: at [[F3:[0-9]+]]: held, frames [[F3]] then [[F3]] (exact); readout done
+# HOST: lost 0
+# HOST-NEXT: PASSED
+# REPLAY: at [[F1:[0-9]+]]: STATE-MATCH [[REGS]] registers, [[WORDS]] memory words
+# REPLAY-NEXT: at [[F1]]: REPLAY-MATCH
+# REPLAY-NEXT: at [[F1]]: end: STATE-MATCH [[REGS]] registers, [[WORDS]] memory words
+# REPLAY: at [[F1]]: end: SIM-STATE-MATCH [[REGS]] registers, [[WORDS]] memory words
+# REPLAY-NEXT: at [[F1]]: against the RTL at {{[0-9]+}}: OFF-BY-ONE-MISMATCH
+# REPLAY-NEXT: at [[F1]]: against the RTL at {{[0-9]+}}: OFF-BY-ONE-MISMATCH
+# REPLAY: at [[F2:[0-9]+]]: STATE-MATCH [[REGS]] registers, [[WORDS]] memory words
+# REPLAY-NEXT: at [[F2]]: REPLAY-MATCH
+# REPLAY-NEXT: at [[F2]]: end: STATE-MATCH [[REGS]] registers, [[WORDS]] memory words
+# REPLAY: at [[F2]]: end: SIM-STATE-MATCH [[REGS]] registers, [[WORDS]] memory words
+# REPLAY: at [[F3:[0-9]+]]: STATE-MATCH [[REGS]] registers, [[WORDS]] memory words
+# REPLAY-NEXT: at [[F3]]: REPLAY-MATCH
+# REPLAY-NEXT: at [[F3]]: end: STATE-MATCH [[REGS]] registers, [[WORDS]] memory words
+# REPLAY-NOT: {{MISMATCH|NOT TOLD|FAILED|REFUSED}}
+# REPLAY: PASSED
+# DEVREF: REFUSED: the simulator keeps state in device memory and no read of it is given (--device-memory)
+# DEVREF: FAILED

@@ -3235,6 +3235,27 @@ def PadInputs : Pass<"foldsim-pad-inputs", "::mlir::ModuleOp"> {
   let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect", "circt::sv::SVDialect"];
 }
 
+def ObserverValues : Pass<"foldsim-observer-values", "::mlir::ModuleOp"> {
+  let summary = "An observer of some values of a run-time enable held at zero at the others";
+  let description = [{
+    FOLDSIM_PROFILE with FoldScout's run-time enables (ObserverValues.cpp),
+    on the design united over the values of `param`: an observer register of
+    a united module that the designs of some of the module's values have (a
+    register of its name in the module of that name in the files of
+    `values`, VALUE=FILE comma-separated) and others lack is held at zero
+    while one that lacks it is selected (its next and reset values `sel in
+    values ? v : 0`). A backend's region (foldsim-reconfig-region
+    keep=region) then holds its own observers alone, the others' row fields
+    constant zero. `report`: the observers so held and their values (JSON).
+  }];
+  let options = [
+    Option<"param", "param", "std::string", "", "The enable's parameter">,
+    Option<"values", "values", "std::string", "", "Each value's design: VALUE=FILE,...">,
+    Option<"reportFile", "report", "std::string", "", "Where to write the observers held (JSON)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect", "circt::sv::SVDialect"];
+}
+
 def TieSelector : Pass<"foldsim-tie-selector", "::mlir::ModuleOp"> {
   let summary = "The selected value of an enable a run-time input of the models that read it";
   let description = [{
@@ -4026,6 +4047,9 @@ def LiftCounters : Pass<"foldsim-lift-counters", "::mlir::ModuleOp"> {
     Option<"cut", "cut", "bool", "false",
            "Cut the target's readout of the read-out counters (it reads zero) and lift them "
            "as dead ones; refused by name where a count depends on a readout">,
+    Option<"values", "values", "std::string", "\"\"",
+           "foldsim-observer-values' report: a register of only some values of "
+           "a run-time enable, lifted dead (cnt), is held at zero at the others">,
     Option<"cutOnly", "cut-only", "bool", "false",
            "Only cut the readouts as `cut` does (no observer, no report): the target of a "
            "`cut` build without its observers">,
@@ -4053,7 +4077,10 @@ def StripObservers : Pass<"foldsim-strip-observers", "::mlir::ModuleOp"> {
   let description = [{
     FOLDSIM_PROFILE. The design without its observers
     (`foldsim-observers`): each observer, the logic between observers, and
-    the logic that then feeds nothing. What is left is the target, to
+    the logic that then feeds nothing, and a run-time input
+    (`foldsim.runtime_inputs`) that only observers read (a size's bit that
+    holds an observer some values lack at zero: foldsim-generalize-sizes),
+    from the module and its instances. What is left is the target, to
     compare with the design before any observer was added. `names`: a
     foldsim-lift-counters report (JSON); each watched register (kind `reg`,
     the target's own) is given its RTL name (`rtl`) back.

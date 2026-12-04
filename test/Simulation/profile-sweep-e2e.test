@@ -1,0 +1,72 @@
+# REQUIRES: verilator, profile, foldscout
+# foldsim_profile_sweep.py (FOLDSIM_PROFILE, C13): ONE FoldScout image (shell-profile-config.test's: prof_chain at N = 4 with a
+# run-time leaf count, behind the emulated kernel and its host) run over EVERY configuration of its space (Leaf = 1, 2,
+# 3, 4), each run's profile decoded at its count, and the profile matrix built. Two runners: the host applying the
+# four counts one after another (--run-all), and one host process a configuration, two at once (--run --jobs 2). Each
+# run starts at the simulator's reset (an apply), so both give the same matrix and sensitivity table, byte for byte;
+# leaves past the count are absent (empty cells, never 0). Then the sweep's refusals, by name.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/pc --static --profile --env-sinks host_rsp_valid,host_rsp_data,running --runtime-counts Leaf:1 Leaf > %t/pc.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/pc -o %t/pc/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/pc -o %t/pc/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/pc -o %t/pc/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/pc/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/pc/obj -o ../host > %t/pc/build.log 2>&1
+#
+# The whole space in one host process.
+# RUN: python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Leaf=1,2,3,4 --run-all '%t/pc/host {dir} --counts {all_Leaf}' --out %t/sa --matrix %t/sa.m.csv --sensitivity %t/sa.s.csv --heatmap %t/sa.svg --diff %t/sa.d.csv --base Leaf=1 --against Leaf=4 2>&1 | FileCheck %s --check-prefix=ALL
+# ALL: foldsim_profile_sweep: 4 configurations (Leaf 4); 4 to run
+# ALL: 1 Leaf=1: {{[1-9][0-9]*}} lines
+# ALL: 4 Leaf=4: {{[1-9][0-9]*}} lines
+# ALL: foldsim_profile_matrix: 4 configurations, [[EV:[0-9]+]] events
+# RUN: grep -c PASSED %t/sa/run_all.log | FileCheck %s --check-prefix=ONE
+# ONE: {{^}}1{{$}}
+#
+# A host process a configuration (its one run is profile1.bin), two at once.
+# RUN: python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Leaf=1,2,3,4 --run '%t/pc/host {dir} --counts {Leaf}' --profile-file '{dir}/profile1.bin' --jobs 2 --out %t/s1 --matrix %t/s1.m.csv --sensitivity %t/s1.s.csv 2>&1 | FileCheck %s --check-prefix=EACH
+# EACH: foldsim_profile_matrix: 4 configurations, [[EV:[0-9]+]] events
+# RUN: cmp %t/sa.m.csv %t/s1.m.csv
+# RUN: cmp %t/sa.s.csv %t/s1.s.csv
+# Each leaf past the count is absent: its 2 events (the accumulator and the high-water mark) have empty cells.
+# RUN: grep -c '^Leaf=1,[^,]*,[^,]*,[^,]*,[^,]*,,,' %t/sa.m.csv | FileCheck %s --check-prefix=ABS1
+# ABS1: {{^}}6{{$}}
+# RUN: grep -c '^Leaf=3,[^,]*,[^,]*,[^,]*,[^,]*,,,' %t/sa.m.csv | FileCheck %s --check-prefix=ABS3
+# ABS3: {{^}}2{{$}}
+# RUN: not grep '^Leaf=4,[^,]*,[^,]*,[^,]*,[^,]*,,,' %t/sa.m.csv
+# RUN: FileCheck %s --check-prefix=SENS < %t/sa.s.csv
+# SENS: parameter,from,to,held,event,rtl_path,label,kind,metric,at_from,at_to,change
+# SENS: Leaf,1,2,-,
+# SENS: Leaf,3,4,-,
+#
+# --resume keeps the decoded runs and runs nothing (a runner that would fail).
+# RUN: python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Leaf=1,2,3,4 --run false --out %t/s1 --resume --matrix %t/r.m.csv 2>&1 | FileCheck %s --check-prefix=RESUME
+# RESUME: 4 configurations (Leaf 4); 0 to run
+# RUN: cmp %t/sa.m.csv %t/r.m.csv
+#
+# --dry-run: the commands, with the default decode arguments of a count and a run-time value.
+# RUN: python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Leaf=1,4 --param value=0,1 --run 'go {Leaf} {value}' --out %t/dry --dry-run --matrix m.csv | FileCheck %s --check-prefix=DRY
+# DRY: run 1 (Leaf=1;value=0): go 1 0
+# DRY: decode 1: {{.*}}foldsim_profile.py decode --json {{.*}}foldsim_sim.json {{.*}}dry/1/profile.bin --config 'Leaf=1;value=0' --counts Leaf=1 --value 0 -o {{.*}}dry/1.csv
+# DRY: run 4 (Leaf=4;value=1): go 4 1
+# DRY: matrix: foldsim_profile_matrix.py {{.*}}dry/1.csv {{.*}}dry/4.csv --matrix m.csv
+# A host with its own names for configurations and streams counted from 0, decoding a size through the image's count
+# (the shape of design D's emulated runs; nothing is run).
+# RUN: python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param CORES=1,4 --param THREADS=4,32 --param EN=0,1 --name 'c{CORES}t{THREADS}e{EN}' --run-all 'emu run sw "{names}" vecadd' --profile-file '{dir}/sw/profile.{index0}.bin' --decode '--counts Leaf={CORES} --value {EN}' --out %t/dry2 --dry-run | FileCheck %s --check-prefix=DRY2
+# DRY2: run-all: emu run sw "c1t4e0;c1t4e1;c1t32e0;c1t32e1;c4t4e0;c4t4e1;c4t32e0;c4t32e1" vecadd
+# DRY2: decode 8: {{.*}}dry2/sw/profile.7.bin --config 'CORES=4;THREADS=32;EN=1' --counts Leaf=4 --value 1 -o {{.*}}dry2/8.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param CORES=1,4 --param EN=0,1 --name 'c{CORES}' --run-all x --out %t/x7 2>&1 | FileCheck %s --check-prefix=SAME
+# SAME: --name gives two configurations one name (c1)
+#
+# Refused by name.
+# RUN: not python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Leaf=1,2 --run 'echo broken; false' --out %t/x1 2>&1 | FileCheck %s --check-prefix=FAIL
+# FAIL: run 1 (Leaf=1) failed ({{.*}}x1/1/run.log) and 1 more:
+# FAIL-NEXT: broken
+# RUN: not python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Leaf=1,2 --run true --out %t/x2 2>&1 | FileCheck %s --check-prefix=NOPROF
+# NOPROF: run 1 (Leaf=1) left no profile at {{.*}}x2/1/profile.bin
+# RUN: not python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Bank=1 --run '%t/pc/host {dir} --counts 1' --profile-file '{dir}/profile1.bin' --out %t/x3 2>&1 | FileCheck %s --check-prefix=NAME
+# NAME: run 1 (Bank=1): decode failed: --counts: no run-time count of Bank in this simulator
+# RUN: not python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Leaf=1 --run 'x {Lef}' --out %t/x4 2>&1 | FileCheck %s --check-prefix=FIELD
+# FIELD: --run: no field {Lef} (fields: Leaf, config, dir, index, index0, name)
+# RUN: not python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --param Leaf=1,1 --run x --out %t/x5 2>&1 | FileCheck %s --check-prefix=TWICE
+# TWICE: parameter Leaf lists a value twice
+# RUN: not python3 %foldsim_tools/foldsim_profile_sweep.py --json %t/pc/foldsim_sim.json --run x --out %t/x6 2>&1 | FileCheck %s --check-prefix=SPACE
+# SPACE: give the space by --param NAME=v,v,... or by --space TOML (one of them)

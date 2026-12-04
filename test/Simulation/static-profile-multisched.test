@@ -1,0 +1,31 @@
+# REQUIRES: verilator, profile, foldscout, foldscout_multisched
+# FOLDSIM_PROFILE under FOLDSCOUT_MULTISCHED --multi-schedule (C15 item: a schedule a key). Driver/Inputs/prof_enable:
+# a run-time enable BUF whose value 0 leaves an instance (g_buf.b) out, each value folded on its own (II 4 at 0, 5 at
+# 1). Each value's fold reports its own instances; the JSON's `present` is merged from them (an instance some values
+# lack is present at the others only), so refgen and decode at a value take its instances alone. At both values the
+# decoded rows equal the unfolded RTL's at every sample and instance. With --profile-self (each value's own
+# self record): static-profile-self-multisched.test.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_enable
+# RUN: foldsim --srcs top.f --top Top --out %t/en0 --static --profile --models-only --alternative-of BUF --define BUF=0 --define DUO=1 Prod Buf Cons > %t/en0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/m --static --profile --define BUF=1 --define DUO=1 --runtime-enables BUF=1:0=%t/en0/flat.mlir --multi-schedule Prod Buf Cons > %t/m.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/m.log
+# RUN: python3 -c "import json,sys; [print(s['class'], s['instances'], s.get('present', 'all')) for s in json.load(open(sys.argv[1]))['profile']['sources'] if s['class'] == 'Buf']" %t/m/foldsim_sim.json | FileCheck %s --check-prefix=PRESENT
+# RUN: mkdir -p %t/v0 %t/v1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/m/foldsim_sim.json --value 0 --target target -o %t/v0/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=0 -DDUO=1 '-DEXTRA_PORTS=.param_BUF(0),' -I%t/v0 -Mdir %t/v0/obj %S/Inputs/tb_prof_late.sv top.sv %t/m/foldsim_sim.sv > %t/v0/build.log 2>&1
+# RUN: %t/v0/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=40 +dir=%t/v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/m/foldsim_sim.json %t/v0/profile.hex -o %t/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/v0/ref.csv | cmp - %t/v0/sim.csv
+# RUN: test -s %t/v0/sim.csv
+# RUN: not grep g_buf %t/v0/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/m/foldsim_sim.json --value 1 --target target -o %t/v1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=1 -DDUO=1 '-DEXTRA_PORTS=.param_BUF(1),' -I%t/v1 -Mdir %t/v1/obj %S/Inputs/tb_prof_late.sv top.sv %t/m/foldsim_sim.sv > %t/v1/build.log 2>&1
+# RUN: %t/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=3 +phase=1 +stall=20 +dir=%t/v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/m/foldsim_sim.json %t/v1/profile.hex -o %t/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/v1/ref.csv | cmp - %t/v1/sim.csv
+# RUN: grep -c g_buf %t/v1/sim.csv
+
+# LOG: foldsim: --multi-schedule: param_BUF: 0: II 4, 1: II 5
+# PRESENT: Buf ['b0', 'g_buf.b'] [{'counts': [], 'values': [0, 1]}, {'counts': [], 'values': [1]}]
+# CHECK: MATCH
+# CHECK-SAME: lost 0

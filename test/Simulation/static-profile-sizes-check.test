@@ -1,0 +1,41 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE: the build's one check under a run-time size compares with
+# the build without --profile as it is built (Driver/Inputs/prof_size_nest:
+# Mid, a sized class holding two Subs; its lifted counter reads the Subs'
+# event outputs, ports of Mid's model that the plain build does not have).
+# The check's plain side runs no profiling pass (no lifted counters) and
+# generalizes each value's plain models (models_plain.mlir, which a
+# --models-only --profile run writes beside its models): the plain build's
+# own generalization. (Before, its plain side generalized the values'
+# profile models: refused, a port at one value and not at the other.) The
+# lifted counter is exact against the RTL at each size (Mid's own logic, the
+# model instance m0_logic, is the RTL's m0); the plain sized
+# build from the values' plain models generalizes too.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_size_nest
+# RUN: foldsim --srcs top.f --top Top --out %t/f8 --static --profile --lift-counters dead --models-only --define DEPTH=8 Sub Mid > %t/f8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f4 --static --profile --lift-counters dead --models-only --define DEPTH=4 Sub Mid > %t/f4.log 2>&1
+# RUN: grep -q 's0_ev' %t/f8/models.mlir
+# RUN: not grep -q 's0_ev' %t/f8/models_plain.mlir
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --profile --lift-counters dead --runtime-widths --define DEPTH=16 --runtime-sizes Mid_model:DEPTH=16:8=%t/f8/models.mlir,4=%t/f4/models.mlir Sub Mid > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/f.log
+# RUN: foldsim --srcs top.f --top Top --out %t/plain --static --runtime-widths --define DEPTH=16 --runtime-sizes Mid_model:DEPTH=16:8=%t/f8/models_plain.mlir,4=%t/f4/models_plain.mlir Sub Mid > %t/plain.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/plain/schedule.txt | head -1 > %t/plain.ii
+# RUN: grep -o 'II = [0-9]*' %t/f/schedule.txt | head -1 | cmp - %t/plain.ii
+# RUN: mkdir -p %t/d16 && %foldsim_tools/foldsim_profile.py refgen --json %t/f/foldsim_sim.json --rename '(m\d)_logic=\1' --target target -o %t/d16/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=16 '-DEXTRA_PORTS=.param_DEPTH(16),' -I%t/d16 -Mdir %t/d16/obj %S/Inputs/tb_prof_late.sv top.sv %t/f/foldsim_sim.sv > %t/d16/build.log 2>&1
+# RUN: %t/d16/obj/Vtb +verilator+rand+reset+2 +verilator+seed+16 +mask=7 +stall=20 +dir=%t/d16 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/f/foldsim_sim.json %t/d16/profile.hex -o %t/d16/sim.csv
+# RUN: env LC_ALL=C sort %t/d16/ref.csv | cmp - %t/d16/sim.csv
+# RUN: grep -c ',subs,cnt,' %t/d16/sim.csv
+# RUN: mkdir -p %t/d4 && %foldsim_tools/foldsim_profile.py refgen --json %t/f/foldsim_sim.json --rename '(m\d)_logic=\1' --target target -o %t/d4/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=4 '-DEXTRA_PORTS=.param_DEPTH(4),' -I%t/d4 -Mdir %t/d4/obj %S/Inputs/tb_prof_late.sv top.sv %t/f/foldsim_sim.sv > %t/d4/build.log 2>&1
+# RUN: %t/d4/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/d4 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/f/foldsim_sim.json %t/d4/profile.hex -o %t/d4/sim.csv
+# RUN: env LC_ALL=C sort %t/d4/ref.csv | cmp - %t/d4/sim.csv
+# A value's models built without their plain models: the check says so by name.
+# RUN: rm %t/f4/models_plain.mlir
+# RUN: not foldsim --srcs top.f --top Top --out %t/miss --static --profile --lift-counters dead --runtime-widths --define DEPTH=16 --runtime-sizes Mid_model:DEPTH=16:8=%t/f8/models.mlir,4=%t/f4/models.mlir Sub Mid 2>&1 | FileCheck %s --check-prefix=MISS
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SAME: foldsim: profile check: observers removed, the models are the build's without --profile
+# MISS: the plain models of {{.*}}f4/models.mlir ({{.*}}models_plain.mlir, written by its --models-only --profile run) are missing

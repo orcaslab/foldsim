@@ -1,0 +1,51 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE: lifted counters (--lift-counters dead) under a run-time
+# size (Driver/Inputs/prof_size_lift, DEPTH = 16, 8, 4, --runtime-widths:
+# foldsim-generalize-sizes with nodes of some values). `rare` counts an event
+# that DEPTH = 4 does not have: its register is a constant there, folded
+# away in that value's model; the generalized model holds it at zero at 4
+# (a run-time bit of the size that only the observer reads, which the
+# build's check strips with it). `burst` reads a dead array register, split
+# by the generalization into elements (`foldsim_obs_aux__hold[0]`): still
+# observers of their kind. Run at each size, the profile holds at every
+# sampled target cycle the counters of the RTL built at that size, `rare`
+# zero at 4. `few` is the other way round: a counter of the values 8 and 4
+# alone, united in by the generalization (zero at 16); its field is described
+# from those values' reports (the build's own is the largest value's), so it
+# is a lifted counter of the RTL's `few` like any other. Without --runtime-widths an observer some value lacks is
+# refused by name.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_size_lift
+# RUN: foldsim --srcs top.f --top Top --out %t/f8 --static --profile --lift-counters dead --models-only --define DEPTH=8 Leaf > %t/f8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f4 --static --profile --lift-counters dead --models-only --define DEPTH=4 Leaf > %t/f4.log 2>&1
+# RUN: not grep -q 'foldsim_obs_cnt__rare' %t/f4/models.mlir
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --profile --lift-counters dead --runtime-widths --define DEPTH=16 --runtime-sizes Leaf:DEPTH=16:8=%t/f8/models.mlir,4=%t/f4/models.mlir Leaf > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/f.log
+# RUN: grep -q 'foldsim_obs_aux__hold\[0\]' %t/f/models.mlir
+# RUN: %python -c "import json, sys; f = [f for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields'] if f['label'] == 'few']; print('few:', f[0].get('source'), f[0].get('rtl'))" %t/f/foldsim_sim.json | FileCheck %s --check-prefix=FEW
+# RUN: mkdir -p %t/d16 && %foldsim_tools/foldsim_profile.py refgen --json %t/f/foldsim_sim.json --target target -o %t/d16/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=16 '-DEXTRA_PORTS=.param_DEPTH(16),' -I%t/d16 -Mdir %t/d16/obj %S/Inputs/tb_prof_late.sv top.sv %t/f/foldsim_sim.sv > %t/d16/build.log 2>&1
+# RUN: %t/d16/obj/Vtb +verilator+rand+reset+2 +verilator+seed+16 +mask=7 +stall=20 +dir=%t/d16 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/f/foldsim_sim.json %t/d16/profile.hex -o %t/d16/sim.csv
+# RUN: env LC_ALL=C sort %t/d16/ref.csv | cmp - %t/d16/sim.csv
+# RUN: mkdir -p %t/d8 && %foldsim_tools/foldsim_profile.py refgen --json %t/f/foldsim_sim.json --target target -o %t/d8/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 '-DEXTRA_PORTS=.param_DEPTH(8),' -I%t/d8 -Mdir %t/d8/obj %S/Inputs/tb_prof_late.sv top.sv %t/f/foldsim_sim.sv > %t/d8/build.log 2>&1
+# RUN: %t/d8/obj/Vtb +verilator+rand+reset+2 +verilator+seed+8 +mask=7 +stall=20 +dir=%t/d8 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/f/foldsim_sim.json %t/d8/profile.hex -o %t/d8/sim.csv
+# RUN: env LC_ALL=C sort %t/d8/ref.csv | cmp - %t/d8/sim.csv
+# RUN: mkdir -p %t/d4 && %foldsim_tools/foldsim_profile.py refgen --json %t/f/foldsim_sim.json --target target -o %t/d4/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=4 '-DEXTRA_PORTS=.param_DEPTH(4),' -I%t/d4 -Mdir %t/d4/obj %S/Inputs/tb_prof_late.sv top.sv %t/f/foldsim_sim.sv > %t/d4/build.log 2>&1
+# RUN: %t/d4/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/d4 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/f/foldsim_sim.json %t/d4/profile.hex -o %t/d4/sim.csv
+# RUN: env LC_ALL=C sort %t/d4/ref.csv | cmp - %t/d4/sim.csv
+# The rare event at 8 and 16, never at 4 (its field there: zero).
+# RUN: grep -c ',rare,cnt,' %t/d4/sim.csv
+# RUN: grep ',rare,cnt,' %t/d4/sim.csv | not grep -v ',0$'
+# RUN: grep ',rare,cnt,' %t/d16/sim.csv | grep -c -v ',0$'
+# RUN: grep ',few,cnt,' %t/d16/sim.csv | not grep -v ',0$'
+# RUN: grep ',few,cnt,' %t/d8/sim.csv | grep -c -v ',0$'
+# RUN: not foldsim --srcs top.f --top Top --out %t/nosel --static --profile --lift-counters dead --define DEPTH=16 --runtime-sizes Leaf:DEPTH=16:8=%t/f8/models.mlir,4=%t/f4/models.mlir Leaf 2>&1 | FileCheck %s --check-prefix=LACKS
+# FEW: few: lifted few
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SAME: foldsim: profile check: observers removed, the models are the build's without --profile
+# LACKS: DEPTH=4: no observer 'foldsim_obs_cnt__rare' (an observer of a model with run-time sizes must be at every value; with select, held at zero there)

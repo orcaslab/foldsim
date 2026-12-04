@@ -27,16 +27,36 @@ while args:
     elif a == '-o':
         dest = args.pop(0)
 sv = open(out + '/foldsim_sim.sv').read()
-me = json.load(open(out + '/foldsim_sim.json'))['profile']['self']
-ii = me['ii']
+me = me_all = json.load(open(out + '/foldsim_sim.json'))['profile']['self']
+# (FOLDSCOUT_MULTISCHED: the idle position is the selected schedule's frame end, by the port that selects it; the
+# copies every schedule's.)
+if 'schedules' in me:
+    rest = [s['ii'] for s in me['schedules'] if s['others']]
+    ii = '(' + ''.join(f'dut.{me["port"]} == {k} ? {s["ii"]} : ' for s in me['schedules'] for k in s['keys']) + \
+        f'{rest[0] if rest else 0})'
+    me = dict(me, copies=[c for k, s in enumerate(me['schedules']) for c in s['copies']
+                          if c['copy'] not in {d['copy'] for t in me['schedules'][:k] for d in t['copies']}])
+else:
+    ii = me['ii']
 top = sv[sv.index('module foldsim_sim('):]
 head = top[:top.index(');')]
 has = lambda port: re.search(r'\b' + port + r'\b', head) is not None
 
 
 def sig(name):
-    """The simulator's signal `name`."""
-    return f'dut.{name}'
+    """The simulator's signal `name`, the selected schedule's. (FOLDSCOUT_MULTISCHED: where the union kept each
+    schedule's register apart rather than one shared by name -- e.g. a sequencer of a reset kept apart --, the
+    export names them name, name_0, name_1, ... in the order the union made the values' bodies, schedules.json's
+    `values`. A wrong pairing would not match the records: the check fails, it does not pass falsely.)"""
+    apart = sorted({int(m) for m in re.findall(r'\b' + name + r'_(\d+)\b', top)})
+    if 'schedules' not in me_all or not apart:
+        return f'dut.{name}'
+    values = json.load(open(out + '/schedules.json'))['values']
+    if apart != list(range(len(values) - 1)):
+        sys.exit(f'prof_self_ref: {name}: {len(apart) + 1} registers for {len(values)} values: not paired')
+    names = [name] + [f'{name}_{i}' for i in apart]
+    return '(' + ''.join(f'dut.{me_all["port"]} == {v} ? dut.{n} : ' for v, n in zip(values[1:], names[1:])) + \
+        f'dut.{names[0]})'
 
 
 adv = 'dut.advance' if has('advance') else "1'b1"

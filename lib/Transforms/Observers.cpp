@@ -367,6 +367,10 @@ struct StripObserversPass : public foldsim::impl::StripObserversBase<StripObserv
         if (auto it = rtlOf.find(reg.getName()); it != rtlOf.end() && foldsim::watchedOf(reg))
           reg.setName(it->second);
       });
+    // Run-time inputs (`foldsim.runtime_inputs`) that only observers read --
+    // a size's bit that an observer some values lack is held at zero by
+    // (foldsim-generalize-sizes) -- by module: the observers' too.
+    llvm::DenseMap<Operation *, SmallVector<unsigned>> theirs;
     for (auto module : getOperation().getOps<hw::HWModuleOp>()) {
       auto *body = module.getBodyBlock();
       SmallVector<Operation *> observers;
@@ -375,6 +379,15 @@ struct StripObserversPass : public foldsim::impl::StripObserversBase<StripObserv
           observers.push_back(&op);
       if (observers.empty())
         continue;
+      llvm::StringSet<> runtime;
+      if (auto list = module->getAttrOfType<ArrayAttr>("foldsim.runtime_inputs"))
+        for (auto entry : list.getAsValueRange<StringAttr>())
+          runtime.insert(entry.split('=').first);
+      SmallVector<unsigned> read;
+      for (auto [i, name] : llvm::enumerate(module.getInputNames()))
+        if (runtime.contains(cast<StringAttr>(name).getValue()) &&
+            !body->getArgument(i).use_empty())
+          read.push_back(unsigned(i));
       if (auto [reader, observer] = foldsim::observerReader(module); reader) {
         reader->emitError("profile: ") << module.getName() << ": the target reads an observer";
         return signalPassFailure();
@@ -413,6 +426,47 @@ struct StripObserversPass : public foldsim::impl::StripObserversBase<StripObserv
         op->erase();
         ++numRemoved;
       }
+      for (unsigned i : read)
+        if (body->getArgument(i).use_empty())
+          theirs[module].push_back(i);
+    }
+    if (theirs.empty())
+      return;
+    // Those inputs gone, from each module, its run-time inputs' list and
+    // its instances.
+    SmallVector<hw::InstanceOp> instances;
+    getOperation().walk([&](hw::InstanceOp inst) {
+      auto *def = SymbolTable::lookupNearestSymbolFrom(inst, inst.getModuleNameAttr());
+      if (def && theirs.count(def))
+        instances.push_back(inst);
+    });
+    for (auto &[op, erased] : theirs) {
+      auto module = cast<hw::HWModuleOp>(op);
+      llvm::StringSet<> names;
+      for (unsigned i : erased)
+        names.insert(module.getInputName(i));
+      SmallVector<Attribute> kept;
+      for (auto entry : module->getAttrOfType<ArrayAttr>("foldsim.runtime_inputs"))
+        if (!names.contains(cast<StringAttr>(entry).getValue().split('=').first))
+          kept.push_back(entry);
+      module->setAttr("foldsim.runtime_inputs", ArrayAttr::get(&getContext(), kept));
+      module.modifyPorts({}, {}, erased, {});
+      for (unsigned i : llvm::reverse(erased))
+        module.getBodyBlock()->eraseArgument(i);
+    }
+    for (auto old : instances) {
+      auto *def = SymbolTable::lookupNearestSymbolFrom(old, old.getModuleNameAttr());
+      auto &erased = theirs[def];
+      SmallVector<Value> operands;
+      for (auto [j, operand] : llvm::enumerate(old.getOperands()))
+        if (!llvm::is_contained(erased, unsigned(j)))
+          operands.push_back(operand);
+      OpBuilder b(old);
+      auto fresh = hw::InstanceOp::create(b, old.getLoc(), def, old.getInstanceNameAttr(), operands,
+                                          old.getParametersAttr(), old.getInnerSymAttr());
+      fresh->setDiscardableAttrs(old->getDiscardableAttrDictionary());
+      old->replaceAllUsesWith(fresh->getResults());
+      old.erase();
     }
   }
 };

@@ -17,8 +17,8 @@ Nothing is keyed to a design: the user says which events make which category.
 For every instance (RTL path) that has every event of at least one category, over target cycles [--from, --to)
 (default: 0 to the last sample), each category's count and its share of the total, plus "unattributed" (the
 total minus the categories). A category whose events an instance lacks is left out for that instance. Categories
-that add up to more than the total overlap: refused by name, with the instance and the sums. An instance whose
-values are "absent" in the CSV is reported absent.
+that add up to more than the total overlap: refused by name, with the instance and the sums. An instance that a
+FoldScout configuration leaves out is reported absent.
 
 Outputs: --csv FILE (config, rtl_path, group, category, count, total, share), --svg FILE (a stacked bar per
 instance), and with --by-class the same summed over the instances of each class (rtl_path "<class>[*]").

@@ -1,0 +1,48 @@
+# REQUIRES: verilator, profile, foldscout
+# FOLDSIM_PROFILE under FoldScout's run-time enable (C11): the values of a
+# parameter that flips a generate condition united into one simulator
+# (Driver/Inputs/prof_enable: a buffer class present at BUF = 1 only; with
+# DUO one instance of it at both values and one at BUF = 1 alone), observers
+# in every class and in the top. Run at a value, the profile holds at every
+# sampled target cycle the observers of the RTL elaborated at that value: an
+# instance the value does not have reports no row (the JSON's `present` rules
+# name the values of each instance; foldsim_profile.py --value), and an
+# observer of logic that differs by value (the top's) counts the selected
+# value's.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_enable
+# RUN: foldsim --srcs top.f --top Top --out %t/b0 --static --profile --models-only --alternative-of BUF --define BUF=0  Prod Buf Cons > %t/b0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --profile --define BUF=1  --runtime-enables BUF=1:0=%t/b0/flat.mlir Prod Buf Cons > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/b.log
+# RUN: mkdir -p %t/b/v0 && %foldsim_tools/foldsim_profile.py refgen --json %t/b/foldsim_sim.json --value 0 --target target -o %t/b/v0/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=0  '-DEXTRA_PORTS=.param_BUF(0),' -I%t/b/v0 -Mdir %t/b/v0/obj %S/Inputs/tb_prof_late.sv top.sv %t/b/foldsim_sim.sv > %t/b/v0/build.log 2>&1
+# RUN: %t/b/v0/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=20 +dir=%t/b/v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/b/foldsim_sim.json %t/b/v0/profile.hex -o %t/b/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/b/v0/ref.csv | cmp - %t/b/v0/sim.csv
+# RUN: test -s %t/b/v0/sim.csv
+# RUN: mkdir -p %t/b/v1 && %foldsim_tools/foldsim_profile.py refgen --json %t/b/foldsim_sim.json --value 1 --target target -o %t/b/v1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=1  '-DEXTRA_PORTS=.param_BUF(1),' -I%t/b/v1 -Mdir %t/b/v1/obj %S/Inputs/tb_prof_late.sv top.sv %t/b/foldsim_sim.sv > %t/b/v1/build.log 2>&1
+# RUN: %t/b/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/b/v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/b/foldsim_sim.json %t/b/v1/profile.hex -o %t/b/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/b/v1/ref.csv | cmp - %t/b/v1/sim.csv
+# RUN: test -s %t/b/v1/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/duo0 --static --profile --models-only --alternative-of BUF --define BUF=0 --define DUO=1 Prod Buf Cons > %t/duo0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/duo --static --profile --define BUF=1 --define DUO=1 --runtime-enables BUF=1:0=%t/duo0/flat.mlir Prod Buf Cons > %t/duo.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/duo.log
+# RUN: mkdir -p %t/duo/v0 && %foldsim_tools/foldsim_profile.py refgen --json %t/duo/foldsim_sim.json --value 0 --target target -o %t/duo/v0/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=0 -DDUO=1 '-DEXTRA_PORTS=.param_BUF(0),' -I%t/duo/v0 -Mdir %t/duo/v0/obj %S/Inputs/tb_prof_late.sv top.sv %t/duo/foldsim_sim.sv > %t/duo/v0/build.log 2>&1
+# RUN: %t/duo/v0/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=7 +stall=20 +dir=%t/duo/v0 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 0 --json %t/duo/foldsim_sim.json %t/duo/v0/profile.hex -o %t/duo/v0/sim.csv
+# RUN: env LC_ALL=C sort %t/duo/v0/ref.csv | cmp - %t/duo/v0/sim.csv
+# RUN: test -s %t/duo/v0/sim.csv
+# RUN: mkdir -p %t/duo/v1 && %foldsim_tools/foldsim_profile.py refgen --json %t/duo/foldsim_sim.json --value 1 --target target -o %t/duo/v1/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUF=1 -DDUO=1 '-DEXTRA_PORTS=.param_BUF(1),' -I%t/duo/v1 -Mdir %t/duo/v1/obj %S/Inputs/tb_prof_late.sv top.sv %t/duo/foldsim_sim.sv > %t/duo/v1/build.log 2>&1
+# RUN: %t/duo/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +mask=7 +stall=20 +dir=%t/duo/v1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --value 1 --json %t/duo/foldsim_sim.json %t/duo/v1/profile.hex -o %t/duo/v1/sim.csv
+# RUN: env LC_ALL=C sort %t/duo/v1/ref.csv | cmp - %t/duo/v1/sim.csv
+# RUN: test -s %t/duo/v1/sim.csv
+# RUN: not %foldsim_tools/foldsim_profile.py decode --raw --value 0 --json %t/b/foldsim_sim.json %t/b/v1/profile.hex 2>&1 | FileCheck %s --check-prefix=ABSENT
+# RUN: grep -c ',hit,acc,' %t/duo/v0/sim.csv
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SAME: foldsim: profile check: observers removed, the models are the build's without --profile
+# ABSENT: profile stream: a row of Buf instance g_buf.b, which the configuration (value=0) does not have

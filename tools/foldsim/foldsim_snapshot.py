@@ -197,6 +197,7 @@ REFUSED_PIPELINES = (
     ('last_layer_stored', 'its last layer is in its store (a black box\'s)'),
     ('boxes', 'a black box in it'),
     ('ahead', 'its store is read ahead of its slot'),
+    ('runtime', 'a latency set at run time'),
 )
 
 
@@ -211,9 +212,11 @@ def runs_of(bits):
     return out
 
 
-def make_map(gen, sim_list, ref_list, classify=None):
+def make_map(gen, sim_list, ref_list, classify=None, inputs=()):
     """The fold's snapshot_map.json (foldsim --snapshot) joined with the simulator's and the design's
-    names as Verilator has them."""
+    names as Verilator has them. `inputs`: the simulator's run-time inputs as the run held them
+    (INPUT=HEX; the others at their reset default): with run-time counts (FoldScout), the instances the
+    counts leave out are not in the design built at them, and not in the snapshot."""
     fold = json.load(open(os.path.join(gen, 'snapshot_map.json')))
     info = json.load(open(os.path.join(gen, 'foldsim_sim.json')))
     kept_bits = os.path.join(gen, 'snapshot_bits.json')
@@ -228,6 +231,7 @@ def make_map(gen, sim_list, ref_list, classify=None):
     for n in ref or ():
         ref_by.setdefault(normal(n), []).append(n)
     entries, refused, unnamed, queues, unknown, sync = [], [], [], [], [], []
+    held = {k: int(v, 16) for k, v in (x.split('=', 1) for x in inputs)}
     # Observers (--profile: foldsim_obs_<kind>__<label>) are read like any state where the design has them (its
     # own counters); those the profile build adds (a tick, events, structural events) are not the design's:
     # profiling state, not target state, left out by name.
@@ -241,7 +245,49 @@ def make_map(gen, sim_list, ref_list, classify=None):
         for x in json.load(open(os.path.join(gen, 'profile_events.json'))):
             if x.get('source') in ('lifted', 'lifted-aux') and x.get('rtl'):
                 lifted[(x.get('module'), x['name'])] = x
+    # Run-time sizes (FoldScout, foldsim-generalize-sizes: <gen>/sizes_<model>.json): a model built at the
+    # largest value; at the run's value (its port's, or the design's as elaborated) an element has the low
+    # bits of the model's word (`moved`: its bits and depth by value) -- the masks -- and its first entries.
+    # An element whose bits the generalization lays out otherwise (`layouts`) is refused by name.
+    sized = {}
+    for fn in sorted(os.listdir(gen)):
+        if not (fn.startswith('sizes_') and fn.endswith('.json')):
+            continue
+        sz = json.load(open(os.path.join(gen, fn)))
+        value = held.get(sz['port'], max(sz['values']) if sz.get('values') else None)
+        mine = sized.setdefault(sz['model'], {})
+        if value not in sz.get('values', []):
+            mine[None] = f'{sz["param"]} = {value} at the run is none of the values the simulator was built for'
+            continue
+        for x in sz.get('moved', []):
+            kind = 'register' if 'register' in x else 'memory'
+            mine[(kind, x[kind])] = (x['bits'][str(value)], x.get('depth', {}).get(str(value)))
+        for x in sz.get('layouts', []):
+            for kind in ('register', 'memory'):
+                if kind in x:
+                    mine[(kind, x[kind])] = f'its bits at {sz["param"]} = {value} are laid out otherwise than the ' \
+                                            'low bits of the model\'s (a layout of the generalization)'
     observer = re.compile(r'(^|[./])foldsim_obs_[a-z0-9]+__[A-Za-z0-9_]+$')
+    # Each run-time count at the run's inputs (an input of its own, or the count a key's port lists for
+    # the key it holds; at reset the built maximum).
+    counts = []
+    for rc in fold.get('counts', []):
+        if rc['input'] not in held:
+            counts.append(rc['max'])
+        elif rc['table'] is None:
+            counts.append(held[rc['input']])
+        else:
+            listed = dict(rc['table'])
+            counts.append(listed.get(held[rc['input']]))
+            if counts[-1] is None:
+                refused.append((rc['model'], rc['input'], 'count', f'the key {held[rc["input"]]} is not listed'))
+        if counts[-1] is not None and not rc['min'] <= counts[-1] <= rc['max']:
+            refused.append((rc['model'], rc['input'], 'count', f'{counts[-1]} is not a count from {rc["min"]} to {rc["max"]}'))
+    if fold.get('runtime_enable'):
+        refused.append(('', 'runtime-enable', 'input', 'a run-time enable (the instances its selected key keeps) is '
+                        'not in the map'))
+    active = lambda c, t: not c.get('counted') or all(
+        counts[k] is not None and counts[k] > r for k, r in c['counted'][t])
     observers = []
 
     def ref_name(path, name):
@@ -497,6 +543,8 @@ def make_map(gen, sim_list, ref_list, classify=None):
                 continue
             for t, path in enumerate(c['instances']):
                 path = path[:-1] if c['logic'] else path
+                if not active(c, t):
+                    continue
                 e = {'model': cls, 'instance': '/'.join(path), 'name': name, 'kind': 'R' if kind == 'register' else 'M',
                      'bits': bits}
                 if store['form'] == 'rows':
@@ -525,8 +573,15 @@ def make_map(gen, sim_list, ref_list, classify=None):
                         continue
                     refused.append((cls, name, kind, f'its store is not in the simulator as the fold named it ({sanitized(name)}, {bits} bits)'))
                     break
+                size = sized.get(c['model'], {})
+                size = size.get(None) or size.get((kind, name))
+                if isinstance(size, str):
+                    refused.append((cls, name, kind, size))
+                    break
+                if size:
+                    e['bits'] = e['mask'] = size[0]
                 if kind == 'memory':
-                    e['depth'] = st['depth']
+                    e['depth'] = size[1] if size and size[1] else st['depth']
                     if st.get('read_latency'):
                         rs = stores.get(('read-register', name))
                         if rs is None and store['form'] == 'virtual':
@@ -583,11 +638,16 @@ def make_map(gen, sim_list, ref_list, classify=None):
                 if elem and not ref_by.get(normal('.'.join(path + [name]))) and len(base) == 1 \
                         and ref[base[0]][0] == 'M' and ref[base[0]][1] == e['bits'] and runs is None:
                     # An element of an unpacked array the front end made a register of its own (x[k]): the
-                    # design's array's element k.
+                    # design's array's element k. Past its last element at a run-time size, it is not in the
+                    # design built at that size.
                     lo, hi = sorted(ref[base[0]][2:4])
                     k = int(elem.group(2))
                     if not lo <= k <= hi:
-                        unnamed.append(('/'.join(path + [name]), f'past {base[0]}[{lo}:{hi}]'))
+                        if sized.get(c['model']):
+                            excluded.append(('/'.join(path + [name]), f'an element past {base[0]}[{lo}:{hi}], '
+                                             'the design\'s array at the run-time size: not in the design'))
+                        else:
+                            unnamed.append(('/'.join(path + [name]), f'past {base[0]}[{lo}:{hi}]'))
                         continue
                     # (As the harness indexes an unpacked array, as ref_bits: element k of x[left:right].)
                     left, right = ref[base[0]][2:4]
@@ -650,6 +710,8 @@ def make_map(gen, sim_list, ref_list, classify=None):
                 continue
             for t, path in enumerate(c['instances']):
                 path = path[:-1] if c['logic'] else path
+                if not active(c, t):
+                    continue
                 slot = locate('register', p['slot'], slot_store['form'], slot_store['bits'], t, store=slot_store)
                 if stream:
                     # Streamed (fold-store-stream): row {instance, slot} of its port; the writes not sent yet
@@ -766,6 +828,7 @@ def make_map(gen, sim_list, ref_list, classify=None):
                 model_reads.append({'model': cls, 'module': module_of(cls), 'memory': st['name']})
             continue
         at = e['ref'].rsplit('.', 1)[0]
+        # (At a run-time size, the rows and bits at the configuration: the entry's.)
         dbits = e['bits']
         abits = max(1, (e['depth'] - 1).bit_length())
         fits = lambda names, dbits=dbits, abits=abits: ref[names[0]][1] in (dbits, abits)
@@ -784,7 +847,8 @@ def make_map(gen, sim_list, ref_list, classify=None):
             entries.append({'model': cls, 'instance': e['instance'], 'name': st['name'], 'kind': 'RD',
                             'bits': dbits, 'sim': loc, 'ref': left[cands[0]][0], 'memory': e['ref'],
                             'shape': 'held-address' if loc.get('address') else
-                            'data' if ref[left[cands[0]][0]][1] == dbits else 'address'})
+                            'data' if ref[left[cands[0]][0]][1] == dbits else 'address',
+                            **({'mask': e['mask']} if 'mask' in e else {})})
         else:
             pending.append((cls, e, st, at, fits))
     for cls, e, st, at, fits in pending:
@@ -906,10 +970,12 @@ def convert(map_json, dump, out):
         s = e['sim']
         shape = ref[name]
         digits = (e['bits'] + 3) // 4
+        # (A run-time size's element: the design's word at the run's value is the low `mask` bits.)
+        cut = (lambda v: v & ((1 << e['mask']) - 1)) if 'mask' in e else (lambda v: v)
         if 'element' in e:
-            lines.append(f'B {name} {e["element"]} 0 {e["bits"]} {sim_value(s, s.get("row")):x}')
+            lines.append(f'B {name} {e["element"]} 0 {e["bits"]} {cut(sim_value(s, s.get("row"))):x}')
         elif e['kind'] == 'RD':
-            v = sim_value(s, s.get('row'))
+            v = cut(sim_value(s, s.get('row')))
             if e['shape'] == 'data':
                 lines.append(f'R {name} {v:0{digits}x}')
             elif e['shape'] == 'held-address':
@@ -917,7 +983,7 @@ def convert(map_json, dump, out):
             else:
                 last.append(f'X {name} {e["memory"]} {v:0{digits}x}')
         elif e['kind'] == 'R':
-            v = sim_value(s, s.get('row'))
+            v = cut(sim_value(s, s.get('row')))
             if 'runs' in e:
                 at = 0
                 for lsb, count in e['runs']:
@@ -942,12 +1008,12 @@ def convert(map_json, dump, out):
                 sys.exit(f'foldsim_snapshot: {name}: a memory of {e["depth"]} x {e["bits"]} bits in the model, '
                          f'a register of {shape[1]} bits in the design')
             for a in range(e['depth']):
-                v = word_at(s, a, e['bits'])
+                v = cut(word_at(s, a, e['bits']))
                 lines.append(f'B {name} -1 {a * e["bits"]} {e["bits"]} {v:x}')
         else:
             left, right = shape[2], shape[3]
             for a in range(e['depth']):
-                v = word_at(s, a, e['bits'])
+                v = cut(word_at(s, a, e['bits']))
                 # (the front end's entry a is the design's index counted from the right bound)
                 idx = right - a if left < right else right + a
                 lines.append(f'M {name} {idx} {v:0{digits}x}')
@@ -1396,7 +1462,7 @@ def prepare(a):
         run(ref + ['+classify=' + at('classify.txt'), '+classified=' + at('classified.txt')])
         return [l.split() for l in open(at('classified.txt')).read().split('\n') if l.strip()]
 
-    mp = make_map(gen, at('sim.list'), at('ref.list'), classify)
+    mp = make_map(gen, at('sim.list'), at('ref.list'), classify, a.set)
     json.dump(mp, open(at('map.json'), 'w'), indent=1)
     for r in mp['refused']:
         print(f'foldsim_snapshot: {r["model"]}: {r["kind"]} {r["name"]}: {r["why"]}')
@@ -1710,7 +1776,7 @@ def check(a):
     # so the design's is the one a run of the simulator resolves: +resolved.)
     sstim = stim
     env_args = [f'+late={a.late}', f'+soonless={a.soonless}']
-    # (Device memory answers +vmlo..+vmhi host cycles late, out of room on +vmfull percent; --set's inputs held.)
+    # (Device memory answers +vmlo..+vmhi host cycles late, out of room on +vmfull percent; run-time inputs held.)
     vm_args = [f'+vmlo={a.vm_latency[0]}', f'+vmhi={a.vm_latency[1]}', f'+vmfull={a.vm_full}'] \
         + ([f'+set={",".join(a.set)}'] if a.set else []) \
         + ([f'+vmmode=' + ','.join(f'{int(v["read_first"])}:{v.get("tag_width", 0)}'
@@ -1990,7 +2056,8 @@ def main():
     ap.add_argument('--reset', action='append', default=[])
     ap.add_argument('--set', action='append', default=[], metavar='INPUT=VALUE',
                     help='stim: NAME=VALUE[:FROM[:TO]], an input\'s value over cycles FROM..TO-1 (every other input '
-                         '0); check, replay: INPUT=HEX, an input of the simulator held at a value the whole run')
+                         '0); check, replay, map: INPUT=HEX, an input of the simulator held at a value the whole run '
+                         '(a run-time count or size; the design is the one built at it, --define)')
     ap.add_argument('--device-memory', help='replay: the device memory the host read at the readout (the virtual '
                     'memories\' region\'s bytes from VMEM_BASE)')
     ap.add_argument('--next-device-memory', help='replay: the same at the --next readout')
@@ -2023,7 +2090,7 @@ def main():
         build(a.files[0], a.sim_json, a.out, a.clock, [x for l in a.lists for x in ('-f', l)] + a.files[1:], a.verilator, a.define)
         return 0
     if a.what == 'map':
-        mp = make_map(a.gen, a.sim_list, a.ref_list)
+        mp = make_map(a.gen, a.sim_list, a.ref_list, inputs=a.set)
         json.dump(mp, open(a.o, 'w'), indent=1)
         for r in mp['refused']:
             print(f'foldsim_snapshot: {r["model"]}: {r["kind"]} {r["name"]}: {r["why"]}', file=sys.stderr)

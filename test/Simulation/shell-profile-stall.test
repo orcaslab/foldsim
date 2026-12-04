@@ -20,8 +20,8 @@
 # RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
 # RUN: foldsim --srcs prof_chain.f --top Kern --out %t/st --static --profile --profile-stall --bubbles --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/st.log 2>&1
 # RUN: FileCheck %s --check-prefix=VH < %t/st/foldsim_sim.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/st -o %t/st/kernel_srcs.f
 # RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/st/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/st/obj -o ../host > %t/st/build.log 2>&1
 # RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/st/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/st/ref_dump.svh
@@ -40,8 +40,8 @@
 #
 # RUN: foldsim --srcs prof_chain.f --top Kern --out %t/dr --static --profile --bubbles --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/dr.log 2>&1
 # RUN: FileCheck %s --check-prefix=NOHOLD < %t/dr/foldsim_sim.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/dr -o %t/dr/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/dr -o %t/dr/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/dr -o %t/dr/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/dr -o %t/dr/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/dr -o %t/dr/kernel_srcs.f
 # RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/dr/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/dr/obj -o ../host > %t/dr/build.log 2>&1
 # RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/dr/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/dr/ref_dump.svh
@@ -54,8 +54,8 @@
 # RUN: test -s %t/dr/run/sim1.csv
 #
 # RUN: foldsim --srcs prof_chain.f --top Kern --out %t/sf --static --profile --profile-self --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/sf.log 2>&1
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/sf -o %t/sf/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/sf -o %t/sf/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/sf -o %t/sf/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/sf -o %t/sf/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/sf -o %t/sf/kernel_srcs.f
 # RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/sf/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/sf/obj -o ../host > %t/sf/build.log 2>&1
 # RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/sf/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/sf/ref_dump.svh
@@ -75,8 +75,8 @@
 # cycles the kernel's advance & ~prof_hold stops are the profile's own
 # (`trace`), apart from the kernel's bubbles; the causes still close.
 # RUN: foldsim --srcs prof_chain.f --top Kern --out %t/ss --static --profile --profile-self --profile-stall --bubbles --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/ss.log 2>&1
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/ss -o %t/ss/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/ss -o %t/ss/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../cfg_kernel/kern.toml --gen %t/ss -o %t/ss/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../cfg_kernel/kern.toml --gen %t/ss -o %t/ss/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/ss -o %t/ss/kernel_srcs.f
 # RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/ss/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/ss/obj -o ../host > %t/ss/build.log 2>&1
 # RUN: mkdir -p %t/ss/run

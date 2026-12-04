@@ -71,9 +71,10 @@ endif()
 # FOLDSIM_PROFILE: profiling of the target, out of band (observers: counters
 # and other state the target cannot read, folded with the class they watch;
 # sampled at an exact target cycle and drained on a stream of their own;
-# --profile and the options beside it). Off unless asked for: without it the
-# options are refused by name and none of its code is built; with it and none
-# of the options, the output is the same.
+# --profile and the options beside it). Plain FoldSim: it needs no FoldScout.
+# Off unless asked for: without it the options are refused by name and none
+# of its code is built; with it and none of the options, the output is the
+# same.
 option(FOLDSIM_PROFILE "Build the target's out-of-band profiling (observers, --profile)" OFF)
 if(FOLDSIM_PROFILE)
   add_compile_definitions(FOLDSIM_PROFILE=1)
