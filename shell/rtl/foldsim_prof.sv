@@ -26,7 +26,7 @@
 //     directly. The simulator reads them at every instance's state pass, so
 //     they are meant to change only while the target takes no step (the
 //     interface's rule): stopped (the control endpoint's CTRL run bit
-//     clear) or in the simulator's reset.
+//     clear), held (FoldScout's CFG_CTRL hold) or in the simulator's reset.
 //     The block does not enforce it: a stopped simulator may already have
 //     taken some instances' state passes of the cycle it stopped in (those
 //     before its first read of the endpoint's tokens in the frame), so a
@@ -59,7 +59,7 @@
 //     of any other value pops nothing, so a write the path repeats pops
 //     once. PROF_WORDS (read) counts the pops since the kernel's reset.
 //   - The kernel's reset resets the block. The simulator side's reset
-//     (`sim_reset`: the kernel's)
+//     (`sim_reset`: the kernel's, or a FoldScout apply's tgt_reset)
 //     empties the FIFO too, as the simulator restarts its target cycles
 //     and its own queues: a run after it starts from an empty stream, its
 //     ticks from 0. The settings and PROF_WORDS are kept (the host's own).
@@ -73,7 +73,8 @@
 //     onto its own profile stream (records of kind 6, in this FIFO and the
 //     ring like every other record); [0] of a read is snap_done. Without
 //     them the registers read 0 and their ports are tied off. The kernel's
-//     reset clears them; the simulator side's leaves them.
+//     reset clears them; the simulator side's leaves them (a hold set
+//     before a FoldScout apply holds the run after it).
 //   - C7 (HIN_BITS: a simulator with a host window, its input prof_hin):
 //     the host stages the value word by word (PROF_HIN_WORD) and applies it
 //     (PROF_HIN_CTRL [0]): prof_hin takes all of it in one host cycle, so the

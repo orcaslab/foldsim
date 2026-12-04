@@ -45,6 +45,15 @@ module foldsim_ctrl #(
     // `tel`): FOLDSIM_REG_VMEM_TEL_SEL picks one, FOLDSIM_REG_VMEM_TEL reads
     // its counters (0: none, both read zero).
     parameter VMEM_TEL_N   = 0,
+    // FoldScout's configuration registers (foldsim_cfg) beside the endpoint:
+    // cfg_hold holds the target in reset, every target cycle from the next
+    // one on a reset cycle for as long as it is high (cfg_held: the current
+    // one is); cfg_treset resets the endpoint's target side with the
+    // simulator and the memory endpoints (its token ends and current
+    // command; the target's reset counted again from RESET_CYCLES; the
+    // virtual memories' region not placed, VMEM_ZERO taken back), as the
+    // kernel's reset does. 0: none, both ignored.
+    parameter CFG          = 0,
     // foldsim --announced-env: `soon` announces the endpoint's next tokens to
     // the simulator. 0: never (always allowed).
     parameter ANNOUNCED    = 0
@@ -130,7 +139,12 @@ module foldsim_ctrl #(
     // Target outputs: the endpoint's inputs.
     input  wire                  dcr_rsp_valid_valid, output wire dcr_rsp_valid_ready, input wire                  dcr_rsp_valid_bits,
     input  wire                  dcr_rsp_data_valid,  output wire dcr_rsp_data_ready,  input wire [DCR_DATA_W-1:0] dcr_rsp_data_bits,
-    input  wire                  busy_valid,          output wire busy_ready,          input wire                  busy_bits
+    input  wire                  busy_valid,          output wire busy_ready,          input wire                  busy_bits,
+
+    // FoldScout's configuration registers (CFG).
+    input  wire                  cfg_hold,
+    input  wire                  cfg_treset,
+    output wire                  cfg_held
 );
     if (NUM_CLASSES > 96 || MEM_PORTS > 32) begin : g_map
         $error("foldsim_ctrl: the register map holds up to 96 classes and 32 memory ports");
@@ -187,8 +201,22 @@ module foldsim_ctrl #(
 
     wire       q_empty = (q_count == 0);
 
+    // The configuration registers' hold, taken at a target cycle's start (the
+    // target's control tokens stay functions of the cycle's state), and the
+    // target side's reset: the token ends offer nothing and finish nothing
+    // while it lasts.
+    wire treset = (CFG != 0) & cfg_treset;
+    // (announced-env: tokens announced are offered, also when the host stops
+    // the endpoint in between: the stop takes hold a target cycle later. A
+    // reset of the target side resets the simulator with it, announcement
+    // and all.)
+    reg  owed;
+    wire tok_ok = (run | owed) & ~treset;
+    wire hold_r;
+    assign cfg_held = hold_r;
+
     // ---- The target's control inputs this cycle ----
-    wire in_reset  = (reset_count != 0) | (cur_op == `FOLDSIM_CMD_RESET);
+    wire in_reset  = (reset_count != 0) | (cur_op == `FOLDSIM_CMD_RESET) | hold_r;
     wire dcr_valid = ~in_reset & ((cur_op == `FOLDSIM_CMD_DCR_WRITE) | (cur_op == `FOLDSIM_CMD_DCR_READ));
     wire dcr_rw    = (cur_op == `FOLDSIM_CMD_DCR_WRITE);
     wire do_start  = ~in_reset & (cur_op == `FOLDSIM_CMD_START);
@@ -202,18 +230,14 @@ module foldsim_ctrl #(
     wire finish_in;
     wire [6+MEM_PORTS-1:0] done;
     wire [2:0] have;
-    // (announced-env: tokens announced are offered, also when the host stops
-    // the endpoint in between: the stop takes hold a target cycle later.)
-    reg  owed;
-    wire tok_ok = run | owed;
-    foldsim_token_out #(1) o_reset   (clk, reset, reset_valid,         reset_ready,         tok_ok, finish, done[0]);
-    foldsim_token_out #(1) o_dvalid  (clk, reset, dcr_req_valid_valid, dcr_req_valid_ready, tok_ok, finish, done[1]);
-    foldsim_token_out #(1) o_drw     (clk, reset, dcr_req_rw_valid,    dcr_req_rw_ready,    tok_ok, finish, done[2]);
-    foldsim_token_out #(1) o_daddr   (clk, reset, dcr_req_addr_valid,  dcr_req_addr_ready,  tok_ok, finish, done[3]);
-    foldsim_token_out #(1) o_ddata   (clk, reset, dcr_req_data_valid,  dcr_req_data_ready,  tok_ok, finish, done[4]);
-    foldsim_token_out #(1) o_start   (clk, reset, start_valid,         start_ready,         tok_ok, finish, done[5]);
+    foldsim_token_out #(1) o_reset   (clk, reset | treset, reset_valid,         reset_ready,         tok_ok, finish, done[0]);
+    foldsim_token_out #(1) o_dvalid  (clk, reset | treset, dcr_req_valid_valid, dcr_req_valid_ready, tok_ok, finish, done[1]);
+    foldsim_token_out #(1) o_drw     (clk, reset | treset, dcr_req_rw_valid,    dcr_req_rw_ready,    tok_ok, finish, done[2]);
+    foldsim_token_out #(1) o_daddr   (clk, reset | treset, dcr_req_addr_valid,  dcr_req_addr_ready,  tok_ok, finish, done[3]);
+    foldsim_token_out #(1) o_ddata   (clk, reset | treset, dcr_req_data_valid,  dcr_req_data_ready,  tok_ok, finish, done[4]);
+    foldsim_token_out #(1) o_start   (clk, reset | treset, start_valid,         start_ready,         tok_ok, finish, done[5]);
     for (genvar p = 0; p < MEM_PORTS; ++p) begin : g_mreset
-        foldsim_token_out #(1) o_mreset (clk, reset, mem_reset_valid[p], mem_reset_ready[p], tok_ok, finish, done[6+p]);
+        foldsim_token_out #(1) o_mreset (clk, reset | treset, mem_reset_valid[p], mem_reset_ready[p], tok_ok, finish, done[6+p]);
         assign mem_reset_bits[p] = in_reset;
     end
     assign reset_bits         = in_reset;
@@ -225,9 +249,9 @@ module foldsim_ctrl #(
 
     wire                  rsp_v, busy;
     wire [DCR_DATA_W-1:0] rsp_d;
-    foldsim_token_in #(1, 1)          t_rspv (clk, reset, dcr_rsp_valid_valid, dcr_rsp_valid_ready, dcr_rsp_valid_bits, finish_in, have[0], rsp_v);
-    foldsim_token_in #(DCR_DATA_W, 1) t_rspd (clk, reset, dcr_rsp_data_valid,  dcr_rsp_data_ready,  dcr_rsp_data_bits,  finish_in, have[1], rsp_d);
-    foldsim_token_in #(1, 1)          t_busy (clk, reset, busy_valid,          busy_ready,          busy_bits,          finish_in, have[2], busy);
+    foldsim_token_in #(1, 1)          t_rspv (clk, reset | treset, dcr_rsp_valid_valid, dcr_rsp_valid_ready, dcr_rsp_valid_bits, finish_in, have[0], rsp_v);
+    foldsim_token_in #(DCR_DATA_W, 1) t_rspd (clk, reset | treset, dcr_rsp_data_valid,  dcr_rsp_data_ready,  dcr_rsp_data_bits,  finish_in, have[1], rsp_d);
+    foldsim_token_in #(1, 1)          t_busy (clk, reset | treset, busy_valid,          busy_ready,          busy_bits,          finish_in, have[2], busy);
 
     // Staged token ends: the cycle finishes from the endpoint's registers, a
     // host cycle after its last token. The target's control tokens depend on
@@ -237,7 +261,7 @@ module foldsim_ctrl #(
     assign finish = tok_ok & (&done);
     assign soon   = (ANNOUNCED != 0) & finish & run;
     always @(posedge clk)
-        if (reset)
+        if (reset | treset)
             owed <= 1'b0;
         else if (finish)
             owed <= soon;
@@ -246,14 +270,14 @@ module foldsim_ctrl #(
     // after.
     reg soon_q;
     always @(posedge clk) begin
-        soon_q <= soon & ~reset;
-        if (soon_q & ~reset
+        soon_q <= soon & ~reset & ~treset;
+        if (soon_q & ~reset & ~treset
             & ~&{reset_valid, dcr_req_valid_valid, dcr_req_rw_valid, dcr_req_addr_valid, dcr_req_data_valid,
                  start_valid, mem_reset_valid})
             $error("foldsim_ctrl: tokens announced (soon) are not offered");
     end
 `endif
-    assign finish_in = &have;
+    assign finish_in = (&have) & ~treset;
 
     // ---- The host's registers ----
     reg       aw_got, w_got, ar_got;
@@ -315,7 +339,8 @@ module foldsim_ctrl #(
     // cycle, from the next values of its inputs (the same function, so the
     // endpoints see it in the same host cycle as before); a memory endpoint
     // in another SLR then loads a flop.
-    wire [2:0] mem_refresh_op = reset ? `FOLDSIM_CMD_NONE
+    // (The target side's reset, treset, drops the cycle's command too.)
+    wire [2:0] mem_refresh_op = (reset | treset) ? `FOLDSIM_CMD_NONE
                               : finish ? (pop ? q_op[q_head] : `FOLDSIM_CMD_NONE) : cur_op;
     wire [1:0] mem_refresh_addr = (!reset && finish) ? q_addr[q_head][1:0] : cur_addr[1:0];
     wire [1:0] mem_refresh_kept = reset ? 2'd0
@@ -534,7 +559,31 @@ module foldsim_ctrl #(
             end
             if (s_rvalid & s_rready)
                 s_rvalid <= 1'b0;
+            // The target side's reset: the cycle's command dropped, the
+            // target's reset from its start, as at the kernel's reset.
+            if (treset) begin
+                reset_count   <= RESET_CYCLES;
+                cur_op        <= `FOLDSIM_CMD_NONE;
+                start_pending <= 1'b0;
+                target_busy   <= 1'b0;
+            end
         end
+    end
+
+    if (CFG != 0) begin : g_cfg
+        reg held_r;
+        always @(posedge clk) begin
+            if (reset || treset)
+                held_r <= 1'b0;
+            else if (finish)
+                held_r <= cfg_hold;
+        end
+        assign hold_r = held_r;
+    end else begin : g_no_cfg
+        /* verilator lint_off UNUSEDSIGNAL */
+        wire unused_cfg = &{1'b0, cfg_hold, cfg_treset};
+        /* verilator lint_on UNUSEDSIGNAL */
+        assign hold_r = 1'b0;
     end
 
     // The virtual memories' telemetry: the controller selected.
@@ -556,7 +605,9 @@ module foldsim_ctrl #(
     // simulator's requests and has the controllers finish those taken and
     // flush the old region (vmem_move); as a reset, it says nothing of the
     // rows any more: the runtime says again that they are zero once they are
-    // (VMEM_ZERO). STATUS bit 4 holds until the controllers are done.
+    // (VMEM_ZERO). STATUS bit 4 holds until the controllers are done. The
+    // target side's reset (CFG) leaves the region as the kernel's reset does:
+    // not placed, nothing said of its rows (the runtime places it again).
     if (VMEM_BYTES != 0) begin : g_vmem
         reg [63:0] base_r;
         reg        on_r, zero_r, move_r;
@@ -564,6 +615,9 @@ module foldsim_ctrl #(
             move_r <= ~reset & wr & (wa == `FOLDSIM_REG_VMEM_BASE_LO);
             if (reset) begin
                 base_r <= 64'd0;
+                on_r   <= 1'b0;
+                zero_r <= 1'b0;
+            end else if (treset) begin
                 on_r   <= 1'b0;
                 zero_r <= 1'b0;
             end else if (wr) begin

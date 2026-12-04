@@ -27,7 +27,8 @@ module tb;
         .dcr_req_data_valid(valid[4]), .dcr_req_data_ready(ready[4]), .dcr_req_data_bits(), .start_valid(valid[5]),
         .start_ready(ready[5]), .start_bits(), .soon(soon), .dcr_rsp_valid_valid(1'b1),
         .dcr_rsp_valid_ready(), .dcr_rsp_valid_bits(1'b0), .dcr_rsp_data_valid(1'b1), .dcr_rsp_data_ready(),
-        .dcr_rsp_data_bits('0), .busy_valid(1'b1), .busy_ready(), .busy_bits(1'b0));
+        .dcr_rsp_data_bits('0), .busy_valid(1'b1), .busy_ready(), .busy_bits(1'b0),
+        .cfg_hold(1'b0), .cfg_treset(1'b0), .cfg_held());
     task automatic wr(input [11:0] a, input [31:0] d);
         @(posedge clk); aw <= 1; w <= 1; awaddr <= a; wdata <= d;
         do @(posedge clk); while (!(awready && wready)); aw <= 0; w <= 0;

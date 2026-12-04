@@ -468,6 +468,50 @@ module foldsim_afu #(
 `undef FOLDSIM_DRAIN_DIRTY2
 `undef FOLDSIM_DRAIN_ONE2
 
+`ifdef FOLDSIM_CFG_COUNT
+    // ---- FoldScout's configuration registers (foldsim_cfg) ----
+    // The simulator's run-time inputs (foldsim_sim.vh FOLDSIM_CFG_*), each a
+    // register from FOLDSIM_REG_CFG_BASE of the control port, which
+    // foldsim_axil_split divides between it and the control endpoint. A new
+    // configuration reaches the simulator through resets of the target side
+    // (foldsim_cfg's apply), none of which waits for a target cycle, so that
+    // a simulator that takes no step is configured all the same:
+    // tgt_reset, the simulator side (the simulator, the control endpoint's
+    // token ends and current command, the bubbles), from the apply's start
+    // to its end; vm_reset, the virtual memories' controllers (foldsim_vmem,
+    // foldsim_vport_ctl, foldsim_vmem_group) and the static ports
+    // (foldsim_vport), at its start: their reset finishes what they took,
+    // writes their dirty rows back (their drain), answers nothing from
+    // before it and carries every AXI transaction to its end
+    // (cfg_drained: each one's room back with nothing taken, the control
+    // endpoint having unplaced the region); ep_reset, the memory endpoints
+    // (each port's, or the folded one), once their masters have had nothing
+    // in flight for a while (cfg_quiet, from the masters' own handshakes:
+    // the simulator in reset sends them nothing more). Each a register
+    // beside `reset` that takes the kernel's reset and the block's, so that
+    // every channel between the simulator and the endpoints starts again at
+    // its first token, as at the kernel's reset. The controllers' sharing of
+    // a master (foldsim_vmem_share) keeps the kernel's reset: it routes the
+    // transactions they carry through theirs.
+    wire [32*`FOLDSIM_CFG_COUNT-1:0] cfg_value;
+    wire cfg_sim, cfg_vm, cfg_ep, cfg_hold, cfg_held;
+    (* max_fanout = 256 *) reg tgt_reset;
+    (* max_fanout = 256 *) reg vm_reset;
+    (* max_fanout = 256 *) reg ep_reset;
+    always @(posedge ap_clk) begin
+        tgt_reset <= reset_root | cfg_sim;
+        vm_reset  <= reset_root | cfg_vm;
+        ep_reset  <= reset_root | cfg_ep;
+    end
+`define FOLDSIM_TGT_RESET tgt_reset
+`define FOLDSIM_VM_RESET vm_reset
+`define FOLDSIM_EP_RESET ep_reset
+`else
+`define FOLDSIM_TGT_RESET reset
+`define FOLDSIM_VM_RESET reset
+`define FOLDSIM_EP_RESET reset
+`endif
+
 `ifdef FOLDSIM_PROF_TICK_BITS
     // ---- The profile stream (foldsim_prof, FOLDSIM_PROFILE) ----
     // A simulator built with --profile samples its observers at the target
@@ -477,7 +521,7 @@ module foldsim_afu #(
     // dropped and counted: prof_lost, prof_lost_count). foldsim_prof keeps
     // the settings and a FIFO of the words, registers from
     // FOLDSIM_REG_PROF_BASE of the control port; its FIFO is emptied with
-    // the simulator's reset.
+    // the simulator side's reset (FOLDSIM_TGT_RESET).
     wire                               prof_enable, prof_valid, prof_ready, prof_lost;
     wire [`FOLDSIM_PROF_TICK_BITS-1:0] prof_mask, prof_phase;
 `ifdef FOLDSIM_PROF_HOLD
@@ -643,7 +687,7 @@ module foldsim_afu #(
     reg [15:0] bubble_lfsr;
     reg        advance;
     always @(posedge ap_clk) begin
-        if (reset) begin
+        if (`FOLDSIM_TGT_RESET) begin
             bubble_lfsr <= 16'hACE1;
             advance     <= 1'b1;
         end else begin
@@ -784,6 +828,28 @@ module foldsim_afu #(
 `endif
     localparam VMEM_CTRLS = VMEM_MEMS + VMEM_VPS + VMEM_VES;
     wire [VMEM_CTRLS-1:0] vmem_moving;
+`ifdef FOLDSIM_CFG_COUNT
+`ifdef FOLDSIM_VENGINES
+    // A fixed engine (foldsim --vmem-sir-engine) is reset only while idle and
+    // with no step, and keeps its slots' history across a target's reset;
+    // FoldScout's apply resets the target side at once, so the pair is
+    // refused (not made exact).
+    $error("foldsim_afu: FoldScout's configuration registers with fixed engines (FOLDSIM_VENGINES)");
+`endif
+    // Each controller has drained since the target side's reset (its room
+    // back, the region not placed: nothing taken since), for foldsim_cfg.
+    wire [VMEM_CTRLS-1:0] vmem_idle;
+`define FOLDSIM_CFG_IDLE(k, c) assign vmem_idle[k] = (c);
+`define FOLDSIM_CFG_GIDLE(g) \
+        wire [VG``g``_N-1:0] idle_m; \
+        for (genvar i = 0; i < VG``g``_N; ++i) begin : g_idle \
+            assign idle_m[i] = (32'(room[i]) == 2 * (VMEM_GROUP_FIFO - 1)); \
+        end \
+        assign vmem_idle[g] = &idle_m;
+`else
+`define FOLDSIM_CFG_IDLE(k, c)
+`define FOLDSIM_CFG_GIDLE(g)
+`endif
     // Each controller's telemetry counters (foldsim_vmem `tel`); the one the
     // control endpoint picks (vmem_tel_sel) registered twice: its index, then
     // its counters (the endpoint reads them three or more cycles after the
@@ -871,6 +937,7 @@ module foldsim_afu #(
     wire [15:0]                         vm``k``_free = vmem_on ? 16'(vm``k``_room) : 16'd0; \
     wire                                vm``k``_moving; \
     assign vmem_moving[k] = vm``k``_moving; \
+    `FOLDSIM_CFG_IDLE(k, 32'(vm``k``_room) == VMEM_QUEUE) \
     reg  [63:0]                         vm``k``_base; \
     always @(posedge ap_clk) \
         vm``k``_base <= vmem_base + `FOLDSIM_VMEM_``k``_BASE; \
@@ -893,7 +960,7 @@ module foldsim_afu #(
             .ROW_BYTES      (`FOLDSIM_VMEM_RB(k)) \
         ) vport_``k ( \
             .clk       (ap_clk), \
-            .reset     (reset), \
+            .reset     (`FOLDSIM_VM_RESET), \
             .rd_valid  (vm``k``_rd_valid), \
             .rd_inst   (vm``k``_rd_inst), \
             .rd_row    (vm``k``_rd_row), \
@@ -956,7 +1023,7 @@ module foldsim_afu #(
             .ROW_BYTES      (`FOLDSIM_VMEM_RB(k)) \
         ) vmem_``k ( \
             .clk       (ap_clk), \
-            .reset     (reset), \
+            .reset     (`FOLDSIM_VM_RESET), \
             .rd_valid  (vm``k``_rd_valid), \
             .rd_inst   (vm``k``_rd_inst), \
             .rd_row    (vm``k``_rd_row), \
@@ -1102,6 +1169,7 @@ module foldsim_afu #(
     if (VG``g``_N == 1) begin : g_vg``g \
         wire [$clog2(VMEM_QUEUE+1)-1:0] room; \
         assign vg``g``_free[0] = 16'(room); \
+        `FOLDSIM_CFG_IDLE(g, 32'(room) == VMEM_QUEUE) \
         if (VMEM_VPORT != 0) begin : g_vp \
         foldsim_vport_ctl #( \
             .BYTES          (`FOLDSIM_VMEM_GBYTES(g)), \
@@ -1121,7 +1189,7 @@ module foldsim_afu #(
             .ROW_BYTES      (`FOLDSIM_VMEM_RB(g)) \
         ) vport ( \
             .clk       (ap_clk), \
-            .reset     (reset), \
+            .reset     (`FOLDSIM_VM_RESET), \
             .rd_valid  (vg``g``_rd_valid[0]), \
             .rd_inst   (vg``g``_rd_inst[0]), \
             .rd_row    (vg``g``_rd_row[0]), \
@@ -1161,7 +1229,7 @@ module foldsim_afu #(
             .ROW_BYTES      (`FOLDSIM_VMEM_RB(g)) \
         ) vmem ( \
             .clk       (ap_clk), \
-            .reset     (reset), \
+            .reset     (`FOLDSIM_VM_RESET), \
             .rd_valid  (vg``g``_rd_valid[0]), \
             .rd_inst   (vg``g``_rd_inst[0]), \
             .rd_row    (vg``g``_rd_row[0]), \
@@ -1187,6 +1255,7 @@ module foldsim_afu #(
         for (genvar i = 0; i < VG``g``_N; ++i) begin : g_room \
             assign vg``g``_free[i] = 16'(room[i]); \
         end \
+        `FOLDSIM_CFG_GIDLE(g) \
         foldsim_vmem_pool #( \
             .N              (VG``g``_N), \
             .PIW            (`FOLDSIM_VMEM_G``g``_IW), \
@@ -1213,7 +1282,7 @@ module foldsim_afu #(
             .BYTES          (`FOLDSIM_VMEM_GBYTES(g)) \
         ) group ( \
             .clk       (ap_clk), \
-            .reset     (reset), \
+            .reset     (`FOLDSIM_VM_RESET), \
             .hard      (reset_hard), \
             .rd_valid  (vg``g``_rd_valid), \
             .rd_inst   (vg``g``_rd_inst), \
@@ -1242,6 +1311,7 @@ module foldsim_afu #(
         for (genvar i = 0; i < VG``g``_N; ++i) begin : g_room \
             assign vg``g``_free[i] = 16'(room[i]); \
         end \
+        `FOLDSIM_CFG_GIDLE(g) \
         foldsim_vmem_group #( \
             .N              (VG``g``_N), \
             .IW             (`FOLDSIM_VMEM_G``g``_IW), \
@@ -1268,7 +1338,7 @@ module foldsim_afu #(
             .BYTES          (`FOLDSIM_VMEM_GBYTES(g)) \
         ) group ( \
             .clk       (ap_clk), \
-            .reset     (reset), \
+            .reset     (`FOLDSIM_VM_RESET), \
             .hard      (reset_hard), \
             .rd_valid  (vg``g``_rd_valid), \
             .rd_inst   (vg``g``_rd_inst), \
@@ -1736,6 +1806,7 @@ module foldsim_afu #(
     assign vmc_awid[VMEM_MEMS + p]    = '0; \
     assign vmc_arid[VMEM_MEMS + p]    = '0; \
     assign vmem_moving[VMEM_MEMS + p] = vp_busy[p]; \
+    `FOLDSIM_CFG_IDLE(VMEM_MEMS + p, ~vp_busy[p]) \
     assign vmem_tel[VMEM_MEMS + p]    = '0; \
     wire vp``p``_ids_unused = (|vmc_bid[VMEM_MEMS + p]) | (|vmc_rid[VMEM_MEMS + p]);
 `endif
@@ -1780,7 +1851,7 @@ module foldsim_afu #(
             .ASYNC        (VP_ASYNC), \
             .BASE_ALIGNED (VP_ALIGNED) \
         ) vport``p ( \
-            .clk (ap_clk), .reset (reset), \
+            .clk (ap_clk), .reset (`FOLDSIM_VM_RESET), \
             .rd_valid (vp``p``_rd_valid), .rd_addr (vp``p``_rd_addr), .rd_len (vp``p``_rd_len), \
             .rd_tag (vp``p``_rd_tag), .rd_fence (vp``p``_rd_fence), .rd_new (vp``p``_rd_new), \
             .rd_copy (vp``p``_rd_copy), .rd_copy_addr (vp``p``_rd_copy_addr), .rd_after_copies (vp``p``_rd_after), \
@@ -2034,7 +2105,7 @@ module foldsim_afu #(
 `endif
     foldsim_sim sim (
         .hostClock (ap_clk),
-        .hostReset (reset),
+        .hostReset (`FOLDSIM_TGT_RESET),
         .profile_finish (profile_finish),
 `ifdef FOLDSIM_PROF_HOLD
         // (--profile-stall: the simulator's own bubbles, while a sample queue
@@ -2162,6 +2233,9 @@ module foldsim_afu #(
         `FOLDSIM_MEM_REPEAT2(FOLDSIM_SIM_MEM, FOLDSIM_COMMA)
         `FOLDSIM_MEM_REPEAT3(FOLDSIM_SIM_MEM, FOLDSIM_COMMA),
 `endif
+`ifdef FOLDSIM_CFG_COUNT
+        `FOLDSIM_CFG_SIM_PORTS(cfg_value)
+`endif
 `ifdef FOLDSIM_PROF_TICK_BITS
         .prof_enable (prof_enable), .prof_mask (prof_mask), .prof_phase (prof_phase),
         .prof_valid (prof_valid), .prof_ready (prof_ready), .prof_bits (prof_bits),
@@ -2287,7 +2361,7 @@ module foldsim_afu #(
         .RSP_W    (`FOLDSIM_PORTS_RSP_W)
     ) `FOLDSIM_PF_INST (
         .clk           (ap_clk),
-        .reset         (reset),
+        .reset         (`FOLDSIM_EP_RESET),
         .base          (mem_base),
         .cfg_data_rate (mem_clock[15:0]),
         .cfg_core_clock(mem_clock[31:16]),
@@ -2377,7 +2451,7 @@ module foldsim_afu #(
             .SPEC     (MEM_SPEC)
         ) mem (
             .clk           (ap_clk),
-            .reset         (reset),
+            .reset         (`FOLDSIM_EP_RESET),
             .base          (mem_base),
             .cfg_data_rate (mem_clock[15:0]),
             .cfg_core_clock(mem_clock[31:16]),
@@ -2436,9 +2510,11 @@ module foldsim_afu #(
     // control endpoint's through it (foldsim_afu_reset) ----
     wire        c_awvalid, c_awready, c_wvalid, c_wready, c_bvalid, c_bready;
     wire        c_arvalid, c_arready, c_rvalid, c_rready;
-`ifdef FOLDSIM_PROF_TICK_BITS
-    // (The profile stream's registers behind it, foldsim_axil_split below:
-    // the port's address bits passed on.)
+`ifdef FOLDSIM_CFG_COUNT
+    // (FoldScout's configuration registers or the profile stream's behind
+    // it, foldsim_axil_split below: the port's address bits passed on.)
+    localparam C_ADDR_W = C_S_AXI_CONTROL_ADDR_WIDTH;
+`elsif FOLDSIM_PROF_TICK_BITS
     localparam C_ADDR_W = C_S_AXI_CONTROL_ADDR_WIDTH;
 `else
     localparam C_ADDR_W = 12;
@@ -2510,33 +2586,125 @@ module foldsim_afu #(
     /* verilator lint_on UNUSEDSIGNAL */
 `endif
 
-`ifdef FOLDSIM_PROF_TICK_BITS
+`ifdef FOLDSIM_CFG_COUNT
+    // The virtual memories' controllers and the static ports, drained.
+    wire cfg_drained = 1'b1
+`ifdef FOLDSIM_VMEM_REGION
+        & (&vmem_idle)
+`endif
+`ifdef FOLDSIM_VPORTS
+        & ~(|vp_busy)
+`endif
+        ;
+    // The memory ports' masters (m_axi_mem_<i>, i below MEM_MASTERS), each
+    // with nothing in flight.
+    wire [MEM_MASTERS-1:0] mem_quiet;
+`define FOLDSIM_CFG_QUIET(i) \
+    foldsim_axi_quiet cfg_quiet``i ( \
+        .clk     (ap_clk), .reset (reset), \
+        .arvalid (m_axi_mem_``i``_arvalid), .arready (m_axi_mem_``i``_arready), \
+        .rvalid  (m_axi_mem_``i``_rvalid),  .rready  (m_axi_mem_``i``_rready), .rlast (m_axi_mem_``i``_rlast), \
+        .awvalid (m_axi_mem_``i``_awvalid), .awready (m_axi_mem_``i``_awready), \
+        .wvalid  (m_axi_mem_``i``_wvalid),  .wready  (m_axi_mem_``i``_wready), .wlast (m_axi_mem_``i``_wlast), \
+        .bvalid  (m_axi_mem_``i``_bvalid),  .bready  (m_axi_mem_``i``_bready), \
+        .quiet   (mem_quiet[i]))
+    `FOLDSIM_MEM_REPEAT0(FOLDSIM_CFG_QUIET, FOLDSIM_SEMI)
+    `FOLDSIM_MEM_REPEAT1(FOLDSIM_CFG_QUIET, FOLDSIM_SEMI)
+    `FOLDSIM_MEM_REPEAT2(FOLDSIM_CFG_QUIET, FOLDSIM_SEMI)
+    `FOLDSIM_MEM_REPEAT3(FOLDSIM_CFG_QUIET, FOLDSIM_SEMI);
+`undef FOLDSIM_CFG_QUIET
+    wire cfg_quiet = &mem_quiet;
+`endif
+// The control port split between the control endpoint and the register blocks
+// beside it (foldsim_axil_split: the configuration registers' page, the
+// profile stream's), where the kernel has either.
+`ifdef FOLDSIM_CFG_COUNT
+`define FOLDSIM_CTL_SPLIT
+`elsif FOLDSIM_PROF_TICK_BITS
+`define FOLDSIM_CTL_SPLIT
+`endif
+`ifdef FOLDSIM_CTL_SPLIT
     wire        ctl_awvalid, ctl_awready, ctl_wvalid, ctl_wready, ctl_bvalid, ctl_bready;
     wire        ctl_arvalid, ctl_arready, ctl_rvalid, ctl_rready;
     wire [11:0] ctl_awaddr, ctl_araddr;
     wire [31:0] ctl_wdata, ctl_rdata;
+    // Each page's side (unused where its block is absent).
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [11:0] cfg_wa, cfg_ra;
+    wire [31:0] cfg_wdata, cfg_rdata;
+    wire        cfg_wr, cfg_rd;
     wire [11:0] prof_wa, prof_ra;
     wire [31:0] prof_wdata, prof_rdata;
     wire        prof_wr, prof_rd;
+    /* verilator lint_on UNUSEDSIGNAL */
+`ifndef FOLDSIM_CFG_COUNT
+    assign cfg_rdata = 32'd0;
+`endif
+`ifndef FOLDSIM_PROF_TICK_BITS
+    assign prof_rdata = 32'd0;
+`endif
     // The host's accesses past the drain-then-reset block (foldsim_afu_reset,
-    // above), divided between the profile stream's registers and the
-    // endpoint.
-    foldsim_axil_split #(.ADDR_W (C_ADDR_W)) ctl_split (
+    // above), divided between the register blocks and the endpoint.
+    foldsim_axil_split #(.ADDR_W (C_ADDR_W)) cfg_split (
         .clk       (ap_clk),
         .reset     (reset),
-        .s_awvalid (c_awvalid), .s_awready (c_awready), .s_awaddr (c_awaddr),
-        .s_wvalid  (c_wvalid),  .s_wready  (c_wready),  .s_wdata  (c_wdata),
-        .s_bvalid  (c_bvalid),  .s_bready  (c_bready),
-        .s_arvalid (c_arvalid), .s_arready (c_arready), .s_araddr (c_araddr),
-        .s_rvalid  (c_rvalid),  .s_rready  (c_rready),  .s_rdata  (c_rdata),
+        .s_awvalid (c_awvalid),
+        .s_awready (c_awready),
+        .s_awaddr  (c_awaddr),
+        .s_wvalid  (c_wvalid),
+        .s_wready  (c_wready),
+        .s_wdata   (c_wdata),
+        .s_bvalid  (c_bvalid),
+        .s_bready  (c_bready),
+        .s_arvalid (c_arvalid),
+        .s_arready (c_arready),
+        .s_araddr  (c_araddr),
+        .s_rvalid  (c_rvalid),
+        .s_rready  (c_rready),
+        .s_rdata   (c_rdata),
         .m_awvalid (ctl_awvalid), .m_awready (ctl_awready), .m_awaddr (ctl_awaddr),
         .m_wvalid  (ctl_wvalid),  .m_wready  (ctl_wready),  .m_wdata  (ctl_wdata),
         .m_bvalid  (ctl_bvalid),  .m_bready  (ctl_bready),
         .m_arvalid (ctl_arvalid), .m_arready (ctl_arready), .m_araddr (ctl_araddr),
         .m_rvalid  (ctl_rvalid),  .m_rready  (ctl_rready),  .m_rdata  (ctl_rdata),
+        .c_wr (cfg_wr), .c_wa (cfg_wa), .c_wdata (cfg_wdata),
+        .c_rd (cfg_rd), .c_ra (cfg_ra), .c_rdata (cfg_rdata),
         .p_wr (prof_wr), .p_wa (prof_wa), .p_wdata (prof_wdata),
         .p_rd (prof_rd), .p_ra (prof_ra), .p_rdata (prof_rdata)
     );
+`endif
+`ifdef FOLDSIM_CFG_COUNT
+    foldsim_cfg #(
+        .N        (`FOLDSIM_CFG_COUNT),
+        .WIDTH    (`FOLDSIM_CFG_WIDTH),
+        .KIND     (`FOLDSIM_CFG_KIND),
+        .MIN      (`FOLDSIM_CFG_MIN),
+        .MAX      (`FOLDSIM_CFG_MAX),
+        .DEFAULT  (`FOLDSIM_CFG_DEFAULT),
+        .NVALUES  (`FOLDSIM_CFG_NVALUES),
+        .VOFF     (`FOLDSIM_CFG_VOFF),
+        .NV_TOTAL (`FOLDSIM_CFG_NV_TOTAL),
+        .VALUES   (`FOLDSIM_CFG_VALUES)
+    ) cfg (
+        .clk        (ap_clk),
+        .reset      (reset),
+        .wr         (cfg_wr),
+        .wa         (cfg_wa),
+        .wdata      (cfg_wdata),
+        .rd         (cfg_rd),
+        .ra         (cfg_ra),
+        .rdata      (cfg_rdata),
+        .value      (cfg_value),
+        .hold       (cfg_hold),
+        .held       (cfg_held),
+        .mem_quiet  (cfg_quiet),
+        .drained    (cfg_drained),
+        .sim_reset  (cfg_sim),
+        .vm_reset   (cfg_vm),
+        .ep_reset   (cfg_ep)
+    );
+`endif
+`ifdef FOLDSIM_PROF_TICK_BITS
 `ifdef FOLDSIM_PROF_RING
     // (Its master, behind its drain gate (fs_axi_*), writes only: the read
     // channels idle.)
@@ -2582,7 +2750,7 @@ module foldsim_afu #(
 `endif
         .clk             (ap_clk),
         .reset           (reset),
-        .sim_reset       (reset),
+        .sim_reset       (`FOLDSIM_TGT_RESET),
         .wr              (prof_wr),
         .wa              (prof_wa),
         .wdata           (prof_wdata),
@@ -2612,10 +2780,16 @@ module foldsim_afu #(
         , .prof_assert   (prof_assert)
 `endif
     );
+`endif
+`ifdef FOLDSIM_CTL_SPLIT
 `define FOLDSIM_CTL(s) ctl_``s
+`define FOLDSIM_CTL_ADDR(s) ctl_``s
+`undef FOLDSIM_CTL_SPLIT
 `else
 `define FOLDSIM_CTL(s) c_``s
+`define FOLDSIM_CTL_ADDR(s) c_``s
 `endif
+
     foldsim_ctrl #(
         .DCR_ADDR_W  (DCR_ADDR_W),
         .DCR_DATA_W  (DCR_DATA_W),
@@ -2631,6 +2805,9 @@ module foldsim_afu #(
         // only turns them on.)
         .VMEM_BYTES  (64'd4096),
 `endif
+`ifdef FOLDSIM_CFG_COUNT
+        .CFG         (1),
+`endif
 `ifdef FOLDSIM_ANNOUNCED
         .ANNOUNCED   (1),
 `endif
@@ -2641,7 +2818,7 @@ module foldsim_afu #(
         .soon              (ctl_soon),
         .s_awvalid         (`FOLDSIM_CTL(awvalid)),
         .s_awready         (`FOLDSIM_CTL(awready)),
-        .s_awaddr          (`FOLDSIM_CTL(awaddr)),
+        .s_awaddr          (`FOLDSIM_CTL_ADDR(awaddr)),
         .s_wvalid          (`FOLDSIM_CTL(wvalid)),
         .s_wready          (`FOLDSIM_CTL(wready)),
         .s_wdata           (`FOLDSIM_CTL(wdata)),
@@ -2649,10 +2826,21 @@ module foldsim_afu #(
         .s_bready          (`FOLDSIM_CTL(bready)),
         .s_arvalid         (`FOLDSIM_CTL(arvalid)),
         .s_arready         (`FOLDSIM_CTL(arready)),
-        .s_araddr          (`FOLDSIM_CTL(araddr)),
+        .s_araddr          (`FOLDSIM_CTL_ADDR(araddr)),
         .s_rvalid          (`FOLDSIM_CTL(rvalid)),
         .s_rready          (`FOLDSIM_CTL(rready)),
         .s_rdata           (`FOLDSIM_CTL(rdata)),
+`ifdef FOLDSIM_CFG_COUNT
+        .cfg_hold          (cfg_hold),
+        .cfg_treset        (tgt_reset),
+        .cfg_held          (cfg_held),
+`else
+        .cfg_hold          (1'b0),
+        .cfg_treset        (1'b0),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .cfg_held          (),
+        /* verilator lint_on PINCONNECTEMPTY */
+`endif
         .mem_base          (mem_base),
         .mem_clock         (mem_clock),
         .mem_latency       (mem_latency),
@@ -2716,6 +2904,15 @@ module foldsim_afu #(
 `undef FOLDSIM_IN
 
 `undef FOLDSIM_CTL
+`undef FOLDSIM_CTL_ADDR
+`undef FOLDSIM_TGT_RESET
+`undef FOLDSIM_VM_RESET
+`undef FOLDSIM_EP_RESET
+`ifdef FOLDSIM_VMEM_REGION
+`undef FOLDSIM_CFG_IDLE
+`undef FOLDSIM_CFG_GIDLE
+`endif
+
 endmodule
 
 `undef FOLDSIM_COMMA

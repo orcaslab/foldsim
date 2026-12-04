@@ -1,0 +1,297 @@
+# REQUIRES: verilator, foldscout
+# FoldScout's run-time inputs out of the testbench: described by the driver
+# (foldsim_sim.json `foldscout`, foldsim_sim.vh FOLDSIM_CFG_*) and set by a
+# host through the kernel's configuration registers (shell/rtl/foldsim_cfg.sv,
+# FOLDSIM_REG_CFG_*), end to end in the emulated kernel (shell/emul: the
+# kernel's top, the shell and the simulator in Verilator, a host program on
+# its control port: shell/test/foldsim_cfg).
+#
+# The target is Inputs/cfg_kernel/kern.sv: a parameterized design of
+# Driver/Inputs behind the control endpoint, which runs it on a hash of the
+# run's cycle and sums its output over every cycle of the run. The host
+# applies each configuration of a list in turn (hold the target in reset,
+# write the values, release: the target side reset with them), runs the
+# target and compares the sum with the RTL built at that configuration and
+# run from its reset (tb_kern.sv); each run follows another configuration's,
+# so the simulator's stores hold the previous one's state (counts down and
+# up again: leaves inactive at a count and active again at the next). The
+# frame over each run (H) is the frame foldsim_sim.json gives. Then: a value
+# written while the target runs, one past the most, one below the least and
+# a size's value not listed, each ignored with ERROR and its cause; and the
+# last configuration again.
+#
+# Instance counts: the chain of leaves, count 4, 2, 1, 3.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cfg_kernel
+# RUN: foldsim --srcs count_chain.f --top Kern --out %t/cc --static --env-sinks host_rsp_valid,host_rsp_data,running --runtime-counts Leaf:1 Leaf > %t/cc.log 2>&1
+# RUN: FileCheck %s --check-prefix=CCVH < %t/cc/foldsim_sim.vh
+# RUN: python3 -c "import json,sys; print(json.dumps(json.load(open(sys.argv[1]))['fold' 'scout']))" %t/cc/foldsim_sim.json | FileCheck %s --check-prefix=CCJSON
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest kern.toml --gen %t/cc -o %t/cc/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest kern.toml --gen %t/cc -o %t/cc/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/cc -o %t/cc/kernel_srcs.f
+# RUN: FileCheck %s --check-prefix=SRCS < %t/cc/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/cc/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/cc/obj -o ../host > %t/cc/build.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DN=4 -f count_chain.f tb_kern.sv --top-module tb -Mdir %t/cc/r4 > %t/cc/r4.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DN=2 -f count_chain.f tb_kern.sv --top-module tb -Mdir %t/cc/r2 > %t/cc/r2.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DN=1 -f count_chain.f tb_kern.sv --top-module tb -Mdir %t/cc/r1 > %t/cc/r1.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DN=3 -f count_chain.f tb_kern.sv --top-module tb -Mdir %t/cc/r3 > %t/cc/r3.log 2>&1
+# RUN: %t/cc/r4/Vtb +cfg=count_Leaf=4 > %t/cc/golden.txt
+# RUN: %t/cc/r2/Vtb +cfg=count_Leaf=2 >> %t/cc/golden.txt
+# RUN: %t/cc/r1/Vtb +cfg=count_Leaf=1 >> %t/cc/golden.txt
+# RUN: %t/cc/r3/Vtb +cfg=count_Leaf=3 >> %t/cc/golden.txt
+# RUN: %t/cc/host %t/cc/golden.txt --errors 2>&1 | FileCheck %s --check-prefix=CC
+#
+# State a configuration leaves behind: count_acc.sv's leaves keep a sum that
+# only the target's reset clears (the idle cycles before a run do not, as
+# they flush the designs above), so a run at 2 after one at 4 sees the rows
+# of the leaves of that run unless the switch's reset of the target side
+# reaches them, and the run at 3 the third leaf's row from the run at 4.
+# (With the leaves' reset taken out the runs after the first mismatch.)
+# RUN: foldsim --srcs count_acc.f --top Kern --out %t/ca --static --env-sinks host_rsp_valid,host_rsp_data,running --runtime-counts Leaf:1 Leaf > %t/ca.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest kern.toml --gen %t/ca -o %t/ca/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest kern.toml --gen %t/ca -o %t/ca/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/ca -o %t/ca/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/ca/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/ca/obj -o ../host > %t/ca/build.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DN=4 -f count_acc.f tb_kern.sv --top-module tb -Mdir %t/ca/r4 > %t/ca/r4.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DN=2 -f count_acc.f tb_kern.sv --top-module tb -Mdir %t/ca/r2 > %t/ca/r2.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DN=1 -f count_acc.f tb_kern.sv --top-module tb -Mdir %t/ca/r1 > %t/ca/r1.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DN=3 -f count_acc.f tb_kern.sv --top-module tb -Mdir %t/ca/r3 > %t/ca/r3.log 2>&1
+# RUN: %t/ca/r4/Vtb +cfg=count_Leaf=4 > %t/ca/golden.txt
+# RUN: %t/ca/r2/Vtb +cfg=count_Leaf=2 >> %t/ca/golden.txt
+# RUN: %t/ca/r1/Vtb +cfg=count_Leaf=1 >> %t/ca/golden.txt
+# RUN: %t/ca/r3/Vtb +cfg=count_Leaf=3 >> %t/ca/golden.txt
+# RUN: %t/ca/host %t/ca/golden.txt 2>&1 | FileCheck %s --check-prefix=CA
+#
+# A pipeline's latency: four units of 8 stages, at 8, 3 and 5.
+# RUN: foldsim --srcs latency_pipe.f --top Kern --out %t/lp --static --env-sinks host_rsp_valid,host_rsp_data,running --runtime-latencies Unit:0:3 Unit > %t/lp.log 2>&1
+# RUN: FileCheck %s --check-prefix=LPVH < %t/lp/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest kern.toml --gen %t/lp -o %t/lp/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest kern.toml --gen %t/lp -o %t/lp/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/lp -o %t/lp/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/lp/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/lp/obj -o ../host > %t/lp/build.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DL=8 -f latency_pipe.f tb_kern.sv --top-module tb -Mdir %t/lp/r8 > %t/lp/r8.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DL=3 -f latency_pipe.f tb_kern.sv --top-module tb -Mdir %t/lp/r3 > %t/lp/r3.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DL=5 -f latency_pipe.f tb_kern.sv --top-module tb -Mdir %t/lp/r5 > %t/lp/r5.log 2>&1
+# RUN: %t/lp/r8/Vtb +cfg=latency_Unit_fold0=8 > %t/lp/golden.txt
+# RUN: %t/lp/r3/Vtb +cfg=latency_Unit_fold0=3 >> %t/lp/golden.txt
+# RUN: %t/lp/r5/Vtb +cfg=latency_Unit_fold0=5 >> %t/lp/golden.txt
+# RUN: %t/lp/host %t/lp/golden.txt --errors 2>&1 | FileCheck %s --check-prefix=LP
+#
+# A size: four FIFOs generalized over DEPTH 16, 8 and 4, at 16, 4 and 8.
+# RUN: foldsim --srcs size_fifo.f --top Kern --out %t/f8 --static --env-sinks host_rsp_valid,host_rsp_data,running --models-only --define DEPTH=8 Fifo > %t/f8.log 2>&1
+# RUN: foldsim --srcs size_fifo.f --top Kern --out %t/f4 --static --env-sinks host_rsp_valid,host_rsp_data,running --models-only --define DEPTH=4 Fifo > %t/f4.log 2>&1
+# RUN: foldsim --srcs size_fifo.f --top Kern --out %t/sf --static --env-sinks host_rsp_valid,host_rsp_data,running --define DEPTH=16 --runtime-sizes Fifo:DEPTH=16:8=%t/f8/models.mlir,4=%t/f4/models.mlir Fifo > %t/sf.log 2>&1
+# RUN: FileCheck %s --check-prefix=SFVH < %t/sf/foldsim_sim.vh
+# RUN: python3 -c "import json,sys; print(json.dumps(json.load(open(sys.argv[1]))['fold' 'scout']))" %t/sf/foldsim_sim.json | FileCheck %s --check-prefix=SFJSON
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest kern.toml --gen %t/sf -o %t/sf/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest kern.toml --gen %t/sf -o %t/sf/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/sf -o %t/sf/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/sf/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/sf/obj -o ../host > %t/sf/build.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DDEPTH=16 -f size_fifo.f tb_kern.sv --top-module tb -Mdir %t/sf/r16 > %t/sf/r16.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DDEPTH=4 -f size_fifo.f tb_kern.sv --top-module tb -Mdir %t/sf/r4 > %t/sf/r4.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DDEPTH=8 -f size_fifo.f tb_kern.sv --top-module tb -Mdir %t/sf/r8 > %t/sf/r8.log 2>&1
+# RUN: %t/sf/r16/Vtb +cfg=param_DEPTH=16 > %t/sf/golden.txt
+# RUN: %t/sf/r4/Vtb +cfg=param_DEPTH=4 >> %t/sf/golden.txt
+# RUN: %t/sf/r8/Vtb +cfg=param_DEPTH=8 >> %t/sf/golden.txt
+# RUN: %t/sf/host %t/sf/golden.txt --errors 2>&1 | FileCheck %s --check-prefix=SF
+# A value the simulator refuses (a size's not listed: no frame starts, no
+# target cycle finishes), put in by a kernel whose registers take any value
+# (FOLDSIM_CFG_UNCHECKED, a test's only), then the protocol as ever: HELD at
+# once, the listed value applied, the run matches.
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -DFOLDSIM_CFG_UNCHECKED -j 2 -f %t/sf/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/sf/objx -o ../hostx > %t/sf/buildx.log 2>&1
+# RUN: %t/sf/hostx %t/sf/golden.txt --stall 2>&1 | FileCheck %s --check-prefix=STALL
+#
+# A virtual memory: size_vmem.sv's leaves (Driver/Inputs/size_vmem, writes
+# only out of the reset) with their RAMs kept outside the simulator
+# (--virtual-memories) and a run-time size of them, at 16, 4, 8 and 16 again.
+# The apply resets the controller with the target side (its drain writes
+# back what it took) and leaves the region not placed and its memory as the
+# run before left it; the host restores it (clear) and places it again as
+# after the kernel's reset, then each run matches the RTL built at its
+# depth. With --keep the host does not restore it: the rows the run before
+# wrote show, and every run after the first mismatches. Then the same with a
+# host cache in the controller (dirty rows written back by the drain), and
+# with a static port in the controller's place (foldsim --vmem-controller
+# vport: foldsim_vport_ctl, its zero fill).
+# RUN: foldsim --srcs size_vmem.f --top Kern --out %t/v8 --static --env-sinks host_rsp_valid,host_rsp_data,running --virtual-memories ram --models-only --define DEPTH=8 Leaf > %t/v8.log 2>&1
+# RUN: foldsim --srcs size_vmem.f --top Kern --out %t/v4 --static --env-sinks host_rsp_valid,host_rsp_data,running --virtual-memories ram --models-only --define DEPTH=4 Leaf > %t/v4.log 2>&1
+# RUN: foldsim --srcs size_vmem.f --top Kern --out %t/sv --static --env-sinks host_rsp_valid,host_rsp_data,running --virtual-memories ram --define DEPTH=16 --runtime-sizes Leaf:DEPTH=16:8=%t/v8/models.mlir,4=%t/v4/models.mlir Leaf > %t/sv.log 2>&1
+# RUN: FileCheck %s --check-prefix=SVVH < %t/sv/foldsim_sim.vh
+# RUN: cp -r %t/sv %t/svc
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest kern.toml --gen %t/sv -o %t/sv/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest kern.toml --gen %t/sv -o %t/sv/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/sv -o %t/sv/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/sv/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_VMEM_COUNT=1" --Mdir %t/sv/obj -o ../host > %t/sv/build.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DDEPTH=16 -f size_vmem.f tb_kern.sv --top-module tb -Mdir %t/sv/r16 > %t/sv/r16.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DDEPTH=4 -f size_vmem.f tb_kern.sv --top-module tb -Mdir %t/sv/r4 > %t/sv/r4.log 2>&1
+# RUN: %verilator --binary -Wno-fatal -Wno-lint --x-initial unique -DDEPTH=8 -f size_vmem.f tb_kern.sv --top-module tb -Mdir %t/sv/r8 > %t/sv/r8.log 2>&1
+# RUN: %t/sv/r16/Vtb +cfg=param_DEPTH=16 > %t/sv/golden.txt
+# RUN: %t/sv/r4/Vtb +cfg=param_DEPTH=4 >> %t/sv/golden.txt
+# RUN: %t/sv/r8/Vtb +cfg=param_DEPTH=8 >> %t/sv/golden.txt
+# RUN: %t/sv/r16/Vtb +cfg=param_DEPTH=16 >> %t/sv/golden.txt
+# RUN: %t/sv/host %t/sv/golden.txt --errors 2>&1 | FileCheck %s --check-prefix=SV
+# RUN: not %t/sv/host %t/sv/golden.txt --keep 2>&1 | FileCheck %s --check-prefix=SVKEEP
+# The refused value beside a virtual memory left unplaced (the simulator
+# waits on both), recovered the same way.
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -DFOLDSIM_CFG_UNCHECKED -j 2 -f %t/sv/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_VMEM_COUNT=1" --Mdir %t/sv/objx -o ../hostx > %t/sv/buildx.log 2>&1
+# RUN: %t/sv/hostx %t/sv/golden.txt --stall 2>&1 | FileCheck %s --check-prefix=SVSTALL
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest kern.toml --gen %t/svc --cache-rows 64 -o %t/svc/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=SVCVH < %t/svc/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest kern.toml --gen %t/svc -o %t/svc/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/svc -o %t/svc/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/svc/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_VMEM_COUNT=1" --Mdir %t/svc/obj -o ../host > %t/svc/build.log 2>&1
+# RUN: %t/svc/host %t/sv/golden.txt 2>&1 | FileCheck %s --check-prefix=SVRUNS
+# RUN: foldsim --srcs size_vmem.f --top Kern --out %t/svp --static --env-sinks host_rsp_valid,host_rsp_data,running --virtual-memories ram --vmem-controller vport --define DEPTH=16 --runtime-sizes Leaf:DEPTH=16:8=%t/v8/models.mlir,4=%t/v4/models.mlir Leaf > %t/svp.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest kern.toml --gen %t/svp -o %t/svp/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest kern.toml --gen %t/svp -o %t/svp/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/svp -o %t/svp/kernel_srcs.f
+# RUN: FileCheck %s --check-prefix=SVPSRCS < %t/svp/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/svp/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_cfg/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_VMEM_COUNT=1" --Mdir %t/svp/obj -o ../host > %t/svp/build.log 2>&1
+# RUN: %t/svp/host %t/sv/golden.txt 2>&1 | FileCheck %s --check-prefix=SVRUNS
+#
+# Static ports, direct (32 on HBM channels) and on the virtual memories'
+# masters (4 beside 2 memories): stand-in simulators (vport_stub.py) given
+# a run-time input's description (Inputs/cfg_kernel/cfg_stub.vh): the
+# kernel's top with the registers elaborates (lint: no error), each port's
+# drain in the apply's.
+# RUN: python3 %S/../Driver/Inputs/flow/vport_stub.py 32 %t/vpd
+# RUN: cat cfg_stub.vh >> %t/vpd/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %S/../Driver/Inputs/flow/vport32.toml --gen %t/vpd -o %t/vpd/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %S/../Driver/Inputs/flow/vport32.toml --gen %t/vpd -o %t/vpd/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/vpd -o %t/vpd/srcs.f
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/vpd/srcs.f > %t/vpd/lint.log 2>&1
+# RUN: not grep -q '^%%Error' %t/vpd/lint.log
+# RUN: %verilator -E -P -DSIMULATION -f %t/vpd/srcs.f --top-module foldsim_afu | FileCheck %s --check-prefix=VPDTOP
+# RUN: grep -v hbm_direct %S/../Driver/Inputs/flow/vport32.toml > %t/plain.toml
+# RUN: python3 %S/../Driver/Inputs/flow/vport_stub.py 4 %t/vpm 2
+# RUN: cat cfg_stub.vh >> %t/vpm/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/vpm --vmem-masters 3 -o %t/vpm/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/plain.toml --gen %t/vpm -o %t/vpm/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/vpm -o %t/vpm/srcs.f
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/vpm/srcs.f > %t/vpm/lint.log 2>&1
+# RUN: not grep -q '^%%Error' %t/vpm/lint.log
+#
+# Without run-time inputs nothing of it: no FOLDSIM_CFG_* in the header, no
+# `foldscout` in the JSON, no configuration registers in the kernel's sources.
+# RUN: foldsim --srcs count_chain.f --top Kern --out %t/plain --static --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/plain.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAIN < %t/plain/foldsim_sim.vh
+# RUN: not grep -q 'scout"' %t/plain/foldsim_sim.json
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/plain -o %t/plain/kernel_srcs.f
+# RUN: not grep -q foldsim_cfg %t/plain/kernel_srcs.f
+#
+# CCVH: `define FOLDSIM_CFG_COUNT 1
+# CCVH-NEXT: `define FOLDSIM_CFG_0_NAME "count_Leaf"
+# CCVH-NEXT: `define FOLDSIM_CFG_0_W 3
+# CCVH-NEXT: `define FOLDSIM_CFG_0_KIND 0
+# CCVH-NEXT: `define FOLDSIM_CFG_0_MIN 1
+# CCVH-NEXT: `define FOLDSIM_CFG_0_MAX 4
+# CCVH-NEXT: `define FOLDSIM_CFG_0_DEFAULT 4
+# CCVH: `define FOLDSIM_CFG_SIM_PORTS(v) .count_Leaf (v[0 +: 3]),
+# CCVH-NEXT: `define FOLDSIM_CFG_FRAME 5
+# CCVH-NEXT: `define FOLDSIM_CFG_FRAMES 4
+# CCVH-NEXT: `define FOLDSIM_CFG_FRAME_0 3  // Leaf 1
+# CCVH-NEXT: `define FOLDSIM_CFG_FRAME_1 3  // Leaf 2
+# CCVH-NEXT: `define FOLDSIM_CFG_FRAME_2 4  // Leaf 3
+# CCVH-NEXT: `define FOLDSIM_CFG_FRAME_3 5  // Leaf 4
+# CCJSON: {"inputs": [{"name": "count_Leaf", "width": 3, "kind": "count", "of": ["Leaf"], "min": 1, "max": 4, "default": 4}], "frame": 5, "frames": [{"counts": {"Leaf": 1}, "frame": 3}, {"counts": {"Leaf": 2}, "frame": 3}, {"counts": {"Leaf": 3}, "frame": 4}, {"counts": {"Leaf": 4}, "frame": 5}]}
+# SRCS: foldsim_cfg.sv
+# CC: input 0: count, 3 bits, 1..4, default 4, value 4
+# CC-NEXT: count_Leaf=4: MATCH, sum {{[0-9a-f]+}} (RTL {{[0-9a-f]+}}), H 5.00
+# CC-NEXT: count_Leaf=2: MATCH, sum {{[0-9a-f]+}} (RTL {{[0-9a-f]+}}), H 3.00
+# CC-NEXT: count_Leaf=1: MATCH, sum {{[0-9a-f]+}} (RTL {{[0-9a-f]+}}), H 3.00
+# CC-NEXT: count_Leaf=3: MATCH, sum {{[0-9a-f]+}} (RTL {{[0-9a-f]+}}), H 4.00
+# CC-NEXT: applied 4 configurations
+# CC-NEXT: written while running: input 0 = 1: ERROR NOT_HELD, value 3
+# CC-NEXT: then: STATUS busy
+# CC-NEXT: past the most: input 0 = 5: ERROR RANGE, value 3
+# CC-NEXT: below the least: input 0 = 0: ERROR RANGE, value 3
+# CC-NEXT: count_Leaf=3 again: MATCH
+# CC-NEXT: PASSED
+# CA: count_Leaf=4: MATCH
+# CA-NEXT: count_Leaf=2: MATCH
+# CA-NEXT: count_Leaf=1: MATCH
+# CA-NEXT: count_Leaf=3: MATCH
+# CA-NEXT: applied 4 configurations
+# CA-NEXT: PASSED
+# LPVH: `define FOLDSIM_CFG_0_NAME "latency_Unit_fold0"
+# LPVH-NEXT: `define FOLDSIM_CFG_0_W 4
+# LPVH-NEXT: `define FOLDSIM_CFG_0_KIND 1
+# LPVH-NEXT: `define FOLDSIM_CFG_0_MIN 3
+# LPVH-NEXT: `define FOLDSIM_CFG_0_MAX 8
+# LPVH-NEXT: `define FOLDSIM_CFG_0_DEFAULT 8
+# LP: input 0: latency, 4 bits, 3..8, default 8, value 8
+# LP-NEXT: latency_Unit_fold0=8: MATCH
+# LP-NEXT: latency_Unit_fold0=3: MATCH
+# LP-NEXT: latency_Unit_fold0=5: MATCH
+# LP-NEXT: applied 3 configurations
+# LP-NEXT: written while running: input 0 = 3: ERROR NOT_HELD, value 5
+# LP-NEXT: then: STATUS busy
+# LP-NEXT: past the most: input 0 = 9: ERROR RANGE, value 5
+# LP-NEXT: below the least: input 0 = 2: ERROR RANGE, value 5
+# LP-NEXT: latency_Unit_fold0=5 again: MATCH
+# LP-NEXT: PASSED
+# SFVH: `define FOLDSIM_CFG_0_NAME "param_DEPTH"
+# SFVH-NEXT: `define FOLDSIM_CFG_0_W 5
+# SFVH-NEXT: `define FOLDSIM_CFG_0_KIND 3
+# SFVH-NEXT: `define FOLDSIM_CFG_0_MIN 4
+# SFVH-NEXT: `define FOLDSIM_CFG_0_MAX 16
+# SFVH-NEXT: `define FOLDSIM_CFG_0_DEFAULT 16
+# SFVH-NEXT: `define FOLDSIM_CFG_0_NVALUES 3
+# SFVH-NEXT: `define FOLDSIM_CFG_0_VALUES 4, 8, 16
+# SFVH: `define FOLDSIM_CFG_VALUES {32'd16, 32'd8, 32'd4}
+# SFJSON: "inputs": [{"name": "param_DEPTH", "width": 5, "kind": "size", "of": ["Fifo.DEPTH_k0", "Fifo.DEPTH_k1", "Fifo.DEPTH_k2", "Fifo.DEPTH_k3"], "min": 4, "max": 16, "default": 16, "values": [4, 8, 16]}]
+# SF: input 0: size, 5 bits, 4..16 (4/8/16), default 16, value 16
+# SF-NEXT: param_DEPTH=16: MATCH
+# SF-NEXT: param_DEPTH=4: MATCH
+# SF-NEXT: param_DEPTH=8: MATCH
+# SF-NEXT: applied 3 configurations
+# SF-NEXT: written while running: input 0 = 4: ERROR NOT_HELD, value 8
+# SF-NEXT: then: STATUS busy
+# SF-NEXT: past the most: input 0 = 17: ERROR RANGE, value 8
+# SF-NEXT: below the least: input 0 = 3: ERROR RANGE, value 8
+# SF-NEXT: not listed: input 0 = 5: ERROR RANGE, value 8
+# SF-NEXT: param_DEPTH=8 again: MATCH
+# SF-NEXT: PASSED
+# SVVH: `define FOLDSIM_VMEM_COUNT 1
+# SVVH: `define FOLDSIM_CFG_0_NAME "param_DEPTH"
+# SV: virtual memories: 4096 bytes
+# SV-NEXT: input 0: size, 5 bits, 4..16 (4/8/16), default 16, value 16
+# SV-NEXT: param_DEPTH=16: MATCH
+# SV-NEXT: param_DEPTH=4: MATCH
+# SV-NEXT: param_DEPTH=8: MATCH
+# SV-NEXT: param_DEPTH=16: MATCH
+# SV-NEXT: applied 4 configurations
+# SV-NEXT: written while running: input 0 = 4: ERROR NOT_HELD, value 16
+# SV-NEXT: then: STATUS busy
+# SV-NEXT: past the most: input 0 = 17: ERROR RANGE, value 16
+# SV-NEXT: below the least: input 0 = 3: ERROR RANGE, value 16
+# SV-NEXT: not listed: input 0 = 5: ERROR RANGE, value 16
+# SV-NEXT: param_DEPTH=16 again: MATCH
+# SV-NEXT: PASSED
+# STALL: applied 3 configurations
+# STALL-NEXT: refused value: input 0 = 5: taken
+# STALL-NEXT: then: busy, target cycles stopped
+# STALL-NEXT: hold: HELD, target taking no step
+# STALL-NEXT: param_DEPTH=8 after it: MATCH
+# STALL-NEXT: PASSED
+# SVSTALL: applied 4 configurations
+# SVSTALL-NEXT: refused value: input 0 = 5: taken
+# SVSTALL-NEXT: then: busy, target cycles stopped
+# SVSTALL-NEXT: hold: HELD, target taking no step
+# SVSTALL-NEXT: param_DEPTH=16 after it: MATCH
+# SVSTALL-NEXT: PASSED
+# SVKEEP: param_DEPTH=16: MATCH
+# SVKEEP-NEXT: param_DEPTH=4: MISMATCH
+# SVKEEP-NEXT: param_DEPTH=8: MISMATCH
+# SVKEEP-NEXT: param_DEPTH=16: MISMATCH
+# SVKEEP: FAILED
+# SVCVH: `define FOLDSIM_VMEM_0_CACHE_ROWS 64
+# SVPSRCS: foldsim_vport_ctl.sv
+# SVRUNS: param_DEPTH=16: MATCH
+# SVRUNS-NEXT: param_DEPTH=4: MATCH
+# SVRUNS-NEXT: param_DEPTH=8: MATCH
+# SVRUNS-NEXT: param_DEPTH=16: MATCH
+# SVRUNS-NEXT: applied 4 configurations
+# SVRUNS-NEXT: PASSED
+# VPDTOP: foldsim_vport
+# VPDTOP: .reset (vm_reset)
+# PLAIN-NOT: FOLDSIM_CFG

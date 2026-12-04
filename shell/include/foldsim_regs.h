@@ -175,6 +175,53 @@ enum {
 #define FOLDSIM_RST_STATUS_CTL_LOST  (1u << 13)  // a control-endpoint access timed out (answered here)
 #define FOLDSIM_RST_STATUS_COUNT(s)  ((s) >> 16)
 
+// FoldScout's configuration registers (shell/rtl/foldsim_cfg.sv), in a kernel whose simulator has run-time inputs
+// (instance counts, pipeline latencies, reset chains' depths, sizes, inputs: foldsim_sim.json `foldscout`, whose
+// `inputs` are input i in order). From FOLDSIM_REG_CFG_BASE of the control port (16 address bits). A kernel without
+// them: the control endpoint decodes 12 bits, so CFG_INFO reads FOLDSIM_ID there; FOLDSIM_CFG_PRESENT tells.
+//
+// A configuration: set CFG_CTRL hold and wait for CFG_STATUS HELD (at once: no target cycle is needed, so a simulator
+// that takes no step -- one refusing a value, stalled, waiting on memory -- is configured all the same; the target is
+// in reset from its next cycle, TARGET_HELD); write the values; clear hold, which applies them, again needing no target
+// cycle (the kernel's target side reset with them, as the
+// kernel's reset does: the simulator, the memory endpoints, the control endpoint's tokens and current command; the
+// target's reset counted again from its start; the virtual memories' controllers and static ports reset too, their
+// dirty rows written back); wait for APPLYING to clear (every controller drained). Device memory then holds what the
+// previous configuration left: restore the target's image as after the kernel's reset, and, with virtual memories or
+// static ports, place their region again (VMEM_BASE_LO, VMEM_BASE_HI; VMEM_ZERO once it is clear), since the apply
+// unplaces it as the kernel's reset does; then STATUS BUSY covers the target's reset. A value written while the
+// target is not held, or one not legal, is ignored and sets ERROR with its cause.
+#define FOLDSIM_REG_CFG_BASE      0x3000u
+#define FOLDSIM_REG_CFG_INFO      0x3000u  // read: [15:0] inputs, [23:16] version, [31:24] FOLDSIM_CFG_MAGIC
+#define FOLDSIM_REG_CFG_CTRL      0x3004u  // [0] hold the target in reset; clearing it applies the values
+#define FOLDSIM_REG_CFG_STATUS    0x3008u  // read: FOLDSIM_CFG_STATUS_*; write 1s to clear ERROR and its causes
+#define FOLDSIM_REG_CFG_APPLIES   0x300Cu  // read: configurations applied since the kernel's reset
+#define FOLDSIM_REG_CFG_VALUE(i)  (0x3100u + 4u * (i))   // input i's value (the next apply's), i < 64
+#define FOLDSIM_REG_CFG_DESC(i, w) (0x3200u + 16u * (i) + 4u * (w))  // input i's descriptor word w (read)
+#define FOLDSIM_REG_CFG_LIST(k)   (0x3800u + 4u * (k))   // listed value k (read), k < 256
+#define FOLDSIM_CFG_MAGIC         0xC5u
+#define FOLDSIM_CFG_PRESENT(info) (((info) >> 24) == FOLDSIM_CFG_MAGIC)
+#define FOLDSIM_CFG_INPUTS(info)  ((info) & 0xffffu)
+#define FOLDSIM_CFG_CTRL_HOLD     0x1u
+#define FOLDSIM_CFG_STATUS_HELD      0x1u   // hold is set: values may be written
+#define FOLDSIM_CFG_STATUS_APPLYING  0x2u   // the values are being applied
+#define FOLDSIM_CFG_STATUS_ERROR     0x4u   // sticky: a value written was ignored, because
+#define FOLDSIM_CFG_STATUS_NOT_HELD  0x8u   //   hold was not set (or a value was being applied),
+#define FOLDSIM_CFG_STATUS_RANGE     0x10u  //   or it was not legal
+#define FOLDSIM_CFG_STATUS_TARGET_HELD 0x20u  // a target cycle in reset has come since hold (a report only)
+// Descriptor words: 0 FOLDSIM_CFG_DESC_*(w0), 1 least legal value, 2 most, 3 default (the design as elaborated).
+#define FOLDSIM_CFG_DESC_WIDTH(w)   ((w) & 0xffu)          // bits
+#define FOLDSIM_CFG_DESC_KIND(w)    (((w) >> 8) & 0xfu)    // FOLDSIM_CFG_KIND_*
+#define FOLDSIM_CFG_DESC_NVALUES(w) (((w) >> 16) & 0xffu)  // listed values (0: any in the range)
+#define FOLDSIM_CFG_DESC_VOFF(w)    (((w) >> 24) & 0xffu)  // the first in CFG_LIST
+enum {
+  FOLDSIM_CFG_KIND_COUNT,    // count_<model>: the model's instances
+  FOLDSIM_CFG_KIND_LATENCY,  // latency_<model>_fold<k>: a folded pipeline's latency, target cycles
+  FOLDSIM_CFG_KIND_CHAIN,    // latency_<model>_chain<c>: a reset chain group's depth
+  FOLDSIM_CFG_KIND_SIZE,     // param_<NAME>: a size parameter's value, one of those listed
+  FOLDSIM_CFG_KIND_INPUT     // <model>_<input>, or a port of its own: an input's value
+};
+
 // The profile stream's registers (shell/rtl/foldsim_prof.sv), in a kernel whose simulator was built with --profile
 // (FOLDSIM_PROFILE; foldsim_sim.json `profile`). From FOLDSIM_REG_PROF_BASE of the control port. A kernel without
 // them: PROF_INFO aliases FOLDSIM_REG_ID; FOLDSIM_PROF_PRESENT tells. The stream is the simulator's 64-bit words (a
@@ -182,8 +229,8 @@ enum {
 // MMIO (shell/include/foldsim_prof.h).
 //
 // Sampling: a row of every instance at each target cycle T with ((T ^ PHASE) & MASK) == 0, T counted from the
-// simulator's reset (the kernel's). Set MASK, PHASE and CTRL enable while the target takes no step (stopped:
-// FOLDSIM_REG_CTRL 0). The cut of the cycle the target stopped in
+// simulator's reset (the kernel's, or a FoldScout apply's). Set MASK, PHASE and CTRL enable while the target takes no
+// step (stopped: FOLDSIM_REG_CTRL 0; or held: FOLDSIM_REG_CFG_CTRL hold). The cut of the cycle the target stopped in
 // (T = TCYCLES + 1, TCYCLES as it stopped) may then lack instances that took their state pass of it before they
 // waited for the control endpoint's tokens; every row is exact all the same, and counters are cumulative. The
 // simulator never stalls for the stream: with the FIFO full, rows are dropped and counted (LOST).
