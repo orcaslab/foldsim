@@ -15,6 +15,9 @@ platform, and what to do about it today. The verified results are in
 | 6 | The drain-then-reset has limits of its own | platform |
 | 7 | Kernels built before the drain-then-reset have no RST block | compatibility |
 | 8 | Smaller tooling and repository limits | tooling |
+| 9 | Profile counts over a cycle that starts from uninitialised state | semantics |
+| 10 | What a state restore refuses | semantics |
+| 11 | What a split of a counter into its children's counters refuses | semantics |
 
 ## 1. The 16-SM simulator is slow while its state lives in HBM
 
@@ -212,3 +215,127 @@ itself: a hung one needs the card power-cycled.
   to fix before Vivado is a review rule
   ([beacon_integration.md](beacon_integration.md),
   [CONTRIBUTING.md](../CONTRIBUTING.md)).
+
+## 9. Profile counts over a cycle that starts from uninitialised state
+
+With `--profile` (a FOLDSIM_PROFILE build), an observer that counts what a
+cycle changes (structural `active` and `toggles`, `--profile-structural`)
+compares the state before the cycle with the state after it. Before the
+target's first reset that "before" state is uninitialised: the RTL and the
+simulator each start from their own values (random under Verilator's
+`+verilator+rand+reset+2`), so whether the reset edge changes an instance's
+state is not the design's, and the two counts may differ by that edge.
+
+- From a defined state (zeros: `+verilator+rand+reset+0`) every count is
+  exact against the RTL, cycle by cycle.
+- From random state every count *since the first reset edge* is exact: each
+  row minus its source's count at target cycle 1 equals the RTL's
+  (`test/Simulation/static-profile-vmem-forms.test`, every cycle sampled,
+  with `test/Simulation/Inputs/rows_after.py`).
+
+What to do: read such counts relative to a cycle after the reset (subtract
+the first sample), or start both sides from a defined state.
+
+## 10. What a state restore refuses
+
+`--snapshot-restore` (with `--static`) builds a write engine into the
+simulator that writes every store of target state the fold's map names
+(`foldsim-snapshot-restore`). It also gives the design a hold input,
+`restore_prime` (`foldsim-restore-prime`). `foldsim_snapshot.py restore`
+turns a state into the engine's words. `check --restore` checks the round
+trip, and `--rehold D` holds the restored run again D cycles later and
+reads it out (`test/Simulation/static-snapshot-restore*.test`). Each case
+below is refused by name, not approximated.
+
+- **Restore from the design's own dump when the simulator folds a
+  pipeline.** A folded pipeline's results on their way are its layers
+  before the last, passed through their logic. They are not values in the
+  design's dump, so `check --restore` restores such a simulator only from
+  its own snapshot. It prints "restore from the design: REFUSED: a folded
+  pipeline's results on the way ...".
+- **State the hold cannot keep** (`foldsim-restore-prime`):
+  - an instance of a module without a body
+  - an asynchronous reset
+  - a memory's read-write port
+  - `seq.hlmem`, `seq.fifo` and `seq.shiftreg` state
+  - `sv` operations
+- **Stores the engine cannot write** (`foldsim-snapshot-restore`):
+  - a memory without a write port, or with a read-write port
+  - a simulator in SLR groups
+  - `--copies auto` (in `foldsim.py`)
+- **A memory read through a register the map cannot name.** A memory whose
+  read address is logic of registers' next values is read again in the
+  hold cycle. The hold pass reports those registers (`#through` in
+  `restore_prime.json`), and the memory is restored only if the map has
+  every one of them by name. Any other memory read through a register the
+  model has, and the design has not by name, is refused.
+- **A simulator built with `--hold-at` restored without the state's
+  cycle.** Its count of frames is restored too, so `restore` needs
+  `--frames F`, with F at least 1.
+- **A simulator with spec groups (`--axi-spec`, `--spec-groups`).** It
+  picks each frame's input lane by the fires of the D frames before. A
+  restored simulator would start with its reset's fire history, not the
+  run's, and load the wrong lane in its first D frames. `foldsim` refuses
+  `--snapshot-restore` with spec groups by name. Holding and reading out
+  such a simulator is exact ([shell.md](shell.md), the PROF block).
+- **A hold beyond the run** (`foldsim_snapshot.py check --at F` with F
+  above `--cycles` T). A hold at F needs the target cycles below F, so
+  check refuses such an F by name ("--at F: beyond the run's T cycles").
+  The design's harness refuses `+pause` or `+hold_at` beyond T in the same
+  way. F = T - 1 and F = T are exact. When the design's outputs are
+  registers', every output of the run can leave before frame T - 1 ends.
+  The harness used to end the run then, so it never paused. It now runs on
+  until the simulator has held. The frames below F need no input of cycle T
+  or later.
+
+What to do: restore a simulator with folded pipelines from its own
+snapshot. For the others, the refusal names the instance or store.
+
+## 11. What a split of a counter into its children's counters refuses
+
+With `--profile`, `--split-counters MODULE.REG[:instead],...` names counters
+of the design whose increment adds up events of several child instances
+(a performance counter that adds each core's or bank's event bit). Each
+gets an observer of kind `cnt` per child, labelled `<reg>_<child>`, in the
+same module (`foldsim-lift-counters split`, in
+`lib/Transforms/LiftCounters.cpp`). Its next value is the counter's, with
+the register replaced by the child's counter and each sum cut down to that
+child's terms. The counter's reset, clear and enable are shared, and the
+child's counter has the counter's width and wraps as it does, so at every
+sample the children's counters add up to the counter modulo 2^width. With
+`:instead` the counter itself is not lifted. Nothing is split without the
+switch. Each child's counter is exact against the RTL's own count of that
+child's events. `foldsim_profile.py
+refgen --split-ref FORMAT` names the bench's reference register beside the
+counter (by default `<counter>__<child>`).
+
+A term is a child's when its logic in the module (through the module's
+registers, bit by bit through concatenations and extractions) reads the
+ports of that one instance. A sum is taken apart into terms through sums at
+least the counter's width, narrower sums that cannot overflow (a
+`$countones`), low bits and zero extensions. A clear to zero, from any
+source, is kept: every child's counter is cleared with it. Each case below
+is refused by name, not approximated:
+
+- **No counter of that shape.** Its next value is not itself plus
+  something, through selections.
+- **A reset, clear or load to a value other than zero**, or a nonzero
+  preset. No child has a share of the constant.
+- **A value written into it**, by software or from other state. No child
+  has a share of it.
+- **Its own value selects its next value.** This covers a saturating
+  counter, and one that wraps at a bound of its own (a modulo-10 counter).
+  Each child's counter would select by its own count, not the counter's.
+- **A count down** (a difference), or other arithmetic on its own value.
+- **A term of no child**: the module's own event, or an event of a child
+  flattened into it. A flattened child has no ports left. Make the child's
+  module a class (`--static`) to keep them. A counter of a flattened module
+  is named by its path (`Top.m0/busy`). Its children, if classes, are still
+  instances.
+- **A term two children share** (`a.ev & b.ev`, or the output of a
+  flattened module that ORs two of its leaves' events).
+- **A term read through a memory.** Whose child the memory's word holds is
+  not known.
+
+What to do: split counters whose terms are each one child's event. For a
+shared or own term, count it with a counter of its own in the RTL.
