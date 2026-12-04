@@ -1,0 +1,73 @@
+# REQUIRES: verilator, foldscout_pr
+# A class's backends as reconfigurable regions (FOLDSCOUT_PR,
+# foldsim --reconfigurable; Driver/Inputs/rc_backends: a unit with three
+# implementations of one interface, each a module of its own name picked by
+# BK, of latency 1, 3 and 2 and other state -- an accumulator, three stage
+# registers, a memory -- and a parent whose valid pipe follows the latency).
+# --class-backends makes each backend the class Mac at its value; the union of
+# the values is checked at each value before the build, then cut at the
+# class's copy: the static part (foldsim_sim.sv, the copy external) and one
+# region a backend, of the same ports. Each region beside the one static part
+# matches the RTL of its own backend, also with stalled channels; a region
+# that is not the backend param_BK holds starts no frame (the guard).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rc_backends
+# RUN: foldsim --srcs top.f --top Top --out %t/a1 --static --models-only --alternative-of BK --define BK=1 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out Mac > %t/a1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a2 --static --models-only --alternative-of BK --define BK=2 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out Mac > %t/a2.log 2>&1
+# RUN: FileCheck %s --check-prefix=ALT < %t/a1.log
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --define BK=0 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir --reconfigurable Mac Mac > %t/r.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/r.log
+# RUN: FileCheck %s --check-prefix=STATIC < %t/r/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBK=0 -Mdir %t/f0 %S/Inputs/tb_enable_ref.sv top.sv > %t/f0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBK=1 -Mdir %t/f1 %S/Inputs/tb_enable_ref.sv top.sv > %t/f1.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBK=2 -Mdir %t/f2 %S/Inputs/tb_enable_ref.sv top.sv > %t/f2.log 2>&1
+# RUN: %t/f0/Vtb_enable_ref +seed=0 +out=%t/f_0_0.txt > /dev/null
+# RUN: %t/f1/Vtb_enable_ref +seed=1 +out=%t/f_1_1.txt > /dev/null
+# RUN: %t/f2/Vtb_enable_ref +seed=2 +out=%t/f_2_2.txt > /dev/null
+# RUN: %t/f2/Vtb_enable_ref +seed=3 +out=%t/f_2_3.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/s0 %S/Inputs/tb_enable.sv %t/r/foldsim_sim.sv %t/r/regions/Mac/BK_0/Mac_static.sv > %t/s0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/s1 %S/Inputs/tb_enable.sv %t/r/foldsim_sim.sv %t/r/regions/Mac/BK_1/Mac_static.sv > %t/s1.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/s2 %S/Inputs/tb_enable.sv %t/r/foldsim_sim.sv %t/r/regions/Mac/BK_2/Mac_static.sv > %t/s2.log 2>&1
+# RUN: %t/s0/Vtb +verilator+rand+reset+2 +segments=1 +v0=0 +ref0=%t/f_0_0.txt +s0=0 | FileCheck %s --check-prefix=M0
+# RUN: %t/s0/Vtb +verilator+rand+reset+2 +verilator+seed+5 +segments=1 +v0=0 +ref0=%t/f_0_0.txt +s0=0 +stall=40 | FileCheck %s --check-prefix=M0
+# RUN: %t/s1/Vtb +verilator+rand+reset+2 +segments=1 +v0=1 +ref0=%t/f_1_1.txt +s0=1 | FileCheck %s --check-prefix=M1
+# RUN: %t/s1/Vtb +verilator+rand+reset+2 +verilator+seed+6 +segments=1 +v0=1 +ref0=%t/f_1_1.txt +s0=1 +stall=40 | FileCheck %s --check-prefix=M1
+# RUN: %t/s2/Vtb +verilator+rand+reset+2 +segments=2 +v0=2 +ref0=%t/f_2_2.txt +s0=2 +v1=2 +ref1=%t/f_2_3.txt +s1=3 | FileCheck %s --check-prefix=M2
+# RUN: %t/s2/Vtb +verilator+rand+reset+2 +verilator+seed+7 +segments=1 +v0=2 +ref0=%t/f_2_3.txt +s0=3 +stall=40 | FileCheck %s --check-prefix=M2
+# The region of BK=2 while param_BK holds 1: no frame starts.
+# RUN: %t/s2/Vtb +segments=1 +v0=1 +ref0=%t/f_1_1.txt +s0=1 | FileCheck %s --check-prefix=GUARD
+# With two copies of the class (--copies Mac:2: copy modules Mac_static and Mac_copy1_static), both are cut:
+# each region holds both copies of its backend.
+# RUN: foldsim --srcs top.f --top Top --out %t/k --static --copies Mac:2 --define BK=0 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir --reconfigurable Mac Mac > %t/k.log 2>&1
+# RUN: FileCheck %s --check-prefix=COPIES < %t/k.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/k1 %S/Inputs/tb_enable.sv %t/k/foldsim_sim.sv %t/k/regions/Mac/BK_1/Mac_static.sv %t/k/regions/Mac/BK_1/Mac_copy1_static.sv > %t/k1.log 2>&1
+# RUN: %t/k1/Vtb +verilator+rand+reset+2 +verilator+seed+8 +segments=1 +v0=1 +ref0=%t/f_1_1.txt +s0=1 +stall=30 | FileCheck %s --check-prefix=M1
+# A backend with an input more (Mac_bad, BK=3): the others are given it, unread, zero at their instances; its
+# region matches its RTL (the input a select of the values' drives: here one more frame, its drive is late).
+# RUN: foldsim --srcs top.f --top Top --out %t/a3 --static --models-only --alternative-of BK --define BK=3 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out Mac > %t/a3.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --define BK=0 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out --runtime-enables BK=0:3=%t/a3/flat.mlir --reconfigurable Mac Mac > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=PAD < %t/p.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBK=3 -Mdir %t/f3 %S/Inputs/tb_enable_ref.sv top.sv > %t/f3.log 2>&1
+# RUN: %t/f3/Vtb_enable_ref +seed=3 +out=%t/f_3_3.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/p3 %S/Inputs/tb_enable.sv %t/p/foldsim_sim.sv %t/p/regions/Mac/BK_3/Mac_static.sv > %t/p3.log 2>&1
+# RUN: %t/p3/Vtb +verilator+rand+reset+2 +verilator+seed+9 +segments=1 +v0=3 +ref0=%t/f_3_3.txt +s0=3 +stall=30 | FileCheck %s --check-prefix=M3
+# A backend with an output more (Mac_out, BK=4): refused by name.
+# RUN: foldsim --srcs top.f --top Top --out %t/a4 --static --models-only --alternative-of BK --define BK=4 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out Mac > %t/a4.log 2>&1
+# RUN: not foldsim --srcs top.f --top Top --out %t/b --static --define BK=0 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out --runtime-enables BK=0:4=%t/a4/flat.mlir --reconfigurable Mac Mac > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=BAD < %t/b.log
+
+# ALT: foldsim: --class-backends: Mac_pipe elaborated here, as Mac
+# LOG: --runtime-enables: BK=0: the united design with 0 selected is the design elaborated at BK=0
+# LOG: --runtime-enables: BK=1: the united design with 1 selected is the design elaborated at BK=1
+# LOG: --runtime-enables: BK=2: the united design with 2 selected is the design elaborated at BK=2
+# LOG: foldsim: --reconfigurable Mac: the static part in {{.*}} (copies Mac_static x1), a region a value of BK: 0 ({{[0-9]+}} registers, 1 memories), 1 ({{[0-9]+}} registers, 3 memories), 2 ({{[0-9]+}} registers, 4 memories)
+# STATIC-NOT: {{^}}module Mac_static
+# STATIC: Mac_static Mac_copy (
+# M0: MATCH segment 0 at 0: 297 cycles in {{[0-9]+}} host cycles
+# M1: MATCH segment 0 at 1: 297 cycles in {{[0-9]+}} host cycles
+# M2: MATCH segment 0 at 2: 297 cycles
+# GUARD: TIMEOUT segment 0 at 0 tokens
+# COPIES: foldsim: --reconfigurable Mac: the static part in {{.*}} (copies Mac_static x1, Mac_copy1_static x1)
+# PAD: foldsim: --reconfigurable: BK=0: Mac: c (i1), unread, zero at its 4 instance(s)
+# PAD: --runtime-enables: BK=3: the united design with 3 selected is the design elaborated at BK=3
+# M3: MATCH segment 0 at 3: 297 cycles
+# BAD: foldsim: --reconfigurable Mac: refused: the backend at BK=0: {{.*}}outputs are not those of the backend in

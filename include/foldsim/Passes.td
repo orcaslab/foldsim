@@ -3188,6 +3188,53 @@ def BindAlternative : Pass<"foldsim-bind-alternative", "::mlir::ModuleOp"> {
   ];
 }
 
+def ReconfigRegion : Pass<"foldsim-reconfig-region", "::mlir::ModuleOp"> {
+  let summary = "A class's copy as a reconfigurable region: the static part, or one backend's region";
+  let description = [{
+    FOLDSCOUT_PR (ReconfigRegion.cpp): on the simulator of a run-time
+    enable whose values are a class's backends (one interface, any body),
+    cut at the class's copy module `module`, whose input `input`
+    (`foldscout_<param>`) selects the backend. keep=static: the copy module
+    an external module (the part that stays on the FPGA for every backend);
+    keep=all: the same with the union's copy kept; both give the copy an
+    output `foldscout_rm` (its select) and hold `<port>_unlisted` high, so no
+    frame starts, while a copy's `foldscout_rm` differs from the
+    simulator's input `port`. keep=region: the copy module alone, its select
+    the constant `value` and `foldscout_rm` that constant (run the
+    canonicalizer and foldsim-remove-dead-state after it): one backend's
+    region, of the same ports and host-cycle timing as every other's.
+  }];
+  let options = [
+    Option<"moduleName", "module", "std::string", "", "The class's copy module (<class>_static)">,
+    Option<"input", "input", "std::string", "", "The copy's select input (foldscout_<param>)">,
+    Option<"port", "port", "std::string", "", "The simulator's input of the enable (param_<param>)">,
+    Option<"keep", "keep", "std::string", "\"static\"", "static, all or region">,
+    Option<"value", "value", "int64_t", "0", "keep=region: the backend's value">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect", "circt::sv::SVDialect"];
+}
+
+def PadInputs : Pass<"foldsim-pad-inputs", "::mlir::ModuleOp"> {
+  let summary = "A class's backend given the inputs another backend has and it lacks, unread";
+  let description = [{
+    FOLDSCOUT_PR (ReconfigRegion.cpp), with --reconfigurable: backends of one
+    class whose outputs are the same but whose inputs differ (an input some
+    backends have and others lack) become one interface: the module `module`
+    gets, last, each input that the module of that name in each file of
+    `like` (comma-separated) has and it lacks, of that type; its body reads
+    none of them, and each instance of it drives them with zeros. An input
+    of one name must have one type, and the outputs must be the same, or the
+    pass refuses by name. The module computes what it did: the new inputs
+    are read by nothing.
+  }];
+  let options = [
+    Option<"moduleName", "module", "std::string", "", "The class's module">,
+    Option<"like", "like", "std::string", "", "The other backends' designs (files, comma-separated)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect", "circt::sv::SVDialect"];
+}
+
 def TieSelector : Pass<"foldsim-tie-selector", "::mlir::ModuleOp"> {
   let summary = "The selected value of an enable a run-time input of the models that read it";
   let description = [{

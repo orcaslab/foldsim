@@ -37,6 +37,9 @@ if str(config.foldscout).upper() in ("ON", "1", "TRUE", "YES"):
 # FOLDSCOUT_MULTISCHED (an extension of FoldScout at configuration): separate schedules for run-time enables.
 if str(getattr(config, "foldscout_multisched", "")).upper() in ("ON", "1", "TRUE", "YES"):
     config.available_features.add("foldscout_multisched")
+# FOLDSCOUT_PR (an extension of FoldScout at configuration): a class's backends as reconfigurable regions.
+if str(getattr(config, "foldscout_pr", "")).upper() in ("ON", "1", "TRUE", "YES"):
+    config.available_features.add("foldscout_pr")
 
 # The simulation tests build a simulator with firtool and run it with
 # Verilator (FOLDSIM_VERILATOR at configuration).

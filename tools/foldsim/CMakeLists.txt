@@ -23,6 +23,11 @@ if(FOLDSCOUT_ENABLE)
   # The simulator FoldScout built, run against the RTL at every value of its run matrix.
   configure_file(foldscout_gate.py ${CMAKE_BINARY_DIR}/bin/foldscout_gate.py COPYONLY)
   install(PROGRAMS foldscout_gate.py DESTINATION bin)
+  # FOLDSCOUT_PR: a reconfigurable class resident and as partial regions, priced side by side.
+  if(FOLDSCOUT_PR)
+    configure_file(reconfig_compare.py ${CMAKE_BINARY_DIR}/bin/reconfig_compare.py COPYONLY)
+    install(PROGRAMS reconfig_compare.py DESTINATION bin)
+  endif()
 endif()
 if(NOT FOLDSCOUT_ENABLE)
   file(REMOVE ${CMAKE_BINARY_DIR}/bin/foldscout ${CMAKE_BINARY_DIR}/bin/foldscout_overhead.py

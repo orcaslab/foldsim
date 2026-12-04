@@ -7,6 +7,7 @@ config.foldsim_tools_dir = "@CMAKE_BINARY_DIR@/bin"
 config.verilator = "@FOLDSIM_VERILATOR@"
 config.foldscout = "@FOLDSCOUT_ENABLE@"
 config.foldscout_multisched = "@FOLDSCOUT_MULTISCHED@"
+config.foldscout_pr = "@FOLDSCOUT_PR@"
 config.foldsim_profile = "@FOLDSIM_PROFILE@"
 config.foldsim_hbm_lanes = "@FOLDSIM_HBM_LANES@"
 
