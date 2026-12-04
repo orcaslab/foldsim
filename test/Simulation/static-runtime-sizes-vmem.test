@@ -1,0 +1,52 @@
+# REQUIRES: verilator, foldscout
+# A run-time size of a virtual memory. Four leaves, each with a RAM of DEPTH
+# rows read through a register (Driver/Inputs/size_vmem), the RAM kept outside
+# the simulator (--virtual-memories): `foldscout --param DEPTH=4,8,16` finds
+# the depth a size of Leaf (the row fields' bits follow it: a mask), checks
+# each value and builds the simulator at 16 rows. The memory's ports and its
+# controller are the 16-row memory's, whatever the depth run: a row is
+# base + (row * INSTANCES + instance), the rows of a smaller depth are the
+# first of every instance (row a of the design is row a here), so a depth d
+# uses the first d * INSTANCES rows of the region and nothing of the
+# controller changes. Against the controller's model (Inputs/tb_vmem.sv, 16
+# rows an instance), which fails the run on a request of a row at or past the
+# depth (ROWLIMIT): the simulator matches the design built at each depth, at
+# any response latency, with stalled channels and a controller out of room.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/size_vmem
+# RUN: foldscout --param DEPTH=4,8,16 --virtual-memories ram --srcs top.f --top Top --out %t/sim Leaf > %t/scout.log 2>&1
+# RUN: FileCheck %s --check-prefix=SCOUT < %t/scout.log
+# RUN: FileCheck %s --check-prefix=VH < %t/sim/foldsim_sim.vh
+# RUN: FileCheck %s --check-prefix=PLAN < %t/sim/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DDEPTH=4 -DRTPORT=param_DEPTH -DRTVAL=4 -DROWLIMIT=4 -Mdir %t/obj4 %S/Inputs/tb_vmem.sv top.sv %t/sim/foldsim_sim.sv > %t/build4.log 2>&1
+# RUN: %t/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=1 | FileCheck %s --check-prefix=FAST
+# RUN: %t/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=1 +hi=30 +stall=20 | FileCheck %s
+# RUN: %t/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=60 +full=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DDEPTH=8 -DRTPORT=param_DEPTH -DRTVAL=8 -DROWLIMIT=8 -Mdir %t/obj8 %S/Inputs/tb_vmem.sv top.sv %t/sim/foldsim_sim.sv > %t/build8.log 2>&1
+# RUN: %t/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=1 | FileCheck %s --check-prefix=FAST
+# RUN: %t/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=1 +hi=30 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DDEPTH=16 -DRTPORT=param_DEPTH -DRTVAL=16 -DROWLIMIT=16 -Mdir %t/obj16 %S/Inputs/tb_vmem.sv top.sv %t/sim/foldsim_sim.sv > %t/build16.log 2>&1
+# RUN: %t/obj16/Vtb +verilator+rand+reset+0 +verilator+seed+6 +lo=1 | FileCheck %s --check-prefix=FAST
+# RUN: %t/obj16/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=1 +hi=30 +stall=20 | FileCheck %s
+# The simulator run at 8 rows against the design of 4: rows past the first 4
+# are requested, and the outputs differ.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DDEPTH=4 -DRTPORT=param_DEPTH -DRTVAL=8 -DROWLIMIT=4 -Mdir %t/objx %S/Inputs/tb_vmem.sv top.sv %t/sim/foldsim_sim.sv > %t/buildx.log 2>&1
+# RUN: %t/objx/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=1 | FileCheck %s --check-prefix=PAST
+# With bubbles.
+# RUN: foldscout --param DEPTH=4,8,16 --virtual-memories ram --bubbles --srcs top.f --top Top --out %t/bub Leaf > %t/bub.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DDEPTH=8 -DRTPORT=param_DEPTH -DRTVAL=8 -DROWLIMIT=8 -DBUBBLES -Mdir %t/objb %S/Inputs/tb_vmem.sv top.sv %t/bub/foldsim_sim.sv > %t/buildb.log 2>&1
+# RUN: %t/objb/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=1 +hi=30 +bubble=30 +stall=10 | FileCheck %s
+# SCOUT: foldscout: DEPTH = 4,8,16: a size of Leaf
+# SCOUT-NEXT: foldscout: Leaf: mask DEPTH_k0 (4 bits): 4: 3, 8: 7, 16: 15
+# SCOUT-NEXT: foldscout: Leaf: memory ram: 4: 4 x 8, 8: 8 x 8, 16: 16 x 8
+# SCOUT-NEXT: foldscout: DEPTH=4: Leaf with the constants of 4 bound: the design's at DEPTH=4
+# The memory outside the simulator is the 16-row one.
+# VH: `define FOLDSIM_VMEM_COUNT 1
+# VH: `define FOLDSIM_VMEM_0_IW 2
+# VH: `define FOLDSIM_VMEM_0_AW 4
+# VH: `define FOLDSIM_VMEM_0_DW 8
+# VH: `define FOLDSIM_VMEM_0_INSTANCES 4
+# PLAN: runtime input Leaf:DEPTH_k0 (4 bits): param_DEPTH = 16: 15, 4: 3, 8: 7
+# FAST: {{^}}MATCH 196 cycles in 2000 host cycles, H 10.00
+# CHECK: {{^}}MATCH
+# PAST: {{^}}RANGE: a request of a row past the first 4
+# PAST-NEXT: {{^}}MISMATCH

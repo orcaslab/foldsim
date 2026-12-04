@@ -1,0 +1,34 @@
+# REQUIRES: foldscout
+# Thresholds a design takes on a size (Inputs/size_threshold, the queue of
+# Inputs/size_queue): each is refused by name at the values past it, with
+# the operations that differ, and nothing is built.
+#
+# A generate branch that changes only at depth 1 (a queue of one entry is
+# its entry alone): depth 1 is refused, the others hold; --restrict builds
+# the simulator of those.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/size_threshold
+# RUN: not foldscout --param DEPTH=1,3,5,8 --srcs top.f --top Top --out %t/one Queue > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=ONE < %t/one.log
+# RUN: not ls %t/one/foldsim_sim.sv
+# RUN: foldscout --param DEPTH=1,3,5,8 --restrict --srcs top.f --top Top --out %t/held Queue > %t/held.log 2>&1
+# RUN: FileCheck %s --check-prefix=HELD < %t/held/schedule.txt
+# The storage switching from registers (up to 4 entries, each written where
+# the write pointer is) to a memory: the depths kept in registers are
+# refused (and the check's narrowing takes a register array as it is).
+# RUN: not foldscout --param DEPTH=3,4,5,8 --define REGS_BELOW=4 --srcs top.f --top Top --out %t/regs Queue > %t/regs.log 2>&1
+# RUN: FileCheck %s --check-prefix=REGS < %t/regs.log
+# RUN: not ls %t/regs/foldsim_sim.sv
+# ONE: foldscout: DEPTH=1: Queue is not the same logic as at DEPTH=8:
+# ONE-NEXT: foldscout:     DEPTH=1: `%one.r = seq.firreg {{.*}}` where DEPTH=8 has `{{.*}}seq.firmem.read_port %many.mem{{.*}}` (from output 'dout')
+# ONE: foldscout: DEPTH=1: refused: nor is it the generalized model at the constants the other values suggest
+# ONE: foldscout: DEPTH=3: Queue with the constants of 3 bound: the design's at DEPTH=3
+# ONE: foldscout: DEPTH=8: Queue with the constants of 8 bound: the design's at DEPTH=8
+# ONE: foldscout: DEPTH does not act as a size at DEPTH=1 (it does at 3,5,8: --param DEPTH=3,5,8, or --restrict): no simulator built
+# HELD: runtime input Queue:DEPTH_k0 ({{[0-9]+}} bits): param_DEPTH = 8: 7, {{.*}}3: 3
+# REGS: foldscout: DEPTH=3: Queue is not the same logic as at DEPTH=8:
+# REGS-NEXT: foldscout:     DEPTH=3: `{{.*}}hw.array_get %regs.r{{.*}}` where DEPTH=8 has `{{.*}}seq.firmem.read_port %ram.mem{{.*}}` (from output 'dout')
+# REGS: foldscout: DEPTH=4: Queue is not the same logic as at DEPTH=8:
+# REGS: foldscout: DEPTH=3: refused: nor is it the generalized model at the constants the other values suggest (`{{.*}}seq.firmem.read_port{{.*}}` against `{{.*}}hw.array_get{{.*}}`)
+# REGS: foldscout: DEPTH=4: refused: nor is it the generalized model at the constants the other values suggest
+# REGS: foldscout: DEPTH=5: Queue with the constants of 5 bound: the design's at DEPTH=5
+# REGS: foldscout: DEPTH does not act as a size at DEPTH=3, DEPTH=4 (it does at 5,8: --param DEPTH=5,8, or --restrict): no simulator built

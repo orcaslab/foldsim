@@ -1,0 +1,49 @@
+# REQUIRES: verilator, foldscout
+# Two run-time sizes, one model following both (Driver/Inputs/mix_dep: a
+# pointer through A * B places -- its wrap and its bits no function of A
+# alone or of B alone -- and another model that follows B alone). foldscout
+# finds that the model follows both and generalizes it over their
+# combinations: one key, the combination's number, on the simulator's input
+# param_A__B; the other model on param_B. The combination at which the
+# model is another logic (A = B = 1) is refused by name and, with
+# --restrict, left out: its number is not listed on the input, and the run
+# matrix lists the other 15. The simulator at each row (the first, the
+# middle and the last here; every row was run by hand) matches the design
+# elaborated there, plain and with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/mix_dep
+# RUN: foldscout --param A=1..4 --param B=1..4 --restrict --srcs top.f --top Top --out %t/s Walk Hold > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/s/foldscout.json --verilator %verilator --work %t/run --pick ends %S/Inputs/tb_mix.sv top.sv %t/s/foldsim_sim.sv > %t/run.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP < %t/run.log
+# LOG: foldscout: Walk: its logic follows A, B together
+# LOG: foldscout: A, B: refused at (A=1 B=1); --restrict: the simulator of the 15 combinations that hold
+# LOG: foldscout: run matrix: 15 configurations, inputs param_A__B, param_B
+# PLAN: runtime input Walk:A__B_k0 (3 bits): param_A__B = 15: 4, 1: 1, 2: 1, 3: 1, 4: 2
+# PLAN: runtime port param_A__B: a value not listed starts no frame, param_A__B_unlisted high
+# SWEEP: MATCH row 0 (A=1 B=2): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: MATCH row 7 (A=3 B=1): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: MATCH row 14 (A=4 B=4): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: ALL 3 of 15 configurations match
+#
+# A count beside two bounds the design takes on inputs (Driver/Inputs/mix_tied:
+# every unit's inputs tied to the constants A * B and B): the first constant
+# follows A and B together and is listed by their combination's number on
+# param_A__B, the second by B on param_B; the units' count from 1.
+# RUN: cd %S/../Driver/Inputs/mix_tied
+# RUN: foldscout --param N=1..3 --param A=1..3 --param B=1..3 --srcs top.f --top Top --out %t/t Unit > %t/t.log 2>&1
+# RUN: FileCheck %s --check-prefix=TLOG < %t/t.log
+# RUN: FileCheck %s --check-prefix=TPLAN < %t/t/schedule.txt
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/t/foldscout.json --verilator %verilator --work %t/trun --pick ends %S/Inputs/tb_mix.sv top.sv %t/t/foldsim_sim.sv > %t/trun.log 2>&1
+# RUN: FileCheck %s --check-prefix=TSWEEP < %t/trun.log
+# TLOG: foldscout: Unit: input lim is tied to a constant that follows A, B together
+# TLOG: foldscout: Unit: input lim (8 bits) tied to: 0: 1, 1: 2, 2: 3, 3: 2, 4: 4, 5: 6, 6: 3, 7: 6, 8: 9
+# TLOG: foldscout: Unit: input wrap (8 bits) tied to: 1: 1, 2: 2, 3: 3
+# TLOG: foldscout: run matrix: 27 configurations, inputs count_Unit, param_A__B, param_B
+# TPLAN: runtime count Unit: 1..3
+# TPLAN: runtime input Unit:lim (8 bits): param_A__B = 8: 9, 0: 1, 1: 2, 2: 3, 3: 2, 4: 4, 5: 6, 6: 3, 7: 6
+# TPLAN: runtime input Unit:wrap (8 bits): param_B = 3: 3, 1: 1, 2: 2
+# TSWEEP: MATCH row 0 (N=1 A=1 B=1): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# TSWEEP: MATCH row 13 (N=2 A=2 B=2): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# TSWEEP: MATCH row 26 (N=3 A=3 B=3): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# TSWEEP: ALL 3 of 27 configurations match

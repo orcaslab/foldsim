@@ -1,0 +1,68 @@
+# REQUIRES: verilator, foldscout
+# A run-time pipeline latency: with --runtime-latencies Unit:0:3, the static
+# simulator of four units whose pipelines have 8 stages (a product, then
+# registers of delay alone) takes the latency l on `latency_Unit_fold0` and
+# matches the design built with pipelines of l stages, for every l from 3 to
+# 8. The folded pipeline's copy and its store of results are the 8-stage
+# design's; the latency is the slots the store takes in turn. The frame is
+# the same at every latency. With stalled channels too.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/latency_pipe
+# RUN: foldsim --srcs top.f --top Top --out %t/sim --static --runtime-latencies Unit:0:3 Unit > %t/gen.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/gen.log
+# RUN: FileCheck %s --check-prefix=PORT < %t/sim/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 -Mdir %t/obj3 %S/Inputs/tb_latency.sv top.sv %t/sim/foldsim_sim.sv > %t/build3.log 2>&1
+# RUN: %t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=H5
+# RUN: %t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=4 -Mdir %t/obj4 %S/Inputs/tb_latency.sv top.sv %t/sim/foldsim_sim.sv > %t/build4.log 2>&1
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=5 -Mdir %t/obj5 %S/Inputs/tb_latency.sv top.sv %t/sim/foldsim_sim.sv > %t/build5.log 2>&1
+# RUN: %t/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s --check-prefix=H5
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=7 -Mdir %t/obj7 %S/Inputs/tb_latency.sv top.sv %t/sim/foldsim_sim.sv > %t/build7.log 2>&1
+# RUN: %t/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=60 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=8 -Mdir %t/obj8 %S/Inputs/tb_latency.sv top.sv %t/sim/foldsim_sim.sv > %t/build8.log 2>&1
+# RUN: %t/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s --check-prefix=H5
+# With bubbles (idle slots at the host's rate).
+# RUN: foldsim --srcs top.f --top Top --out %t/bub --static --bubbles --runtime-latencies Unit:0:3 Unit > %t/bub.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=4 -DBUBBLES -Mdir %t/objb %S/Inputs/tb_latency.sv top.sv %t/bub/foldsim_sim.sv > %t/buildb.log 2>&1
+# RUN: %t/objb/Vtb +verilator+rand+reset+2 +verilator+seed+7 +bubble=40 +stall=20 | FileCheck %s
+# A long pipeline: built with 64 stages, run with 2, 17 and 64, its store of
+# results read ahead through a block RAM's register (--fold-store-ram 1: any
+# store) and in distributed RAM (0). The simulator's copy of the pipeline
+# passes the stages of delay alone, so a result lands as soon as the logic
+# allows and the least latency does not grow with the longest.
+# RUN: foldsim --srcs top.f --top Top --out %t/ram --static --define L=64 --fold-store-ram 1 --runtime-latencies Unit:0:2 Unit > %t/ram.log 2>&1
+# RUN: FileCheck %s --check-prefix=RAM < %t/ram.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=2 -Mdir %t/objr2 %S/Inputs/tb_latency.sv top.sv %t/ram/foldsim_sim.sv > %t/buildr2.log 2>&1
+# RUN: %t/objr2/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=17 -Mdir %t/objr17 %S/Inputs/tb_latency.sv top.sv %t/ram/foldsim_sim.sv > %t/buildr17.log 2>&1
+# RUN: %t/objr17/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=64 -Mdir %t/objr64 %S/Inputs/tb_latency.sv top.sv %t/ram/foldsim_sim.sv > %t/buildr64.log 2>&1
+# RUN: %t/objr64/Vtb +verilator+rand+reset+2 +verilator+seed+10 +stall=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/lut --static --define L=64 --fold-store-ram 0 --runtime-latencies Unit:0:2 Unit > %t/lut.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=33 -Mdir %t/objl33 %S/Inputs/tb_latency.sv top.sv %t/lut/foldsim_sim.sv > %t/buildl33.log 2>&1
+# RUN: %t/objl33/Vtb +verilator+rand+reset+2 +verilator+seed+11 +stall=30 | FileCheck %s
+# Stages of delay in registers of their own (Inputs/latency_stages): the
+# copy passes each, its data the placeholder of the one before.
+# RUN: cd %S/../Driver/Inputs/latency_stages
+# RUN: foldsim --srcs top.f --top Top --out %t/stages --static --runtime-latencies Unit:0:3 Unit > %t/stages.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 -Mdir %t/objs3 %S/Inputs/tb_latency.sv top.sv %t/stages/foldsim_sim.sv > %t/builds3.log 2>&1
+# RUN: %t/objs3/Vtb +verilator+rand+reset+2 +verilator+seed+12 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=6 -Mdir %t/objs6 %S/Inputs/tb_latency.sv top.sv %t/stages/foldsim_sim.sv > %t/builds6.log 2>&1
+# RUN: %t/objs6/Vtb +verilator+rand+reset+2 +verilator+seed+13 | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/latency_pipe
+# A latency whose results would land after their first read is refused, with
+# the least that holds; so is a pipeline the model has not.
+# RUN: not foldsim --srcs top.f --top Top --out %t/short --static --runtime-latencies Unit:0:1 Unit > %t/short.log 2>&1
+# RUN: FileCheck %s --check-prefix=SHORT < %t/short.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/none --static --runtime-latencies Unit:1:3 Unit > %t/none.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/none.log
+# PLAN: II = 5
+# PLAN: runtime latency Unit fold0: 3..8 (a store of 7 slots)
+# PORT: input [3:0] latency_Unit_fold0
+# H5: {{^}}MATCH {{[0-9]+}} cycles in {{[0-9]+}} host cycles, H 5.0
+# CHECK: {{^}}MATCH
+# RAM: runtime latency Unit fold0: 2..64 (a store of 63 slots)
+# RAM: fold-store-ram: Unit: 1 stores, 4032 bits; lead 2/1/0: 0/1/0
+# SHORT: runtime-latencies: Unit fold0: a latency of 1 is too short
+# SHORT-SAME: the least is 2
+# NONE: runtime-latencies: no folded pipeline 1 of a model 'Unit'

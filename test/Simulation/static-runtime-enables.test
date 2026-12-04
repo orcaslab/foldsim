@@ -1,0 +1,202 @@
+# REQUIRES: verilator, foldscout
+# A run-time enable (--runtime-enables): a parameter that flips a generate
+# condition is no bound, each value is another circuit. The design is
+# elaborated at every value (--alternative-of: a class absent at a value is
+# left out), the values united into one design (foldsim-union-alternatives:
+# the modules the same at every value one, the others built for every value
+# and the selected one's outputs read, the value a run-time input
+# param_<NAME>), every value checked before anything is built (the united
+# design with a value selected must print as that value's design), and the
+# simulator built once. In one run (tb_enable: the simulator held in reset
+# while its value changes, then the target's own reset) it is switched
+# between values and matched at each against the RTL elaborated there
+# (tb_enable_ref), with stalled channels too.
+#
+# A buffer class present at BUF = 1 only, between two classes the same at
+# both values.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/enable_buf
+# RUN: foldsim --srcs top.f --top Top --out %t/b0 --static --models-only --alternative-of BUF --define BUF=0 Prod Buf Cons > %t/b0.log 2>&1
+# RUN: FileCheck %s --check-prefix=ABSENT < %t/b0.log
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --define BUF=1 --runtime-enables BUF=1:0=%t/b0/flat.mlir Prod Buf Cons > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=BUF < %t/b.log
+# RUN: FileCheck %s --check-prefix=BUFPLAN < %t/b/schedule.txt
+# RUN: FileCheck %s --check-prefix=BUFJSON < %t/b/enables.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBUF=0 -Mdir %t/br0 %S/Inputs/tb_enable_ref.sv top.sv > %t/br0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBUF=1 -Mdir %t/br1 %S/Inputs/tb_enable_ref.sv top.sv > %t/br1.log 2>&1
+# RUN: %t/br0/Vtb_enable_ref +seed=0 +out=%t/b_0_0.txt > /dev/null
+# RUN: %t/br1/Vtb_enable_ref +seed=1 +out=%t/b_1_1.txt > /dev/null
+# RUN: %t/br1/Vtb_enable_ref +seed=2 +out=%t/b_1_2.txt > /dev/null
+# RUN: %t/br0/Vtb_enable_ref +seed=3 +out=%t/b_0_3.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BUF -DPARAM_W=1 -Mdir %t/bs %S/Inputs/tb_enable.sv %t/b/foldsim_sim.sv > %t/bs.log 2>&1
+# RUN: %t/bs/Vtb +verilator+rand+reset+2 +segments=4 +v0=0 +ref0=%t/b_0_0.txt +s0=0 +v1=1 +ref1=%t/b_1_1.txt +s1=1 +v2=1 +ref2=%t/b_1_2.txt +s2=2 +v3=0 +ref3=%t/b_0_3.txt +s3=3 | FileCheck %s --check-prefix=SEG4
+# RUN: %t/bs/Vtb +verilator+rand+reset+2 +verilator+seed+2 +segments=4 +v0=1 +ref0=%t/b_1_1.txt +s0=1 +v1=0 +ref1=%t/b_0_0.txt +s1=0 +v2=0 +ref2=%t/b_0_3.txt +s2=3 +v3=1 +ref3=%t/b_1_2.txt +s3=2 +stall=40 | FileCheck %s --check-prefix=SEG4
+# The value is what the simulator computes: at the other value, the RTL's
+# outputs differ.
+# RUN: %t/bs/Vtb +segments=1 +v0=0 +ref0=%t/b_1_1.txt +s0=1 | FileCheck %s --check-prefix=WRONG
+#
+# A unit's body picked by ALG = 0, 1, 2: four instances folded on one copy,
+# whose body is another at 0 and 1 (a generate branch inside the class: one
+# class with both bodies, the value on its input foldscout_ALG); at 2 a unit
+# of another module with a port more, which the top reads.
+# RUN: cd %S/../Driver/Inputs/enable_unit
+# RUN: foldsim --srcs top.f --top Top --out %t/u0 --static --models-only --alternative-of ALG --define ALG=0 Unit UnitW Acc > %t/u0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/u1 --static --models-only --alternative-of ALG --define ALG=1 Unit UnitW Acc > %t/u1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/u --static --define ALG=2 --runtime-enables ALG=2:0=%t/u0/flat.mlir,1=%t/u1/flat.mlir Unit UnitW Acc > %t/u.log 2>&1
+# RUN: FileCheck %s --check-prefix=UNIT < %t/u.log
+# RUN: FileCheck %s --check-prefix=UNITPLAN < %t/u/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DALG=0 -Mdir %t/ur0 %S/Inputs/tb_enable_ref.sv top.sv > %t/ur0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DALG=1 -Mdir %t/ur1 %S/Inputs/tb_enable_ref.sv top.sv > %t/ur1.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DALG=2 -Mdir %t/ur2 %S/Inputs/tb_enable_ref.sv top.sv > %t/ur2.log 2>&1
+# RUN: %t/ur2/Vtb_enable_ref +seed=0 +out=%t/u_2_0.txt > /dev/null
+# RUN: %t/ur0/Vtb_enable_ref +seed=1 +out=%t/u_0_1.txt > /dev/null
+# RUN: %t/ur1/Vtb_enable_ref +seed=2 +out=%t/u_1_2.txt > /dev/null
+# RUN: %t/ur2/Vtb_enable_ref +seed=3 +out=%t/u_2_3.txt > /dev/null
+# RUN: %t/ur1/Vtb_enable_ref +seed=4 +out=%t/u_1_4.txt > /dev/null
+# RUN: %t/ur0/Vtb_enable_ref +seed=5 +out=%t/u_0_5.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_ALG -DPARAM_W=2 -Mdir %t/us %S/Inputs/tb_enable.sv %t/u/foldsim_sim.sv > %t/us.log 2>&1
+# RUN: %t/us/Vtb +verilator+rand+reset+2 +segments=6 +v0=2 +ref0=%t/u_2_0.txt +s0=0 +v1=0 +ref1=%t/u_0_1.txt +s1=1 +v2=1 +ref2=%t/u_1_2.txt +s2=2 +v3=2 +ref3=%t/u_2_3.txt +s3=3 +v4=1 +ref4=%t/u_1_4.txt +s4=4 +v5=0 +ref5=%t/u_0_5.txt +s5=5 | FileCheck %s --check-prefix=SEG6
+# RUN: %t/us/Vtb +verilator+rand+reset+2 +verilator+seed+3 +segments=6 +v0=0 +ref0=%t/u_0_5.txt +s0=5 +v1=2 +ref1=%t/u_2_3.txt +s1=3 +v2=1 +ref2=%t/u_1_4.txt +s2=4 +v3=0 +ref3=%t/u_0_1.txt +s3=1 +v4=2 +ref4=%t/u_2_0.txt +s4=0 +v5=1 +ref5=%t/u_1_2.txt +s5=2 +stall=30 | FileCheck %s --check-prefix=SEG6
+# A value not listed starts no frame (param_ALG_unlisted).
+# RUN: FileCheck %s --check-prefix=UNLISTED < %t/u/schedule.txt
+#
+# A class whose ports have more bits at one value (8 or 12) is one class, its
+# ports at the most bits, a value's narrower ones zero-extended on the way in
+# and their low bits taken on the way out; a class whose port no one type
+# holds at both values (an array of one or of two) is built apart for each.
+# RUN: cd %S/../Driver/Inputs/enable_width
+# RUN: foldsim --srcs top.f --top Top --out %t/w0 --static --models-only --alternative-of WIDE --define WIDE=0 Lane Tap > %t/w0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/w --static --define WIDE=1 --runtime-enables WIDE=1:0=%t/w0/flat.mlir Lane Tap > %t/w.log 2>&1
+# RUN: FileCheck %s --check-prefix=WIDTH < %t/w/enables.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DWIDE=0 -Mdir %t/wr0 %S/Inputs/tb_enable_ref.sv top.sv > %t/wr0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DWIDE=1 -Mdir %t/wr1 %S/Inputs/tb_enable_ref.sv top.sv > %t/wr1.log 2>&1
+# RUN: %t/wr1/Vtb_enable_ref +seed=0 +out=%t/w_1_0.txt > /dev/null
+# RUN: %t/wr0/Vtb_enable_ref +seed=1 +out=%t/w_0_1.txt > /dev/null
+# RUN: %t/wr1/Vtb_enable_ref +seed=2 +out=%t/w_1_2.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_WIDE -DPARAM_W=1 -Mdir %t/ws %S/Inputs/tb_enable.sv %t/w/foldsim_sim.sv > %t/ws.log 2>&1
+# RUN: %t/ws/Vtb +verilator+rand+reset+2 +segments=3 +v0=1 +ref0=%t/w_1_0.txt +s0=0 +v1=0 +ref1=%t/w_0_1.txt +s1=1 +v2=1 +ref2=%t/w_1_2.txt +s2=2 +stall=30 | FileCheck %s --check-prefix=SEG3
+#
+# Refused by name: the design's ports must be the same at every value (the
+# simulator's channels are its ports: a port of another width at another
+# value); a run not elaborated at its own value.
+# RUN: foldsim --srcs top.f --top Top --out %t/p0 --static --models-only --alternative-of WIDE --define WIDE=0 --define TOPPORT Lane Tap > %t/p0.log 2>&1
+# RUN: not foldsim --srcs top.f --top Top --out %t/p --static --define WIDE=1 --define TOPPORT --runtime-enables WIDE=1:0=%t/p0/flat.mlir Lane Tap > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=TOPPORT < %t/p.log
+# RUN: not ls %t/p/foldsim_sim.sv
+# RUN: not foldsim --srcs top.f --top Top --out %t/n --static --runtime-enables WIDE=1:0=%t/w0/flat.mlir Lane Tap > %t/n.log 2>&1
+# RUN: FileCheck %s --check-prefix=NODEF < %t/n.log
+#
+# A flip whose effect depends on another parameter (enable_dep: HAS puts a
+# buffer in, WB changes its body): foldscout takes the two as one enable of
+# their combinations, param_HAS__WB the combination's number (HAS=0 WB=0: 0,
+# 0 1: 1, 1 0: 2, 1 1: 3), and the simulator matches the RTL at each.
+# RUN: cd %S/../Driver/Inputs/enable_dep
+# RUN: foldscout --param HAS=0,1 --param WB=0,1 --srcs top.f --top Top --out %t/dep Prod Buf Cons > %t/dep.log 2>&1
+# RUN: FileCheck %s --check-prefix=DEP < %t/dep.log
+# RUN: FileCheck %s --check-prefix=DEPJSON < %t/dep/foldscout.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DHAS=0 -DWB=0 -Mdir %t/dr00 %S/Inputs/tb_enable_ref.sv top.sv > %t/dr00.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DHAS=1 -DWB=0 -Mdir %t/dr10 %S/Inputs/tb_enable_ref.sv top.sv > %t/dr10.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DHAS=1 -DWB=1 -Mdir %t/dr11 %S/Inputs/tb_enable_ref.sv top.sv > %t/dr11.log 2>&1
+# RUN: %t/dr11/Vtb_enable_ref +seed=0 +out=%t/d_11_0.txt > /dev/null
+# RUN: %t/dr00/Vtb_enable_ref +seed=1 +out=%t/d_00_1.txt > /dev/null
+# RUN: %t/dr10/Vtb_enable_ref +seed=2 +out=%t/d_10_2.txt > /dev/null
+# RUN: %t/dr00/Vtb_enable_ref +seed=3 +out=%t/d_00_3.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_HAS__WB -DPARAM_W=2 -Mdir %t/ds %S/Inputs/tb_enable.sv %t/dep/foldsim_sim.sv > %t/ds.log 2>&1
+# RUN: %t/ds/Vtb +verilator+rand+reset+2 +segments=5 +v0=3 +ref0=%t/d_11_0.txt +s0=0 +v1=0 +ref1=%t/d_00_1.txt +s1=1 +v2=2 +ref2=%t/d_10_2.txt +s2=2 +v3=1 +ref3=%t/d_00_3.txt +s3=3 +v4=3 +ref4=%t/d_11_0.txt +s4=0 +stall=30 | FileCheck %s --check-prefix=SEG5
+#
+# A flip inside a class that holds classes (enable_nest, --nest: the core's
+# own logic flips, its units are the same): the core's logic model takes the
+# value on its input foldscout_MODE; switched and matched at each value.
+# RUN: cd %S/../Driver/Inputs/enable_nest
+# RUN: foldscout --param MODE=0,1 --enables --nest --srcs top.f --top Top --out %t/nest Core Unit > %t/nest.log 2>&1
+# RUN: FileCheck %s --check-prefix=NEST < %t/nest/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DMODE=0 -Mdir %t/nr0 %S/Inputs/tb_enable_ref.sv top.sv > %t/nr0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DMODE=1 -Mdir %t/nr1 %S/Inputs/tb_enable_ref.sv top.sv > %t/nr1.log 2>&1
+# RUN: %t/nr1/Vtb_enable_ref +seed=0 +out=%t/n_1_0.txt > /dev/null
+# RUN: %t/nr0/Vtb_enable_ref +seed=1 +out=%t/n_0_1.txt > /dev/null
+# RUN: %t/nr1/Vtb_enable_ref +seed=2 +out=%t/n_1_2.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_MODE -DPARAM_W=1 -Mdir %t/ns %S/Inputs/tb_enable.sv %t/nest/foldsim_sim.sv > %t/ns.log 2>&1
+# RUN: %t/ns/Vtb +verilator+rand+reset+2 +segments=3 +v0=1 +ref0=%t/n_1_0.txt +s0=0 +v1=0 +ref1=%t/n_0_1.txt +s1=1 +v2=1 +ref2=%t/n_1_2.txt +s2=2 +stall=30 | FileCheck %s --check-prefix=SEG3
+#
+# A flip beside a run-time count (enable_count: N leaves in a chain, BUF a
+# buffer after it): foldscout checks the count at each value of BUF and the
+# flip at the most leaves; one simulator takes both (count_Leaf, param_BUF),
+# switched through count and value in one run and matched against the RTL
+# at each pair.
+# RUN: cd %S/../Driver/Inputs/enable_count
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --srcs top.f --top Top --out %t/cnt Leaf Buf > %t/cnt.log 2>&1
+# RUN: FileCheck %s --check-prefix=CNT < %t/cnt/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DN=4 -DBUF=1 -Mdir %t/cr41 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr41.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DN=2 -DBUF=0 -Mdir %t/cr20 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr20.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DN=1 -DBUF=1 -Mdir %t/cr11 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr11.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DN=3 -DBUF=0 -Mdir %t/cr30 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr30.log 2>&1
+# RUN: %t/cr41/Vtb_enable_ref +seed=0 +out=%t/c_41.txt > /dev/null
+# RUN: %t/cr20/Vtb_enable_ref +seed=1 +out=%t/c_20.txt > /dev/null
+# RUN: %t/cr11/Vtb_enable_ref +seed=2 +out=%t/c_11.txt > /dev/null
+# RUN: %t/cr30/Vtb_enable_ref +seed=3 +out=%t/c_30.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BUF -DPARAM_W=1 -DCOUNT_PORT=count_Leaf -DCOUNT_W=3 -Mdir %t/cs %S/Inputs/tb_enable.sv %t/cnt/foldsim_sim.sv > %t/cs.log 2>&1
+# RUN: %t/cs/Vtb +verilator+rand+reset+2 +segments=5 +v0=1 +n0=4 +ref0=%t/c_41.txt +s0=0 +v1=0 +n1=2 +ref1=%t/c_20.txt +s1=1 +v2=1 +n2=1 +ref2=%t/c_11.txt +s2=2 +v3=0 +n3=3 +ref3=%t/c_30.txt +s3=3 +v4=1 +n4=4 +ref4=%t/c_41.txt +s4=0 +stall=30 | FileCheck %s --check-prefix=SEG5C
+
+# ABSENT: foldsim: Buf: not in the design at this value (left out)
+# BUF: --runtime-enables: BUF=0: the united design with 0 selected is the design elaborated at BUF=0
+# BUF: --runtime-enables: BUF=1: the united design with 1 selected is the design elaborated at BUF=1
+# BUF: foldsim: Prod x1, Buf x1, Cons x1, Top_model x1
+# BUFPLAN: runtime input {{.*}} (1 bits): param_BUF = {{(0: 0, 1: 1|1: 1, 0: 0)}}
+# BUFJSON: "module": "Buf",
+# BUFJSON-NEXT: "united": false,
+# BUFJSON-NEXT: "values": [
+# BUFJSON-NEXT: 1
+# BUFJSON-NEXT: ]
+# SEG4: MATCH segment 0
+# SEG4: MATCH segment 1
+# SEG4: MATCH segment 2
+# SEG4: MATCH segment 3
+# WRONG: MISMATCH segment 0
+# UNIT: ALG=0: the united design with 0 selected is the design elaborated at ALG=0
+# UNIT: ALG=1: the united design with 1 selected is the design elaborated at ALG=1
+# UNIT: ALG=2: the united design with 2 selected is the design elaborated at ALG=2
+# UNIT: foldsim: UnitW x4, Unit x4, Top_model x1, Acc x1
+# UNITPLAN: runtime input Unit:foldscout_ALG (2 bits): param_ALG = 0: 0, 1: 1, 2: 2
+# UNLISTED: runtime port param_ALG: a value not listed starts no frame, param_ALG_unlisted high
+# SEG6: MATCH segment 0
+# SEG6: MATCH segment 1
+# SEG6: MATCH segment 2
+# SEG6: MATCH segment 3
+# SEG6: MATCH segment 4
+# SEG6: MATCH segment 5
+# WIDTH: "module": "Tap",
+# WIDTH-NEXT: "split": "Tap__WIDE_0",
+# WIDTH-NEXT: "why": "its ports have other types at WIDE=0"
+# WIDTH: "module": "Lane",
+# WIDTH-NEXT: "outputs": 2,
+# WIDTH-NEXT: "united": true,
+# WIDTH-NEXT: "values": [
+# WIDTH: "widened": [
+# WIDTH-NEXT: "d",
+# WIDTH-NEXT: "q",
+# WIDTH-NEXT: "w"
+# SEG3: MATCH segment 0 at 1
+# SEG3: MATCH segment 1 at 0
+# SEG3: MATCH segment 2 at 1
+# TOPPORT: the design's output 'extra' is i12 at WIDE=1 and i8 at WIDE=0 (its ports must be the same at every value)
+# TOPPORT: foldsim: --runtime-enables: the values of WIDE not united: no simulator built
+# NODEF: foldsim: --runtime-enables WIDE=1: the design is not elaborated at WIDE=1 (--define WIDE=1 first): no simulator built
+# DEP: HAS__WB = 0,1,2,3: an enable (modules elaborated at some values only: Buf at (HAS=1 WB=0),(HAS=1 WB=1))
+# DEP: HAS__WB=0: the united design with 0 selected is the design elaborated at HAS__WB=0
+# DEP: HAS__WB=3: the united design with 3 selected is the design elaborated at HAS__WB=3
+# DEPJSON: "combinations": {
+# DEPJSON-NEXT: "0": {
+# DEPJSON-NEXT: "HAS": 0,
+# DEPJSON-NEXT: "WB": 0
+# SEG5: MATCH segment 0 at 3
+# SEG5: MATCH segment 1 at 0
+# SEG5: MATCH segment 2 at 2
+# SEG5: MATCH segment 3 at 1
+# SEG5: MATCH segment 4 at 3
+# NEST: runtime input Core_model:foldscout_MODE (1 bits): param_MODE = 0: 0, 1: 1
+# CNT: runtime count Leaf: 1..4
+# CNT: runtime input {{.*}} (1 bits): param_BUF = {{(0: 0, 1: 1|1: 1, 0: 0)}}
+# SEG5C: MATCH segment 0 at 1
+# SEG5C: MATCH segment 1 at 0
+# SEG5C: MATCH segment 2 at 1
+# SEG5C: MATCH segment 3 at 0
+# SEG5C: MATCH segment 4 at 1

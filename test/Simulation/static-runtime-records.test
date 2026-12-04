@@ -1,0 +1,54 @@
+# REQUIRES: verilator, foldscout
+# Run-time widths, records: a field taken out of one word and put in another
+# (a record's data passed on above a tag that widens with N), and a part of
+# a packed array read back out of it. foldsim-generalize-sizes (select)
+# builds the field as the source word itself moved by the difference of the
+# two offsets and ANDed with the field's window: wiring where the difference
+# is one number at every N (the second word's tag one bit wider than the
+# first's), one select among the moves where it follows N (the field put at
+# a fixed bit). An element read at an index cut off the data (ArrayPacker
+# builds it one-hot: each element where the index is its number, ORed) is
+# an indexed select of the elements again. The simulator, built once over N=1..8 (LB = 1..3 bits of
+# tag), matches the design at every N cycle for cycle, also with stalled
+# channels; at another value of param_N it does not.
+# Driver/Inputs/rt_widths, TAGREC.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_widths
+# RUN: foldscout --param N=1..8 --runtime-widths --define TAGREC --srcs top.f --top Top --out %t/rec Unit > %t/rec.log 2>&1
+# RUN: FileCheck %s --check-prefix=PORT < %t/rec/foldsim_sim.sv
+# RUN: FileCheck %s --check-prefix=READ < %t/rec/models.mlir
+# RUN: FileCheck %s --check-prefix=CHECKED < %t/rec/scout/sized.mlir
+# RUN: FileCheck %s --check-prefix=SAME < %t/rec.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=1 -DRTPORT=param_N -DRTVAL=1 -Mdir %t/rec/obj1 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build1.log 2>&1
+# RUN: %t/rec/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/rec/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/rec/obj2 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build2.log 2>&1
+# RUN: %t/rec/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/rec/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/rec/obj3 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build3.log 2>&1
+# RUN: %t/rec/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/rec/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/rec/obj4 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build4.log 2>&1
+# RUN: %t/rec/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/rec/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+104 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=5 -DRTPORT=param_N -DRTVAL=5 -Mdir %t/rec/obj5 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build5.log 2>&1
+# RUN: %t/rec/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s
+# RUN: %t/rec/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+105 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=6 -DRTPORT=param_N -DRTVAL=6 -Mdir %t/rec/obj6 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build6.log 2>&1
+# RUN: %t/rec/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s
+# RUN: %t/rec/obj6/Vtb +verilator+rand+reset+2 +verilator+seed+106 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=7 -DRTPORT=param_N -DRTVAL=7 -Mdir %t/rec/obj7 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build7.log 2>&1
+# RUN: %t/rec/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %t/rec/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+107 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/rec/obj8 %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/build8.log 2>&1
+# RUN: %t/rec/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+8 | FileCheck %s
+# RUN: %t/rec/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+108 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DTAGREC -DN=3 -DRTPORT=param_N -DRTVAL=6 -Mdir %t/rec/neg %S/Inputs/tb_param.sv top.sv %t/rec/foldsim_sim.sv > %t/rec/neg.log 2>&1
+# RUN: %t/rec/neg/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=NEG
+# PORT: input [3:0] param_N
+# READ: hw.array_get
+# (The models checked by text read it one-hot; the indexed selects are shown
+# the same models after the check.)
+# CHECKED-NOT: hw.array_get
+# SAME: Unit: reads by a run-time index made indexed selects: the models checked
+# CHECK: {{^}}MATCH 397 cycles
+# NEG: {{^}}MISMATCH

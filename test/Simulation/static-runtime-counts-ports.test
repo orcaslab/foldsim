@@ -1,0 +1,72 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with folded port bundles (--fold-ports) and
+# spec groups (--spec-groups; --axi-spec derives them). A folded field's
+# pushes and a group's select are the netlist outputs' positions, which a
+# count keeps; what the count's frame must still give the environment is
+# checked at each count as the schedule checks it at its frame: a folded
+# bundle's record leaves a host cycle after its last push, a late output's
+# round trip ends within the frame, and a select's -- captured before the
+# next frame's load -- within the frames its offers span and the next one.
+# A count whose frame would be too short keeps positions (the report names
+# the output).
+# Driver/Inputs/count_ports: Driver/Inputs/ports (four bundles, a Unit
+# each) behind a chain of N leaves. The frame is 17 host cycles with twelve
+# leaves and 14 below nine (the bundles' round trip). Each count against
+# the design built with that many leaves and an endpoint on each bundle
+# (Inputs/tb_ports.sv: answers 1 to 400 host cycles late, in random bundle
+# order), with stalled channels and bubbles, overlapped frames or not,
+# plain and with spec groups.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_ports
+# RUN: foldsim --srcs top.f --top Top --out %t/m --static --nest --modulo --fold-ports 'mp_([0-9]+)_(.*)' --fold-ports-reset rst --runtime-counts Leaf:1 Unit Leaf > %t/m.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/m/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/m -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/m/obj1 %S/Inputs/tb_ports.sv top.sv %t/m/foldsim_sim.sv > %t/m/build1.log 2>&1
+# RUN: %t/m/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 +lo=1 +hi=1 | FileCheck %s --check-prefix=H14
+# RUN: %t/m/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+2 +lo=1 +hi=30 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/m -DN=5 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/m/obj5 %S/Inputs/tb_ports.sv top.sv %t/m/foldsim_sim.sv > %t/m/build5.log 2>&1
+# RUN: %t/m/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+3 +lo=1 +hi=1 | FileCheck %s --check-prefix=H14
+# RUN: %t/m/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+4 +lo=1 +hi=30 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/m -DN=12 -DRTPORT=count_Leaf -DRTVAL=12 -Mdir %t/m/obj12 %S/Inputs/tb_ports.sv top.sv %t/m/foldsim_sim.sv > %t/m/build12.log 2>&1
+# RUN: %t/m/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+5 +lo=1 +hi=1 | FileCheck %s --check-prefix=H17
+# RUN: %t/m/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+6 +lo=1 +hi=30 +stall=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --nest --bubbles --fold-ports mp_ --fold-ports-reset rst --runtime-counts Leaf:1 Unit Leaf > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/b/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/b -DN=2 -DBUBBLES -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/b/obj2 %S/Inputs/tb_ports.sv top.sv %t/b/foldsim_sim.sv > %t/b/build2.log 2>&1
+# RUN: %t/b/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+7 +lo=1 +hi=30 +stall=30 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/b -DN=9 -DBUBBLES -DRTPORT=count_Leaf -DRTVAL=9 -Mdir %t/b/obj9 %S/Inputs/tb_ports.sv top.sv %t/b/foldsim_sim.sv > %t/b/build9.log 2>&1
+# RUN: %t/b/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+8 +lo=1 +hi=30 +stall=30 +bubble=30 | FileCheck %s
+# Spec groups (each response field two copies, for the cycle before's fire
+# or not; the bundle's ack its group's select).
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --nest --modulo --spec-groups mp_0_ack=mp_0_rvalid:mp_0_rdata,mp_1_ack=mp_1_rvalid:mp_1_rdata,mp_2_ack=mp_2_rvalid:mp_2_rdata,mp_3_ack=mp_3_rvalid:mp_3_rdata --fold-ports 'mp_([0-9]+)_(.*)' --fold-ports-reset rst --runtime-counts Leaf:1 Unit Leaf > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/s -DN=1 -DSPEC -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/s/obj1 %S/Inputs/tb_ports.sv top.sv %t/s/foldsim_sim.sv > %t/s/build1.log 2>&1
+# RUN: %t/s/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+9 +lo=1 +hi=1 | FileCheck %s --check-prefix=H14
+# RUN: %t/s/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+10 +lo=1 +hi=30 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/s -DN=7 -DSPEC -DRTPORT=count_Leaf -DRTVAL=7 -Mdir %t/s/obj7 %S/Inputs/tb_ports.sv top.sv %t/s/foldsim_sim.sv > %t/s/build7.log 2>&1
+# RUN: %t/s/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+11 +lo=1 +hi=30 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/s -DN=12 -DSPEC -DRTPORT=count_Leaf -DRTVAL=12 -Mdir %t/s/obj12 %S/Inputs/tb_ports.sv top.sv %t/s/foldsim_sim.sv > %t/s/build12.log 2>&1
+# RUN: %t/s/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+12 +lo=1 +hi=1 | FileCheck %s --check-prefix=H17
+# RUN: %t/s/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+13 +lo=1 +hi=30 +stall=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/t --static --nest --spec-groups mp_0_ack=mp_0_rvalid:mp_0_rdata,mp_1_ack=mp_1_rvalid:mp_1_rdata,mp_2_ack=mp_2_rvalid:mp_2_rdata,mp_3_ack=mp_3_rvalid:mp_3_rdata --fold-ports 'mp_([0-9]+)_(.*)' --fold-ports-reset rst --runtime-counts Leaf:1 Unit Leaf > %t/t.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/t -DN=3 -DSPEC -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/t/obj3 %S/Inputs/tb_ports.sv top.sv %t/t/foldsim_sim.sv > %t/t/build3.log 2>&1
+# RUN: %t/t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+14 +lo=1 +hi=400 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/t -DN=12 -DSPEC -DRTPORT=count_Leaf -DRTVAL=12 -Mdir %t/t/obj12 %S/Inputs/tb_ports.sv top.sv %t/t/foldsim_sim.sv > %t/t/build12.log 2>&1
+# RUN: %t/t/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+15 +lo=1 +hi=400 +stall=30 | FileCheck %s
+# With SLR groups and slr-group-ports (fold-a32-S30): the bundles' output
+# reads, queues and request records in their producers' group (two copies
+# of Unit in groups 0 and 1, Top_model in 2, its group), with a count of
+# the leaves.
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --nest --modulo --fold-ports 'mp_([0-9]+)_(.*)' --fold-ports-reset rst --copies Unit:2 --slr-groups --slr-region v80 --slr-assign Unit:0,Unit_copy1:1,Top_model:2 --slr-group-control --slr-group-reset --slr-level 2 --slr-group-ports --runtime-counts Leaf:1 Unit Leaf > %t/g.log 2>&1
+# RUN: sed -n '/^module foldsim_sim_slr2(/,/^endmodule/p' %t/g/foldsim_sim.sv | FileCheck %s --check-prefix=GP
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/g -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/g/obj1 %S/Inputs/tb_ports.sv top.sv %t/g/foldsim_sim.sv > %t/g/build1.log 2>&1
+# RUN: %t/g/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+16 +lo=1 +hi=30 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/g -DN=12 -DRTPORT=count_Leaf -DRTVAL=12 -Mdir %t/g/obj12 %S/Inputs/tb_ports.sv top.sv %t/g/foldsim_sim.sv > %t/g/build12.log 2>&1
+# RUN: %t/g/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+17 +lo=1 +hi=1 | FileCheck %s --check-prefix=H17
+# RUN: %t/g/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+18 +lo=1 +hi=30 +stall=30 | FileCheck %s
+# GP: ports_data
+# PLAN: II = 17
+# PLAN: runtime count Leaf: 1..12
+# PLAN-NEXT: count 1: frame 14 (positions 8..10 left out); kept for output mp_{{[0-9]}}_{{[a-z]+}}'s round trip through the environment
+# PLAN: count 12: frame 17
+# H14: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 1{{[34]}}.
+# H17: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 1{{[67]}}.
+# CHECK: {{^}}MATCH

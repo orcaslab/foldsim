@@ -1,0 +1,24 @@
+# REQUIRES: foldscout
+# The checks of the values several at a time (foldscout --check-jobs N, FOLDSCOUT_CHECK_JOBS; foldscout_jobs.py):
+# the same commands on the same files, their results read in the order one at a time computes them -- the messages,
+# the report and a refusal are the same, to the letter.
+
+# A count whose models follow the parameter, every value held; a size with run-time widths, checked at every value;
+# a size refused.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/count_ids
+# RUN: foldscout --param N=2..8 --check-only --check-jobs 1 --srcs top.f --top Top --out %t/o Lane > %t/id1.log 2>&1
+# RUN: cp %t/o/foldscout.json %t/id1.json && rm -rf %t/o
+# RUN: foldscout --param N=2..8 --check-only --check-jobs 4 --srcs top.f --top Top --out %t/o Lane > %t/id4.log 2>&1
+# RUN: diff %t/id1.log %t/id4.log && diff %t/id1.json %t/o/foldscout.json && rm -rf %t/o
+# RUN: cd %S/Inputs/rt_widths_shfl
+# RUN: foldscout --param N=2..8 --values all --runtime-widths --check-only --check-jobs 1 --define MAXL=8 --srcs top.f --top Top --out %t/o Unit > %t/enc1.log 2>&1
+# RUN: cp %t/o/foldscout.json %t/enc1.json && rm -rf %t/o
+# RUN: foldscout --param N=2..8 --values all --runtime-widths --check-only --check-jobs 4 --define MAXL=8 --srcs top.f --top Top --out %t/o Unit > %t/enc4.log 2>&1
+# RUN: diff %t/enc1.log %t/enc4.log && diff %t/enc1.json %t/o/foldscout.json && rm -rf %t/o
+# RUN: cd %S/Inputs/rt_widths
+# RUN: not foldscout --param N=1..8 --check-only --check-jobs 1 --define ENCODE --srcs top.f --top Top --out %t/o Unit > %t/perm1.log 2>&1
+# RUN: rm -rf %t/o
+# RUN: not foldscout --param N=1..8 --check-only --check-jobs 4 --define ENCODE --srcs top.f --top Top --out %t/o Unit > %t/perm4.log 2>&1
+# RUN: diff %t/perm1.log %t/perm4.log
+# RUN: FileCheck %s --check-prefix=PERM < %t/perm4.log
+# PERM: no simulator built

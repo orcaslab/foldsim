@@ -1,0 +1,87 @@
+# REQUIRES: verilator, foldscout
+# A generate flip in a mix of run-time parameters, one simulator.
+#
+# A count, a flip and a size (Driver/Inputs/mix_flip: N leaves in a chain,
+# from 1; BUF puts a buffer class after the chain or the top's own logic in
+# its place; each leaf a pointer through DEPTH places). The flip is the
+# innermost: foldscout runs again on N and DEPTH with every design it
+# elaborates united over BUF's values, each value checked there by the
+# driver; the count and the size are checked on the united designs. The
+# simulator at each row of the run matrix (the first, the middle and the
+# last here; every row was run by hand) matches the design elaborated
+# there, plain and with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/mix_flip
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --param DEPTH=3,4,6 --srcs top.f --top Top --out %t/s Leaf Buf > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/s/foldscout.json --verilator %verilator --work %t/run --pick ends %S/Inputs/tb_mix.sv top.sv %t/s/foldsim_sim.sv > %t/run.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP < %t/run.log
+# LOG: foldscout: N, BUF, DEPTH: parameters of several kinds, 24 combinations of their values
+# LOG: foldscout: BUF = 0,1: an enable beside N, DEPTH (modules elaborated at some values only: Buf at BUF=1): they are checked on the design united over its values at each of their combinations
+# LOG: foldscout: N, DEPTH: parameters of several kinds, 12 combinations of their values
+# LOG: foldscout: N = 1..4: Leaf x1..4 (1: 1, 2: 2, 3: 3, 4: 4)
+# LOG: foldscout: DEPTH = 3,4,6: logic follows it too (constants, widths), in Leaf
+# LOG: foldscout: N=1, DEPTH=3 (Leaf x1): the wiring as the counts keep it; Leaf with the constants of the value bound: the design's
+# LOG: foldsim: --runtime-enables: BUF=0: the united design with 0 selected is the design elaborated at BUF=0
+# LOG: foldscout: run matrix: 24 configurations, inputs count_Leaf, param_BUF, param_DEPTH
+# PLAN: runtime count Leaf: 1..4
+# PLAN: count 1: frame 7
+# PLAN: count 4: frame 10
+# PLAN: runtime input Leaf:DEPTH_k0
+# PLAN: runtime input Top_model:foldscout_sel_BUF_q (1 bits): param_BUF = 0: 0, 1: 1
+# SWEEP: MATCH row 0 (N=1 DEPTH=3 BUF=0): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: MATCH row 12 (N=3 DEPTH=3 BUF=0): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: MATCH row 23 (N=4 DEPTH=6 BUF=1): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# SWEEP: ALL 3 of 24 configurations match
+#
+# A flip that is there at some values of a count only (Driver/Inputs/mix_when:
+# the buffer from three leaves on), with --enables: the count and the flip one
+# enable of their combinations, every combination's design in the simulator
+# and its number on param_N__BUF.
+# RUN: cd %S/../Driver/Inputs/mix_when
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --enables --srcs top.f --top Top --out %t/w Leaf Buf > %t/w.log 2>&1
+# RUN: FileCheck %s --check-prefix=WLOG < %t/w.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/w/foldscout.json --verilator %verilator --work %t/wrun --pick 0,3,5,7 %S/Inputs/tb_mix.sv top.sv %t/w/foldsim_sim.sv > %t/wrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=WSWEEP < %t/wrun.log
+# WLOG: foldscout: the generate condition that BUF flips depends on N (N=1: none; N=2: none; N=3: Buf at BUF=1; N=4: Buf at BUF=1): --enables: BUF and N one enable of their combinations
+# WLOG: foldscout: run matrix: 8 configurations, inputs param_N__BUF
+# WSWEEP: MATCH row 0 (N=1 BUF=0): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# WSWEEP: MATCH row 3 (N=2 BUF=1): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# WSWEEP: MATCH row 5 (N=3 BUF=1): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# WSWEEP: MATCH row 7 (N=4 BUF=1): MATCH 160 cycles {{.*}}; stalled: MATCH 160 cycles
+# WSWEEP: ALL 4 of 8 configurations match
+#
+# A flip that is there at every value of the others, the modules it brings
+# not the same at each (Driver/Inputs/mix_form: the buffer's xor a module of
+# its own, Xor8, from three leaves on, the same logic in place below that):
+# an enable beside the count and the size all the same -- each combination's
+# designs are united on their own and checked there. A count from 1 and a
+# list that is no range, united and (multisched) a schedule a value.
+# RUN: cd %S/../Driver/Inputs/mix_form
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --param DEPTH=3,4,6 --srcs top.f --top Top --out %t/f Leaf Buf > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=FLOG < %t/f.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/f/foldscout.json --verilator %verilator --work %t/frun --pick 0,5,12,17,23 %S/Inputs/tb_mix.sv top.sv %t/f/foldsim_sim.sv > %t/frun.log 2>&1
+# RUN: FileCheck %s --check-prefix=FSWEEP < %t/frun.log
+# RUN: foldscout --param N=1,2,5 --param BUF=0,1 --param DEPTH=3,4,6 --srcs top.f --top Top --out %t/g Leaf Buf > %t/g.log 2>&1
+# RUN: FileCheck %s --check-prefix=GLOG < %t/g.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/g/foldscout.json --verilator %verilator --work %t/grun --pick 0,7,11,17 %S/Inputs/tb_mix.sv top.sv %t/g/foldsim_sim.sv > %t/grun.log 2>&1
+# RUN: FileCheck %s --check-prefix=GSWEEP < %t/grun.log
+# FLOG: foldscout: BUF = 0,1: an enable beside N, DEPTH (modules elaborated at some values only: Buf at BUF=1; Xor8 at BUF=1): they are checked on the design united over its values at each of their combinations
+# FLOG: foldscout: run matrix: 24 configurations, inputs count_Leaf, param_BUF, param_DEPTH
+# FSWEEP: ALL 5 of 24 configurations match
+# GLOG: foldscout: BUF = 0,1: an enable beside N, DEPTH (modules elaborated at some values only: Buf at BUF=1; Xor8 at BUF=1): they are checked on the design united over its values at each of their combinations
+# GLOG: foldscout: run matrix: 18 configurations, inputs param_BUF, param_DEPTH, param_N
+# GSWEEP: ALL 4 of 18 configurations match
+#
+# The same with a module of logic alone that a SIZE brings at some values
+# (mix_form -DHD=5: the buffer's sum a module, Add8, from a depth of 5 on),
+# with --runtime-widths: no flip of its own (in the model it is flattened
+# into it is that logic written in place: the size's), so BUF stays the one
+# enable beside the count and the size.
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --param DEPTH=3,4,6 --define HD=5 --runtime-widths --srcs top.f --top Top --out %t/k Leaf Buf > %t/k.log 2>&1
+# RUN: FileCheck %s --check-prefix=KLOG < %t/k.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/k/foldscout.json --verilator %verilator --work %t/krun --define HD=5 --pick 0,5,12,17,23 %S/Inputs/tb_mix.sv top.sv %t/k/foldsim_sim.sv > %t/krun.log 2>&1
+# RUN: FileCheck %s --check-prefix=KSWEEP < %t/krun.log
+# KLOG: foldscout: BUF = 0,1: an enable beside N, DEPTH (modules elaborated at some values only: Buf at BUF=1): they are checked on the design united over its values at each of their combinations
+# KLOG: foldscout: run matrix: 24 configurations, inputs count_Leaf, param_BUF, param_DEPTH
+# KSWEEP: ALL 5 of 24 configurations match

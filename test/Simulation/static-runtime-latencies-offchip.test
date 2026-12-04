@@ -1,0 +1,37 @@
+# REQUIRES: verilator, foldscout
+# A run-time latency (and chain depth) of a class whose pages are off chip
+# (--storage <class>:pages=hbm): the pages' virtual memory and the host's
+# reset are inputs the copy takes once its body is built, after the inputs
+# of the latencies' last slots and the chains' taps; the copy's instance
+# connects each at its own input (before, the last slots were connected to
+# the reset and the memory's answers, a verifier error, or a wrong one where
+# the widths agreed).
+# Driver/Inputs/latency_paged: four leaves in a chain, each a RAM read
+# through a register and a product behind 8 registers of delay, its state
+# paged off chip: with --runtime-latencies Leaf:0:3 and --runtime-counts
+# Leaf:1 the simulator matches the design built with n leaves of l stages
+# (Inputs/tb_pages.sv, the pages' memory answering 1 to 60 host cycles on,
+# out of room at times), with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/latency_paged
+# RUN: foldsim --srcs top.f --top Top --out %t/h --static --page 2 --storage Leaf:pages=hbm --runtime-latencies Leaf:0:3 --runtime-counts Leaf:1 Leaf > %t/h.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/h.log
+# RUN: FileCheck %s --check-prefix=PLAN < %t/h/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/h -DN=1 -DL=3 -DINSTLIMIT=2 -DRTPORT=latency_Leaf_fold0 "-DRTVAL=3), .count_Leaf(1" -Mdir %t/h/obj13 %S/Inputs/tb_pages.sv top.sv %t/h/foldsim_sim.sv > %t/h/build13.log 2>&1
+# RUN: %t/h/obj13/Vtb +verilator+rand+reset+0 +verilator+seed+7 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/h -DN=2 -DL=8 -DINSTLIMIT=4 -DRTPORT=latency_Leaf_fold0 "-DRTVAL=8), .count_Leaf(2" -Mdir %t/h/obj28 %S/Inputs/tb_pages.sv top.sv %t/h/foldsim_sim.sv > %t/h/build28.log 2>&1
+# RUN: %t/h/obj28/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=1 +hi=3 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/h -DN=4 -DL=4 -DINSTLIMIT=8 -DRTPORT=latency_Leaf_fold0 "-DRTVAL=4), .count_Leaf(4" -Mdir %t/h/obj44 %S/Inputs/tb_pages.sv top.sv %t/h/foldsim_sim.sv > %t/h/build44.log 2>&1
+# RUN: %t/h/obj44/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=1 +hi=60 +stall=20 +full=20 | FileCheck %s
+# A run-time chain depth with the pages off chip (Driver/Inputs/chain_alone):
+# the tap's register drives the copy's chain0_last, the reset and the pages'
+# answers their own inputs.
+# RUN: cd %S/../Driver/Inputs/chain_alone
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --page 2 --storage Unit:pages=hbm --runtime-chains Unit:0:2 Unit > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=CHAIN < %t/c/foldsim_sim.sv
+# LOG: runtime latency Leaf fold0: 3..8
+# PLAN: runtime count Leaf: 1..4
+# PLAN: Leaf x4 {{.*}}page 2 off chip
+# CHAIN: .chain0_last ({{ *}}Unit_chain0_last),
+# CHAIN-NEXT: .hostReset ({{ *}}hostReset),
+# CHAIN-NEXT: .vm0_rsp_valid ({{ *}}vm0_rsp_valid),
+# CHECK: MATCH

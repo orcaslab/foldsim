@@ -1,0 +1,84 @@
+# REQUIRES: foldscout
+# FoldScout's per-value check compares the generalized models, bound at a
+# value, with that value's own models -- both brought to one form by
+# FoldScout's own rewrites (foldsim-pack-arrays like=, which splits the
+# carried words as the generalization split them; foldsim-narrow-widths), on
+# a flat design that foldsim-split-wired-outputs rewrote for both. A mistake
+# of one of these is in both and the comparison does not see it. Each is
+# therefore shown the design it was given, by what the modules compute
+# (foldscout_function.same_form at every check of a value, same_design in
+# the driver), and the files here are what three such mistakes made:
+#
+#   - recrun_form_reversed: rt_widths RECRUN at N=3 as foldsim-split-words
+#     formed it before 6cef3e10 (a record's run of fields put in low first:
+#     design D's memory requests, all to address 0);
+#   - carry_form_no_carry: rt_widths CARRY at N=3 narrowed by a
+#     foldsim-narrow-widths that bounds a sum without its carry (the sum of
+#     two numbers of 4 bits in a register of 4);
+#   - split_after_wrong: rt_widths PORTREC at N=1 with its record ports cut
+#     by a foldsim-split-wired-outputs that gives an instance the wrong bits
+#     of the first field.
+#
+# Each is refused against the model (the design) as elaborated; the forms
+# this tool makes of the same files are shown the same. foldscout shows the
+# packed form at every value and the cut ports in every elaboration; the
+# narrowed form against the packed one (--narrowed here) it does not yet:
+# that proof does not show every right narrowing (foldscout_function.same_form),
+# so the narrowing is still taken on trust there (the no-carry mistake is
+# caught by this file's check only).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/form_check
+# RUN: not python3 %S/../../tools/foldsim/foldscout_function.py same-form --narrowed --opt foldsim-opt --ref recrun_ref.mlir --form recrun_form_reversed.mlir --models Unit --like recrun_sized.mlir --work %t/rev > %t/rev.log 2>&1
+# RUN: FileCheck %s --check-prefix=REVERSED < %t/rev.log
+# RUN: not python3 %S/../../tools/foldsim/foldscout_function.py same-form --narrowed --opt foldsim-opt --ref carry_ref.mlir --form carry_form_no_carry.mlir --models Unit --like carry_sized.mlir --work %t/carry > %t/carry.log 2>&1
+# RUN: FileCheck %s --check-prefix=CARRY < %t/carry.log
+# RUN: not python3 %S/../../tools/foldsim/foldscout_function.py same-design --opt foldsim-opt --before split_before.mlir --after split_after_wrong.mlir --work %t/split > %t/split.log 2>&1
+# RUN: FileCheck %s --check-prefix=SPLIT < %t/split.log
+#
+# The forms as this tool makes them.
+# RUN: foldsim-opt recrun_ref.mlir --pass-pipeline='builtin.module(foldsim-pack-arrays{model=Unit like=recrun_sized.mlir},canonicalize,foldsim-narrow-widths{model=Unit},canonicalize,foldsim-sort,cse)' -o %t/recrun_form.mlir
+# RUN: python3 %S/../../tools/foldsim/foldscout_function.py same-form --narrowed --opt foldsim-opt --ref recrun_ref.mlir --form %t/recrun_form.mlir --models Unit --like recrun_sized.mlir --work %t/ok | FileCheck %s --check-prefix=FORM
+# RUN: foldsim-opt carry_ref.mlir --pass-pipeline='builtin.module(foldsim-pack-arrays{model=Unit like=carry_sized.mlir},canonicalize,foldsim-narrow-widths{model=Unit},canonicalize,foldsim-sort,cse)' -o %t/carry_form.mlir
+# RUN: FileCheck %s --check-prefix=FIVE < %t/carry_form.mlir
+# RUN: python3 %S/../../tools/foldsim/foldscout_function.py same-form --narrowed --opt foldsim-opt --ref carry_ref.mlir --form %t/carry_form.mlir --models Unit --like carry_sized.mlir --work %t/cok | FileCheck %s --check-prefix=FORM
+# RUN: foldsim-opt split_before.mlir --pass-pipeline='builtin.module(foldsim-split-wired-outputs{structs=Src,Dst},canonicalize,cse)' -o %t/split_after.mlir 2> %t/split_made.log
+# RUN: python3 %S/../../tools/foldsim/foldscout_function.py same-design --opt foldsim-opt --before split_before.mlir --after %t/split_after.mlir --work %t/sok | FileCheck %s --check-prefix=DESIGN
+#
+# foldscout: every value's packed form and the cut ports checked.
+# RUN: cd %S/Inputs/rt_widths
+# RUN: env FOLDSCOUT_DEBUG=1 foldscout --param N=1..8 --runtime-widths --check-only --define RECRUN --srcs top.f --top Top --out %t/c Unit > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=SCOUT < %t/c.log
+# RUN: foldscout --param N=1..8 --runtime-widths --check-only --define PORTREC --srcs top.f --top Top --out %t/p Src Dst > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=PORTS < %t/p/scout/N_8/check_times.txt
+#
+# The narrowed form's proof is a developer's aid, on request alone
+# (FOLDSCOUT_NARROWED=1): then every check of a form makes it.
+# RUN: env FOLDSCOUT_NARROWED=1 FOLDSCOUT_DEBUG=1 foldscout --param N=1..8 --runtime-widths --check-only --define CARRY --srcs top.f --top Top --out %t/n Unit > %t/n.log 2>&1
+# RUN: FileCheck %s --check-prefix=NARROWED < %t/n.log
+#
+# A build checks no more than is needed. The driver's run that builds
+# elaborates the largest value again and cuts its ports again: the same two
+# files as at that value's own run, whose proof is kept by what it read
+# (foldscout_function.shown) and not made again. And it does not check the
+# values again: foldscout checked each on the generalized models and
+# compares the models built with those.
+# RUN: foldscout --param N=1..8 --runtime-widths --define PORTREC --srcs top.f --top Top --out %t/b Src Dst > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=ONCE < %t/b/check_times.txt
+# RUN: FileCheck %s --check-prefix=BUILT < %t/b.log
+# REVERSED: Unit: the form: refused:
+# REVERSED: 'Unit': the two modules differ: next:s__w1:
+# CARRY: Unit: the form: refused:
+# CARRY: narrowed (foldsim-narrow-widths): 'Unit': the two modules differ: out:q: 0 against 16 at {{.*}}reg:s:above=1
+# SPLIT: the design rewritten: refused:
+# SPLIT: 'Top': the two modules differ: out:g_0.t:Dst.r:
+# FORM: Unit: the form: the same models as elaborated
+# FIVE: %s = seq.firreg {{.*}} : i5
+# DESIGN: the design rewritten: the same design as before it
+# SCOUT: foldscout: debug: N_3: the form checked against the elaboration:
+# SCOUT: foldscout: N=8: Unit with the constants of 8 bound: the design's at N=8
+# PORTS: split-wired-outputs:
+# NARROWED: foldscout: debug: N_3: the form checked against the elaboration: {{.*}} (Unit)
+# NARROWED: foldscout: N=8: Unit with the constants of 8 bound: the design's at N=8
+# ONCE: split-wired-outputs: {{.*}}shown before
+# BUILT-NOT: foldsim: --runtime-sizes: N=
+# BUILT: foldsim: --runtime-sizes: the models generalized; every value's check is the caller's
+# BUILT: foldscout: Dst, Src: reads by a run-time index made indexed selects: the models checked

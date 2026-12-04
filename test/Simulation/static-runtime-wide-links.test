@@ -1,0 +1,78 @@
+# REQUIRES: verilator, foldscout
+# A link between two instances of a class that has more bits at a value in
+# between than at the largest (Driver/Inputs/rt_wide: each Unit sends the
+# other two entries of an index of $clog2(N) bits beside a field of 6 bits at
+# N <= 8 and of 3 above: 16 bits at N=4, 18 at 8, 14 at 16, 16 at 32). With
+# `foldscout --runtime-widths` a port whose bits follow the parameter is the
+# largest design's, a smaller value's bits its low ones, which takes the
+# largest to have the most: where it has not, the link of the largest design
+# is widened to the most bits any value has, inside the size path
+# (foldsim-widen-ports: every port of the link an integer of those bits, the
+# design's bits the low ones, zeros above; no second scout run). A size
+# alone: a netlist that differs between values in its links' bits alone is
+# the same wiring, the links' bits the models' ports', each value's check
+# bringing them to that value's design (the list {2,3,7}, where the largest
+# is the widest and nothing is widened). Each value is checked before the build;
+# the simulator, built ONCE at the largest N, matches the design at every
+# value listed, also with stalled channels, and at another value of param_N
+# it does not.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_wide
+# The values {4,8,16,32}: the widest at 8.
+# RUN: foldscout --param N=4,8,16,32 --runtime-widths --srcs top.f --top Top --out %t/a Unit > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=LIST < %t/a.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DRTPORT=param_N -DRTVAL=4 -Mdir %t/a/o4_4 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b4_4.log 2>&1
+# RUN: %t/a/o4_4/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/a/o4_4/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/a/o8_8 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b8_8.log 2>&1
+# RUN: %t/a/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/a/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=16 -DRTPORT=param_N -DRTVAL=16 -Mdir %t/a/o16_16 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b16_16.log 2>&1
+# RUN: %t/a/o16_16/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/a/o16_16/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=32 -DRTPORT=param_N -DRTVAL=32 -Mdir %t/a/o32_32 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b32_32.log 2>&1
+# RUN: %t/a/o32_32/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/a/o32_32/Vtb +verilator+rand+reset+2 +verilator+seed+104 +stall=40 | FileCheck %s
+# The design at 16 against param_N at 8: not the same.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=16 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/a/o16_8 %S/Inputs/tb_param.sv top.sv %t/a/foldsim_sim.sv > %t/a/b16_8.log 2>&1
+# RUN: %t/a/o16_8/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=WRONG
+# The values {2,3,7}: the largest the widest.
+# RUN: foldscout --param N=2,3,7 --runtime-widths --srcs top.f --top Top --out %t/b Unit > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=EVERY < %t/b.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/b/o2_2 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b2_2.log 2>&1
+# RUN: %t/b/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s
+# RUN: %t/b/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+106 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DRTPORT=param_N -DRTVAL=3 -Mdir %t/b/o3_3 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b3_3.log 2>&1
+# RUN: %t/b/o3_3/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %t/b/o3_3/Vtb +verilator+rand+reset+2 +verilator+seed+107 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -DRTPORT=param_N -DRTVAL=7 -Mdir %t/b/o7_7 %S/Inputs/tb_param.sv top.sv %t/b/foldsim_sim.sv > %t/b/b7_7.log 2>&1
+# RUN: %t/b/o7_7/Vtb +verilator+rand+reset+2 +verilator+seed+8 | FileCheck %s
+# RUN: %t/b/o7_7/Vtb +verilator+rand+reset+2 +verilator+seed+108 +stall=40 | FileCheck %s
+# A range across the change of the field (the widest at 5..8).
+# RUN: foldscout --param N=2..9 --runtime-widths --srcs top.f --top Top --out %t/c Unit > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=RANGE < %t/c.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DRTPORT=param_N -DRTVAL=2 -Mdir %t/c/o2_2 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b2_2.log 2>&1
+# RUN: %t/c/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s
+# RUN: %t/c/o2_2/Vtb +verilator+rand+reset+2 +verilator+seed+109 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -DRTPORT=param_N -DRTVAL=8 -Mdir %t/c/o8_8 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b8_8.log 2>&1
+# RUN: %t/c/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+10 | FileCheck %s
+# RUN: %t/c/o8_8/Vtb +verilator+rand+reset+2 +verilator+seed+110 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -DRTPORT=param_N -DRTVAL=9 -Mdir %t/c/o9_9 %S/Inputs/tb_param.sv top.sv %t/c/foldsim_sim.sv > %t/c/b9_9.log 2>&1
+# RUN: %t/c/o9_9/Vtb +verilator+rand+reset+2 +verilator+seed+11 | FileCheck %s
+# RUN: %t/c/o9_9/Vtb +verilator+rand+reset+2 +verilator+seed+111 +stall=40 | FileCheck %s
+# The pass alone: the link of the two instances, and nothing of the design's own ports.
+# RUN: not foldsim-opt %t/a/scout/N_32/models.mlir --pass-pipeline='builtin.module(foldsim-widen-ports{ports=Top:x=20})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=OWN
+# LIST: N = 4,8,16,32: a size of Unit
+# LIST: N: the links in Top have bits that follow it: wired the same at every value
+# LIST: ports of more bits at another value than at the largest, given the most (foldsim-widen-ports): Unit.s (18), Unit.t (18)
+# LIST: N=4: Unit with the constants of 4 bound: the design's at N=4
+# LIST: N=8: Unit with the constants of 8 bound: the design's at N=8
+# LIST: N=16: Unit with the constants of 16 bound: the design's at N=16
+# LIST: N=32: Unit with the constants of 32 bound: the design's at N=32
+# LIST: widen-ports: Unit s 16 -> 18
+# EVERY: N: the links in Top have bits that follow it: wired the same at every value
+# EVERY-NOT: foldsim-widen-ports
+# EVERY: N=2: Unit with the constants of 2 bound: the design's at N=2
+# RANGE-COUNT-8: Unit with the constants of {{[0-9]+}} bound: the design's at N=
+# OWN: foldsim-widen-ports: port 'x' of 'Top': a port of the design's root has more bits at another value than at the largest
+# CHECK: {{^}}MATCH 397 cycles
+# WRONG: {{^}}MISMATCH

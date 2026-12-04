@@ -1,0 +1,92 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count: with --runtime-counts Leaf:1, the static
+# simulator of a chain of four leaves takes the count n of leaves on
+# `count_Leaf` and matches the chain built with n leaves, for every n. An
+# instance at or past n is never evaluated, the output's reader (of the last
+# leaf) reads leaf n - 1, and the frame leaves out the positions of the
+# leaves past n: 4 leaves and the environment's round trip of 6 host cycles
+# are a frame of 10, n leaves one of n + 6. With stalled channels too.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_chain
+# RUN: foldsim --srcs top.f --top Top --out %t/sim --static --runtime-counts Leaf:1 Leaf > %t/gen.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/sim/schedule.txt
+# RUN: FileCheck %s --check-prefix=PORT < %t/sim/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/obj1 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build1.log 2>&1
+# RUN: %t/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=N1
+# RUN: %t/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/obj2 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build2.log 2>&1
+# RUN: %t/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=N2
+# RUN: %t/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -Mdir %t/obj3 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build3.log 2>&1
+# RUN: %t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=N3
+# RUN: %t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -Mdir %t/obj4 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build4.log 2>&1
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s --check-prefix=N4
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=40 | FileCheck %s
+# With bubbles (idle slots at the host's rate), at a count below the most.
+# RUN: foldsim --srcs top.f --top Top --out %t/bub --static --bubbles --runtime-counts Leaf:1 Leaf > %t/bub.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DBUBBLES -Mdir %t/objb %S/Inputs/tb_count.sv top.sv %t/bub/foldsim_sim.sv > %t/buildb.log 2>&1
+# RUN: %t/objb/Vtb +verilator+rand+reset+2 +verilator+seed+9 +bubble=40 +stall=20 | FileCheck %s
+# A least count of 3: the output reads leaf 3 or leaf n - 1 as before, and
+# counts 1 and 2 are not planned.
+# RUN: foldsim --srcs top.f --top Top --out %t/min3 --static --runtime-counts Leaf:3 Leaf > %t/min3.log 2>&1
+# RUN: FileCheck %s --check-prefix=MIN3 < %t/min3/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -Mdir %t/objm %S/Inputs/tb_count.sv top.sv %t/min3/foldsim_sim.sv > %t/buildm.log 2>&1
+# RUN: %t/objm/Vtb +verilator+rand+reset+2 +verilator+seed+10 +stall=20 | FileCheck %s
+# What it does not take yet is refused, by name.
+# RUN: not foldsim --srcs top.f --top Top --out %t/no --static --runtime-counts Leaf:5 Leaf > %t/no.log 2>&1
+# RUN: FileCheck %s --check-prefix=LEAST < %t/no.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/tw --static --runtime-counts Leaf:1,Leaf:2 Leaf > %t/tw.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWICE < %t/tw.log
+# (The links kept by the host cycles between positions of the whole frame
+# -- staged-links, link-rings, csf-single-bank -- keep every position:
+# static-runtime-counts-links.test.)
+# The wirings a count does not keep (Driver/Inputs/count_refuse, count_star):
+# a leaf that reads a later leaf; an output that is a constant of each leaf,
+# read at the last one; a top that reads every leaf (count 1 has none for
+# the reader of leaf 1); a model of two instances that both read the last
+# leaf, with copies of the leaves. One of the two reading it is taken (it
+# takes its own copy of the leaves by the count), run at 1 and 4.
+# RUN: cd %S/../Driver/Inputs/count_refuse
+# RUN: not foldsim --srcs top.f --top Top --out %t/bk --static --define BACK --runtime-counts Leaf:1 Leaf > %t/bk.log 2>&1
+# RUN: FileCheck %s --check-prefix=BACK < %t/bk.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/id --static --define IDS --runtime-counts Leaf:1 Leaf > %t/id.log 2>&1
+# RUN: FileCheck %s --check-prefix=IDS < %t/id.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/rc --static --define READERS2 --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf Reader > %t/rc.log 2>&1
+# RUN: FileCheck %s --check-prefix=READERS < %t/rc.log
+# RUN: foldsim --srcs top.f --top Top --out %t/r1 --static --define READERS --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1 Leaf Reader > %t/r1.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DREADERS -Mdir %t/r1/obj1 %S/Inputs/tb_count.sv top.sv %t/r1/foldsim_sim.sv > %t/r1/build1.log 2>&1
+# RUN: %t/r1/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+41 | FileCheck %s
+# RUN: %t/r1/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+42 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DREADERS -Mdir %t/r1/obj4 %S/Inputs/tb_count.sv top.sv %t/r1/foldsim_sim.sv > %t/r1/build4.log 2>&1
+# RUN: %t/r1/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+43 | FileCheck %s
+# RUN: %t/r1/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+44 +stall=40 | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/count_star
+# RUN: not foldsim --srcs top.f --top Top --out %t/st --static --runtime-counts Leaf:1 Leaf > %t/st.log 2>&1
+# RUN: FileCheck %s --check-prefix=STAR < %t/st.log
+# An element input (foldsim-index-class-inputs: an arbiter's input read at
+# its index among the units' outputs) is built by index, not by count.
+# RUN: cd %S/../Driver/Inputs/ports_xbar
+# RUN: not foldsim --srcs top_links.f --top Top --out %t/el --static --index-class-inputs --index-class-links --index-max-producers 4 --runtime-counts Unit:1 Unit Arb > %t/el.log 2>&1
+# RUN: FileCheck %s --check-prefix=ELEMENT < %t/el.log
+# PLAN: II = 10
+# PLAN: runtime count Leaf: 1..4
+# PLAN-NEXT: count 1: frame 7 (positions 1..3 left out)
+# PLAN-NEXT: count 2: frame 8 (positions 2..3 left out)
+# PLAN-NEXT: count 3: frame 9 (positions 3..3 left out)
+# PLAN-NEXT: count 4: frame 10
+# PORT: input [2:0] count_Leaf
+# N1: {{^}}MATCH 198 cycles in {{[0-9]+}} host cycles, H 7.0
+# N2: {{^}}MATCH 197 cycles in {{[0-9]+}} host cycles, H 8.0
+# N3: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 9.0
+# N4: {{^}}MATCH 195 cycles in {{[0-9]+}} host cycles, H 10.0
+# CHECK: {{^}}MATCH
+# MIN3: runtime count Leaf: 3..4
+# MIN3-NEXT: count 3: frame 9 (positions 3..3 left out)
+# MIN3-NEXT: count 4: frame 10
+# TWICE: runtime-counts: model 'Leaf' given twice
+# BACK: runtime-counts: instance 0 of 'Leaf' reads instance 1 (Leaf_b): a later one, which a count may leave out (not supported yet)
+# IDS: runtime-counts: output 'Leaf_me', which 'Top_model_g_3_l_me' reads, is a constant of each instance, and a reader takes it from the instance its count gives (not supported yet)
+# READERS: runtime-counts: 'Reader_d', of several instances, reads instances of 'Leaf_copy1' that move with the count each its own way (copies of the model, or instances that move apart; not supported yet)
+# ELEMENT: runtime-counts: 'Arb_data_in_at0', an element input, reads an instance that moves with a count (not supported yet)
+# STAR: runtime-counts: 'Top_model_g_1_l_q' reads instance 1 of 'Leaf', and at count 1 there is no instance for it to read
+# LEAST: runtime-counts: model 'Leaf' has 4 instances, for a least count of 5

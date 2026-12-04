@@ -1,0 +1,48 @@
+# REQUIRES: verilator, foldscout
+# staged-links and compact-links for links of classes a run-time count may
+# leave instances out of (static-runtime-counts-links.test: those of classes
+# no count touches). A compact link takes the entries its reader reads, as
+# without counts, unless a read of the producer's class by the reader's class
+# moves with a count (then an entry an instance, reached by count). A staged
+# link's copy is at the last position of the schedule's window that every
+# combination of counts with a reader instance of the link keeps, landing in
+# time for that combination's reads in its own host cycles: decided from the
+# frames as the counts plan them without it, so no position is kept for a
+# copy and each count's frame is as without the options.
+# NestTop of Driver/Inputs/count_arbiter/ref.sv (N units under a count, each
+# holding a core that holds a requester and two leaves: every class under
+# the count), over 1,2,4, over 2,3,7 and over 2..8, with the options and
+# without: the links staged and compacted in the simulator, the same frames,
+# every configuration against the RTL, plain and stalled.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --srcs ref.f --top NestTop --out %t/a --nest --staged-links --compact-links --share-links NUnit NCore NLeaf Req > %t/a.log 2>&1
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --srcs ref.f --top NestTop --out %t/a0 --nest NUnit NCore NLeaf Req > %t/a0.log 2>&1
+# RUN: FileCheck %s --check-prefix=LINKS < %t/a/schedule.txt
+# RUN: FileCheck %s --check-prefix=NONE < %t/a0/schedule.txt
+# RUN: grep -E "^ +count [0-9]+: frame" %t/a/schedule.txt > %t/a.frames
+# RUN: grep -E "^ +count [0-9]+: frame" %t/a0/schedule.txt > %t/a0.frames
+# RUN: diff %t/a.frames %t/a0.frames
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/a/foldscout.json --verilator %verilator --work %t/arun --pick all --ports-macro COUNT --define TOP=NestTop --define GW=3 %S/Inputs/tb_arbiter.sv ref.sv %t/a/foldsim_sim.sv > %t/arun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/arun.log
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define GW=3 --srcs ref.f --top NestTop --out %t/b --nest --staged-links --compact-links --share-links NUnit NCore NLeaf Req > %t/b.log 2>&1
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define GW=3 --srcs ref.f --top NestTop --out %t/b0 --nest NUnit NCore NLeaf Req > %t/b0.log 2>&1
+# RUN: FileCheck %s --check-prefix=LINKS < %t/b/schedule.txt
+# RUN: grep -E "^ +count [0-9]+: frame" %t/b/schedule.txt > %t/b.frames
+# RUN: grep -E "^ +count [0-9]+: frame" %t/b0/schedule.txt > %t/b0.frames
+# RUN: diff %t/b.frames %t/b0.frames
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/b/foldscout.json --verilator %verilator --work %t/brun --pick all --ports-macro COUNT --define TOP=NestTop --define GW=3 %S/Inputs/tb_arbiter.sv ref.sv %t/b/foldsim_sim.sv > %t/brun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/brun.log
+# RUN: foldscout --param N=2..8 --runtime-widths --define GW=3 --define LUTSTATE --srcs ref.f --top NestTop --out %t/c --nest --staged-links --compact-links --share-links NUnit NCore NLeaf Req > %t/c.log 2>&1
+# RUN: foldscout --param N=2..8 --runtime-widths --define GW=3 --define LUTSTATE --srcs ref.f --top NestTop --out %t/c0 --nest NUnit NCore NLeaf Req > %t/c0.log 2>&1
+# RUN: FileCheck %s --check-prefix=LINKS < %t/c/schedule.txt
+# RUN: grep -E "^ +count [0-9]+: frame" %t/c/schedule.txt > %t/c.frames
+# RUN: grep -E "^ +count [0-9]+: frame" %t/c0/schedule.txt > %t/c0.frames
+# RUN: diff %t/c.frames %t/c0.frames
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/c/foldscout.json --verilator %verilator --work %t/crun --pick all --ports-macro COUNT --define TOP=NestTop --define GW=3 --define LUTSTATE %S/Inputs/tb_arbiter.sv ref.sv %t/c/foldsim_sim.sv > %t/crun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP7 < %t/crun.log
+# LINKS: runtime count NUnit
+# LINKS: link storage: {{.*}}; staged: {{[1-9][0-9]*}} links, {{.*}}; compact: {{[1-9][0-9]*}} links
+# LINKS: link reads: {{.*}}; compact {{[1-9][0-9]*}}; staged {{[1-9][0-9]*}} (
+# NONE-NOT: staged:
+# SWEEP3: ALL 3 of 3 configurations match
+# SWEEP7: ALL 7 of 7 configurations match

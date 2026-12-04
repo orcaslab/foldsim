@@ -1,0 +1,239 @@
+# REQUIRES: verilator, foldscout
+# Run-time sizes: one simulator for a range of a parameter that sizes a
+# model. With --runtime-sizes <model>:<param>=<value>:<v>=<models>,..., the
+# model as the design elaborates it at <value> and at the other values
+# (their models, as --models-only wrote them) becomes one model
+# (foldsim-generalize-sizes): the constants that follow the parameter are
+# run-time inputs, fed from the simulator's input param_<param> (the
+# parameter's value, held from before the target's reset), every register
+# and memory is the widest value's. The simulator, built once, matches the
+# design elaborated at each value, cycle for cycle; the frame is the same at
+# every value. Four instances of each model, folded; stalled channels,
+# bubbles, and from the first cycle of a state that starts at zero.
+#
+# A FIFO whose depth is a power of two: the pointers wrap by overflow (their
+# bits follow DEPTH), a counter is compared against DEPTH and DEPTH - 1.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/size_fifo
+# RUN: foldsim --srcs top.f --top Top --out %t/f16 --static --models-only --define DEPTH=16 Fifo > %t/f16.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f8 --static --models-only --define DEPTH=8 Fifo > %t/f8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f4 --static --models-only --define DEPTH=4 Fifo > %t/f4.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --define DEPTH=16 --runtime-sizes Fifo:DEPTH=16:8=%t/f8/models.mlir,4=%t/f4/models.mlir Fifo > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=FIFO < %t/f/schedule.txt
+# RUN: FileCheck %s --check-prefix=FIFOPORT < %t/f/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=16 -DRTPORT=param_DEPTH -DRTVAL=16 -Mdir %t/obj_f_16 %S/Inputs/tb_param.sv top.sv %t/f/foldsim_sim.sv > %t/obj_f_16.log 2>&1
+# RUN: %t/obj_f_16/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=H6
+# RUN: %t/obj_f_16/Vtb +verilator+rand+reset+2 +verilator+seed+56 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 -DRTPORT=param_DEPTH -DRTVAL=8 -Mdir %t/obj_f_8 %S/Inputs/tb_param.sv top.sv %t/f/foldsim_sim.sv > %t/obj_f_8.log 2>&1
+# RUN: %t/obj_f_8/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s --check-prefix=H6
+# RUN: %t/obj_f_8/Vtb +verilator+rand+reset+2 +verilator+seed+48 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=4 -DRTPORT=param_DEPTH -DRTVAL=4 -Mdir %t/obj_f_4 %S/Inputs/tb_param.sv top.sv %t/f/foldsim_sim.sv > %t/obj_f_4.log 2>&1
+# RUN: %t/obj_f_4/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=H6
+# RUN: %t/obj_f_4/Vtb +verilator+rand+reset+2 +verilator+seed+44 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=4 -DRTPORT=param_DEPTH -DRTVAL=4 -DWARM=0 -DRESET=0 -Mdir %t/obj_f_4z %S/Inputs/tb_param.sv top.sv %t/f/foldsim_sim.sv > %t/obj_f_4z.log 2>&1
+# RUN: %t/obj_f_4z/Vtb +verilator+rand+reset+0 | FileCheck %s --check-prefix=ALL
+# And the simulator does follow its input: at another depth than the
+# design's it differs.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 -DRTPORT=param_DEPTH -DRTVAL=16 -Mdir %t/obj_f_x %S/Inputs/tb_param.sv top.sv %t/f/foldsim_sim.sv > %t/obj_f_x.log 2>&1
+# RUN: %t/obj_f_x/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=DIFF
+# A depth it was not built for (6, between 4 and 8) is no design built: the
+# simulator starts no frame, so no token comes out, and its output
+# param_DEPTH_unlisted is high; at a depth it was built for that output stays
+# low.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 -DRTPORT=param_DEPTH -DRTVAL=6 -DUNLISTED=param_DEPTH_unlisted -Mdir %t/obj_f_u %S/Inputs/tb_param.sv top.sv %t/f/foldsim_sim.sv > %t/obj_f_u.log 2>&1
+# RUN: %t/obj_f_u/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s --check-prefix=UNL
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 -DRTPORT=param_DEPTH -DRTVAL=8 -DUNLISTED=param_DEPTH_unlisted -Mdir %t/obj_f_l %S/Inputs/tb_param.sv top.sv %t/f/foldsim_sim.sv > %t/obj_f_l.log 2>&1
+# RUN: %t/obj_f_l/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=40 | FileCheck %s
+#
+# A queue of any depth: each pointer wraps by a compare against DEPTH - 1;
+# the pointers' bits change where $clog2(DEPTH) does (3 and 4, 5 to 8, 12),
+# and the memory's rows are not a power of two. With bubbles.
+# RUN: cd %S/../Driver/Inputs/size_queue
+# RUN: foldsim --srcs top.f --top Top --out %t/q12 --static --models-only --define DEPTH=12 Queue > %t/q12.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/q8 --static --models-only --define DEPTH=8 Queue > %t/q8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/q7 --static --models-only --define DEPTH=7 Queue > %t/q7.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/q5 --static --models-only --define DEPTH=5 Queue > %t/q5.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/q4 --static --models-only --define DEPTH=4 Queue > %t/q4.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/q3 --static --models-only --define DEPTH=3 Queue > %t/q3.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/qb --static --bubbles --define DEPTH=12 --runtime-sizes Queue:DEPTH=12:8=%t/q8/models.mlir,7=%t/q7/models.mlir,5=%t/q5/models.mlir,4=%t/q4/models.mlir,3=%t/q3/models.mlir Queue > %t/qb.log 2>&1
+# RUN: FileCheck %s --check-prefix=QUEUE < %t/qb/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=12 -DRTPORT=param_DEPTH -DRTVAL=12 -DBUBBLES -Mdir %t/obj_qb_12 %S/Inputs/tb_param.sv top.sv %t/qb/foldsim_sim.sv > %t/obj_qb_12.log 2>&1
+# RUN: %t/obj_qb_12/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 -DRTPORT=param_DEPTH -DRTVAL=8 -DBUBBLES -Mdir %t/obj_qb_8 %S/Inputs/tb_param.sv top.sv %t/qb/foldsim_sim.sv > %t/obj_qb_8.log 2>&1
+# RUN: %t/obj_qb_8/Vtb +verilator+rand+reset+2 +verilator+seed+6 +bubble=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=7 -DRTPORT=param_DEPTH -DRTVAL=7 -DBUBBLES -Mdir %t/obj_qb_7 %S/Inputs/tb_param.sv top.sv %t/qb/foldsim_sim.sv > %t/obj_qb_7.log 2>&1
+# RUN: %t/obj_qb_7/Vtb +verilator+rand+reset+2 +verilator+seed+7 +bubble=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=5 -DRTPORT=param_DEPTH -DRTVAL=5 -DBUBBLES -Mdir %t/obj_qb_5 %S/Inputs/tb_param.sv top.sv %t/qb/foldsim_sim.sv > %t/obj_qb_5.log 2>&1
+# RUN: %t/obj_qb_5/Vtb +verilator+rand+reset+2 +verilator+seed+8 +bubble=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=4 -DRTPORT=param_DEPTH -DRTVAL=4 -DBUBBLES -Mdir %t/obj_qb_4 %S/Inputs/tb_param.sv top.sv %t/qb/foldsim_sim.sv > %t/obj_qb_4.log 2>&1
+# RUN: %t/obj_qb_4/Vtb +verilator+rand+reset+2 +verilator+seed+9 +bubble=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=3 -DRTPORT=param_DEPTH -DRTVAL=3 -DBUBBLES -Mdir %t/obj_qb_3 %S/Inputs/tb_param.sv top.sv %t/qb/foldsim_sim.sv > %t/obj_qb_3.log 2>&1
+# RUN: %t/obj_qb_3/Vtb +verilator+rand+reset+2 +verilator+seed+10 +bubble=30 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=5 -DRTPORT=param_DEPTH -DRTVAL=5 -DWARM=0 -DRESET=0 -DBUBBLES -Mdir %t/obj_qb_5z %S/Inputs/tb_param.sv top.sv %t/qb/foldsim_sim.sv > %t/obj_qb_5z.log 2>&1
+# RUN: %t/obj_qb_5z/Vtb +verilator+rand+reset+0 | FileCheck %s --check-prefix=ALL
+#
+# A direct-mapped table indexed by the low bits of an address, the tag the
+# rest: where the index ends and the tag begins follows ENTRIES (a shift by a
+# run-time amount and masks where the design had wires), and the tag store is
+# widest at the fewest entries.
+# RUN: cd %S/../Driver/Inputs/size_table
+# RUN: foldsim --srcs top.f --top Top --out %t/t16 --static --models-only --define ENTRIES=16 Table > %t/t16.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/t8 --static --models-only --define ENTRIES=8 Table > %t/t8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/t4 --static --models-only --define ENTRIES=4 Table > %t/t4.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/t2 --static --models-only --define ENTRIES=2 Table > %t/t2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/t --static --define ENTRIES=16 --runtime-sizes Table:ENTRIES=16:8=%t/t8/models.mlir,4=%t/t4/models.mlir,2=%t/t2/models.mlir Table > %t/t.log 2>&1
+# RUN: FileCheck %s --check-prefix=TABLE < %t/t/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=16 -DRTPORT=param_ENTRIES -DRTVAL=16 -Mdir %t/obj_t_16 %S/Inputs/tb_param.sv top.sv %t/t/foldsim_sim.sv > %t/obj_t_16.log 2>&1
+# RUN: %t/obj_t_16/Vtb +verilator+rand+reset+2 +verilator+seed+12 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=8 -DRTPORT=param_ENTRIES -DRTVAL=8 -Mdir %t/obj_t_8 %S/Inputs/tb_param.sv top.sv %t/t/foldsim_sim.sv > %t/obj_t_8.log 2>&1
+# RUN: %t/obj_t_8/Vtb +verilator+rand+reset+2 +verilator+seed+13 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=4 -DRTPORT=param_ENTRIES -DRTVAL=4 -Mdir %t/obj_t_4 %S/Inputs/tb_param.sv top.sv %t/t/foldsim_sim.sv > %t/obj_t_4.log 2>&1
+# RUN: %t/obj_t_4/Vtb +verilator+rand+reset+2 +verilator+seed+14 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=2 -DRTPORT=param_ENTRIES -DRTVAL=2 -Mdir %t/obj_t_2 %S/Inputs/tb_param.sv top.sv %t/t/foldsim_sim.sv > %t/obj_t_2.log 2>&1
+# RUN: %t/obj_t_2/Vtb +verilator+rand+reset+2 +verilator+seed+15 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=2 -DRTPORT=param_ENTRIES -DRTVAL=2 -DWARM=0 -DRESET=0 -Mdir %t/obj_t_2z %S/Inputs/tb_param.sv top.sv %t/t/foldsim_sim.sv > %t/obj_t_2z.log 2>&1
+# RUN: %t/obj_t_2z/Vtb +verilator+rand+reset+0 | FileCheck %s --check-prefix=ALL
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=16 -DRTPORT=param_ENTRIES -DRTVAL=16 -DWARM=0 -DRESET=0 -Mdir %t/obj_t_16z %S/Inputs/tb_param.sv top.sv %t/t/foldsim_sim.sv > %t/obj_t_16z.log 2>&1
+# RUN: %t/obj_t_16z/Vtb +verilator+rand+reset+0 | FileCheck %s --check-prefix=ALL
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=4 -DRTPORT=param_ENTRIES -DRTVAL=8 -Mdir %t/obj_t_x %S/Inputs/tb_param.sv top.sv %t/t/foldsim_sim.sv > %t/obj_t_x.log 2>&1
+# RUN: %t/obj_t_x/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=DIFF
+# Two copies of the class.
+# RUN: foldsim --srcs top.f --top Top --out %t/tc --static --copies Table:2 --define ENTRIES=16 --runtime-sizes Table:ENTRIES=16:8=%t/t8/models.mlir,4=%t/t4/models.mlir,2=%t/t2/models.mlir Table > %t/tc.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=8 -DRTPORT=param_ENTRIES -DRTVAL=8 -Mdir %t/obj_tc_8 %S/Inputs/tb_param.sv top.sv %t/tc/foldsim_sim.sv > %t/obj_tc_8.log 2>&1
+# RUN: %t/obj_tc_8/Vtb +verilator+rand+reset+2 +verilator+seed+18 +stall=30 | FileCheck %s
+#
+# The scout tool's own: `foldscout --param DEPTH=3..8` finds the queue's
+# depth a size, checks every value against the elaborated design and builds
+# the simulator, which takes the depth on param_DEPTH.
+# RUN: cd %S/../Driver/Inputs/size_queue
+# RUN: foldscout --param DEPTH=3..8 --srcs top.f --top Top --out %t/scout Queue > %t/scout.log 2>&1
+# RUN: FileCheck %s --check-prefix=SCOUT < %t/scout/foldscout.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=6 -DRTPORT=param_DEPTH -DRTVAL=6 -Mdir %t/obj_s_6 %S/Inputs/tb_param.sv top.sv %t/scout/foldsim_sim.sv > %t/obj_s_6.log 2>&1
+# RUN: %t/obj_s_6/Vtb +verilator+rand+reset+2 +verilator+seed+61 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=3 -DRTPORT=param_DEPTH -DRTVAL=3 -DWARM=0 -DRESET=0 -Mdir %t/obj_s_3 %S/Inputs/tb_param.sv top.sv %t/scout/foldsim_sim.sv > %t/obj_s_3.log 2>&1
+# RUN: %t/obj_s_3/Vtb +verilator+rand+reset+0 | FileCheck %s --check-prefix=ALL
+# And the FIFO over 2, 4, 8, 16: its elaboration at depth 2 is folded another
+# way by the import and is not generalized from; the depth is held because
+# the generalized model at the constants the other depths suggest passes the
+# check there. Run at 2 against the design of depth 2.
+# RUN: cd %S/../Driver/Inputs/size_fifo
+# RUN: foldscout --param DEPTH=2,4,8,16 --srcs top.f --top Top --out %t/sug Fifo > %t/sug.log 2>&1
+# RUN: FileCheck %s --check-prefix=SUG < %t/sug/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=2 -DRTPORT=param_DEPTH -DRTVAL=2 -Mdir %t/obj_g_2 %S/Inputs/tb_param.sv top.sv %t/sug/foldsim_sim.sv > %t/obj_g_2.log 2>&1
+# RUN: %t/obj_g_2/Vtb +verilator+rand+reset+2 +verilator+seed+71 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=2 -DRTPORT=param_DEPTH -DRTVAL=2 -DWARM=0 -DRESET=0 -Mdir %t/obj_g_2z %S/Inputs/tb_param.sv top.sv %t/sug/foldsim_sim.sv > %t/obj_g_2z.log 2>&1
+# RUN: %t/obj_g_2z/Vtb +verilator+rand+reset+0 | FileCheck %s --check-prefix=ALL
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=16 -DRTPORT=param_DEPTH -DRTVAL=16 -Mdir %t/obj_g_16 %S/Inputs/tb_param.sv top.sv %t/sug/foldsim_sim.sv > %t/obj_g_16.log 2>&1
+# RUN: %t/obj_g_16/Vtb +verilator+rand+reset+2 +verilator+seed+72 | FileCheck %s
+#
+# What is not a size is refused by name, and no simulator is built: a value
+# at which the model is not the same logic (a FIFO of depth 2, whose one-bit
+# pointers the import folds its own way).
+# RUN: cd %S/../Driver/Inputs/size_fifo
+# RUN: foldsim --srcs top.f --top Top --out %t/f2 --static --models-only --define DEPTH=2 Fifo > %t/f2.log 2>&1
+# RUN: not foldsim --srcs top.f --top Top --out %t/r1 --static --define DEPTH=16 --runtime-sizes Fifo:DEPTH=16:2=%t/f2/models.mlir Fifo > %t/r1.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOGIC < %t/r1.log
+# RUN: not ls %t/r1/foldsim_sim.sv
+#
+# The driver checks every value before it builds (foldscout or not): the
+# generalized model with a value's constants bound is the model the design
+# elaborates there -- its own value, the values whose models it is given, and
+# a value given by its numbers alone (--runtime-sizes-extra), which the
+# driver elaborates itself. The conditions the comparison rests on are
+# reported. The queue at depth 6 by its numbers: built, and run at 6.
+# RUN: cd %S/../Driver/Inputs/size_queue
+# RUN: FileCheck %s --check-prefix=DRV < %t/qb.log
+# RUN: foldsim --srcs top.f --top Top --out %t/qx --static --define DEPTH=8 --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir --runtime-sizes-extra Queue:6:DEPTH_k0=7,Queue:6:DEPTH_k1=5,Queue:6:DEPTH_k2=6,Queue:6:DEPTH_k3=15 Queue > %t/qx.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVX < %t/qx.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=6 -DRTPORT=param_DEPTH -DRTVAL=6 -Mdir %t/obj_qx_6 %S/Inputs/tb_param.sv top.sv %t/qx/foldsim_sim.sv > %t/obj_qx_6.log 2>&1
+# RUN: %t/obj_qx_6/Vtb +verilator+rand+reset+2 +verilator+seed+81 +stall=30 | FileCheck %s
+# A value at which the design is other logic (the queue of 2 entries passes
+# its input on while empty) is refused by the driver, with what differs, and
+# nothing is built: neither a simulator nor the models of one. So is a value
+# given a wrong number (a wrap at 6 for the queue of 6 entries).
+# RUN: not foldsim --srcs top.f --top Top --out %t/r2 --static --define DEPTH=8 --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir --runtime-sizes-extra Queue:2:DEPTH_k0=1,Queue:2:DEPTH_k1=1,Queue:2:DEPTH_k2=2,Queue:2:DEPTH_k3=3 Queue > %t/r2.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVR < %t/r2.log
+# RUN: not ls %t/r2/foldsim_sim.sv %t/r2/foldsim_sim.mlir %t/r2/models.mlir
+# RUN: not foldsim --srcs top.f --top Top --out %t/r3 --static --define DEPTH=8 --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir --runtime-sizes-extra Queue:6:DEPTH_k0=7,Queue:6:DEPTH_k1=6,Queue:6:DEPTH_k2=6,Queue:6:DEPTH_k3=15 Queue > %t/r3.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVN < %t/r3.log
+# RUN: not ls %t/r3/foldsim_sim.sv %t/r3/foldsim_sim.mlir %t/r3/models.mlir
+# The check comes before a choice of copies as before a fold (--copies auto),
+# and before a schedule alone.
+# RUN: foldsim --srcs top.f --top Top --out %t/qa --static --copies auto --define DEPTH=8 --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir Queue > %t/qa.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVA < %t/qa.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=5 -DRTPORT=param_DEPTH -DRTVAL=5 -Mdir %t/obj_qa_5 %S/Inputs/tb_param.sv top.sv %t/qa/foldsim_sim.sv > %t/obj_qa_5.log 2>&1
+# RUN: %t/obj_qa_5/Vtb +verilator+rand+reset+2 +verilator+seed+82 +stall=30 | FileCheck %s
+# RUN: not foldsim --srcs top.f --top Top --out %t/r4 --static --copies auto --define DEPTH=8 --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir --runtime-sizes-extra Queue:2:DEPTH_k0=1,Queue:2:DEPTH_k1=1,Queue:2:DEPTH_k2=2,Queue:2:DEPTH_k3=3 Queue > %t/r4.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVR < %t/r4.log
+# RUN: not ls %t/r4/foldsim_sim.sv %t/r4/models.mlir %t/r4/degree.json
+# RUN: not foldsim --srcs top.f --top Top --out %t/r5 --static --schedule-only --define DEPTH=8 --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir --runtime-sizes-extra Queue:2:DEPTH_k0=1,Queue:2:DEPTH_k1=1,Queue:2:DEPTH_k2=2,Queue:2:DEPTH_k3=3 Queue > %t/r5.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVR < %t/r5.log
+# RUN: not ls %t/r5/schedule.txt
+# The design is elaborated at the value the driver is told is its own, and
+# the parameter is one the driver can elaborate at another where it must (a
+# value without models, --runtime-sizes-extra): the run's first definition of
+# it, not the source list's. A source list that defines it at the value
+# (sources preprocessed with the configuration, as Vortex's flow writes them)
+# is the design at that value when every other value has its models.
+# RUN: not foldsim --srcs top.f --top Top --out %t/r6 --static --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir Queue > %t/r6.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVD < %t/r6.log
+# RUN: not ls %t/r6/foldsim_sim.sv %t/r6/models.mlir
+# RUN: echo "+define+DEPTH=8 -F %S/../Driver/Inputs/size_queue/top.f" > %t/listed.f
+# RUN: not foldsim --srcs %t/listed.f --top Top --out %t/r7 --static --define DEPTH=8 --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir --runtime-sizes-extra Queue:2:DEPTH_k0=1,Queue:2:DEPTH_k1=1,Queue:2:DEPTH_k2=2,Queue:2:DEPTH_k3=3 Queue > %t/r7.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVL < %t/r7.log
+# RUN: foldsim --srcs %t/listed.f --top Top --out %t/rl --static --runtime-sizes Queue:DEPTH=8:5=%t/q5/models.mlir,3=%t/q3/models.mlir Queue > %t/rl.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVP < %t/rl.log
+# RUN: ls %t/rl/foldsim_sim.sv
+# RUN: not ls %t/r7/foldsim_sim.sv %t/r7/models.mlir
+# Values by their numbers alone with no size to add them to: refused.
+# RUN: not foldsim --srcs top.f --top Top --out %t/r8 --static --define DEPTH=8 --runtime-sizes-extra Queue:6:DEPTH_k0=7 Queue > %t/r8.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRVE < %t/r8.log
+# RUN: not ls %t/r8/foldsim_sim.sv
+# DRV: foldsim: --runtime-sizes: DEPTH=12: Queue with the constants of 12 bound: the design's at DEPTH=12
+# DRV-NEXT: foldsim: --runtime-sizes: DEPTH=8: Queue with the constants of 8 bound: the design's at DEPTH=8
+# DRV-NEXT: foldsim: --runtime-sizes: DEPTH=7: Queue with the constants of 7 bound: the design's at DEPTH=7
+# DRV-NEXT: foldsim:     on a condition not checked: memory 'mem' of 'Queue': 7 rows against 8, the same if no address is past row 6 (undefined in the design)
+# DRV: foldsim: --runtime-sizes: DEPTH=3: Queue with the constants of 3 bound: the design's at DEPTH=3
+# DRV: foldsim-fold-static: II =
+# DRVX: foldsim: --runtime-sizes: DEPTH=6: Queue with the constants of 6 bound: the design's at DEPTH=6 (elaborated here)
+# DRVX: foldsim-fold-static: II =
+# DRVR-NOT: foldsim-fold-static
+# DRVR: foldsim: --runtime-sizes: DEPTH=3: Queue with the constants of 3 bound: the design's at DEPTH=3
+# DRVR: foldsim: --runtime-sizes: DEPTH=2: refused: the generalized model is not the design's:
+# DRVR-NEXT: foldsim:     foldsim-same-model: 'Queue' is not the model of
+# DRVR-NEXT: foldsim:     an input against another input, or against logic
+# DRVR: foldsim: --runtime-sizes: DEPTH does not act as a size at DEPTH=2: no simulator built
+# DRVR-NOT: foldsim-fold-static
+# DRVN: foldsim: --runtime-sizes: DEPTH=6: refused: the generalized model is not the design's:
+# DRVN: foldsim:     `{{.*}}hw.constant -2 : i3` against `{{.*}}hw.constant -3 : i3`
+# DRVN: foldsim: --runtime-sizes: DEPTH does not act as a size at DEPTH=6: no simulator built
+# DRVA: foldsim: --runtime-sizes: DEPTH=8: Queue with the constants of 8 bound: the design's at DEPTH=8
+# DRVA: foldsim: --runtime-sizes: DEPTH=3: Queue with the constants of 3 bound: the design's at DEPTH=3
+# DRVA: foldsim: copies Queue:
+# DRVD: foldsim: --runtime-sizes DEPTH=8: the design is not elaborated at DEPTH=8 (--define DEPTH=8 first): no simulator built
+# DRVE: --runtime-sizes-extra needs --runtime-sizes
+# DRVL: foldsim: --runtime-sizes: the source list defines DEPTH: no other value of it can be elaborated: no simulator built
+# DRVP: foldsim: --runtime-sizes: DEPTH=8: Queue with the constants of 8 bound: the design's at DEPTH=8
+# DRVP: foldsim: --runtime-sizes: DEPTH=3: Queue with the constants of 3 bound: the design's at DEPTH=3
+# FIFO: II = 6
+# FIFO-NEXT: runtime input Fifo:DEPTH_k0 (4 bits): param_DEPTH = 16: 15, 8: 7, 4: 3
+# FIFO-NEXT: runtime input Fifo:DEPTH_k1 (5 bits): param_DEPTH = 16: 16, 8: 8, 4: 4
+# FIFO-NEXT: runtime input Fifo:DEPTH_k2 (4 bits): param_DEPTH = 16: 14, 8: 6, 4: 2
+# FIFO-NEXT: runtime input Fifo:DEPTH_k3 (5 bits): param_DEPTH = 16: 31, 8: 15, 4: 7
+# FIFO-NEXT: runtime port param_DEPTH: a value not listed starts no frame, param_DEPTH_unlisted high
+# FIFOPORT: input [4:0] param_DEPTH
+# FIFOPORT: output param_DEPTH_unlisted
+# UNL: {{^}}UNLISTED after 300 host cycles: 0 tokens out
+# QUEUE: runtime input Queue:DEPTH_k0 (4 bits): param_DEPTH = 12: 15, 8: 7, 7: 7, 5: 7, 4: 3, 3: 3
+# QUEUE-NEXT: runtime input Queue:DEPTH_k1 (4 bits): param_DEPTH = 12: 11, 8: 7, 7: 6, 5: 4, 4: 3, 3: 2
+# QUEUE-NEXT: runtime input Queue:DEPTH_k2 (4 bits): param_DEPTH = 12: 12, 8: 8, 7: 7, 5: 5, 4: 4, 3: 3
+# TABLE: runtime input Table:ENTRIES_k0 (3 bits): param_ENTRIES = 16: 4, 8: 3, 4: 2, 2: 1
+# TABLE-NEXT: runtime input Table:ENTRIES_k1 (4 bits): param_ENTRIES = 16: 15, 8: 7, 4: 3, 2: 1
+# TABLE-NEXT: runtime input Table:ENTRIES_k2 (16 bits): param_ENTRIES = 16: 65535, 8: 255, 4: 15, 2: 3
+# H6: {{^}}MATCH 397 cycles in {{[0-9]+}} host cycles, H 6.0
+# ALL: {{^}}MATCH 400 cycles
+# CHECK: {{^}}MATCH 397 cycles
+# DIFF: {{^}}MISMATCH
+# LOGIC: foldsim-generalize-sizes: 'Fifo' is not the same logic at every DEPTH: DEPTH=2:
+# SCOUT: "kind": "size",
+# SCOUT: "exact": true,
+# SUG: runtime input Fifo:DEPTH_k0 (4 bits): param_DEPTH = 16: 15, 4: 3, 8: 7, 2: 1

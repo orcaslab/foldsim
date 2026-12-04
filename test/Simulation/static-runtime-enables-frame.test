@@ -1,0 +1,104 @@
+# REQUIRES: verilator, foldscout
+# A run-time enable's frame (runtime-enable): the instances of a value other
+# than the one selected (an instance's values: foldscout.values, its own and
+# its containers') have no pass, and the positions that evaluate only them
+# are left out at that value, the frame checked at each value as a
+# combination of run-time counts is (every distance the schedule relied on);
+# a value whose frame does not hold keeps every position. Driver/Inputs/
+# enable_frame: MID = 1 puts a chain of six Mid stages (one class of six
+# instances, each reading the one before through its logic) between a
+# producer and a consumer; MID = 0 the top's own logic. Built on its own, the
+# design at MID = 0 has a frame of 6 host cycles, at MID = 1 of 8; the one
+# simulator of both has the same at each value, and switched between them in
+# one run it matches the RTL at each with the frame of that value.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/enable_frame
+# RUN: foldsim --srcs top.f --top Top --out %t/p0 --static --define MID=0 Prod Cons > %t/p0.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAIN0 < %t/p0/schedule.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/p1 --static --define MID=1 Prod Mid Cons > %t/p1.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAIN1 < %t/p1/schedule.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/f0 --static --models-only --alternative-of MID --define MID=0 Prod Mid Cons > %t/f0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --define MID=1 --runtime-enables MID=1:0=%t/f0/flat.mlir Prod Mid Cons > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/f/schedule.txt
+# RUN: FileCheck %s --check-prefix=JSON < %t/f/foldsim_sim.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DMID=0 -Mdir %t/r0 %S/Inputs/tb_enable_ref.sv top.sv > %t/r0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DMID=1 -Mdir %t/r1 %S/Inputs/tb_enable_ref.sv top.sv > %t/r1.log 2>&1
+# RUN: %t/r0/Vtb_enable_ref +seed=0 +out=%t/f_0_0.txt > /dev/null
+# RUN: %t/r1/Vtb_enable_ref +seed=1 +out=%t/f_1_1.txt > /dev/null
+# RUN: %t/r1/Vtb_enable_ref +seed=2 +out=%t/f_1_2.txt > /dev/null
+# RUN: %t/r0/Vtb_enable_ref +seed=3 +out=%t/f_0_3.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_MID -DPARAM_W=1 -Mdir %t/s %S/Inputs/tb_enable.sv %t/f/foldsim_sim.sv > %t/s.log 2>&1
+# RUN: %t/s/Vtb +verilator+rand+reset+2 +segments=4 +v0=0 +ref0=%t/f_0_0.txt +s0=0 +v1=1 +ref1=%t/f_1_1.txt +s1=1 +v2=1 +ref2=%t/f_1_2.txt +s2=2 +v3=0 +ref3=%t/f_0_3.txt +s3=3 | FileCheck %s --check-prefix=SEG
+# RUN: %t/s/Vtb +verilator+rand+reset+2 +verilator+seed+2 +segments=4 +v0=1 +ref0=%t/f_1_1.txt +s0=1 +v1=0 +ref1=%t/f_0_0.txt +s1=0 +v2=0 +ref2=%t/f_0_3.txt +s2=3 +v3=1 +ref3=%t/f_1_2.txt +s3=2 +stall=40 | FileCheck %s --check-prefix=SEGSTALL
+# At the other value, the RTL's outputs differ.
+# RUN: %t/s/Vtb +segments=1 +v0=0 +ref0=%t/f_1_1.txt +s0=1 | FileCheck %s --check-prefix=WRONG
+#
+# The fallback: a value whose frame is taken as not holding
+# (FOLDSIM_ENABLE_UNVERIFIED) keeps every position, the schedule's frame,
+# and matches there too.
+# RUN: env FOLDSIM_ENABLE_UNVERIFIED=1 foldsim --srcs top.f --top Top --out %t/k --static --define MID=1 --runtime-enables MID=1:0=%t/f0/flat.mlir Prod Mid Cons > %t/k.log 2>&1
+# RUN: FileCheck %s --check-prefix=KEPT < %t/k/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_MID -DPARAM_W=1 -Mdir %t/ks %S/Inputs/tb_enable.sv %t/k/foldsim_sim.sv > %t/ks.log 2>&1
+# RUN: %t/ks/Vtb +verilator+rand+reset+2 +segments=2 +v0=0 +ref0=%t/f_0_0.txt +s0=0 +v1=1 +ref1=%t/f_1_1.txt +s1=1 | FileCheck %s --check-prefix=SEGKEPT
+
+# PLAIN0: II = 6
+# PLAIN1: II = 8
+# PLAN: II = 8
+# PLAN: runtime enable param_MID: 0: Mid 6 of 6 out; 1: every instance
+# PLAN-NEXT: param_MID 0: frame 6 (positions {{[0-9.]+}} left out)
+# PLAN-NEXT: param_MID 1: frame 8
+# JSON: "frames": [
+# JSON: "param_MID": 0
+# JSON: "frame": 6
+# JSON: "param_MID": 1
+# JSON: "frame": 8
+# SEG: MATCH segment 0 at 0: {{.*}} H 6.00
+# SEG: MATCH segment 1 at 1: {{.*}} H 7.99
+# SEG: MATCH segment 2 at 1: {{.*}} H 7.99
+# SEG: MATCH segment 3 at 0: {{.*}} H 6.00
+# SEGSTALL: MATCH segment 0 at 1
+# SEGSTALL: MATCH segment 1 at 0
+# SEGSTALL: MATCH segment 2 at 0
+# SEGSTALL: MATCH segment 3 at 1
+# WRONG: MISMATCH
+# KEPT: runtime enable param_MID: 0: Mid 6 of 6 out; 1: every instance
+# KEPT-NEXT: param_MID 0: frame 8; kept for FOLDSIM_ENABLE_UNVERIFIED: every position
+# KEPT-NEXT: param_MID 1: frame 8
+# SEGKEPT: MATCH segment 0 at 0: {{.*}} H 7.99
+# SEGKEPT: MATCH segment 1 at 1: {{.*}} H 7.99
+#
+# A count whose model follows it beside the flip (Driver/Inputs/enable_count
+# with TOPN: the top's own logic XORs a constant of N): foldsim-tie-selector
+# runs before the size's generalization, so the top's model takes the
+# selected value and the count's constants side by side
+# (foldsim.sized_inputs: foldsim-bind-sizes binds the count's alone). The
+# frame at each (value, count) leaves the positions of the leaves the count
+# leaves out; switched through both in one run, it matches the RTL at each.
+# RUN: cd %S/../Driver/Inputs/enable_count
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --define TOPN --srcs top.f --top Top --out %t/cs Leaf Buf > %t/cs.log 2>&1
+# RUN: FileCheck %s --check-prefix=CSLOG < %t/cs.log
+# RUN: FileCheck %s --check-prefix=CSPLAN < %t/cs/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DTOPN -DN=4 -DBUF=1 -Mdir %t/cr41 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr41.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DTOPN -DN=2 -DBUF=0 -Mdir %t/cr20 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr20.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DTOPN -DN=1 -DBUF=1 -Mdir %t/cr11 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr11.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DTOPN -DN=3 -DBUF=0 -Mdir %t/cr30 %S/Inputs/tb_enable_ref.sv top.sv > %t/cr30.log 2>&1
+# RUN: %t/cr41/Vtb_enable_ref +seed=0 +out=%t/c_41.txt > /dev/null
+# RUN: %t/cr20/Vtb_enable_ref +seed=1 +out=%t/c_20.txt > /dev/null
+# RUN: %t/cr11/Vtb_enable_ref +seed=2 +out=%t/c_11.txt > /dev/null
+# RUN: %t/cr30/Vtb_enable_ref +seed=3 +out=%t/c_30.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BUF -DPARAM_W=1 -DCOUNT_PORT=param_N -DCOUNT_W=3 -Mdir %t/css %S/Inputs/tb_enable.sv %t/cs/foldsim_sim.sv > %t/css.log 2>&1
+# RUN: %t/css/Vtb +verilator+rand+reset+2 +segments=5 +v0=1 +n0=4 +ref0=%t/c_41.txt +s0=0 +v1=0 +n1=2 +ref1=%t/c_20.txt +s1=1 +v2=1 +n2=1 +ref2=%t/c_11.txt +s2=2 +v3=0 +n3=3 +ref3=%t/c_30.txt +s3=3 +v4=1 +n4=4 +ref4=%t/c_41.txt +s4=0 +stall=30 | FileCheck %s --check-prefix=SEGCS
+
+# CSLOG: N = 1,2,3,4: logic follows it too (constants, widths), in Top_model
+# CSLOG: foldscout: N=1 (Leaf x1): the wiring as the counts keep it; Top_model with the constants of the value bound: the design's
+# CSLOG: foldsim: --runtime-sizes: the models generalized; every value's check is the caller's
+# CSPLAN: runtime count Leaf: 1..4; param_N =
+# CSPLAN: runtime enable param_BUF: 0: Buf 1 of 1 out; 1: every instance
+# CSPLAN: param_BUF 0, count 1: frame 7
+# CSPLAN: param_BUF 1, count 4: frame 10
+# CSPLAN: runtime input Top_model:foldscout_sel_BUF_q (1 bits): param_BUF = 0: 0, 1: 1
+# CSPLAN: runtime input Top_model:N_k{{[0-9]}} (5 bits): param_N = 4: 21, 1: 6, 2: 11, 3: 16
+# SEGCS: MATCH segment 0 at 1: {{.*}} H 10.00
+# SEGCS: MATCH segment 1 at 0: {{.*}} H 8.0
+# SEGCS: MATCH segment 2 at 1: {{.*}} H 7.0
+# SEGCS: MATCH segment 3 at 0: {{.*}} H 9.0
+# SEGCS: MATCH segment 4 at 1

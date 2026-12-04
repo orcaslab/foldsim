@@ -8,6 +8,27 @@ if(FOLDSIM_PROFILE)
 else()
   file(REMOVE ${CMAKE_BINARY_DIR}/bin/foldsim_events.py)
 endif()
+# FoldScout: one simulator for a range of a design parameter (a run-time
+# count), checked against the design elaborated across the range.
+# Its overhead in the simulator by Beacon, each mechanism with and without it.
+if(FOLDSCOUT_ENABLE)
+  configure_file(foldscout.py ${CMAKE_BINARY_DIR}/bin/foldscout COPYONLY)
+  install(PROGRAMS foldscout.py DESTINATION bin RENAME foldscout)
+  configure_file(foldscout_overhead.py ${CMAKE_BINARY_DIR}/bin/foldscout_overhead.py COPYONLY)
+  install(PROGRAMS foldscout_overhead.py DESTINATION bin)
+  configure_file(foldscout_function.py ${CMAKE_BINARY_DIR}/bin/foldscout_function.py COPYONLY)
+  install(PROGRAMS foldscout_function.py DESTINATION bin)
+  configure_file(foldscout_jobs.py ${CMAKE_BINARY_DIR}/bin/foldscout_jobs.py COPYONLY)
+  install(PROGRAMS foldscout_jobs.py DESTINATION bin)
+  # The simulator FoldScout built, run against the RTL at every value of its run matrix.
+  configure_file(foldscout_gate.py ${CMAKE_BINARY_DIR}/bin/foldscout_gate.py COPYONLY)
+  install(PROGRAMS foldscout_gate.py DESTINATION bin)
+endif()
+if(NOT FOLDSCOUT_ENABLE)
+  file(REMOVE ${CMAKE_BINARY_DIR}/bin/foldscout ${CMAKE_BINARY_DIR}/bin/foldscout_overhead.py
+       ${CMAKE_BINARY_DIR}/bin/foldscout_function.py ${CMAKE_BINARY_DIR}/bin/foldscout_jobs.py
+       ${CMAKE_BINARY_DIR}/bin/foldscout_gate.py)
+endif()
 # Profiling's host tools (C8): call stacks and flame graphs from instruction traces, for any ELF program.
 configure_file(foldsim_profile_stacks.py ${CMAKE_BINARY_DIR}/bin/foldsim_profile_stacks.py COPYONLY)
 install(PROGRAMS foldsim_profile_stacks.py DESTINATION bin)

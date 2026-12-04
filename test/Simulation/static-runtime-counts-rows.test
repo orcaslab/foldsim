@@ -1,0 +1,53 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with state rows off chip (--state-in-ram-pp with
+# the rows in HBM, --state-scratch-bits 0): each streamed instance's P rows
+# prefetched into its window slot a lead before its state pass, written by
+# its passes. The streamed instances and their window slots are chosen after
+# the schedule, so the counts are planned again then: a count's frame keeps
+# every position from the prefetch of an instance it has to its state pass
+# (the round trip hidden as the schedule hides it), and its next frame's
+# prefetch 3 host cycles after its state pass; an instance left out has no
+# prefetch and no pass (its slot no other's: a slot holds an instance only
+# once a prefetch filled it). Driver/Inputs/count_paged, N leaves, against
+# the target built at each count (Inputs/tb_pages.sv: answers 5 to 40 host
+# cycles late, out of room at times, stalled channels; bubbles in the second).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_paged
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/p --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --runtime-counts Leaf:1 Leaf > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=ROWS < %t/p/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/p/obj1 %S/Inputs/tb_pages.sv top.sv %t/p/foldsim_sim.sv > %t/p/build1.log 2>&1
+# RUN: %t/p/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p -DN=2 -DRTPORT=count_Leaf -DRTVAL=2 -Mdir %t/p/obj2 %S/Inputs/tb_pages.sv top.sv %t/p/foldsim_sim.sv > %t/p/build2.log 2>&1
+# RUN: %t/p/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p -DN=5 -DRTPORT=count_Leaf -DRTVAL=5 -Mdir %t/p/obj5 %S/Inputs/tb_pages.sv top.sv %t/p/foldsim_sim.sv > %t/p/build5.log 2>&1
+# RUN: %t/p/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/p -DN=8 -DRTPORT=count_Leaf -DRTVAL=8 -Mdir %t/p/obj8 %S/Inputs/tb_pages.sv top.sv %t/p/foldsim_sim.sv > %t/p/build8.log 2>&1
+# RUN: %t/p/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/m --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --modulo --bubbles --runtime-counts Leaf:1 Leaf > %t/m.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/m -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -DBUBBLES -Mdir %t/m/obj1 %S/Inputs/tb_pages.sv top.sv %t/m/foldsim_sim.sv > %t/m/build1.log 2>&1
+# RUN: %t/m/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+11 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/m -DN=4 -DRTPORT=count_Leaf -DRTVAL=4 -DBUBBLES -Mdir %t/m/obj4 %S/Inputs/tb_pages.sv top.sv %t/m/foldsim_sim.sv > %t/m/build4.log 2>&1
+# RUN: %t/m/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+14 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# The left-out instances' prefetches and passes not masked
+# (FOLDSIM_COUNT_UNMASKED): a prefetch partly left out, a pass of rows not
+# fetched; the run fails. The fallback (FOLDSIM_COUNT_KEEP_ROWS): every
+# position kept, and a match.
+# RUN: env FOLDSIM_PP_ROWS=balanced FOLDSIM_COUNT_UNMASKED=1 foldsim --srcs top.f --top Top --out %t/u --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --runtime-counts Leaf:1 Leaf > %t/u.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/u -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/u/obj1 %S/Inputs/tb_pages.sv top.sv %t/u/foldsim_sim.sv > %t/u/build1.log 2>&1
+# RUN: %t/u/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s --check-prefix=WRONG
+# RUN: env FOLDSIM_PP_ROWS=balanced FOLDSIM_COUNT_KEEP_ROWS=1 foldsim --srcs top.f --top Top --out %t/k --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --runtime-counts Leaf:1 Leaf > %t/k.log 2>&1
+# RUN: FileCheck %s --check-prefix=KEPT < %t/k/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/k -DN=3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/k/obj3 %S/Inputs/tb_pages.sv top.sv %t/k/foldsim_sim.sv > %t/k/build3.log 2>&1
+# RUN: %t/k/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# ROWS: II = 46
+# ROWS: count 1: frame 23 (positions 7..29 left out); kept for Leaf[0]'s state rows prefetched fewer than 3 host cycles after its state pass
+# ROWS-NEXT: count 2: frame 26 (positions 10..29 left out)
+# ROWS-NEXT: count 3: frame 31 (positions 15..29 left out)
+# ROWS-NEXT: count 4: frame 36 (positions 20..29 left out)
+# ROWS-NEXT: count 5: frame 41 (positions 25..29 left out)
+# ROWS-NEXT: count 6: frame 46
+# ROWS-NOT: every position kept
+# KEPT: count 1: frame 46 (every position kept for state rows off chip)
+# WRONG: {{PROTOCOL|MISMATCH|TIMEOUT}}
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
+# CHECK: {{^}}MATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}

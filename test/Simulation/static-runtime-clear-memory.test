@@ -1,0 +1,44 @@
+# REQUIRES: verilator, foldscout
+# Memories cleared at every reset of the simulator. A generalized model's
+# memory whose bits follow a size is read unmasked (foldsim-generalize-sizes
+# marks it `foldsim.cleared`; the check takes it to start at zero, as a
+# register, foldsim-narrow-widths): the simulator sweeps it to zero after
+# each of its resets -- the kernel's and every configuration's apply -- and
+# holds its reset and its handshakes until the sweep is done, a row a host
+# cycle (the deepest memory's rows: 16 here, 8 rows of 2 instances). The
+# frame is the plain design's.
+#
+# Driver/Inputs/rt_clearmem: 8 rows of N lanes of 4 bits written by lane and
+# read whole, compared and folded, once every lane of the row has been
+# written. After a larger N a smaller one never writes the lanes above it:
+# what the larger left there would reach the output. Every row picked of the
+# run matrix in one run, in the order given (the largest, then smaller and
+# back: 7, 2, 7, 3, 5, 4, 7, 2), the simulator held in reset while param_N
+# changes, plain and with 40 % of the host cycles stalled, against the RTL
+# elaborated at each value.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_clearmem
+# RUN: foldscout --param N=2,3,4,5,7 --runtime-widths --srcs top.f --top Top --out %t/s Unit > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# RUN: python3 %S/Inputs/run_switch.py --json %t/s/foldscout.json --verilator %verilator --work %t/sw --jobs 4 --in-order --pick 4,0,4,1,3,2,4,0 top.sv %t/s/foldsim_sim.sv | FileCheck %s --check-prefix=SWITCH
+# The frame: the plain design's at the largest N.
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --define N=7 Unit > %t/p.log 2>&1
+# RUN: head -1 %t/p/schedule.txt | FileCheck %s --check-prefix=FRAME
+# RUN: head -1 %t/s/schedule.txt | FileCheck %s --check-prefix=FRAME
+# The same simulator with its memory's sweep cut off (the clear tied low)
+# shows the larger value's lanes at the smaller one.
+# RUN: sed 's/\.foldscout_clear *(foldscout_clearing)/.foldscout_clear (1'"'"'b0)/' %t/s/foldsim_sim.sv > %t/noclear.sv
+# RUN: grep -c "foldscout_clear (1'b0)" %t/noclear.sv | FileCheck %s --check-prefix=CUT
+# RUN: not python3 %S/Inputs/run_switch.py --json %t/s/foldscout.json --verilator %verilator --work %t/nc --jobs 4 --in-order --pick 4,0 top.sv %t/noclear.sv | FileCheck %s --check-prefix=STALE
+# LOG: memory mem: 2: 8 x 8, 3: 8 x 12, 4: 8 x 16, 5: 8 x 20, 7: 8 x 28
+# LOG: runtime-sizes: 1 memories cleared at every reset (a sweep of 16 host cycles before the first frame; 6 handshakes held low)
+# SWITCH: MATCH segment 0 at  7: 297 cycles
+# SWITCH: MATCH segment 1 at  2: 297 cycles
+# SWITCH: MATCH segment 2 at  7: 297 cycles
+# SWITCH: MATCH segment 7 at  2: 297 cycles
+# SWITCH: 8 of 8 segments match
+# SWITCH: stalled: 8 of 8 segments match
+# SWITCH: ALL 8 segments match
+# FRAME: II = 8
+# CUT: {{^}}1{{$}}
+# STALE: MATCH segment 0 at  7
+# STALE: MISMATCH segment 1 ( 2)

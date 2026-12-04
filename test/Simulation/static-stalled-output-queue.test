@@ -21,3 +21,12 @@
 # FRAME: output total @0 (next)
 # PLAIN: MATCH N=4: 2999 target cycles ({{[0-9]+}} with a total) in {{[0-9]+}} host cycles, H 3.00
 # CHECK: MATCH N=
+#
+# The same top at a run-time number of lanes (FoldScout's packed form: one
+# model, its lanes a size), below the largest: the queues are plain
+# FoldSim's, the same seeds.
+# RUN: %if foldscout %{ foldscout --param N=2,3,7 --runtime-widths --srcs xfer.f --top XferRow --out %t/b > %t/b.log 2>&1 %}
+# RUN: %if foldscout %{ FileCheck %s --check-prefix=FRAME < %t/b/schedule.txt %}
+# RUN: %if foldscout %{ %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DTOP=XferRow "-DCOUNT=,.param_N(3)" -Mdir %t/b3 %S/Inputs/tb_perow.sv xfer.sv %t/b/foldsim_sim.sv > %t/b3.log 2>&1 %}
+# RUN: %if foldscout %{ %t/b3/Vtb +verilator+rand+reset+2 +verilator+seed+51 +stall=40 | FileCheck %s %}
+# RUN: %if foldscout %{ %t/b3/Vtb +verilator+rand+reset+2 +verilator+seed+53 +stall=40 | FileCheck %s %}

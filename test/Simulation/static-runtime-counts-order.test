@@ -1,0 +1,39 @@
+# REQUIRES: verilator, foldscout
+# A run-time count numbers the counted model's instances in the order of
+# their names (a generate loop's index), not in the netlist's op order:
+# leaf i of count_modread reads unit i mod 3, so foldsim-sort takes the
+# leaves grouped by the unit they read (g_0, g_3, g_6, g_1, ...). Counted in
+# that order, count 2 would keep leaves 0 and 3 and the output read leaf 3
+# (MISMATCH at counts 2 to 7); counted by name, the simulator matches the
+# design built with n leaves at every n, and foldscout's check (which
+# numbers the instances the same way) accepts the range.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_modread
+# RUN: foldsim --srcs top.f --top Top --out %t/sim --static --runtime-counts Leaf:1 Unit Leaf > %t/gen.log 2>&1
+# RUN: FileCheck %s --check-prefix=ORDER < %t/sim/models.mlir
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/obj1 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build1.log 2>&1
+# RUN: %t/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/obj2 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build2.log 2>&1
+# RUN: %t/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -Mdir %t/obj4 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build4.log 2>&1
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=5 -Mdir %t/obj5 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build5.log 2>&1
+# RUN: %t/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -Mdir %t/obj7 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build7.log 2>&1
+# RUN: %t/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+7 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -Mdir %t/obj8 %S/Inputs/tb_count.sv top.sv %t/sim/foldsim_sim.sv > %t/build8.log 2>&1
+# RUN: %t/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=20 | FileCheck %s
+# foldscout over N = 1..8: every N kept as the count keeps it, by name.
+# RUN: foldscout --param N=1..8 --check-only --srcs top.f --top Top --out %t/scout Unit Leaf > %t/scout.log 2>&1
+# RUN: FileCheck %s --check-prefix=SCOUT < %t/scout.log
+# Negative: in the netlist's op order (FOLDSIM_COUNT_NETLIST_ORDER), count 2
+# keeps leaves 0 and 3.
+# RUN: env FOLDSIM_COUNT_NETLIST_ORDER=1 foldsim --srcs top.f --top Top --out %t/neg --static --runtime-counts Leaf:1 Unit Leaf > %t/neg.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/objn %S/Inputs/tb_count.sv top.sv %t/neg/foldsim_sim.sv > %t/buildn.log 2>&1
+# RUN: %t/objn/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s --check-prefix=NEG
+# ORDER: hw.instance "g_0.l" @Leaf
+# ORDER-NEXT: hw.instance "g_3.l" @Leaf
+# ORDER-NEXT: hw.instance "g_6.l" @Leaf
+# CHECK: {{^}}MATCH
+# SCOUT: N=3 (Leaf x3): netlist and models as count 3 keeps them
+# SCOUT: N=7 (Leaf x7): netlist and models as count 7 keeps them
+# NEG: {{^}}MISMATCH

@@ -1,0 +1,102 @@
+# REQUIRES: verilator, foldscout
+# Nested run-time counts with copies, the other arrangements
+# (static-runtime-counts-nested-copies.test has copies of both):
+# Driver/Inputs/count_cores with four cores of four leaves, copies of the
+# leaves alone, copies of the cores alone, contiguous and interleaved, each
+# combination of 2 to 4 leaves a core and 2 to 4 cores against the design
+# built at it, with stalled channels; one count alone with copies of both;
+# and the arrangement that stays refused.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_cores
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --define C=4 --nest --copies Leaf:2 --runtime-counts Leaf:2,Core_model:2 Leaf Core > %t/l.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/l/obj22 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build22.log 2>&1
+# RUN: %t/l/obj22/Vtb +verilator+rand+reset+2 +verilator+seed+26 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/l/obj23 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build23.log 2>&1
+# RUN: %t/l/obj23/Vtb +verilator+rand+reset+2 +verilator+seed+27 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/l/obj24 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build24.log 2>&1
+# RUN: %t/l/obj24/Vtb +verilator+rand+reset+2 +verilator+seed+28 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/l/obj32 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build32.log 2>&1
+# RUN: %t/l/obj32/Vtb +verilator+rand+reset+2 +verilator+seed+29 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/l/obj33 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build33.log 2>&1
+# RUN: %t/l/obj33/Vtb +verilator+rand+reset+2 +verilator+seed+30 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/l/obj34 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build34.log 2>&1
+# RUN: %t/l/obj34/Vtb +verilator+rand+reset+2 +verilator+seed+31 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/l/obj42 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build42.log 2>&1
+# RUN: %t/l/obj42/Vtb +verilator+rand+reset+2 +verilator+seed+32 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/l/obj43 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build43.log 2>&1
+# RUN: %t/l/obj43/Vtb +verilator+rand+reset+2 +verilator+seed+33 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/l/obj44 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build44.log 2>&1
+# RUN: %t/l/obj44/Vtb +verilator+rand+reset+2 +verilator+seed+34 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --define C=4 --nest --copies Core_model:2 --runtime-counts Leaf:2,Core_model:2 Leaf Core > %t/c.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/c/obj22 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build22.log 2>&1
+# RUN: %t/c/obj22/Vtb +verilator+rand+reset+2 +verilator+seed+35 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/c/obj23 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build23.log 2>&1
+# RUN: %t/c/obj23/Vtb +verilator+rand+reset+2 +verilator+seed+36 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/c/obj24 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build24.log 2>&1
+# RUN: %t/c/obj24/Vtb +verilator+rand+reset+2 +verilator+seed+37 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/c/obj32 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build32.log 2>&1
+# RUN: %t/c/obj32/Vtb +verilator+rand+reset+2 +verilator+seed+38 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/c/obj33 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build33.log 2>&1
+# RUN: %t/c/obj33/Vtb +verilator+rand+reset+2 +verilator+seed+39 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/c/obj34 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build34.log 2>&1
+# RUN: %t/c/obj34/Vtb +verilator+rand+reset+2 +verilator+seed+40 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/c/obj42 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build42.log 2>&1
+# RUN: %t/c/obj42/Vtb +verilator+rand+reset+2 +verilator+seed+41 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/c/obj43 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build43.log 2>&1
+# RUN: %t/c/obj43/Vtb +verilator+rand+reset+2 +verilator+seed+42 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/c/obj44 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build44.log 2>&1
+# RUN: %t/c/obj44/Vtb +verilator+rand+reset+2 +verilator+seed+43 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/i --static --define C=4 --nest --copies Core_model:2 --interleave-copies --runtime-counts Leaf:2,Core_model:2 Leaf Core > %t/i.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/i/obj22 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build22.log 2>&1
+# RUN: %t/i/obj22/Vtb +verilator+rand+reset+2 +verilator+seed+44 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/i/obj23 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build23.log 2>&1
+# RUN: %t/i/obj23/Vtb +verilator+rand+reset+2 +verilator+seed+45 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/i/obj24 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build24.log 2>&1
+# RUN: %t/i/obj24/Vtb +verilator+rand+reset+2 +verilator+seed+46 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/i/obj32 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build32.log 2>&1
+# RUN: %t/i/obj32/Vtb +verilator+rand+reset+2 +verilator+seed+47 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/i/obj33 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build33.log 2>&1
+# RUN: %t/i/obj33/Vtb +verilator+rand+reset+2 +verilator+seed+48 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/i/obj34 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build34.log 2>&1
+# RUN: %t/i/obj34/Vtb +verilator+rand+reset+2 +verilator+seed+49 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/i/obj42 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build42.log 2>&1
+# RUN: %t/i/obj42/Vtb +verilator+rand+reset+2 +verilator+seed+50 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/i/obj43 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build43.log 2>&1
+# RUN: %t/i/obj43/Vtb +verilator+rand+reset+2 +verilator+seed+51 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/i/obj44 %S/Inputs/tb_counts.sv top.sv %t/i/foldsim_sim.sv > %t/i/build44.log 2>&1
+# RUN: %t/i/obj44/Vtb +verilator+rand+reset+2 +verilator+seed+52 +stall=40 | FileCheck %s
+# The cores' count alone (the leaves, in copies, are kept with their
+# cores), with four cores and with three (a copy of the leaves then holds a
+# core and a half); the leaves' count alone.
+# RUN: foldsim --srcs top.f --top Top --out %t/k --static --define C=4 --nest --copies Leaf:2,Core_model:2 --runtime-counts Core_model:1 Leaf Core > %t/k.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DONLY_M -DC=1 -DM=1 -DMODEL_M=Core_model -Mdir %t/k/obj1 %S/Inputs/tb_counts.sv top.sv %t/k/foldsim_sim.sv > %t/k/build1.log 2>&1
+# RUN: %t/k/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+53 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DONLY_M -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/k/obj3 %S/Inputs/tb_counts.sv top.sv %t/k/foldsim_sim.sv > %t/k/build3.log 2>&1
+# RUN: %t/k/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+54 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DONLY_M -DC=4 -DM=4 -DMODEL_M=Core_model -Mdir %t/k/obj4 %S/Inputs/tb_counts.sv top.sv %t/k/foldsim_sim.sv > %t/k/build4.log 2>&1
+# RUN: %t/k/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+55 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/h --static --nest --copies Leaf:2 --runtime-counts Core_model:1 Leaf Core > %t/h.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DONLY_M -DC=1 -DM=1 -DMODEL_M=Core_model -Mdir %t/h/obj1 %S/Inputs/tb_counts.sv top.sv %t/h/foldsim_sim.sv > %t/h/build1.log 2>&1
+# RUN: %t/h/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+56 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DONLY_M -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/h/obj2 %S/Inputs/tb_counts.sv top.sv %t/h/foldsim_sim.sv > %t/h/build2.log 2>&1
+# RUN: %t/h/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+57 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DONLY_M -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/h/obj3 %S/Inputs/tb_counts.sv top.sv %t/h/foldsim_sim.sv > %t/h/build3.log 2>&1
+# RUN: %t/h/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+58 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/n --static --define C=4 --nest --copies Leaf:2,Core_model:2 --runtime-counts Leaf:1 Leaf Core > %t/n.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DC=4 -Mdir %t/n/obj1 %S/Inputs/tb_counts.sv top.sv %t/n/foldsim_sim.sv > %t/n/build1.log 2>&1
+# RUN: %t/n/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+59 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=4 -Mdir %t/n/obj2 %S/Inputs/tb_counts.sv top.sv %t/n/foldsim_sim.sv > %t/n/build2.log 2>&1
+# RUN: %t/n/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+60 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=4 -Mdir %t/n/obj4 %S/Inputs/tb_counts.sv top.sv %t/n/foldsim_sim.sv > %t/n/build4.log 2>&1
+# RUN: %t/n/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+61 +stall=40 | FileCheck %s
+# Still refused, by name: a core's counted leaves in more than one copy
+# (interleaved copies of the leaves; or copies that split a core's leaves,
+# two copies of three cores' twelve). A core reads its last leaf, which
+# moves with the count, and each core's then moves between copies its own
+# way: a class's moving read takes one producer class and one distance for
+# all its instances.
+# RUN: not foldsim --srcs top.f --top Top --out %t/x --static --define C=4 --nest --copies Leaf:2 --interleave-copies --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/x.log 2>&1
+# RUN: FileCheck %s --check-prefix=APART < %t/x.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/y --static --nest --copies Leaf:2 --runtime-counts Leaf:1 Leaf Core > %t/y.log 2>&1
+# RUN: FileCheck %s --check-prefix=APART < %t/y.log
+# APART: runtime-counts: 'Core_model_g_3_l_q', of several instances, reads instances of 'Leaf_copy1' that move with the count each its own way (copies of the model, or instances that move apart; not supported yet)
+# CHECK: {{^}}MATCH

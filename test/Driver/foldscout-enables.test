@@ -1,0 +1,60 @@
+# REQUIRES: foldscout
+# foldscout on a parameter that flips a generate condition: an RTL module
+# elaborated at some values only (a unit present or absent, another unit in
+# its place) is no count, latency or size, but an enable. foldscout
+# elaborates every value (a class absent at a value left out), has the driver
+# unite them and check every value (--runtime-enables), and builds the
+# simulator at the largest value with the value a run-time input.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/enable_buf
+# RUN: foldscout --param BUF=0,1 --srcs top.f --top Top --out %t/buf Prod Buf Cons > %t/buf.log 2>&1
+# RUN: FileCheck %s --check-prefix=BUF < %t/buf.log
+# RUN: FileCheck %s --check-prefix=BUFJSON < %t/buf/foldscout.json
+# RUN: FileCheck %s --check-prefix=BUFPLAN < %t/buf/schedule.txt
+# Three values, a class of another body at two of them and a unit of
+# another module at the third.
+# RUN: cd %S/Inputs/enable_unit
+# RUN: foldscout --param ALG=0..2 --check-only --srcs top.f --top Top --out %t/unit Unit UnitW Acc > %t/unit.log 2>&1
+# RUN: FileCheck %s --check-prefix=UNIT < %t/unit.log
+# RUN: not ls %t/unit/foldsim_sim.sv
+# A flip inside one module's body (the ports' bits) is not seen as one: the
+# size check refuses it, and says an enable would take it; --enables does.
+# RUN: cd %S/Inputs/enable_width
+# RUN: not foldscout --param WIDE=0,1 --check-only --srcs top.f --top Top --out %t/width Lane Tap > %t/width.log 2>&1
+# RUN: FileCheck %s --check-prefix=WIDTH < %t/width.log
+# RUN: foldscout --param WIDE=0,1 --check-only --enables --srcs top.f --top Top --out %t/wen Lane Tap > %t/wen.log 2>&1
+# RUN: FileCheck %s --check-prefix=WEN < %t/wen.log
+# RUN: FileCheck %s --check-prefix=WENJSON < %t/wen/foldscout.json
+# What cannot be one simulator is refused by name: a port of the design's
+# own of other bits at another value.
+# RUN: not foldscout --param WIDE=0,1 --check-only --enables --srcs top.f --top Top --out %t/tp --define TOPPORT Lane Tap > %t/tp.log 2>&1
+# RUN: FileCheck %s --check-prefix=TOPPORT < %t/tp.log
+
+# BUF: foldscout: BUF = 0,1: an enable (modules elaborated at some values only: Buf at 1): every value's design built, the value selected at run time (param_BUF)
+# BUF: foldscout: BUF=0: the united design with 0 selected is the design elaborated at BUF=0
+# BUF: foldscout: BUF=1: the united design with 1 selected is the design elaborated at BUF=1
+# BUF: foldscout: Buf: at BUF=1 only
+# BUF: foldscout: Top: every value's body (1,0), 3 instances
+# BUF: foldsim: Prod x1, Buf x1, Cons x1, Top_model x1
+# BUFJSON: "kind": "enable",
+# BUFJSON: "port": "param_BUF",
+# BUFJSON: "exact": true,
+# BUFJSON: "bits": 1,
+# BUFJSON: "selector": "foldscout_sel_BUF",
+# BUFPLAN: runtime input {{.*}} (1 bits): param_BUF = {{(0: 0, 1: 1|1: 1, 0: 0)}}
+# UNIT: ALG = 0,1,2: an enable (modules elaborated at some values only: Unit at 0,1; UnitW at 2)
+# UNIT: ALG=0: the united design with 0 selected is the design elaborated at ALG=0
+# UNIT: ALG=1: the united design with 1 selected is the design elaborated at ALG=1
+# UNIT: ALG=2: the united design with 2 selected is the design elaborated at ALG=2
+# UNIT: foldscout: UnitW: at ALG=2 only
+# UNIT: foldscout: Unit: every value's body (0,1), 0 instances
+# WIDTH: (as an enable, every value's design built and selected at run time, WIDE would be exact: --enables)
+# WIDTH: foldscout: WIDE does not act as a size
+# WEN: an enable (--enables: WIDE does not act as a size
+# WEN: foldscout: WIDE=0: the united design with 0 selected is the design elaborated at WIDE=0
+# WEN: foldscout: WIDE=1: the united design with 1 selected is the design elaborated at WIDE=1
+# WEN: foldscout: Tap: built apart at WIDE=0 as Tap__WIDE_0 (its ports have other types at WIDE=0)
+# WEN: foldscout: Lane: every value's body (1,0), 0 instances, ports widened (narrower at some values): d, q, w
+# WENJSON: "kind": "enable",
+# WENJSON: "exact": true,
+# TOPPORT: the design's output 'extra' is i12 at WIDE=1 and i8 at WIDE=0 (its ports must be the same at every value)
+# TOPPORT: foldscout: WIDE does not act as an enable: no simulator built

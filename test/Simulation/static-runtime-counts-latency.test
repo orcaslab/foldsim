@@ -1,0 +1,52 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count and a run-time pipeline latency in one simulator.
+# Driver/Inputs/count_latency: a chain of four units, each a sum behind a
+# pipeline of six stages of delay, a unit's input the unit before's result.
+# With --runtime-counts Unit:1 --runtime-latencies Unit:0:3 the simulator
+# takes count_Unit and latency_Unit_fold0 and matches the design built with n
+# units of l stages: a unit past the count has no pass (its store is never
+# stepped), the last unit's reader reads unit n - 1, and every unit kept
+# takes the latency. Combinations of n and l against the design built at
+# each, with stalled channels too.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_latency
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --runtime-counts Unit:1 --runtime-latencies Unit:0:3 Unit > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# RUN: FileCheck %s --check-prefix=PORT < %t/s/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DL=3 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj13 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build13.log 2>&1
+# RUN: %t/s/obj13/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/s/obj13/Vtb +verilator+rand+reset+2 +verilator+seed+51 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DL=4 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj14 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build14.log 2>&1
+# RUN: %t/s/obj14/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/s/obj14/Vtb +verilator+rand+reset+2 +verilator+seed+52 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DL=6 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj16 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build16.log 2>&1
+# RUN: %t/s/obj16/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/s/obj16/Vtb +verilator+rand+reset+2 +verilator+seed+53 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DL=3 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj23 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build23.log 2>&1
+# RUN: %t/s/obj23/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/s/obj23/Vtb +verilator+rand+reset+2 +verilator+seed+54 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DL=4 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj24 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build24.log 2>&1
+# RUN: %t/s/obj24/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s
+# RUN: %t/s/obj24/Vtb +verilator+rand+reset+2 +verilator+seed+55 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DL=3 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj33 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build33.log 2>&1
+# RUN: %t/s/obj33/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s
+# RUN: %t/s/obj33/Vtb +verilator+rand+reset+2 +verilator+seed+56 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DL=6 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj36 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build36.log 2>&1
+# RUN: %t/s/obj36/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %t/s/obj36/Vtb +verilator+rand+reset+2 +verilator+seed+57 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DL=3 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj43 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build43.log 2>&1
+# RUN: %t/s/obj43/Vtb +verilator+rand+reset+2 +verilator+seed+8 | FileCheck %s
+# RUN: %t/s/obj43/Vtb +verilator+rand+reset+2 +verilator+seed+58 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DL=4 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj44 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build44.log 2>&1
+# RUN: %t/s/obj44/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s
+# RUN: %t/s/obj44/Vtb +verilator+rand+reset+2 +verilator+seed+59 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DL=6 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DWARM=40 -Mdir %t/s/obj46 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/build46.log 2>&1
+# RUN: %t/s/obj46/Vtb +verilator+rand+reset+2 +verilator+seed+10 | FileCheck %s
+# RUN: %t/s/obj46/Vtb +verilator+rand+reset+2 +verilator+seed+60 +stall=40 | FileCheck %s
+# PLAN: runtime count Unit: 1..4
+# PLAN-NEXT: count 1: frame 6
+# PLAN: count 4: frame 6
+# LOG: runtime latency Unit fold0: 3..6 (a store of 5 slots)
+# PORT: input {{ *}}[2:0] latency_Unit_fold0,
+# PORT-NEXT: {{^ *}}count_Unit
+# CHECK: {{^}}MATCH 160 cycles

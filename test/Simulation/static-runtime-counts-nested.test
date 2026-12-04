@@ -1,0 +1,120 @@
+# REQUIRES: verilator, foldscout
+# Nested run-time instance counts (--nest). Driver/Inputs/count_cores: three
+# cores in a chain, each a chain of four leaves and logic of its own. The
+# leaves are children of the cores, and count_Leaf is the number of leaves
+# under each core: count n keeps the first n children of every parent (not
+# the first n leaves of the design), each core's model reads its own leaf
+# n - 1 for its last, and the frame leaves out a run of positions a core.
+# Against the design built with n leaves a core, for every n, with stalled
+# channels too: three cores of n leaves and a core's pass each, and the
+# round trip: 3 (n + 1) + 6 host cycles.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_cores
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --nest --runtime-counts Leaf:1 Leaf Core > %t/l.log 2>&1
+# RUN: FileCheck %s --check-prefix=LEAVES < %t/l/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -Mdir %t/l/obj1 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build1.log 2>&1
+# RUN: %t/l/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=H12
+# RUN: %t/l/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+101 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/l/obj2 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build2.log 2>&1
+# RUN: %t/l/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s --check-prefix=H15
+# RUN: %t/l/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+102 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -Mdir %t/l/obj3 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build3.log 2>&1
+# RUN: %t/l/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=H18
+# RUN: %t/l/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+103 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -Mdir %t/l/obj4 %S/Inputs/tb_counts.sv top.sv %t/l/foldsim_sim.sv > %t/l/build4.log 2>&1
+# RUN: %t/l/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s --check-prefix=H21
+# RUN: %t/l/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+104 +stall=40 | FileCheck %s
+# The cores counted too (their logic's model, Core_model): a core at or past
+# count_Core_model has no pass, and neither have the leaves under it; the
+# top's model reads the last core kept. Every combination of n leaves a core
+# and c cores against the design built so: c (n + 1) + 6 host cycles.
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --nest --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=BOTH < %t/b/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DC=1 -DM=1 -DMODEL_M=Core_model -Mdir %t/b/obj11 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build11.log 2>&1
+# RUN: %t/b/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=H8
+# RUN: %t/b/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+105 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/b/obj12 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build12.log 2>&1
+# RUN: %t/b/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s --check-prefix=H10
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/b/obj13 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build13.log 2>&1
+# RUN: %t/b/obj13/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s --check-prefix=H12
+# RUN: %t/b/obj13/Vtb +verilator+rand+reset+2 +verilator+seed+107 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=1 -DM=1 -DMODEL_M=Core_model -Mdir %t/b/obj21 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build21.log 2>&1
+# RUN: %t/b/obj21/Vtb +verilator+rand+reset+2 +verilator+seed+8 | FileCheck %s --check-prefix=H9
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/b/obj22 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build22.log 2>&1
+# RUN: %t/b/obj22/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s --check-prefix=H12
+# RUN: %t/b/obj22/Vtb +verilator+rand+reset+2 +verilator+seed+109 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/b/obj23 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build23.log 2>&1
+# RUN: %t/b/obj23/Vtb +verilator+rand+reset+2 +verilator+seed+10 | FileCheck %s --check-prefix=H15
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=1 -DM=1 -DMODEL_M=Core_model -Mdir %t/b/obj31 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build31.log 2>&1
+# RUN: %t/b/obj31/Vtb +verilator+rand+reset+2 +verilator+seed+11 | FileCheck %s --check-prefix=H10
+# RUN: %t/b/obj31/Vtb +verilator+rand+reset+2 +verilator+seed+111 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/b/obj32 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build32.log 2>&1
+# RUN: %t/b/obj32/Vtb +verilator+rand+reset+2 +verilator+seed+12 | FileCheck %s --check-prefix=H14
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/b/obj33 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build33.log 2>&1
+# RUN: %t/b/obj33/Vtb +verilator+rand+reset+2 +verilator+seed+13 | FileCheck %s --check-prefix=H18
+# RUN: %t/b/obj33/Vtb +verilator+rand+reset+2 +verilator+seed+113 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=1 -DM=1 -DMODEL_M=Core_model -Mdir %t/b/obj41 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build41.log 2>&1
+# RUN: %t/b/obj41/Vtb +verilator+rand+reset+2 +verilator+seed+14 | FileCheck %s --check-prefix=H11
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/b/obj42 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build42.log 2>&1
+# RUN: %t/b/obj42/Vtb +verilator+rand+reset+2 +verilator+seed+15 | FileCheck %s --check-prefix=H16
+# RUN: %t/b/obj42/Vtb +verilator+rand+reset+2 +verilator+seed+115 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/b/obj43 %S/Inputs/tb_counts.sv top.sv %t/b/foldsim_sim.sv > %t/b/build43.log 2>&1
+# RUN: %t/b/obj43/Vtb +verilator+rand+reset+2 +verilator+seed+16 | FileCheck %s --check-prefix=H21
+# The cores alone: the leaves, not counted themselves, are kept with their
+# core.
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --nest --runtime-counts Core_model:1 Leaf Core > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=CORES < %t/c/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DC=1 -DM=1 -DMODEL_M=Core_model -DONLY_M -Mdir %t/c/obj1 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build1.log 2>&1
+# RUN: %t/c/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+17 | FileCheck %s --check-prefix=H11
+# RUN: %t/c/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+117 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DC=2 -DM=2 -DMODEL_M=Core_model -DONLY_M -Mdir %t/c/obj2 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build2.log 2>&1
+# RUN: %t/c/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+18 | FileCheck %s --check-prefix=H16
+# RUN: %t/c/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+118 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DC=3 -DM=3 -DMODEL_M=Core_model -DONLY_M -Mdir %t/c/obj3 %S/Inputs/tb_counts.sv top.sv %t/c/foldsim_sim.sv > %t/c/build3.log 2>&1
+# RUN: %t/c/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+19 | FileCheck %s --check-prefix=H21
+# RUN: %t/c/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+119 +stall=40 | FileCheck %s
+# Refused by name: the cores counted without --nest (a leaf of a core left
+# out would stay, and read a core the count has not); more runs of
+# positions left out than the
+# sequencer's step compares (66 cores of two leaves at a count of one).
+# RUN: not foldsim --srcs top.f --top Top --out %t/flat --static --runtime-counts Core_model:1 Leaf Core > %t/flat.log 2>&1
+# RUN: FileCheck %s --check-prefix=FLAT < %t/flat.log
+# (Copies with nested counts: static-runtime-counts-nested-copies.test.)
+# RUN: not foldsim --srcs top.f --top Top --out %t/runs --static --nest --define C=66 --define N=2 --runtime-counts Leaf:1 Leaf Core > %t/runs.log 2>&1
+# RUN: FileCheck %s --check-prefix=RUNS < %t/runs.log
+# LEAVES: II = 21
+# LEAVES: runtime count Leaf: 1..4 under each of 3 Core_model
+# LEAVES-NEXT: count 1: frame 12 (positions 1..3, 6..8, 11..13 left out)
+# LEAVES-NEXT: count 2: frame 15 (positions 2..3, 7..8, 12..13 left out)
+# LEAVES-NEXT: count 3: frame 18 (positions 3..3, 8..8, 13..13 left out)
+# LEAVES-NEXT: count 4: frame 21
+# BOTH: runtime count Leaf: 1..4 under each of 3 Core_model
+# BOTH-NEXT: runtime count Core_model: 1..3
+# BOTH-NEXT: counts Leaf 1, Core_model 1: frame 8 (positions 1..3, 5..14 left out)
+# BOTH-NEXT: counts Leaf 2, Core_model 1: frame 9 (positions 2..3, 5..14 left out)
+# BOTH-NEXT: counts Leaf 3, Core_model 1: frame 10 (positions 3..3, 5..14 left out)
+# BOTH-NEXT: counts Leaf 4, Core_model 1: frame 11 (positions 5..14 left out)
+# BOTH-NEXT: counts Leaf 1, Core_model 2: frame 10 (positions 1..3, 6..8, 10..14 left out)
+# BOTH-NEXT: counts Leaf 2, Core_model 2: frame 12 (positions 2..3, 7..8, 10..14 left out)
+# BOTH-NEXT: counts Leaf 3, Core_model 2: frame 14 (positions 3..3, 8..8, 10..14 left out)
+# BOTH-NEXT: counts Leaf 4, Core_model 2: frame 16 (positions 10..14 left out)
+# BOTH-NEXT: counts Leaf 1, Core_model 3: frame 12 (positions 1..3, 6..8, 11..13 left out)
+# BOTH-NEXT: counts Leaf 2, Core_model 3: frame 15 (positions 2..3, 7..8, 12..13 left out)
+# BOTH-NEXT: counts Leaf 3, Core_model 3: frame 18 (positions 3..3, 8..8, 13..13 left out)
+# BOTH-NEXT: counts Leaf 4, Core_model 3: frame 21
+# CORES: runtime count Core_model: 1..3
+# CORES-NEXT: count 1: frame 11 (positions 5..14 left out)
+# CORES-NEXT: count 2: frame 16 (positions 10..14 left out)
+# CORES-NEXT: count 3: frame 21
+# FLAT: runtime-counts: 'Leaf_d' (instance 8) reads instance 1 of 'Core_model', and at count 1 there is no instance for it to read
+# RUNS: runtime-counts: count 1 leaves out 66 runs of positions, more than 64 (not supported yet)
+# H8: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 8.0
+# H9: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 9.0
+# H10: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 10.0
+# H11: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 11.0
+# H12: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 12.0
+# H14: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 14.0
+# H15: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 15.0
+# H16: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 16.0
+# H18: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 18.0
+# H21: {{^}}MATCH 176 cycles in {{[0-9]+}} host cycles, H 21.0
+# CHECK: {{^}}MATCH

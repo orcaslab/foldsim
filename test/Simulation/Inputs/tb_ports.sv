@@ -111,6 +111,9 @@ module tb;
     .y_ready(yr), .y_valid(yv), .y_bits(yb),
     .req_ready(qr), .req_valid(qv), .req_chan(qc), .req_treset(qt), .req_bits(qb),
     .rsp_ready(sr), .rsp_valid(sv), .rsp_chan(sc), .rsp_bits(sb),
+`ifdef RTPORT
+    .`RTPORT(`RTVAL),
+`endif
 `ifdef BUBBLES
     .advance(adv),
 `endif

@@ -1,0 +1,48 @@
+# REQUIRES: verilator, foldscout
+# A count whose class has an output with a bit that is a constant in the
+# class, above a field whose bits follow the count (ArrTop and PtrTop
+# -DARRCONST of Driver/Inputs/count_arbiter/ref.sv: the unit's second array
+# entry holds one constant bit, each entry an identifier of max(1, clog2 N)
+# bits above its data). The parent's model takes such an output as the
+# pieces between its constant bits, each an input named for its bounds
+# (foldsim-extract-models): the bounds move with N, so the pieces are other
+# ports at each value and the netlist's slices other wiring ("bits apart").
+# The scout names the output and starts again with it taken whole
+# (foldsim-extract-models whole-inputs): one port, its bits the count's as
+# any port's, which run-time widths generalizes. The parent's model reads
+# every lane (no lane scan: the frame-keeping form). Built once at the
+# largest, the simulator matches the design elaborated at every value, plain
+# and stalled: over 1,2,4, over 2,3,7 and over 2..8.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --define ARRCONST --srcs ref.f --top ArrTop --out %t/a ArrUnit > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/a.log
+# RUN: not grep 'g_unit_0_unit_req_[0-9]' %t/a/models.mlir
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/a/foldscout.json --verilator %verilator --work %t/arun --pick all --ports-macro COUNT --define TOP=ArrTop --define GW=3 --define ARRCONST %S/Inputs/tb_arbiter.sv ref.sv %t/a/foldsim_sim.sv > %t/arun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/arun.log
+# RUN: foldscout --param N=2,3,7 --runtime-widths --define GW=3 --define ARRCONST --srcs ref.f --top PtrTop --out %t/b ArrUnit > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/b.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/b/foldscout.json --verilator %verilator --work %t/brun --pick all --ports-macro COUNT --define TOP=PtrTop --define GW=3 --define ARRCONST %S/Inputs/tb_arbiter.sv ref.sv %t/b/foldsim_sim.sv > %t/brun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/brun.log
+# RUN: foldscout --param N=2..8 --runtime-widths --define GW=3 --define ARRCONST --srcs ref.f --top ArrTop --out %t/c ArrUnit > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/c.log
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/c/foldscout.json --verilator %verilator --work %t/crun --pick all --ports-macro COUNT --define TOP=ArrTop --define GW=3 --define ARRCONST %S/Inputs/tb_arbiter.sv ref.sv %t/c/foldsim_sim.sv > %t/crun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP7 < %t/crun.log
+# An arbiter whose pointer is a register of a block named for N (RefTop
+# -DLUTSTATE: another name and other bits at each N, which no register of
+# the largest design is by its name): the generalization pairs state by its
+# place, the check is by what the models compute. Over 1,2,4 (N=1, no
+# arbiter, served apart) the parent's model reads every lane and the frame
+# is plain FoldSim's at 4.
+# RUN: foldsim --srcs ref.f --top RefTop --define N=4 --define GW=3 --define LUTSTATE --static --out %t/plain Req > %t/plain.log 2>&1
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --define LUTSTATE --srcs ref.f --top RefTop --out %t/l Req > %t/l.log 2>&1
+# (A model with run-time inputs on two ports, the count's and the
+# alternative's selector: an output's first value is evaluated at every
+# combination of their values, and none is written late for reading them.)
+# RUN: not grep 'written late' %t/l.log
+# RUN: python3 -c "import re, sys; f = [int(re.search(r'II = (\d+)', open(p).read()).group(1)) for p in sys.argv[1:]]; print('frame', f[0], 'plain', f[1])" %t/l/schedule.txt %t/plain/schedule.txt | FileCheck %s --check-prefix=FRAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/l/foldscout.json --verilator %verilator --work %t/lrun --pick all --ports-macro COUNT --define TOP=RefTop --define GW=3 --define LUTSTATE %S/Inputs/tb_arbiter.sv ref.sv %t/l/foldsim_sim.sv > %t/lrun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/lrun.log
+# LOG: foldscout: inputs that are runs of bits of a class's output between its constant bits, other runs at another value: g_unit_0_unit_req, g_unit_1_unit_req{{.*}}: the outputs taken whole (--whole-inputs), the scout run again
+# FRAME: frame [[F:[0-9]+]] plain [[F]]
+# SWEEP3: ALL 3 of 3 configurations match
+# SWEEP7: ALL 7 of 7 configurations match

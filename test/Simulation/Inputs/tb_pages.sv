@@ -17,6 +17,9 @@
 // an HBM page stream's engine, --page-engines, tags each request with its
 // column and the column's instance, the instance port's top
 // FOLDSIM_VMEM_<k>_TAGW bits, at rows of its own).
+// With INSTLIMIT, a request of an instance at or past it prints RANGE and
+// fails the run (a class run at a count below its instances, FoldScout's
+// run-time counts, fetches and writes back no page of an instance left out).
 // With REAL_VMEM, the kernel's own controller (foldsim_vmem.sv, given on the
 // command line) serves each one, in front of an AXI memory model.
 `include "foldsim_sim.vh"
@@ -58,6 +61,13 @@ module vmem_bytes_model #(parameter IW = 2, AW = 1, DW = 8, MW = 1) (
       if (ok) $display("PROTOCOL: write of instance %0d, whose read is outstanding, at host cycle %0d", wr_inst, cyc);
       ok = 0;
     end
+`ifdef INSTLIMIT
+    // (A class run at a count below its instances: no request of one left out.)
+    if ((rd_valid && rd_inst >= `INSTLIMIT) || (wr_valid && wr_inst >= `INSTLIMIT)) begin
+      if (ok) $display("RANGE: a request of an instance past the first %0d at host cycle %0d", `INSTLIMIT, cyc);
+      ok = 0;
+    end
+`endif
     if (rd_valid) begin
       if (outstanding[rd_inst]) begin
         if (ok) $display("PROTOCOL: read of instance %0d at host cycle %0d", rd_inst, cyc);
@@ -285,6 +295,9 @@ module tb;
   foldsim_sim dut(.hostClock(clk), .hostReset(rst),
     .x_valid(vx), .x_bits(stim_x(ix)), .x_ready(xr),
     .y_ready(yr), .y_valid(yv), .y_bits(yb),
+`ifdef RTPORT
+    .`RTPORT(`RTVAL),
+`endif
 `ifdef BUBBLES
     .advance(adv),
 `endif

@@ -1,0 +1,63 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with HBM link streams (--link-kinds
+# <producer>:<reader>:hbm), each on its own controller: Driver/Inputs/
+# count_linkhbm, eight units and N readers, each reader pass landing its units'
+# rows (requested `lead` positions before) over the positions before it.
+# The streams are planned with the schedule; a count's frame keeps, for each
+# reader instance it has, its requests, every position from its pass's first
+# landing to the pass, and the host cycles from each request to its landing
+# (the stream's lead), from its row's write to the request, and from its
+# landing slot's last landing to it. A reader instance left out has no
+# request and no landing (the slots are taken by the others in order, and the
+# landings decided and not yet run are counted as they are). With a lead of
+# 12 the frames are shorter than the schedule's 32 below six readers.
+# Against the target built at each count (Inputs/tb_linkhbm.sv: answers 5 to
+# 40 host cycles on, out of room at times, stalled channels, bubbles).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_linkhbm
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --link-kinds Unit:Reader:hbm,Reader:Unit:hbm --link-hbm-lead 12 --runtime-counts Reader:1 Unit Reader > %t/l.log 2>&1
+# RUN: FileCheck %s --check-prefix=LEAD < %t/l/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=1 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=1 -Mdir %t/l/obj1 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build1.log 2>&1
+# RUN: %t/l/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %t/l/obj1/Vtb +verilator+rand+reset+0 +lo=1 +hi=1 | FileCheck %s --check-prefix=H1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=2 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=2 -Mdir %t/l/obj2 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build2.log 2>&1
+# RUN: %t/l/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=3 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=3 -Mdir %t/l/obj3 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build3.log 2>&1
+# RUN: %t/l/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=5 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=5 -Mdir %t/l/obj5 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build5.log 2>&1
+# RUN: %t/l/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=8 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=8 -Mdir %t/l/obj8 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build8.log 2>&1
+# RUN: %t/l/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %t/l/obj8/Vtb +verilator+rand+reset+0 +lo=1 +hi=1 | FileCheck %s --check-prefix=H8
+# Without the lead's host cycles (FOLDSIM_COUNT_NO_STREAM_LEAD) a request at
+# count 1 leaves a host cycle or so before its landing is decided, and the
+# run differs; with the left-out readers' requests and landings not masked
+# (FOLDSIM_COUNT_UNMASKED) the landing slots go out of step at count 3; the
+# fallback (FOLDSIM_COUNT_KEEP_STREAMS) keeps every position, and matches.
+# RUN: env FOLDSIM_COUNT_NO_STREAM_LEAD=1 foldsim --srcs top.f --top Top --out %t/n --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --link-kinds Unit:Reader:hbm,Reader:Unit:hbm --link-hbm-lead 12 --runtime-counts Reader:1 Unit Reader > %t/n.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOLEAD < %t/n/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/n -DN=1 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=1 -Mdir %t/n/obj1 %S/Inputs/tb_linkhbm.sv top.sv %t/n/foldsim_sim.sv > %t/n/build1.log 2>&1
+# RUN: %t/n/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s --check-prefix=WRONG
+# RUN: env FOLDSIM_COUNT_UNMASKED=1 foldsim --srcs top.f --top Top --out %t/u --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --link-kinds Unit:Reader:hbm,Reader:Unit:hbm --link-hbm-lead 12 --runtime-counts Reader:1 Unit Reader > %t/u.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/u -DN=3 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=3 -Mdir %t/u/obj3 %S/Inputs/tb_linkhbm.sv top.sv %t/u/foldsim_sim.sv > %t/u/build3.log 2>&1
+# RUN: %t/u/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s --check-prefix=WRONG
+# RUN: env FOLDSIM_COUNT_KEEP_STREAMS=1 foldsim --srcs top.f --top Top --out %t/k --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --link-kinds Unit:Reader:hbm,Reader:Unit:hbm --link-hbm-lead 12 --runtime-counts Reader:1 Unit Reader > %t/k.log 2>&1
+# RUN: FileCheck %s --check-prefix=KEPT < %t/k/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/k -DN=2 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=2 -Mdir %t/k/obj2 %S/Inputs/tb_linkhbm.sv top.sv %t/k/foldsim_sim.sv > %t/k/build2.log 2>&1
+# RUN: %t/k/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# LEAD: II = 32
+# LEAD: count 1: frame 23 (positions 9..17 left out); kept for Reader[0]'s link stream landing fewer than 12 host cycles after its request
+# LEAD-NEXT: count 2: frame 23 (positions 9..17 left out)
+# LEAD-NEXT: count 3: frame 23 (positions 9..17 left out)
+# LEAD-NEXT: count 4: frame 27 (positions 13..17 left out)
+# LEAD-NEXT: count 5: frame 31 (positions 17..17 left out)
+# LEAD-NEXT: count 6: frame 32
+# LEAD-NOT: every position kept
+# LEAD: link stream Unit Reader 2 0 32 32 1 8 15 2 12
+# H1: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 22.
+# H8: {{^}}MATCH 196 cycles in {{[0-9]+}} host cycles, H 31.
+# NOLEAD: count 1: frame 12 (positions 9..17, 19..29 left out)
+# KEPT: count 1: frame 32 (every position kept for HBM link streams)
+# WRONG: {{^}}MISMATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
+# CHECK: {{^}}MATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}

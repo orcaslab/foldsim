@@ -1,0 +1,46 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with `--slr-serialize`: a class whose link
+# crosses SLR groups in k chunks holds the bits of each pass and sends them
+# over the k host cycles after it, its passes of one kind k positions apart
+# in the schedule. A count's frame, with positions left out, could bring two
+# passes closer: the hold reloads mid-send and the reader assembles two
+# instances' bits. The count plan keeps a position between them (a distance
+# of k host cycles between a class's consecutive passes, the next frame's
+# first after the last). Driver/Inputs/count_linkpage (four units and readers
+# in a ring, Unit in group 0 and Reader in 1, Unit's links sent in 4 chunks,
+# its passes at 0 4 8 12 among the counted leaves'): the simulator built with
+# eight leaves, run at a count n, against the target built at N = n
+# (tb_reset.sv), with stalls; and without the distance
+# (FOLDSIM_COUNT_NO_SERIAL: positions between the units' passes left out,
+# MISMATCH at count 1).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_linkpage
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --no-drop-dead-inputs --no-staged-link-direct --slr-groups --slr-count 2 --slr-assign Leaf:0,Unit:0,Reader:1,Top_model:1 --slr-serialize Unit:4,Reader:2 --runtime-counts Leaf:1 Leaf Unit Reader > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=1 -DN=1 -Mdir %t/s/obj1 %S/Inputs/tb_reset.sv top.sv %t/s/foldsim_sim.sv > %t/s/build1.log 2>&1
+# RUN: %t/s/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=5 -DN=5 -Mdir %t/s/obj5 %S/Inputs/tb_reset.sv top.sv %t/s/foldsim_sim.sv > %t/s/build5.log 2>&1
+# RUN: %t/s/obj5/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_NO_SERIAL=1 foldsim --srcs top.f --top Top --out %t/u --static --no-drop-dead-inputs --no-staged-link-direct --slr-groups --slr-count 2 --slr-assign Leaf:0,Unit:0,Reader:1,Top_model:1 --slr-serialize Unit:4,Reader:2 --runtime-counts Leaf:1 Leaf Unit Reader > %t/u.log 2>&1
+# RUN: FileCheck %s --check-prefix=UNKEPT < %t/u/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=1 -DN=1 -Mdir %t/u/obj1 %S/Inputs/tb_reset.sv top.sv %t/u/foldsim_sim.sv > %t/u/build1.log 2>&1
+# RUN: %t/u/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=WRONG
+# With slr-hop-registers: Reader two groups from Unit (groups 0, 1, 2 in die
+# order), the chunk register followed by a hop register in the group between;
+# the same distance keeps the units' passes 4 apart (without it, count 1 and 4
+# differ).
+# RUN: foldsim --srcs top.f --top Top --out %t/h --static --no-drop-dead-inputs --no-staged-link-direct --slr-groups --slr-count 3 --slr-assign Leaf:0,Unit:0,Reader:2,Top_model:1 --slr-serialize Unit:4,Reader:2 --slr-hop-registers --runtime-counts Leaf:1 Leaf Unit Reader > %t/h.log 2>&1
+# RUN: FileCheck %s --check-prefix=HOP < %t/h/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=1 -DN=1 -Mdir %t/h/obj1 %S/Inputs/tb_reset.sv top.sv %t/h/foldsim_sim.sv > %t/h/build1.log 2>&1
+# RUN: %t/h/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=4 -DN=4 -Mdir %t/h/obj4 %S/Inputs/tb_reset.sv top.sv %t/h/foldsim_sim.sv > %t/h/build4.log 2>&1
+# RUN: %t/h/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_NO_SERIAL=1 foldsim --srcs top.f --top Top --out %t/hu --static --no-drop-dead-inputs --no-staged-link-direct --slr-groups --slr-count 3 --slr-assign Leaf:0,Unit:0,Reader:2,Top_model:1 --slr-serialize Unit:4,Reader:2 --slr-hop-registers --runtime-counts Leaf:1 Leaf Unit Reader > %t/hu.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DRTPORT=count_Leaf -DRTVAL=1 -DN=1 -Mdir %t/hu/obj1 %S/Inputs/tb_reset.sv top.sv %t/hu/foldsim_sim.sv > %t/hu/build1.log 2>&1
+# RUN: %t/hu/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=WRONG
+# PLAN: II = 19
+# PLAN: slr links serialized
+# PLAN: count 1: frame 19; kept for Unit[1]'s pass fewer than 4 host cycles after the one before (slr-serialize)
+# UNKEPT: count 1: frame 13 (positions 1..3, 5..7 left out)
+# HOP: count 1: frame 21; kept for Unit[1]'s pass fewer than 4 host cycles after the one before (slr-serialize)
+# CHECK: MATCH
+# WRONG: MISMATCH

@@ -1,0 +1,35 @@
+# REQUIRES: verilator, foldscout
+# A size whose model reads a memory of read latency one at an address that
+# follows from the row read before (Driver/Inputs/size_readloop: a table
+# walk of DEPTH rows). The read's data is the row of the address of a cycle
+# before, so the read is state, as a register is: foldsim-generalize-sizes
+# and foldsim-narrow-widths end their walks at it and take its address after
+# (walked through, it was "a cycle of logic through seq.firmem.read_port").
+# Generalized over DEPTH = 3, 4, 5, 8 and checked at each, the one simulator
+# matches the design elaborated at each depth (stalled channels too), and
+# at a depth other than the design's it differs.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/size_readloop
+# RUN: foldscout --param DEPTH=3,4,5,8 --srcs top.f --top Top --out %t/w Walk > %t/w.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/w.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=3 -DPARAM_PORT=param_DEPTH -DPARAM_VAL=3 -DN=1 -DWARM=120 -Mdir %t/o3 %S/Inputs/tb_counts.sv top.sv %t/w/foldsim_sim.sv > %t/o3.log 2>&1
+# RUN: %t/o3/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/o3/Vtb +verilator+rand+reset+2 +verilator+seed+11 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=4 -DPARAM_PORT=param_DEPTH -DPARAM_VAL=4 -DN=1 -DWARM=120 -Mdir %t/o4 %S/Inputs/tb_counts.sv top.sv %t/w/foldsim_sim.sv > %t/o4.log 2>&1
+# RUN: %t/o4/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=5 -DPARAM_PORT=param_DEPTH -DPARAM_VAL=5 -DN=1 -DWARM=120 -Mdir %t/o5 %S/Inputs/tb_counts.sv top.sv %t/w/foldsim_sim.sv > %t/o5.log 2>&1
+# RUN: %t/o5/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/o5/Vtb +verilator+rand+reset+2 +verilator+seed+13 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=8 -DPARAM_PORT=param_DEPTH -DPARAM_VAL=8 -DN=1 -DWARM=120 -Mdir %t/o8 %S/Inputs/tb_counts.sv top.sv %t/w/foldsim_sim.sv > %t/o8.log 2>&1
+# RUN: %t/o8/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DDEPTH=5 -DPARAM_PORT=param_DEPTH -DPARAM_VAL=8 -DN=1 -DWARM=120 -Mdir %t/ow %S/Inputs/tb_counts.sv top.sv %t/w/foldsim_sim.sv > %t/ow.log 2>&1
+# RUN: %t/ow/Vtb +verilator+rand+reset+2 | FileCheck %s --check-prefix=WRONG
+
+# LOG: DEPTH = 3,4,5,8: a size of Walk
+# LOG: Walk: memory nxt: 3: 3 x 2, 4: 4 x 2, 5: 5 x 3, 8: 8 x 3
+# LOG: DEPTH=3: Walk with the constants of 3 bound: the design's at DEPTH=3
+# LOG: DEPTH=4: Walk with the constants of 4 bound: the design's at DEPTH=4
+# LOG: DEPTH=5: Walk with the constants of 5 bound: the design's at DEPTH=5
+# LOG: DEPTH=8: Walk with the constants of 8 bound: the design's at DEPTH=8
+# LOG-NOT: cycle of logic
+# CHECK: MATCH
+# WRONG: MISMATCH

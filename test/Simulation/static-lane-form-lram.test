@@ -1,0 +1,21 @@
+# REQUIRES: verilator, foldscout
+# A run-time lane count where the lanes are kept in wide words: the lanes
+# stay packed in their holders' models as plain FoldSim keeps them, each
+# model generalized over the number of lanes as a size (--runtime-widths:
+# the copies past a value's count absent -- their state, their ports, their
+# terms in a reduction). No lane is folded in time: the frame is plain
+# FoldSim's at the largest value. Each built once at the largest and
+# matched at every value, plain and with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/lane_split
+#
+# (c) Lanes that read a shared memory between two per-lane stages (lram.sv:
+# a memory of rows of N words written by lane under a mask of N bits, read
+# by two stages in series with a lane's own logic between them), over
+# 4,8,16,32: plain FoldSim's frame at 32.
+# RUN: foldsim --srcs lram.f --top LramRow --define N=32 --static --out %t/cplain LramSrc LramUnit LramAcc > %t/cplain.log 2>&1
+# RUN: foldscout --param N=4,8,16,32 --runtime-widths --srcs lram.f --top LramRow --out %t/c LramSrc LramUnit LramAcc > %t/c.log 2>&1
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/c/schedule.txt %t/cplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/c/foldscout.json --verilator %verilator --work %t/crun --pick all --ports-macro COUNT --define TOP=LramRow %S/Inputs/tb_perow.sv lram.sv %t/c/foldsim_sim.sv > %t/crun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP4 < %t/crun.log
+# SWEEP4: ALL 4 of 4 configurations match
+# SAME: [[F:[0-9]+]] [[F]]

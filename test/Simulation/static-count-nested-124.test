@@ -1,0 +1,41 @@
+# REQUIRES: verilator, foldscout
+# A run-time count of an instance that is a class holding classes (--nest),
+# its holder's state and wiring following the count (NestTop of
+# Driver/Inputs/count_arbiter/ref.sv): N units, each a netlist of its own
+# holding a core that holds a requester and two leaves; around them table
+# arbiters whose pointers' bits follow N, a second arbiter that is there
+# from two units up (with state in the core there alone), a buffer a unit in
+# the parent, and unit inputs that are the parent's wiring at one N and its
+# logic at another (the grant's index, a constant at one unit; the other
+# unit's valid at two units, a reduction above). Such an input is moved into
+# the parent's model where it is wiring (foldsim-model-wiring) under the
+# name foldsim-extract-models gives it where it is logic, so every value is
+# the largest design with instances left out: a count at every value (none
+# served apart), the frame at the largest plain FoldSim's with the same
+# classes. Over 1,2,4, over 2,3,7 and over 2..8 (the arbiter's pointer a
+# register named for N there: LUTSTATE), plain and stalled.
+# With an enable beside the count (NKIND flips a unit of the core, so the
+# core is united over its two values) and a LUT RAM in the core whose words
+# are the same bits in both bodies at two units and other bits at four
+# (NRAM): the two bodies' memories are one where their types agree, which
+# would be at some counts only -- the united core's state another shape at
+# another count, refused by foldsim-generalize-sizes ("state that two
+# different places of the other read"). The union at the count's largest
+# value lists the state its values kept apart (`apart`), and every other
+# count's union keeps it apart too (foldsim-union-alternatives follow-state):
+# the six configurations are exact.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_arbiter
+# RUN: foldsim --srcs ref.f --top NestTop --define N=4 --define GW=3 --static --out %t/plain --nest NUnit NCore NLeaf Req > %t/plain.log 2>&1
+# RUN: foldscout --param N=1,2,4 --runtime-widths --define GW=3 --srcs ref.f --top NestTop --out %t/a --nest NUnit NCore NLeaf Req > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=A < %t/a.log
+# RUN: python3 -c "import re, sys; f = [int(re.search(r'II = (\d+)', open(p).read()).group(1)) for p in sys.argv[1:]]; print('frame', f[0], 'plain', f[1])" %t/a/schedule.txt %t/plain/schedule.txt | FileCheck %s --check-prefix=FRAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/a/foldscout.json --verilator %verilator --work %t/arun --pick all --ports-macro COUNT --define TOP=NestTop --define GW=3 %S/Inputs/tb_arbiter.sv ref.sv %t/a/foldsim_sim.sv > %t/arun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP3 < %t/arun.log
+# A-NOT: refused
+# A: made in the models (foldsim-model-wiring), the scout run again
+# A-NOT: refused
+# A: N=1 (NUnit x1): the wiring as the counts keep it
+# A: N=2 (NUnit x2): the wiring as the counts keep it
+# A: N=4 (NUnit x4): the wiring as the counts keep it
+# FRAME: frame [[F:[0-9]+]] plain [[F]]
+# SWEEP3: ALL 3 of 3 configurations match

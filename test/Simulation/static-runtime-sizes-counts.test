@@ -1,0 +1,54 @@
+# REQUIRES: verilator, foldscout
+# A run-time size, a run-time instance count and a run-time pipeline latency
+# in one simulator. Driver/Inputs/count_size: a chain of four units, each a
+# queue of DEPTH entries behind a pipeline of L stages of delay, a unit's
+# input the unit before's result. The size is generalized over the depths
+# 8, 5 and 3 (--runtime-sizes, each value checked by the driver), the units'
+# count runs from 1 (--runtime-counts Unit:1) and their latency from 2
+# (--runtime-latencies Unit:0:2): the simulator takes param_DEPTH, count_Unit
+# and latency_Unit_fold0 and matches the design built with n units of depth d
+# and l stages. Combinations of the three against the design built at each,
+# with stalled channels too; and at a depth other than the design's it
+# differs.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_size
+# RUN: foldsim --srcs top.f --top Top --out %t/d5 --static --models-only --define DEPTH=5 Unit > %t/d5.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/d3 --static --models-only --define DEPTH=3 Unit > %t/d3.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --define DEPTH=8 --runtime-sizes Unit:DEPTH=8:5=%t/d5/models.mlir,3=%t/d3/models.mlir --runtime-counts Unit:1 --runtime-latencies Unit:0:2 Unit > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/s.log
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: FileCheck %s --check-prefix=PORT < %t/s/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DDEPTH=8 -DL=4 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DRTPORT=param_DEPTH -DRTVAL=8 -DWARM=40 -Mdir %t/s/obj184 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/obj184.log 2>&1
+# RUN: %t/s/obj184/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/s/obj184/Vtb +verilator+rand+reset+2 +verilator+seed+51 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DDEPTH=3 -DL=2 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DRTPORT=param_DEPTH -DRTVAL=3 -DWARM=40 -Mdir %t/s/obj132 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/obj132.log 2>&1
+# RUN: %t/s/obj132/Vtb +verilator+rand+reset+2 +verilator+seed+2 | FileCheck %s
+# RUN: %t/s/obj132/Vtb +verilator+rand+reset+2 +verilator+seed+52 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DDEPTH=5 -DL=3 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DRTPORT=param_DEPTH -DRTVAL=5 -DWARM=40 -Mdir %t/s/obj253 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/obj253.log 2>&1
+# RUN: %t/s/obj253/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s
+# RUN: %t/s/obj253/Vtb +verilator+rand+reset+2 +verilator+seed+53 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DDEPTH=3 -DL=4 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DRTPORT=param_DEPTH -DRTVAL=3 -DWARM=40 -Mdir %t/s/obj334 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/obj334.log 2>&1
+# RUN: %t/s/obj334/Vtb +verilator+rand+reset+2 +verilator+seed+4 | FileCheck %s
+# RUN: %t/s/obj334/Vtb +verilator+rand+reset+2 +verilator+seed+54 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DDEPTH=8 -DL=2 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DRTPORT=param_DEPTH -DRTVAL=8 -DWARM=40 -Mdir %t/s/obj482 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/obj482.log 2>&1
+# RUN: %t/s/obj482/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s
+# RUN: %t/s/obj482/Vtb +verilator+rand+reset+2 +verilator+seed+55 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DDEPTH=5 -DL=4 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DRTPORT=param_DEPTH -DRTVAL=5 -DWARM=40 -Mdir %t/s/obj454 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/obj454.log 2>&1
+# RUN: %t/s/obj454/Vtb +verilator+rand+reset+2 +verilator+seed+6 | FileCheck %s
+# RUN: %t/s/obj454/Vtb +verilator+rand+reset+2 +verilator+seed+56 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DDEPTH=3 -DL=3 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DRTPORT=param_DEPTH -DRTVAL=3 -DWARM=40 -Mdir %t/s/obj433 %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/obj433.log 2>&1
+# RUN: %t/s/obj433/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %t/s/obj433/Vtb +verilator+rand+reset+2 +verilator+seed+57 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DDEPTH=8 -DL=4 -DMODEL_N=Unit -DLATENCY=latency_Unit_fold0 -DRTPORT=param_DEPTH -DRTVAL=5 -DWARM=40 -Mdir %t/s/objx %S/Inputs/tb_counts.sv top.sv %t/s/foldsim_sim.sv > %t/s/objx.log 2>&1
+# RUN: %t/s/objx/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s --check-prefix=DIFF
+# LOG: foldsim: --runtime-sizes: DEPTH=8: Unit with the constants of 8 bound: the design's at DEPTH=8
+# LOG: foldsim: --runtime-sizes: DEPTH=5: Unit with the constants of 5 bound: the design's at DEPTH=5
+# LOG: foldsim: --runtime-sizes: DEPTH=3: Unit with the constants of 3 bound: the design's at DEPTH=3
+# LOG: runtime latency Unit fold0: 2..4 (a store of 3 slots)
+# PLAN: runtime count Unit: 1..4
+# PLAN: count 4: frame 6
+# PLAN: runtime input Unit:DEPTH_k0 (4 bits): param_DEPTH = 8: 8, 5: 5, 3: 3
+# PORT-DAG: latency_Unit_fold0
+# PORT-DAG: count_Unit
+# PORT-DAG: param_DEPTH
+# CHECK: {{^}}MATCH 160 cycles
+# DIFF: {{^}}MISMATCH

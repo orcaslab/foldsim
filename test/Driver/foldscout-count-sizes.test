@@ -1,0 +1,123 @@
+# REQUIRES: foldscout
+# foldscout on a count whose models' logic follows the parameter too. Where
+# the wiring is the largest design's as the count keeps it (a link's bits
+# apart, a constant by its number) and models differ, those are generalized
+# over the parameter's values as a size's are and checked at every value;
+# the simulator then has the count and the constants on one input,
+# param_<NAME>. Inputs/count_ids: an identifier of $clog2(N) bits from lane
+# to lane, to the top and back. N = 2 is other logic as the import folds it
+# (one-bit sums): held by the constants the other values suggest, checked.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/count_ids
+# RUN: foldscout --param N=2..8 --srcs top.f --top Top --out %t/id Lane > %t/id.log 2>&1
+# RUN: FileCheck %s --check-prefix=ID < %t/id.log
+# RUN: FileCheck %s --check-prefix=IDJSON < %t/id/foldscout.json
+# RUN: ls %t/id/foldsim_sim.sv
+# Inputs/count_status: the count read as data. With TIED, on an input that
+# every lane ties to N: a run-time input.
+# RUN: cd %S/Inputs/count_status
+# RUN: foldscout --param N=1..6 --check-only --srcs top.f --top Top --out %t/st Lane > %t/st.log 2>&1
+# RUN: FileCheck %s --check-prefix=ST < %t/st.log
+# RUN: foldscout --param N=1..6 --check-only --define TIED --srcs top.f --top Top --out %t/ti Lane > %t/ti.log 2>&1
+# RUN: FileCheck %s --check-prefix=TI < %t/ti.log
+# RUN: FileCheck %s --check-prefix=TIJSON < %t/ti/foldscout.json
+# A constant of each instance that follows the parameter (with REV, a lane's
+# index counted from the last): the instances stay tied to the largest
+# design's constants and the model reads them through a map to the value's,
+# listed on param_N (foldsim-map-input).
+# RUN: foldscout --param N=1..6 --define REV --srcs top.f --top Top --out %t/rev Lane > %t/rev.log 2>&1
+# RUN: FileCheck %s --check-prefix=REV < %t/rev.log
+# RUN: FileCheck %s --check-prefix=REVJSON < %t/rev/foldscout.json
+# RUN: FileCheck %s --check-prefix=REVMODEL < %t/rev/models.mlir
+# Refused, each by name and with nothing built. Such a constant that is no
+# function of the largest design's (with HALF, whether the lane is in the
+# upper half: lanes tied to 0 there are tied to 0 and to 1 at a smaller N);
+# RUN: not foldscout --param N=1..6 --define HALF --srcs top.f --top Top --out %t/half Lane > %t/half.log 2>&1
+# RUN: FileCheck %s --check-prefix=HALF < %t/half.log
+# RUN: not ls %t/half/foldsim_sim.sv
+# a body that differs in logic at one value (with LOGIC, the top subtracts at 3);
+# RUN: not foldscout --param N=1..6 --define LOGIC --srcs top.f --top Top --out %t/logic Lane > %t/logic.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOGIC < %t/logic.log
+# RUN: not ls %t/logic/foldsim_sim.sv
+# and a width whose bits above a smaller value's are not zero (count_both
+# with SLICE, $clog2(N) bits of the design's input straight to a core: the
+# largest design's link carries three bits of the input, the design at 3
+# two).
+# RUN: cd %S/Inputs/count_both
+# RUN: not foldscout --param N=2..8 --define SLICE --srcs top.f --top Top --out %t/slice Lane Core > %t/slice.log 2>&1
+# RUN: FileCheck %s --check-prefix=SLICE < %t/slice.log
+# RUN: not ls %t/slice/foldsim_sim.sv
+# Nested, and the cores counted by a parameter of their own: each model
+# follows one parameter, and every combination is checked.
+# RUN: foldscout --param N=3..5 --param C=1..3 --check-only --srcs top.f --top Top --out %t/nc Lane Core > %t/nc.log 2>&1
+# RUN: FileCheck %s --check-prefix=NC < %t/nc.log
+# A model that follows two parameters (with TWO, the top returns N ^ C):
+# refused by name.
+# RUN: not foldscout --param N=3..4 --param C=1..2 --check-only --define TWO --srcs top.f --top Top --out %t/two Lane Core > %t/two.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWO < %t/two.log
+# Models in lock step whose logic follows the parameter (count_lock with
+# SIZED: a unit reads N): checked together, one count, listed on param_N.
+# RUN: cd %S/Inputs/count_lock
+# RUN: foldscout --param N=2..4 --check-only --define SIZED --srcs top.f --top Top --out %t/lk Cell Unit > %t/lk.log 2>&1
+# RUN: FileCheck %s --check-prefix=LK < %t/lk.log
+# RUN: FileCheck %s --check-prefix=LKJSON < %t/lk/foldscout.json
+# ID: foldscout: N = 2..8: Lane x2..8 (2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8)
+# ID-NEXT: foldscout: N = 2,3,4,5,6,7,8: logic follows it too (constants, widths), in Lane, Top_model
+# ID-NEXT: foldscout: N=2: Lane is not the same logic as at N=8:
+# ID: foldscout: N=2: held: the generalized model at the constants the other values suggest is the design's at N=2
+# ID-NEXT: foldscout: Lane: mask N_k0 (3 bits): 2: 1, 3: 3, 4: 3, 5: 7, 6: 7, 7: 7, 8: 7
+# ID-NEXT: foldscout: Lane: register t: 3: 2 bits, 4: 2 bits, 5: 3 bits, 6: 3 bits, 7: 3 bits, 8: 3 bits
+# ID: foldscout: N=2 (Lane x2): the wiring as the counts keep it; Lane, Top_model with the constants of the value bound: the design's
+# ID: foldscout: N=8 (Lane x8): the wiring as the counts keep it; Lane, Top_model with the constants of the value bound: the design's
+# ID: --runtime-counts Lane:2=param_N@8=8/3=3/4=4/5=5/6=6/7=7/2=2 --runtime-sizes Lane+Top_model:N=8:3={{.*}} --runtime-sizes-ports Top_model:2:g_7_l_q=g_1_l_q,{{.*}}Top_model:3:g_7_l_q=g_2_l_q,Top_model:3:g_7_l_id_o=g_2_l_id_o,{{.*}} --runtime-sizes-extra Lane:2:N_k0=1,Top_model:2:N_k0=1
+# IDJSON: "kind": "count"
+# IDJSON: "exact": true
+# IDJSON: "port": "param_N"
+# IDJSON: "sizes": {
+# IDJSON: "model": "Lane"
+# IDJSON: "name": "param_N"
+# IDJSON: "suggested": {
+# IDJSON-NEXT: "N": [
+# IDJSON-NEXT: 2
+# ST: foldscout: Lane: constant N_k0 (3 bits): 1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5
+# ST-NEXT: foldscout: Top_model: constant N_k0 (3 bits): 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6
+# ST-NEXT: foldscout: N=1 (Lane x1): the wiring as the counts keep it; Lane, Top_model with the constants of the value bound: the design's
+# TI: foldscout: N = 1,2,3,4,5,6: logic follows it too (constants, widths), in Top_model
+# TI-NEXT: foldscout: Lane: input n (8 bits) tied to: 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6
+# TIJSON: "tied": [
+# TIJSON: "model": "Lane",
+# TIJSON-NEXT: "input": "n",
+# REV: foldscout: Lane: input idx, a constant of each instance that follows N: the instances tied to 1 at N=6: 5: 0; to 2 at N=6: 4: 0, 5: 1; to 3 at N=6: 3: 0, 4: 1, 5: 2; to 4 at N=6: 2: 0, 3: 1, 4: 2, 5: 3; to 5 at N=6: 1: 0, 2: 1, 3: 2, 4: 3, 5: 4
+# REV: foldscout: N=1 (Lane x1): the wiring as the counts keep it; Lane, Top_model with the constants of the value bound: the design's
+# REV: --runtime-instance-inputs Lane:idx=param_N:0@6=0/1=0/2=0/3=0/4=0/5=0,Lane:idx=param_N:1@6=1/1=1/2=1/3=1/4=1/5=0,{{.*}},Lane:idx=param_N:5@6=5/1=0/2=1/3=2/4=3/5=4
+# REVJSON: "exact": true
+# REVJSON: "mapped": [
+# REVJSON: "model": "Lane",
+# REVJSON-NEXT: "input": "idx",
+# REVJSON-NEXT: "param": "N",
+# REVMODEL: hw.module @Lane({{.*}}in %idx_at0 : i8, in %idx_at1 : i8, {{.*}}in %idx_at5 : i8
+# REVMODEL-SAME: "idx_at5=param_N@6=5/1=0/2=1/3=2/4=3/5=4"
+# HALF: foldscout: N=2: the design is not the largest one with instances left out, bits apart:
+# HALF-NEXT: foldscout: Top: instance <Lane#1> of Lane: input idx is tied to 1, and to 0 in the largest design: a constant of each instance that follows the parameter, and no function of the largest design's (not supported)
+# HALF: foldscout: N does not act as a count of Lane at N=2; N=3; N=4: no simulator built
+# LOGIC: foldscout: N=3: Top_model is not the same logic as at N=6:
+# LOGIC-NEXT: foldscout: N=3: `%1 = comb.sub %acc, %g_2_l_q : i8` where N=6 has `%1 = comb.add %acc, %g_5_l_q : i8` (from register 'acc')
+# LOGIC-NEXT: foldscout: N=3: by what it computes: not what the largest design computes with its instances:
+# LOGIC-NEXT: foldscout:     the two modules differ: next:acc: {{.*}} against {{.*}} at {{.*}}
+# LOGIC-NEXT: foldscout: N=3: refused: nor is it the generalized model at the constants the other values suggest
+# LOGIC: foldscout: N does not act as a count of Lane with sizes at N=3: no simulator built
+# SLICE: foldscout: N=3: the design is not the largest one with instances left out, bits apart:
+# SLICE-NEXT: foldscout: module Top: expected, absent: {{.*}}hw.instance "k_0.core" @Core({{.*}}xi: {comb.extract %x from 8 of (i16) to i3}: i_)
+# SLICE-NEXT: foldscout: module Top: not expected: {{.*}}hw.instance "k_0.core" @Core({{.*}}xi: {comb.extract %x from 8 of (i16) to i2}: i_)
+# SLICE: foldscout: N does not act as a count of Lane with sizes at N=2; N=3; N=4: no simulator built
+# TWO: foldscout: Top_model: its logic follows N, C (one parameter a model)
+# TWO-NEXT: foldscout: N, C does not act as a count of Lane, Core with sizes: no simulator built
+# LK: foldscout: the counts of Cell, Unit move in lock step: checked together
+# LK-NEXT: foldscout: N = 2,3,4: logic follows it too (constants, widths), in Unit
+# LK-NEXT: foldscout: Unit: constant N_k0 (3 bits): 2: 2, 3: 3, 4: 4
+# LK-NEXT: foldscout: N=2 (Cell x2, Unit x2): the wiring as the counts keep it; Unit with the constants of the value bound: the design's
+# LKJSON: "together": true
+# LKJSON: "model": "Unit"
+# LKJSON: "port": "param_N"
+# NC: foldscout: N = 3,4,5: logic follows it too (constants, widths), in Lane, Core_model, Top_model
+# NC: foldscout: N=3, C=1 (Lane x3, Core x1): the wiring as the counts keep it; Lane, Core_model, Top_model with the constants of the value bound: the design's
+# NC: foldscout: N=5, C=3 (Lane x5, Core x3): the wiring as the counts keep it; Lane, Core_model, Top_model with the constants of the value bound: the design's

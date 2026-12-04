@@ -1,0 +1,42 @@
+# REQUIRES: verilator, foldscout
+# A bound that rests on an invariant: a fully associative table of ENTRIES
+# entries (a valid bit, a key and a comparator an entry, a new key in the
+# lowest free entry: Driver/Inputs/size_cam) that takes the entries it may
+# use on an input, `usable`. `foldscout --param ENTRIES=2,4,8` finds that
+# input the one thing ENTRIES moves that a simulator can take at run time,
+# checks at each value that the table of 8 entries with n usable is the
+# table of n (no entry past n is ever valid: found by the check's own
+# induction, not assumed), and builds the simulator of 8 entries with
+# `usable` the value listed for param_ENTRIES. It matches the design built
+# with n entries, cycle for cycle -- with the input (MASKED) and as written
+# without it.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/size_cam
+# RUN: foldscout --param ENTRIES=2,4,8 --define MASKED=1 --srcs top.f --top Top --out %t/sim Cam > %t/scout.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/sim/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=2 -DMASKED -DRTPORT=param_ENTRIES -DRTVAL=2 -Mdir %t/obj2 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/build2.log 2>&1
+# RUN: %t/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=H6
+# RUN: %t/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=4 -DMASKED -DRTPORT=param_ENTRIES -DRTVAL=4 -Mdir %t/obj4 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/build4.log 2>&1
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=H6
+# RUN: %t/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=8 -DMASKED -DRTPORT=param_ENTRIES -DRTVAL=8 -Mdir %t/obj8 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/build8.log 2>&1
+# RUN: %t/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=20 | FileCheck %s
+# The table as written (no `usable`), of 2 and of 4 entries; and from the
+# first cycle of a state that starts at zero.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=2 -DRTPORT=param_ENTRIES -DRTVAL=2 -Mdir %t/objp2 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/buildp2.log 2>&1
+# RUN: %t/objp2/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=4 -DRTPORT=param_ENTRIES -DRTVAL=4 -DWARM=0 -DRESET=0 -Mdir %t/objp4 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/buildp4.log 2>&1
+# RUN: %t/objp4/Vtb +verilator+rand+reset+0 | FileCheck %s --check-prefix=ALL
+# The simulator run with 8 usable against the table of 4 differs.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=4 -DMASKED -DRTPORT=param_ENTRIES -DRTVAL=8 -Mdir %t/objx %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/buildx.log 2>&1
+# RUN: %t/objx/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s --check-prefix=DIFF
+# With bubbles and two copies of the class.
+# RUN: foldscout --param ENTRIES=2,4,8 --define MASKED=1 --bubbles --copies Cam:2 --srcs top.f --top Top --out %t/bub Cam > %t/bub.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DENTRIES=4 -DMASKED -DBUBBLES -DRTPORT=param_ENTRIES -DRTVAL=4 -Mdir %t/objb %S/Inputs/tb_param.sv top.sv %t/bub/foldsim_sim.sv > %t/buildb.log 2>&1
+# RUN: %t/objb/Vtb +verilator+rand+reset+2 +verilator+seed+8 +bubble=30 +stall=20 | FileCheck %s
+# PLAN: II = 6
+# PLAN-NEXT: runtime input Cam:usable (8 bits): param_ENTRIES = 2: 3, 4: 15, 8: 255
+# H6: {{^}}MATCH 397 cycles in {{[0-9]+}} host cycles, H 6.0
+# ALL: {{^}}MATCH 400 cycles
+# CHECK: {{^}}MATCH 397 cycles
+# DIFF: {{^}}MISMATCH

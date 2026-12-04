@@ -1,0 +1,110 @@
+# REQUIRES: verilator, foldscout
+# Run-time depths of reset shift chains: a valid bit and the tags beside it,
+# cleared by the target's reset and written on an enable. A chain built D
+# deep keeps its D elements, and each read of element D - j reads element
+# d - j for a depth d instead: its first d elements are the chain d deep in
+# every cycle, its reset's included. Each case runs the simulator built at
+# L = 8 at several L against the design elaborated at that L (tb_chain.sv),
+# the valid and tag bits compared from the first cycle after the reset, with
+# a second reset in the run, units' enables low, stalled channels and
+# bubbles.
+#
+# A data pipeline gated by its valid chain (Inputs/chain_gated): with
+# --runtime-latencies the valid chain follows the pipeline's latency,
+# unnamed (the copy's input chain0_last, from latency_Unit_fold0).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/chain_gated
+# RUN: foldsim --srcs top.f --top Top --out %t/gated --static --runtime-latencies Unit:0:3 Unit > %t/gated.log 2>&1
+# RUN: FileCheck %s --check-prefix=GATED < %t/gated.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 -DFOLD -Mdir %t/objg3 %S/Inputs/tb_chain.sv top.sv %t/gated/foldsim_sim.sv > %t/buildg3.log 2>&1
+# RUN: %t/objg3/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s
+# RUN: %t/objg3/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=5 -DFOLD -Mdir %t/objg5 %S/Inputs/tb_chain.sv top.sv %t/gated/foldsim_sim.sv > %t/buildg5.log 2>&1
+# RUN: %t/objg5/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=8 -DFOLD -Mdir %t/objg8 %S/Inputs/tb_chain.sv top.sv %t/gated/foldsim_sim.sv > %t/buildg8.log 2>&1
+# RUN: %t/objg8/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=20 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/gatedb --static --bubbles --runtime-latencies Unit:0:3 Unit > %t/gatedb.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=4 -DFOLD -DBUBBLES -Mdir %t/objgb %S/Inputs/tb_chain.sv top.sv %t/gatedb/foldsim_sim.sv > %t/buildgb.log 2>&1
+# RUN: %t/objgb/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=40 +stall=20 | FileCheck %s
+#
+# Chains alone (Inputs/chain_alone): a valid and a 3-bit tag 8 deep, one
+# group (chain 0), the valid read at its end and one before; a chain of 3
+# that no L changes (chain 1) stays. --runtime-chains Unit:0:2: the depth
+# on latency_Unit_chain0, from 2 (the element read one from the end).
+# RUN: cd %S/../Driver/Inputs/chain_alone
+# RUN: foldsim --srcs top.f --top Top --out %t/alone --static --runtime-chains Unit:0:2 Unit > %t/alone.log 2>&1
+# RUN: FileCheck %s --check-prefix=ALONE < %t/alone.log
+# RUN: FileCheck %s --check-prefix=PORT < %t/alone/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=2 -DCHAIN0 -Mdir %t/obja2 %S/Inputs/tb_chain.sv top.sv %t/alone/foldsim_sim.sv > %t/builda2.log 2>&1
+# RUN: %t/obja2/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 -DCHAIN0 -Mdir %t/obja3 %S/Inputs/tb_chain.sv top.sv %t/alone/foldsim_sim.sv > %t/builda3.log 2>&1
+# RUN: %t/obja3/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=6 -DCHAIN0 -Mdir %t/obja6 %S/Inputs/tb_chain.sv top.sv %t/alone/foldsim_sim.sv > %t/builda6.log 2>&1
+# RUN: %t/obja6/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=8 -DCHAIN0 -Mdir %t/obja8 %S/Inputs/tb_chain.sv top.sv %t/alone/foldsim_sim.sv > %t/builda8.log 2>&1
+# RUN: %t/obja8/Vtb +verilator+rand+reset+2 +verilator+seed+9 +stall=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/aloneb --static --bubbles --runtime-chains Unit:0:2 Unit > %t/aloneb.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 -DCHAIN0 -DBUBBLES -Mdir %t/objab %S/Inputs/tb_chain.sv top.sv %t/aloneb/foldsim_sim.sv > %t/buildab.log 2>&1
+# RUN: %t/objab/Vtb +verilator+rand+reset+2 +verilator+seed+10 +bubble=40 +stall=20 | FileCheck %s
+#
+# Both (Inputs/chain_both): the gated pipeline, its valid chain and a tag
+# chain reset to 3'b101 beside it, one group, all following the latency.
+# RUN: cd %S/../Driver/Inputs/chain_both
+# RUN: foldsim --srcs top.f --top Top --out %t/both --static --runtime-latencies Unit:0:3 Unit > %t/both.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=3 -DFOLD -Mdir %t/objb3 %S/Inputs/tb_chain.sv top.sv %t/both/foldsim_sim.sv > %t/buildb3.log 2>&1
+# RUN: %t/objb3/Vtb +verilator+rand+reset+2 +verilator+seed+11 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=6 -DFOLD -Mdir %t/objb6 %S/Inputs/tb_chain.sv top.sv %t/both/foldsim_sim.sv > %t/buildb6.log 2>&1
+# RUN: %t/objb6/Vtb +verilator+rand+reset+2 +verilator+seed+12 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=8 -DFOLD -Mdir %t/objb8 %S/Inputs/tb_chain.sv top.sv %t/both/foldsim_sim.sv > %t/buildb8.log 2>&1
+# RUN: %t/objb8/Vtb +verilator+rand+reset+2 +verilator+seed+13 +stall=30 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/bothb --static --bubbles --runtime-latencies Unit:0:3 Unit > %t/bothb.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=5 -DFOLD -DBUBBLES -Mdir %t/objbb %S/Inputs/tb_chain.sv top.sv %t/bothb/foldsim_sim.sv > %t/buildbb.log 2>&1
+# RUN: %t/objbb/Vtb +verilator+rand+reset+2 +verilator+seed+14 +bubble=40 +stall=20 | FileCheck %s
+# Long: built with 64 stages and chains 64 deep, the store of results in
+# block RAM (--fold-store-ram 1), run at 2, 17 and 64.
+# RUN: foldsim --srcs top.f --top Top --out %t/long --static --define L=64 --fold-store-ram 1 --runtime-latencies Unit:0:2 Unit > %t/long.log 2>&1
+# RUN: FileCheck %s --check-prefix=LONG < %t/long.log
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=2 -DFOLD -Mdir %t/objl2 %S/Inputs/tb_chain.sv top.sv %t/long/foldsim_sim.sv > %t/buildl2.log 2>&1
+# RUN: %t/objl2/Vtb +verilator+rand+reset+2 +verilator+seed+15 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=17 -DFOLD -Mdir %t/objl17 %S/Inputs/tb_chain.sv top.sv %t/long/foldsim_sim.sv > %t/buildl17.log 2>&1
+# RUN: %t/objl17/Vtb +verilator+rand+reset+2 +verilator+seed+16 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DL=64 -DFOLD -Mdir %t/objl64 %S/Inputs/tb_chain.sv top.sv %t/long/foldsim_sim.sv > %t/buildl64.log 2>&1
+# RUN: %t/objl64/Vtb +verilator+rand+reset+2 +verilator+seed+17 +stall=30 | FileCheck %s
+#
+# Refused: an element read that the least depth has not (the valid one
+# before its end, at a depth of 1; the gate of the pipeline's last layer at
+# a latency of 1); a chain the model has not; a valid chain named as well
+# as moving with its pipeline; a chain that moves and gates a pipeline of a
+# fixed latency; a gated pipeline whose valid chain is no shift chain
+# (Inputs/chain_kill: every other valid cleared on a kill), which before
+# kept its valid chain at 8 whatever the latency.
+# RUN: cd %S/../Driver/Inputs/chain_alone
+# RUN: not foldsim --srcs top.f --top Top --out %t/r1 --static --runtime-chains Unit:0:1 Unit > %t/r1.log 2>&1
+# RUN: FileCheck %s --check-prefix=MID < %t/r1.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r2 --static --runtime-chains Unit:2:2 Unit > %t/r2.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/r2.log
+# RUN: cd %S/../Driver/Inputs/chain_gated
+# RUN: not foldsim --srcs top.f --top Top --out %t/r3 --static --runtime-latencies Unit:0:1 Unit > %t/r3.log 2>&1
+# RUN: FileCheck %s --check-prefix=GATE1 < %t/r3.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r4 --static --runtime-latencies Unit:0:3 --runtime-chains Unit:0:3 Unit > %t/r4.log 2>&1
+# RUN: FileCheck %s --check-prefix=TWICE < %t/r4.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r5 --static --runtime-chains Unit:0:3 Unit > %t/r5.log 2>&1
+# RUN: FileCheck %s --check-prefix=FIXED < %t/r5.log
+# RUN: cd %S/../Driver/Inputs/chain_kill
+# RUN: not foldsim --srcs top.f --top Top --out %t/r6 --static --runtime-latencies Unit:0:3 Unit > %t/r6.log 2>&1
+# RUN: FileCheck %s --check-prefix=KILL < %t/r6.log
+# GATED: runtime chain Unit chain 0: 8 deep, following fold0
+# GATED: runtime latency Unit fold0: 3..8 (a store of 7 slots)
+# ALONE: runtime chain Unit chain 0: 8 deep, its own input
+# ALONE-NOT: runtime chain Unit chain 1
+# PORT: input [3:0] latency_Unit_chain0
+# LONG: runtime chain Unit chain 0: 64 deep, following fold0
+# LONG: runtime latency Unit fold0: 2..64 (a store of 63 slots)
+# LONG: fold-store-ram: Unit: 1 stores, 4032 bits; lead 2/1/0: 1/0/0
+# CHECK: {{^}}MATCH
+# MID: error: runtime-chains: Unit chain 0 ('v[7]' at its end) (8 deep): its element 7 ('v[6]') is read, 1 from its end, which it has not at a depth of 1 (1 deep)
+# NONE: error: runtime-chains: no chain 2 of a model 'Unit' (it has 2)
+# GATE1: error: runtime-latencies: Unit chain 0 ('v[7]' at its end), the valid chain of fold0, (8 deep): its element 7 ('v[6]') is read, 1 from its end, which it has not at latency 1 (1 deep)
+# TWICE: error: runtime-latencies: Unit chain 0 ('v[7]' at its end) gates fold0 and moves with runtime-chains too
+# FIXED: error: runtime-chains: Unit chain 0 ('v[7]' at its end) moves with runtime-chains and gates fold0, whose latency is fixed
+# KILL: error: runtime-latencies: Unit fold0 is gated by a bit that is no reset shift chain's: its valid chain cannot follow its latency
+# KILL-NOT: backedge

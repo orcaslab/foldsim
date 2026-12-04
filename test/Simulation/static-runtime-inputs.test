@@ -1,0 +1,100 @@
+# REQUIRES: verilator, foldscout
+# A run-time input of a model: with --runtime-inputs Unit:bound=bound, the
+# input `bound` of Unit, which the design ties to its parameter B in every
+# instance, is fed by the simulator's input `bound` instead (a register, held
+# from before the target's reset). The simulator, built once, then matches
+# the design built at B = the input's value: four counters of a class and one
+# of a model of one instance, each wrapping at the bound. The input is static
+# as a constant is (no output is late for it), but nothing is folded through
+# it: the outputs that are functions of it stay links, and the early ones are
+# written late, their initial value (the first frame's) being the bound's.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/rt_bound
+# RUN: foldsim --srcs top.f --top Top --out %t/sim --static --runtime-inputs Unit:bound=bound,Solo:limit=bound Unit Solo > %t/gen.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/sim/schedule.txt
+# RUN: FileCheck %s --check-prefix=PORT < %t/sim/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=1 -DRTPORT=bound -DRTVAL=1 -Mdir %t/obj1 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/build1.log 2>&1
+# RUN: %t/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=H5
+# RUN: %t/obj1/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=3 -DRTPORT=bound -DRTVAL=3 -Mdir %t/obj3 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/build3.log 2>&1
+# RUN: %t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=H5
+# RUN: %t/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=8 -DRTPORT=bound -DRTVAL=8 -Mdir %t/obj8 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/build8.log 2>&1
+# RUN: %t/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=H5
+# RUN: %t/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=40 | FileCheck %s
+# From the first cycle (the state all zero on both sides, no reset, compared
+# from cycle 0): the first frame reads the outputs' initial values, which are
+# the bound's (`last` is set from the start at a bound of 1).
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=1 -DRTPORT=bound -DRTVAL=1 -DWARM=0 -DRESET=0 -Mdir %t/objz1 %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/buildz1.log 2>&1
+# RUN: %t/objz1/Vtb +verilator+rand+reset+0 | FileCheck %s --check-prefix=ALL
+# And the simulator does follow its input: at another value than the
+# design's it differs.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=3 -DRTPORT=bound -DRTVAL=4 -Mdir %t/objx %S/Inputs/tb_param.sv top.sv %t/sim/foldsim_sim.sv > %t/buildx.log 2>&1
+# RUN: %t/objx/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s --check-prefix=DIFF
+# A list: the port carries a key (the parameter's value) and each input
+# takes the value listed for it, from a register. The compiler then knows
+# every value the inputs take: an early output that starts the same at all
+# of them (`below`, set) stays early, written XOR that value. Two copies of
+# the class, and bubbles.
+# RUN: foldsim --srcs top.f --top Top --out %t/tab --static --copies Unit:2 --bubbles --runtime-inputs Unit:bound=param_B@1=1/3=3/5=5/8=8,Solo:limit=param_B@1=1/3=3/5=5/8=8 Unit Solo > %t/tab.log 2>&1
+# RUN: FileCheck %s --check-prefix=TAB < %t/tab/schedule.txt
+# RUN: FileCheck %s --check-prefix=TABLOG < %t/tab.log
+# RUN: FileCheck %s --check-prefix=TABPORT < %t/tab/foldsim_sim.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=1 -DRTPORT=param_B -DRTVAL=1 -DWARM=0 -DRESET=0 -DBUBBLES -Mdir %t/objt1 %S/Inputs/tb_param.sv top.sv %t/tab/foldsim_sim.sv > %t/buildt1.log 2>&1
+# RUN: %t/objt1/Vtb +verilator+rand+reset+0 +bubble=40 +stall=20 | FileCheck %s --check-prefix=ALL
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=3 -DRTPORT=param_B -DRTVAL=3 -DBUBBLES -Mdir %t/objt3 %S/Inputs/tb_param.sv top.sv %t/tab/foldsim_sim.sv > %t/buildt3.log 2>&1
+# RUN: %t/objt3/Vtb +verilator+rand+reset+2 +verilator+seed+8 +bubble=40 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=8 -DRTPORT=param_B -DRTVAL=8 -DWARM=0 -DRESET=0 -DBUBBLES -Mdir %t/objt8 %S/Inputs/tb_param.sv top.sv %t/tab/foldsim_sim.sv > %t/buildt8.log 2>&1
+# RUN: %t/objt8/Vtb +verilator+rand+reset+0 +bubble=20 | FileCheck %s --check-prefix=ALL
+# A key that is not listed (4) starts no frame and lets no token out, the
+# early output's initial one neither: param_B_unlisted is high instead. At a
+# listed key it stays low.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=4 -DRTPORT=param_B -DRTVAL=4 -DUNLISTED=param_B_unlisted -DBUBBLES -Mdir %t/objt4 %S/Inputs/tb_param.sv top.sv %t/tab/foldsim_sim.sv > %t/buildt4.log 2>&1
+# RUN: %t/objt4/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s --check-prefix=UNL
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DB=5 -DRTPORT=param_B -DRTVAL=5 -DUNLISTED=param_B_unlisted -DBUBBLES -Mdir %t/objt5 %S/Inputs/tb_param.sv top.sv %t/tab/foldsim_sim.sv > %t/buildt5.log 2>&1
+# RUN: %t/objt5/Vtb +verilator+rand+reset+2 +verilator+seed+10 +bubble=30 +stall=20 | FileCheck %s
+# What it cannot be is refused, by name: an input another model drives, one
+# tied to another constant in another instance, a staged class whose outputs
+# are written late for it, a port of two meanings, and what is not an entry.
+# RUN: not foldsim --srcs top.f --top Top --out %t/r1 --static --runtime-inputs Unit:d Unit Solo > %t/r1.log 2>&1
+# RUN: FileCheck %s --check-prefix=DRIVEN < %t/r1.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r2 --static --define BI=1 --runtime-inputs Unit:bound Unit Solo > %t/r2.log 2>&1
+# RUN: FileCheck %s --check-prefix=VARIES < %t/r2.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r3 --static --stage-levels 2 --runtime-inputs Unit:bound Unit Solo > %t/r3.log 2>&1
+# RUN: FileCheck %s --check-prefix=STAGED < %t/r3.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r4 --static --runtime-inputs Unit:bound=p@1=1/2=2,Solo:limit=p@1=1/3=3 Unit Solo > %t/r4.log 2>&1
+# RUN: FileCheck %s --check-prefix=KEYS < %t/r4.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r5 --static --runtime-inputs Unit:bound=p@1=256 Unit Solo > %t/r5.log 2>&1
+# RUN: FileCheck %s --check-prefix=WIDE < %t/r5.log
+# RUN: not foldsim --srcs top.f --top Top --out %t/r6 --static --runtime-inputs Unit:size Unit Solo > %t/r6.log 2>&1
+# RUN: FileCheck %s --check-prefix=NONE < %t/r6.log
+# PLAN: II = 5
+# PLAN-NEXT: runtime input Unit:bound (8 bits): bound
+# PLAN-NEXT: runtime input Solo:limit (8 bits): bound
+# PLAN-NEXT: Unit x4
+# PLAN: late q @state <- d
+# PLAN-NEXT: late last @state <-
+# PLAN-NEXT: late room @state <-
+# PLAN-NEXT: late twice @state <-
+# PLAN-NEXT: late below @state <-
+# PORT: input [7:0] bound
+# H5: {{^}}MATCH 397 cycles in {{[0-9]+}} host cycles, H 5.0
+# ALL: {{^}}MATCH 400 cycles
+# CHECK: {{^}}MATCH 397 cycles
+# DIFF: {{^}}MISMATCH
+# TAB: runtime input Unit:bound (8 bits): param_B = 1: 1, 3: 3, 5: 5, 8: 8
+# TAB-NEXT: runtime input Solo:limit (8 bits): param_B = 1: 1, 3: 3, 5: 5, 8: 8
+# TAB-NEXT: runtime input Top_model:g_0_u_last__start_bound (8 bits): param_B = 1: 1, 3: 3, 5: 5, 8: 8
+# TAB-NEXT: runtime port param_B: a value not listed starts no frame, param_B_unlisted high
+# TAB-NEXT: Unit x2
+# UNL: {{^}}UNLISTED after 300 host cycles: 0 tokens out
+# TAB: late twice @state <-
+# TAB-NOT: late below
+# TABLOG: zero-start: 2 early outputs whose first value follows a run-time key written XOR it
+# TABLOG: zero-start: 2 early outputs written XOR their initial value, 2 written late
+# TABPORT: input [3:0] param_B
+# DRIVEN: runtime-inputs: 'Unit:d' is not tied to a constant in every instance
+# VARIES: runtime-inputs: 'Unit:bound' is tied to another constant in another instance
+# STAGED: runtime-inputs: 'Unit' is evaluated in stages (stage-levels, multicycle) and has outputs written late
+# KEYS: runtime-inputs: 'Solo:limit=p@1=1/3=3': port 'p' is also 'Unit:bound', of other keys
+# WIDE: runtime-inputs: 'Unit:bound=p@1=256' is not <model>:<input>[=<port>][@<key>=<value>/...] ('1=256': a key and a value of at most 8 bits)
+# NONE: runtime-inputs: model 'Unit' has no input 'size' of bits

@@ -1,0 +1,95 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with page engines (--page-engines) that carry
+# off-chip page columns, HBM link streams or state rows: each request and
+# write at a position the engines leave free (a column's reads and writes
+# moved from its own, around a stream's), placed once the copies are built.
+# The counts are planned with the schedule from the positions the mechanisms
+# have on their own controllers, and planned again from the tables as placed,
+# keeping more positions only (an active instance's reads to its last write,
+# a stream's requests and writes where placed, the lead from each request to
+# its landing); each engine is then checked at each count to take a request
+# a host cycle. An instance left out has no request and no write (INSTLIMIT:
+# on an engine the tag has a low bit more, so twice the instances' rows).
+# Before, every position was kept with page engines at every count.
+# Against Inputs/tb_pages.sv and Inputs/tb_linkhbm.sv (answers 5 to 40 host
+# cycles on, out of room at times, stalled channels, bubbles).
+#
+# Three page columns, each on an engine of its own; overlapped frames and
+# bubbles. Not masked (FOLDSIM_COUNT_UNMASKED), a left-out instance requests.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_paged
+# RUN: foldsim --srcs top.f --top Top --out %t/e --static --page 3 --storage Leaf:pages=hbm --bubbles --modulo --page-hbm-column-bits 32 --page-engines auto --runtime-counts Leaf:1 Leaf > %t/e.log 2>&1
+# RUN: FileCheck %s --check-prefix=COLUMNS < %t/e/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=1 -DINSTLIMIT=8 -DBUBBLES -DVM1 -DVM2 -DVM3 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/e/obj1 %S/Inputs/tb_pages.sv top.sv %t/e/foldsim_sim.sv > %t/e/build1.log 2>&1
+# RUN: %t/e/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=3 -DINSTLIMIT=24 -DBUBBLES -DVM1 -DVM2 -DVM3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/e/obj3 %S/Inputs/tb_pages.sv top.sv %t/e/foldsim_sim.sv > %t/e/build3.log 2>&1
+# RUN: %t/e/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/e -DN=8 -DBUBBLES -DVM1 -DVM2 -DVM3 -DRTPORT=count_Leaf -DRTVAL=8 -Mdir %t/e/obj8 %S/Inputs/tb_pages.sv top.sv %t/e/foldsim_sim.sv > %t/e/build8.log 2>&1
+# RUN: %t/e/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_UNMASKED=1 foldsim --srcs top.f --top Top --out %t/eu --static --page 3 --storage Leaf:pages=hbm --bubbles --modulo --page-hbm-column-bits 32 --page-engines auto --runtime-counts Leaf:1 Leaf > %t/eu.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/eu -DN=3 -DINSTLIMIT=24 -DBUBBLES -DVM1 -DVM2 -DVM3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/eu/obj3 %S/Inputs/tb_pages.sv top.sv %t/eu/foldsim_sim.sv > %t/eu/build3.log 2>&1
+# RUN: %t/eu/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=40 +bubble=30 +full=10 +stall=20 | FileCheck %s --check-prefix=RANGE
+#
+# State rows off chip (--state-in-ram-pp) on an engine (--page-engines-pp):
+# a chunk at its class's own positions, as on its own controller.
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/pp --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --page-engines 4 --page-engines-pp --runtime-counts Leaf:1 Leaf > %t/pp.log 2>&1
+# RUN: FileCheck %s --check-prefix=ROWS < %t/pp/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/pp -DN=1 -DRTPORT=count_Leaf -DRTVAL=1 -Mdir %t/pp/obj1 %S/Inputs/tb_pages.sv top.sv %t/pp/foldsim_sim.sv > %t/pp/build1.log 2>&1
+# RUN: %t/pp/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+11 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/pp -DN=6 -DRTPORT=count_Leaf -DRTVAL=6 -Mdir %t/pp/obj6 %S/Inputs/tb_pages.sv top.sv %t/pp/foldsim_sim.sv > %t/pp/build6.log 2>&1
+# RUN: %t/pp/obj6/Vtb +verilator+rand+reset+0 +verilator+seed+16 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s
+# RUN: env FOLDSIM_PP_ROWS=balanced FOLDSIM_COUNT_UNMASKED=1 foldsim --srcs top.f --top Top --out %t/ppu --static --state-in-ram Leaf::4 --state-in-ram-pp --state-scratch-bits 0 --page-engines 4 --page-engines-pp --runtime-counts Leaf:1 Leaf > %t/ppu.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -I%t/ppu -DN=3 -DRTPORT=count_Leaf -DRTVAL=3 -Mdir %t/ppu/obj3 %S/Inputs/tb_pages.sv top.sv %t/ppu/foldsim_sim.sv > %t/ppu/build3.log 2>&1
+# RUN: %t/ppu/obj3/Vtb +verilator+rand+reset+0 +verilator+seed+3 +lo=5 +hi=40 +full=10 +stall=20 | FileCheck %s --check-prefix=WRONG
+#
+# An HBM link stream and a page column on one engine (Driver/Inputs/
+# count_linkhbm: the stream first, the readers' page reads and writes moved
+# around it), stream lead 12. Planned from the positions first planned alone
+# (FOLDSIM_COUNT_NO_PLACED), count 4 leaves out a position a moved request
+# needs, and the run differs.
+# RUN: cd %S/../Driver/Inputs/count_linkhbm
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --link-kinds Unit:Reader:hbm,Reader:Unit:hbm --link-hbm-lead 12 --page 2 --storage Reader:pages=hbm --page-engines auto --link-hbm-shift 8 --runtime-counts Reader:1 Unit Reader > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=SHARED < %t/s/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/s -DN=1 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=1 -Mdir %t/s/obj1 %S/Inputs/tb_linkhbm.sv top.sv %t/s/foldsim_sim.sv > %t/s/build1.log 2>&1
+# RUN: %t/s/obj1/Vtb +verilator+rand+reset+0 +verilator+seed+1 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/s -DN=4 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=4 -Mdir %t/s/obj4 %S/Inputs/tb_linkhbm.sv top.sv %t/s/foldsim_sim.sv > %t/s/build4.log 2>&1
+# RUN: %t/s/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/s -DN=8 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=8 -Mdir %t/s/obj8 %S/Inputs/tb_linkhbm.sv top.sv %t/s/foldsim_sim.sv > %t/s/build8.log 2>&1
+# RUN: %t/s/obj8/Vtb +verilator+rand+reset+0 +verilator+seed+8 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: env FOLDSIM_COUNT_NO_PLACED=1 foldsim --srcs top.f --top Top --out %t/sn --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --link-kinds Unit:Reader:hbm,Reader:Unit:hbm --link-hbm-lead 12 --page 2 --storage Reader:pages=hbm --page-engines auto --link-hbm-shift 8 --runtime-counts Reader:1 Unit Reader > %t/sn.log 2>&1
+# RUN: FileCheck %s --check-prefix=FIRST < %t/sn/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/sn -DN=4 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=4 -Mdir %t/sn/obj4 %S/Inputs/tb_linkhbm.sv top.sv %t/sn/foldsim_sim.sv > %t/sn/build4.log 2>&1
+# RUN: %t/sn/obj4/Vtb +verilator+rand+reset+0 +verilator+seed+4 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s --check-prefix=WRONG
+#
+# The stream alone on an engine: the frames as on its own controller.
+# RUN: foldsim --srcs top.f --top Top --out %t/l --static --no-drop-dead-inputs --no-staged-link-direct --nest --modulo --bubbles --link-kinds Unit:Reader:hbm,Reader:Unit:hbm --link-hbm-lead 12 --page-engines auto --runtime-counts Reader:1 Unit Reader > %t/l.log 2>&1
+# RUN: FileCheck %s --check-prefix=STREAM < %t/l/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=2 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=2 -Mdir %t/l/obj2 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build2.log 2>&1
+# RUN: %t/l/obj2/Vtb +verilator+rand+reset+0 +verilator+seed+2 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb --x-initial unique -I%t/l -DN=5 -DBUBBLES -DRTPORT=count_Reader -DRTVAL=5 -Mdir %t/l/obj5 %S/Inputs/tb_linkhbm.sv top.sv %t/l/foldsim_sim.sv > %t/l/build5.log 2>&1
+# RUN: %t/l/obj5/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=40 +full=10 +stall=20 +bubble=30 | FileCheck %s
+# COLUMNS: II = 28
+# COLUMNS: count 1: frame 11 (positions 4..20 left out)
+# COLUMNS-NEXT: count 2: frame 14 (positions 7..20 left out)
+# COLUMNS: count 6: frame 26 (positions 19..20 left out)
+# COLUMNS-NEXT: count 7: frame 28
+# COLUMNS-NOT: every position kept
+# COLUMNS: page engines: 4 engines, 4 page columns
+# ROWS: count 1: frame 23 (positions 7..29 left out)
+# ROWS: count 5: frame 41 (positions 25..29 left out)
+# ROWS-NEXT: count 6: frame 46
+# ROWS-NOT: every position kept
+# SHARED: II = 32
+# SHARED: count 1: frame 30 (positions 16..17 left out)
+# SHARED: count 4: frame 31 (positions 17..17 left out)
+# SHARED-NOT: every position kept
+# SHARED: page engine 0 32 bits, tag 7, row 6: Reader:region1_pages link:Unit>Reader
+# FIRST: count 4: frame 30 (positions 16..17 left out)
+# STREAM: count 1: frame 23 (positions 9..17 left out)
+# STREAM: count 5: frame 31 (positions 17..17 left out)
+# STREAM-NOT: every position kept
+# STREAM: page engine 0 32 bits, tag 7, row 5: link:Unit>Reader
+# RANGE: {{^}}RANGE: a request of an instance past the first 24
+# WRONG: {{^}}{{MISMATCH|PROTOCOL}}
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}
+# CHECK: {{^}}MATCH
+# CHECK-NOT: {{PROTOCOL|RANGE|OVERFLOW|MISMATCH|TIMEOUT}}

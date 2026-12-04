@@ -1,0 +1,23 @@
+# REQUIRES: verilator, foldscout
+# A run-time lane count where the lanes are kept in wide words: the lanes
+# stay packed in their holders' models as plain FoldSim keeps them, each
+# model generalized over the number of lanes as a size (--runtime-widths:
+# the copies past a value's count absent -- their state, their ports, their
+# terms in a reduction). No lane is folded in time: the frame is plain
+# FoldSim's at the largest value. Each built once at the largest and
+# matched at every value, plain and with stalled channels.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/lane_split
+#
+# (b) A size whose wiring follows the parameter too: lanes dealt to channels
+# whose number follows the lane count (chan.sv: ports a value's design has not, a channel word of fewer
+# bits at a smaller value), over the range 2..9, every value; plain
+# FoldSim's frame at 9.
+# RUN: foldsim --srcs chan.f --top ChanTop --define N=9 --static --out %t/bplain ChanLsu ChanMem > %t/bplain.log 2>&1
+# RUN: foldscout --param N=2..9 --runtime-widths --srcs chan.f --top ChanTop --out %t/b ChanLsu ChanMem > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=WIRED < %t/b.log
+# RUN: python3 -c "import re, sys; print(*[re.search(r'II = (\d+)', open(f).read()).group(1) for f in sys.argv[1:]])" %t/b/schedule.txt %t/bplain/schedule.txt | FileCheck %s --check-prefix=SAME
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/b/foldscout.json --verilator %verilator --work %t/brun --pick all --ports-macro COUNT --define TOP=ChanTop %S/Inputs/tb_perow.sv chan.sv %t/b/foldsim_sim.sv > %t/brun.log 2>&1
+# RUN: FileCheck %s --check-prefix=SWEEP8 < %t/brun.log
+# WIRED: foldscout: N: the wiring follows it too: checked as a count's wiring is, no instance counted
+# SAME: [[F:[0-9]+]] [[F]]
+# SWEEP8: ALL 8 of 8 configurations match

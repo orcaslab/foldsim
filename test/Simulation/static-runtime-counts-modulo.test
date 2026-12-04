@@ -1,0 +1,115 @@
+# REQUIRES: verilator, foldscout
+# A run-time instance count with overlapped frames (--modulo): a slot past
+# the frame runs at its position of the next frame's, and at a count the
+# positions left out are left out of both, so a slot's host cycle is its
+# position's among those kept, a frame of the count's length later if it is
+# past the frame. Every distance placeModulo checks at the period is checked
+# at each count's frame (a late link read before its producer's next write,
+# an early link's next write after its reader's last read, the state gaps,
+# the outputs' round trips); one that the positions left out break keeps
+# positions, up to the whole schedule, whose distances hold.
+# Driver/Inputs/count_tail: twelve leaves in a chain over two copies, the
+# output from the second leaf and a register of the chain's end (Sink). The
+# frame alone is 13 host cycles; overlapped it is 12, the Sink's slot (12)
+# past the frame, and with a least count of 8 (the Sink then follows leaves
+# 7 to 11 only) it is 10, the last two leaves' slots and the Sink's past
+# the frame. Each count against the design built with that many leaves,
+# with stalled channels, and with bubbles.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/count_tail
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --copies Leaf:2 --runtime-counts Leaf:2 Leaf Tap Sink > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAIN < %t/p/schedule.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/a --static --modulo --copies Leaf:2 --runtime-counts Leaf:2 Leaf Tap Sink > %t/a.log 2>&1
+# RUN: FileCheck %s --check-prefix=A < %t/a/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/a/obj2 %S/Inputs/tb_count.sv top.sv %t/a/foldsim_sim.sv > %t/a/build2.log 2>&1
+# RUN: %t/a/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+1 | FileCheck %s --check-prefix=H9
+# RUN: %t/a/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -Mdir %t/a/obj4 %S/Inputs/tb_count.sv top.sv %t/a/foldsim_sim.sv > %t/a/build4.log 2>&1
+# RUN: %t/a/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+3 | FileCheck %s --check-prefix=H11
+# RUN: %t/a/obj4/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=7 -Mdir %t/a/obj7 %S/Inputs/tb_count.sv top.sv %t/a/foldsim_sim.sv > %t/a/build7.log 2>&1
+# RUN: %t/a/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+5 | FileCheck %s --check-prefix=H12
+# RUN: %t/a/obj7/Vtb +verilator+rand+reset+2 +verilator+seed+6 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=12 -Mdir %t/a/obj12 %S/Inputs/tb_count.sv top.sv %t/a/foldsim_sim.sv > %t/a/build12.log 2>&1
+# RUN: %t/a/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+7 | FileCheck %s --check-prefix=H12
+# RUN: %t/a/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+8 +stall=40 | FileCheck %s
+# A least count of 8.
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --modulo --copies Leaf:2 --runtime-counts Leaf:8 Leaf Tap Sink > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=B < %t/b/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -Mdir %t/b/obj8 %S/Inputs/tb_count.sv top.sv %t/b/foldsim_sim.sv > %t/b/build8.log 2>&1
+# RUN: %t/b/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+9 | FileCheck %s --check-prefix=H10
+# RUN: %t/b/obj8/Vtb +verilator+rand+reset+2 +verilator+seed+10 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -Mdir %t/b/obj9 %S/Inputs/tb_count.sv top.sv %t/b/foldsim_sim.sv > %t/b/build9.log 2>&1
+# RUN: %t/b/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+11 | FileCheck %s --check-prefix=H10
+# RUN: %t/b/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+12 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=11 -Mdir %t/b/obj11 %S/Inputs/tb_count.sv top.sv %t/b/foldsim_sim.sv > %t/b/build11.log 2>&1
+# RUN: %t/b/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+13 | FileCheck %s --check-prefix=H10
+# RUN: %t/b/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+14 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=12 -Mdir %t/b/obj12 %S/Inputs/tb_count.sv top.sv %t/b/foldsim_sim.sv > %t/b/build12.log 2>&1
+# RUN: %t/b/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+15 | FileCheck %s --check-prefix=H10
+# RUN: %t/b/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+16 +stall=40 | FileCheck %s
+# With bubbles.
+# RUN: foldsim --srcs top.f --top Top --out %t/u --static --modulo --bubbles --copies Leaf:2 --runtime-counts Leaf:2 Leaf Tap Sink > %t/u.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -DBUBBLES -Mdir %t/u/obj3 %S/Inputs/tb_count.sv top.sv %t/u/foldsim_sim.sv > %t/u/build3.log 2>&1
+# RUN: %t/u/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+17 +stall=40 +bubble=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=10 -DBUBBLES -Mdir %t/u/obj10 %S/Inputs/tb_count.sv top.sv %t/u/foldsim_sim.sv > %t/u/build10.log 2>&1
+# RUN: %t/u/obj10/Vtb +verilator+rand+reset+2 +verilator+seed+18 +stall=40 +bubble=40 | FileCheck %s
+# affine-slots and affine-auto (each class's slots a stride apart, placed
+# whole): the positions left out and the distances as above.
+# RUN: foldsim --srcs top.f --top Top --out %t/f --static --modulo --affine-slots --copies Leaf:2 --runtime-counts Leaf:2 Leaf Tap Sink > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=AFFINE < %t/f/schedule.txt
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -Mdir %t/f/obj2 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build2.log 2>&1
+# RUN: %t/f/obj2/Vtb +verilator+rand+reset+2 +verilator+seed+19 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=9 -Mdir %t/f/obj9 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build9.log 2>&1
+# RUN: %t/f/obj9/Vtb +verilator+rand+reset+2 +verilator+seed+20 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=12 -Mdir %t/f/obj12 %S/Inputs/tb_count.sv top.sv %t/f/foldsim_sim.sv > %t/f/build12.log 2>&1
+# RUN: %t/f/obj12/Vtb +verilator+rand+reset+2 +verilator+seed+21 +stall=40 | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --modulo --affine-auto --copies Leaf:2 --runtime-counts Leaf:2 Leaf Tap Sink > %t/g.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=3 -Mdir %t/g/obj3 %S/Inputs/tb_count.sv top.sv %t/g/foldsim_sim.sv > %t/g/build3.log 2>&1
+# RUN: %t/g/obj3/Vtb +verilator+rand+reset+2 +verilator+seed+22 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=11 -Mdir %t/g/obj11 %S/Inputs/tb_count.sv top.sv %t/g/foldsim_sim.sv > %t/g/build11.log 2>&1
+# RUN: %t/g/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+23 +stall=40 | FileCheck %s
+# Nested counts (Driver/Inputs/count_cores: leaves under cores, both
+# counted) and two counted models (count_two), overlapped.
+# RUN: cd %S/../Driver/Inputs/count_cores
+# RUN: foldsim --srcs top.f --top Top --out %t/n --static --modulo --nest --runtime-counts Leaf:1,Core_model:1 Leaf Core > %t/n.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DC=1 -DM=1 -DMODEL_M=Core_model -Mdir %t/n/obj11 %S/Inputs/tb_counts.sv top.sv %t/n/foldsim_sim.sv > %t/n/build11.log 2>&1
+# RUN: %t/n/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+24 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DC=3 -DM=3 -DMODEL_M=Core_model -Mdir %t/n/obj23 %S/Inputs/tb_counts.sv top.sv %t/n/foldsim_sim.sv > %t/n/build23.log 2>&1
+# RUN: %t/n/obj23/Vtb +verilator+rand+reset+2 +verilator+seed+25 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DC=2 -DM=2 -DMODEL_M=Core_model -Mdir %t/n/obj42 %S/Inputs/tb_counts.sv top.sv %t/n/foldsim_sim.sv > %t/n/build42.log 2>&1
+# RUN: %t/n/obj42/Vtb +verilator+rand+reset+2 +verilator+seed+26 +stall=40 | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/count_two
+# RUN: foldsim --srcs top.f --top Top --out %t/t --static --modulo --runtime-counts Leaf:1,Node:1 Leaf Node > %t/t.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=1 -DM=1 -DMODEL_M=Node -Mdir %t/t/obj11 %S/Inputs/tb_counts.sv top.sv %t/t/foldsim_sim.sv > %t/t/build11.log 2>&1
+# RUN: %t/t/obj11/Vtb +verilator+rand+reset+2 +verilator+seed+27 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=2 -DM=3 -DMODEL_M=Node -Mdir %t/t/obj23 %S/Inputs/tb_counts.sv top.sv %t/t/foldsim_sim.sv > %t/t/build23.log 2>&1
+# RUN: %t/t/obj23/Vtb +verilator+rand+reset+2 +verilator+seed+28 +stall=40 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=4 -DM=2 -DMODEL_M=Node -Mdir %t/t/obj42 %S/Inputs/tb_counts.sv top.sv %t/t/foldsim_sim.sv > %t/t/build42.log 2>&1
+# RUN: %t/t/obj42/Vtb +verilator+rand+reset+2 +verilator+seed+29 +stall=40 | FileCheck %s
+# PLAIN: II = 13
+# PLAIN: count 2: frame 9
+# PLAIN: count 12: frame 13
+# A: II = 12
+# A: runtime count Leaf: 2..12
+# A-NEXT: count 2: frame 9 (positions 2..4 left out)
+# A-NEXT: count 3: frame 10 (positions 3..4 left out)
+# A-NEXT: count 4: frame 11 (positions 4..4 left out)
+# A-NEXT: count 5: frame 12
+# A: count 12: frame 12
+# A: Sink x1
+# A-NEXT: state: 12
+# B: II = 10
+# B: runtime count Leaf: 8..12
+# B-NEXT: count 8: frame 10
+# B: count 12: frame 10
+# B: Sink x1
+# B-NEXT: state: 12
+# B: Leaf_copy1 x6
+# B-NEXT: state: 6..11
+# AFFINE: II = 12
+# AFFINE: count 2: frame 9
+# H9: {{^}}MATCH 197 cycles in {{[0-9]+}} host cycles, H 9.0
+# H11: {{^}}MATCH 195 cycles in {{[0-9]+}} host cycles, H 11.0
+# H12: {{^}}MATCH {{[0-9]+}} cycles in {{[0-9]+}} host cycles, H 12.0
+# H10: {{^}}MATCH {{[0-9]+}} cycles in {{[0-9]+}} host cycles, H 10.0
+# CHECK: {{^}}MATCH
