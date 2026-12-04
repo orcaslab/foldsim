@@ -1,0 +1,109 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE with state in RAM whose memories' rows are off chip (--state-in-ram <model>::P, --storage
+# <model>:sir-rows=hbm; Driver/Inputs/prof_hbm with SIR: the RAM's read off the output's path, as
+# Driver/Inputs/sirrows): the observers keep their stores on chip, so the virtual memories and II are the build's
+# without --profile and the decoded stream is the unfolded RTL's at every sampled target cycle. On
+# Inputs/tb_prof_late.sv with VM (Inputs/vmem_hooks.svh), from zero state: late responses, stalls, bubbles, modulo
+# (+phase=1), copies, nested sequencers, --lift-counters watch, C7 triggers and a global one (tw_late 0).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: cd %S/../Driver/Inputs/prof_hbm
+# RUN: foldsim --srcs top.f --top Top --out %t/s2p --static --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm Leaf > %t/s2p.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s2 --static --profile --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm Leaf > %t/s2.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/s2p/schedule.txt | head -1 > %t/s2p.ii
+# RUN: grep -o 'II = [0-9]*' %t/s2/schedule.txt | head -1 | cmp - %t/s2p.ii
+# RUN: grep VMEM %t/s2p/foldsim_sim.vh > %t/s2p.vm
+# RUN: grep VMEM %t/s2/foldsim_sim.vh | cmp - %t/s2p.vm
+# RUN: grep -q FOLDSIM_VMEM_0_IW %t/s2p.vm
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s2/foldsim_sim.json --target target -o %t/s2/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DVM -DSIR -I%t/s2 -I%S/Inputs -Mdir %t/s2/obj %S/Inputs/tb_prof_late.sv top.sv %t/s2/foldsim_sim.sv > %t/s2/build.log 2>&1
+# RUN: %t/s2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=1 +lo=1 +hi=60 +stall=20 +full=20 +pstall=20 +dir=%t/s2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s2/foldsim_sim.json %t/s2/profile.hex -o %t/s2/sim.csv
+# RUN: env LC_ALL=C sort %t/s2/ref.csv | cmp - %t/s2/sim.csv
+# RUN: test -s %t/s2/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/s3p --static --define SIR --state-in-ram Leaf::3 --storage Leaf:sir-rows=hbm --page-hbm-column-bits 32 --bubbles --modulo Leaf > %t/s3p.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s3 --static --profile --define SIR --state-in-ram Leaf::3 --storage Leaf:sir-rows=hbm --page-hbm-column-bits 32 --bubbles --modulo Leaf > %t/s3.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/s3p/schedule.txt | head -1 > %t/s3p.ii
+# RUN: grep -o 'II = [0-9]*' %t/s3/schedule.txt | head -1 | cmp - %t/s3p.ii
+# RUN: grep VMEM %t/s3p/foldsim_sim.vh > %t/s3p.vm
+# RUN: grep VMEM %t/s3/foldsim_sim.vh | cmp - %t/s3p.vm
+# RUN: grep -q FOLDSIM_VMEM_0_IW %t/s3p.vm
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s3/foldsim_sim.json --target target -o %t/s3/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DVM -DBUBBLES -DSIR -I%t/s3 -I%S/Inputs -Mdir %t/s3/obj %S/Inputs/tb_prof_late.sv top.sv %t/s3/foldsim_sim.sv > %t/s3/build.log 2>&1
+# RUN: %t/s3/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +mask=1 +phase=1 +lo=1 +hi=40 +bubble=20 +dir=%t/s3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s3/foldsim_sim.json %t/s3/profile.hex -o %t/s3/sim.csv
+# RUN: env LC_ALL=C sort %t/s3/ref.csv | cmp - %t/s3/sim.csv
+# RUN: test -s %t/s3/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/scp --static --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm --copies Leaf:2 Leaf > %t/scp.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/sc --static --profile --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm --copies Leaf:2 Leaf > %t/sc.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/scp/schedule.txt | head -1 > %t/scp.ii
+# RUN: grep -o 'II = [0-9]*' %t/sc/schedule.txt | head -1 | cmp - %t/scp.ii
+# RUN: grep VMEM %t/scp/foldsim_sim.vh > %t/scp.vm
+# RUN: grep VMEM %t/sc/foldsim_sim.vh | cmp - %t/scp.vm
+# RUN: grep -q FOLDSIM_VMEM_0_IW %t/scp.vm
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/sc/foldsim_sim.json --target target -o %t/sc/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DVM -DSIR -I%t/sc -I%S/Inputs -Mdir %t/sc/obj %S/Inputs/tb_prof_late.sv top.sv %t/sc/foldsim_sim.sv > %t/sc/build.log 2>&1
+# RUN: %t/sc/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=1 +lo=1 +hi=40 +stall=20 +dir=%t/sc | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/sc/foldsim_sim.json %t/sc/profile.hex -o %t/sc/sim.csv
+# RUN: env LC_ALL=C sort %t/sc/ref.csv | cmp - %t/sc/sim.csv
+# RUN: test -s %t/sc/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/snp --static --define SIR --state-in-ram Leaf::4 --storage Leaf:sir-rows=hbm --nest --short-lead --bubbles Leaf > %t/snp.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/sn --static --profile --define SIR --state-in-ram Leaf::4 --storage Leaf:sir-rows=hbm --nest --short-lead --bubbles Leaf > %t/sn.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/snp/schedule.txt | head -1 > %t/snp.ii
+# RUN: grep -o 'II = [0-9]*' %t/sn/schedule.txt | head -1 | cmp - %t/snp.ii
+# RUN: grep VMEM %t/snp/foldsim_sim.vh > %t/snp.vm
+# RUN: grep VMEM %t/sn/foldsim_sim.vh | cmp - %t/snp.vm
+# RUN: grep -q FOLDSIM_VMEM_0_IW %t/snp.vm
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/sn/foldsim_sim.json --target target -o %t/sn/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DVM -DBUBBLES -DSIR -I%t/sn -I%S/Inputs -Mdir %t/sn/obj %S/Inputs/tb_prof_late.sv top.sv %t/sn/foldsim_sim.sv > %t/sn/build.log 2>&1
+# RUN: %t/sn/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=1 +phase=1 +lo=1 +hi=20 +bubble=20 +dir=%t/sn | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/sn/foldsim_sim.json %t/sn/profile.hex -o %t/sn/sim.csv
+# RUN: env LC_ALL=C sort %t/sn/ref.csv | cmp - %t/sn/sim.csv
+# RUN: test -s %t/sn/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/watchp --static --define WATCHED --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm Leaf > %t/watchp.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/watch --static --profile --define WATCHED --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm --lift-counters watch Leaf > %t/watch.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/watchp/schedule.txt | head -1 > %t/watchp.ii
+# RUN: grep -o 'II = [0-9]*' %t/watch/schedule.txt | head -1 | cmp - %t/watchp.ii
+# RUN: grep VMEM %t/watchp/foldsim_sim.vh > %t/watchp.vm
+# RUN: grep VMEM %t/watch/foldsim_sim.vh | cmp - %t/watchp.vm
+# RUN: grep -q FOLDSIM_VMEM_0_IW %t/watchp.vm
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/watch/foldsim_sim.json --target target -o %t/watch/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DVM -DWATCHED -DSIR -I%t/watch -I%S/Inputs -Mdir %t/watch/obj %S/Inputs/tb_prof_late.sv top.sv %t/watch/foldsim_sim.sv > %t/watch/build.log 2>&1
+# RUN: %t/watch/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +mask=1 +lo=1 +hi=60 +stall=20 +dir=%t/watch | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/watch/foldsim_sim.json %t/watch/profile.hex -o %t/watch/sim.csv
+# RUN: env LC_ALL=C sort %t/watch/ref.csv | cmp - %t/watch/sim.csv
+# RUN: test -s %t/watch/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/trgp --static --define TRIG --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm Leaf > %t/trgp.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/trg --static --profile --define TRIG --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm Leaf > %t/trg.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/trgp/schedule.txt | head -1 > %t/trgp.ii
+# RUN: grep -o 'II = [0-9]*' %t/trg/schedule.txt | head -1 | cmp - %t/trgp.ii
+# RUN: grep VMEM %t/trgp/foldsim_sim.vh > %t/trgp.vm
+# RUN: grep VMEM %t/trg/foldsim_sim.vh | cmp - %t/trgp.vm
+# RUN: grep -q FOLDSIM_VMEM_0_IW %t/trgp.vm
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/trg/foldsim_sim.json --target target -o %t/trg/ref.svh
+# RUN: sed -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/trg/ref.svh > %t/trg/ref_dump.svh
+# RUN: firtool --format=mlir %t/trg/models.mlir --preserve-values=named -o %t/trg/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DVM -DTRIG -DSIR -I%t/trg -I%S/Inputs -Mdir %t/trg/obj %S/Inputs/tb_prof_late.sv %t/trg/target.sv %t/trg/foldsim_sim.sv > %t/trg/build.log 2>&1
+# RUN: %t/trg/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=1 +lo=1 +hi=60 +stall=20 +dir=%t/trg | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/trg/foldsim_sim.json %t/trg/profile.hex -o %t/trg/sim.csv
+# RUN: env LC_ALL=C sort %t/trg/ref.csv | cmp - %t/trg/sim.csv
+# RUN: test -s %t/trg/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/globp --static --define TRIG --define GTRIG --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm Leaf > %t/globp.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/glob --static --profile --define TRIG --define GTRIG --define SIR --state-in-ram Leaf::2 --storage Leaf:sir-rows=hbm Leaf > %t/glob.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/globp/schedule.txt | head -1 > %t/globp.ii
+# RUN: grep -o 'II = [0-9]*' %t/glob/schedule.txt | head -1 | cmp - %t/globp.ii
+# RUN: grep VMEM %t/globp/foldsim_sim.vh > %t/globp.vm
+# RUN: grep VMEM %t/glob/foldsim_sim.vh | cmp - %t/globp.vm
+# RUN: grep -q FOLDSIM_VMEM_0_IW %t/globp.vm
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/glob/foldsim_sim.json --target target -o %t/glob/ref.svh
+# RUN: sed -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/glob/ref.svh > %t/glob/ref_dump.svh
+# RUN: firtool --format=mlir %t/glob/models.mlir --preserve-values=named -o %t/glob/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DVM -DTRIG -DGTRIG -DGLOBAL -DGLOBAL_GIN=foldsim_obs_gin__tw -DGLOBAL_START=foldsim_obs_trg__tw_start -DGLOBAL_STOP=foldsim_obs_trg__tw_stop -DSIR -I%t/glob -I%S/Inputs -Mdir %t/glob/obj %S/Inputs/tb_prof_late.sv %t/glob/target.sv %t/glob/foldsim_sim.sv > %t/glob/build.log 2>&1
+# RUN: %t/glob/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=1 +lo=1 +hi=60 +stall=20 +dir=%t/glob | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/glob/foldsim_sim.json %t/glob/profile.hex -o %t/glob/sim.csv
+# RUN: env LC_ALL=C sort %t/glob/ref.csv | cmp - %t/glob/sim.csv
+# RUN: test -s %t/glob/sim.csv
+# RUN: grep -q ',tw_late,acc,' %t/glob/sim.csv
+# RUN: not grep ',tw_late,acc,[1-9]' %t/glob/sim.csv
+
+# CHECK-NOT: PROTOCOL
+# CHECK: {{^}}MATCH {{.*}} lost 0

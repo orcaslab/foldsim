@@ -1,0 +1,108 @@
+# REQUIRES: verilator, profile
+# C7 host values and C9 assert state through the kernel (shell/rtl/foldsim_prof.sv: PROF_HIN_INFO, PROF_HIN_CTRL,
+# PROF_HIN_WORD(i), PROF_ASSERT), end to end in the emulated kernel (shell/emul) with a host program on its control
+# port (shell/test/foldsim_hin, through shell/include/foldsim_prof.h). The target is prof_kernel/kern.sv around
+# Inputs/prof_kernel/prof_chain.sv, as shell-profile.test's.
+#
+# HOSTWIN: each leaf has a host window `hw` (foldsim_cycles = "host") gating an event count and a maximum; its
+# bounds are the simulator's input prof_hin (foldsim_sim.json profile.host_inputs: hw_hi at bit 0, hw_lo at bit 16),
+# which the host stages in PROF_HIN_WORDs and applies with PROF_HIN_CTRL. The reference (tb_prof_kern.sv HOSTWIN) is
+# the models netlist (firtool) with the leaves' window bounds forced as the host set them, from the least bound the
+# change moves (of a window that is not empty), as static-profile-host.test's. Each run: stopped at c0, the first
+# window applied, the run, the rest drained after the stop at c1; the stream's rows equal the reference's but for the
+# two edge cuts (shell-profile.test), and the window counts are not all zero.
+#   a: the window [c0 + 50, c0 + 150), applied while stopped: exact, LATE 0; a staged value is not applied until
+#      APPLY (PROF_HIN_CTRL [0] clear), the staged words read back, APPLY twice the same.
+#   b: [c0 + 1400, c0 + 1500), changed while the target runs to [t + 600, t + 750) (t its TCYCLES at the change,
+#      both windows ahead of every instance): exact, LATE 0.
+#   e: from an empty window ([c0, c0): no cycle) to [t + 600, t + 750) while it runs: exact, LATE 0 (the empty
+#      window's bounds move no cycle).
+#   c: [c0 + 50, c0 + 1400) to [t - 500, t - 100) while it runs (cycles already counted move out): LATE 1.
+#   f: from an empty window to [t + 30, t + 550) while it runs (begins before the cycle the target is at): LATE 1.
+#   w: as a, every read of a profile register widened to its 16-byte window (the card's control path): exact.
+# The ASSERT kernel, an assert in each leaf (r != 40), built with --bubbles --profile-assert-stop: PROF_ASSERT
+# present and clear before the run, set once it fails, the simulator then held (TCYCLES stays); the stream (sampled
+# every cycle) has the first failure's instance and target cycle, Verilator's (--assert) of the RTL for the same
+# cycles, before the cycle held at. The HOSTWIN kernel has no assert state (PROF_ASSERT absent), the ASSERT kernel
+# no host values (PROF_HIN_INFO 0).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --define HOSTWIN --top Kern --out %t/hw --static --profile --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/hw.log 2>&1
+# RUN: FileCheck %s --check-prefix=VH < %t/hw/foldsim_sim.vh
+# RUN: python3 -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1]))['profile']['host_inputs']))" %t/hw/foldsim_sim.json | FileCheck %s --check-prefix=JSON
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/hw -o %t/hw/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/hw -o %t/hw/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/hw -o %t/hw/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/hw/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_hin/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/hw/obj -o ../host > %t/hw/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/hw/foldsim_sim.json --target target -o %t/hw/ref.svh
+# RUN: sed -e 's/target\.core\.g_\([0-9]\)\.l\./target.core2Fg_\1_l./g' -e 's/target\.core\.foldsim_obs/target.logic_0.core2Ffoldsim_obs/g' %t/hw/ref.svh > %t/hw/ref_dump.svh
+# RUN: firtool --format=mlir %t/hw/models.mlir --preserve-values=named -o %t/hw/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DHOSTWIN -I%t/hw %t/hw/target.sv tb_prof_kern.sv --top-module tb -Mdir %t/hw/ref > %t/hw/ref.log 2>&1
+#
+# RUN: mkdir -p %t/a && %t/hw/host %t/a --lo 16 --hi 0 --win 50,150 2>&1 | FileCheck %s --check-prefixes=HIN,OK
+# RUN: %t/hw/ref/Vtb +run=%t/a/run1.txt +out=%t/a/ref1 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/hw/foldsim_sim.json %t/a/profile1.bin -o %t/a/sim1.csv
+# RUN: env LC_ALL=C sort %t/a/ref1.csv > %t/a/ref1.s && env LC_ALL=C sort %t/a/ref1_edge.csv > %t/a/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/a/sim1.csv %t/a/edge1.s | cmp %t/a/ref1.s -
+# RUN: env LC_ALL=C sort %t/a/ref1.csv %t/a/ref1_edge.csv | env LC_ALL=C comm -23 %t/a/sim1.csv - | count 0
+# RUN: grep -E 'fire_h|d_hmax' %t/a/ref1.s | grep -qv ',0$'
+#
+# RUN: mkdir -p %t/b && %t/hw/host %t/b --lo 16 --hi 0 --win 1400,1500 --win2 600,750 --at 0 2>&1 | FileCheck %s --check-prefixes=HIN,OK
+# RUN: %t/hw/ref/Vtb +run=%t/b/run1.txt +out=%t/b/ref1 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/hw/foldsim_sim.json %t/b/profile1.bin -o %t/b/sim1.csv
+# RUN: env LC_ALL=C sort %t/b/ref1.csv > %t/b/ref1.s && env LC_ALL=C sort %t/b/ref1_edge.csv > %t/b/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/b/sim1.csv %t/b/edge1.s | cmp %t/b/ref1.s -
+# RUN: env LC_ALL=C sort %t/b/ref1.csv %t/b/ref1_edge.csv | env LC_ALL=C comm -23 %t/b/sim1.csv - | count 0
+# RUN: grep -E 'fire_h|d_hmax' %t/b/ref1.s | grep -qv ',0$'
+#
+# RUN: mkdir -p %t/e && %t/hw/host %t/e --lo 16 --hi 0 --win 0,0 --win2 600,750 --at 0 2>&1 | FileCheck %s --check-prefixes=HIN,OK
+# RUN: %t/hw/ref/Vtb +run=%t/e/run1.txt +out=%t/e/ref1 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/hw/foldsim_sim.json %t/e/profile1.bin -o %t/e/sim1.csv
+# RUN: env LC_ALL=C sort %t/e/ref1.csv > %t/e/ref1.s && env LC_ALL=C sort %t/e/ref1_edge.csv > %t/e/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/e/sim1.csv %t/e/edge1.s | cmp %t/e/ref1.s -
+# RUN: env LC_ALL=C sort %t/e/ref1.csv %t/e/ref1_edge.csv | env LC_ALL=C comm -23 %t/e/sim1.csv - | count 0
+# RUN: grep -E 'fire_h|d_hmax' %t/e/ref1.s | grep -qv ',0$'
+#
+# RUN: mkdir -p %t/c && %t/hw/host %t/c --lo 16 --hi 0 --win 50,1400 --win2 -500,-100 --at 0 2>&1 | FileCheck %s --check-prefixes=HIN,LATE
+# RUN: mkdir -p %t/f && %t/hw/host %t/f --lo 16 --hi 0 --win 0,0 --win2 30,550 --at 0 2>&1 | FileCheck %s --check-prefixes=HIN,LATE
+#
+# RUN: mkdir -p %t/w && %t/hw/host %t/w --lo 16 --hi 0 --win 50,150 --wide 2>&1 | FileCheck %s --check-prefixes=HIN,OK
+# RUN: %t/hw/ref/Vtb +run=%t/w/run1.txt +out=%t/w/ref1 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/hw/foldsim_sim.json %t/w/profile1.bin -o %t/w/sim1.csv
+# RUN: env LC_ALL=C sort %t/w/ref1.csv > %t/w/ref1.s && env LC_ALL=C sort %t/w/ref1_edge.csv > %t/w/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/w/sim1.csv %t/w/edge1.s | cmp %t/w/ref1.s -
+# RUN: env LC_ALL=C sort %t/w/ref1.csv %t/w/ref1_edge.csv | env LC_ALL=C comm -23 %t/w/sim1.csv - | count 0
+#
+# RUN: foldsim --srcs prof_chain.f --define ASSERT=40 --top Kern --out %t/as --static --bubbles --profile --profile-stall --profile-assert-stop --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/as.log 2>&1
+# RUN: FileCheck %s --check-prefix=ASVH < %t/as/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/as -o %t/as/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/as -o %t/as/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/as -o %t/as/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/as/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_hin/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/as/obj -o ../host > %t/as/build.log 2>&1
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --x-initial unique -DASSERT=40 -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/as/ref > %t/as/ref.log 2>&1
+# RUN: mkdir -p %t/r && %t/as/host %t/r --assert --mask 0 2>&1 | FileCheck %s --check-prefix=ASSERT
+# RUN: %t/as/ref/Vtb +verilator+error+limit+1000000 +run=%t/r/run1.txt +out=%t/r/ref1 > %t/r/rtl.txt 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py asserts --cycles --json %t/as/foldsim_sim.json %t/r/profile1.bin -o %t/r/asserts.csv
+# RUN: sed 's#^core/#core.#' %t/r/asserts.csv > %t/r/a.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/r/rtl.txt --like %t/r/a.csv | diff - %t/r/a.csv
+# RUN: FileCheck %s --check-prefix=ROWS < %t/r/a.csv
+# RUN: python3 -c "import sys; f = [int(l.split(',')[5]) for l in open(sys.argv[1]).readlines()[1:] if l.split(',')[5] != '-']; h = int(open(sys.argv[2]).read().split()[1]); sys.exit(not (f and min(f) < h))" %t/r/a.csv %t/r/run1.txt
+
+# VH: `define FOLDSIM_PROF_HIN_BITS 32
+# VH-NOT: FOLDSIM_PROF_ASSERT
+# JSON: [{"name": "foldsim_obs_hin__hw_hi", "lsb": 0, "width": 16}, {"name": "foldsim_obs_hin__hw_lo", "lsb": 16, "width": 16}]
+
+# HIN: hin bits 32, assert -1
+# HIN: staged only 1, read back 1, applied 1
+# HIN: lost 0
+# OK-NEXT: LATE 0
+# OK-NEXT: PASSED
+# LATE-NEXT: LATE 1
+# RTL: RTL: {{[0-9]+}} target cycles
+
+# ASVH-DAG: `define FOLDSIM_PROF_ASSERT
+# ASVH-DAG: `define FOLDSIM_PROF_HOLD
+# ASVH-NOT: FOLDSIM_PROF_HIN_BITS
+# ASSERT: hin bits 0
+# ASSERT-NEXT: ASSERT 0 1 HELD yes {{[0-9]+}}; {{[0-9]+}} words, lost 0
+# ASSERT-NEXT: PASSED
+# ROWS: core.g_2.l,,a_sum,assert,1,{{[0-9]+}},

@@ -1,0 +1,48 @@
+# REQUIRES: profile
+# FOLDSIM_PROFILE C9: asserts and assumes become observers (Driver/Inputs/assert): of each, its failures (acc), a
+# bit set from the first (val, `_fired`) and the target cycle of the first (val, `_first`); every form of the
+# design: an immediate assert in an always_ff, bare and with an $error action (a branch to the $error: an assert
+# of false there, labelled by the assert statement), an assume under a condition, a concurrent assert with and
+# without disable iff, an always_comb assert, an unlabelled $error (l<line>). The build's own check: the models
+# without their observers are the build's without --profile.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/Inputs/assert/top.sv --top Top --out %t/prof --static --profile Leaf > %t/prof.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/prof.log
+# SAME: profile check: observers removed, the models are the build's without --profile
+# RUN: FileCheck %s < %t/prof/profile_events.json
+# CHECK: "assert": "a_cnt"
+# CHECK: "role": "count"
+# CHECK: "name": "foldsim_obs_val__a_cnt_fired"
+# CHECK: "name": "foldsim_obs_val__a_cnt_first"
+# CHECK: "assert": "a_act"
+# CHECK: "assert": "m_d"
+# CHECK-NEXT: "assert_kind": "assume"
+# CHECK: "assert": "l26"
+# CHECK: "assert": "a_prop"
+# CHECK: "assert": "a_raw"
+# CHECK: "assert": "a_comb"
+# No --profile-assert-stop: no `asf` wire, no prof_assert.
+# RUN: not grep -q "asf\|prof_assert" %t/prof/models.mlir %t/prof/foldsim_sim.sv
+#
+# --profile-assert-stop: an `asf` wire per assert (the copy's obs_live), the simulator's prof_assert and prof_hold;
+# it needs --bubbles.
+# RUN: foldsim --src %S/Inputs/assert/top.sv --top Top --out %t/stop --static --bubbles --profile --profile-assert-stop Leaf > %t/stop.log 2>&1
+# RUN: FileCheck %s --check-prefix=STOP < %t/stop/foldsim_sim.sv
+# STOP: output {{ *}}prof_assert,
+# STOP-NEXT: {{^ *}}prof_hold
+# RUN: not foldsim --src %S/Inputs/assert/top.sv --top Top --out %t/nob --static --profile --profile-assert-stop Leaf > %t/nob.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOB < %t/nob.log
+# NOB: --profile-assert-stop needs --bubbles
+#
+# Refused by name: a property over several cycles.
+# RUN: not foldsim --src %S/Inputs/assert/top.sv --define REFUSE --top Top --out %t/ref --static --profile Leaf > %t/ref.log 2>&1
+# RUN: FileCheck %s --check-prefix=REFUSE < %t/ref.log
+# REFUSE: assert 'a_seq': a sequence or property over several cycles is not one event a target cycle
+#
+# No --profile: the design with its asserts, assumes, $error and $display folds as the design without them (the
+# same models and simulator).
+# RUN: foldsim --src %S/Inputs/assert/top.sv --top Top --out %t/plain --static Leaf > %t/plain.log 2>&1
+# RUN: grep -v -E 'assert|assume|\$error|\$display' %S/Inputs/assert/top.sv > %t/none.sv
+# RUN: foldsim --src %t/none.sv --top Top --out %t/none --static Leaf > %t/none.log 2>&1
+# RUN: diff %t/plain/models.mlir %t/none/models.mlir
+# RUN: diff %t/plain/foldsim_sim.mlir %t/none/foldsim_sim.mlir

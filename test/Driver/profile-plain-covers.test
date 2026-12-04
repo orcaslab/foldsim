@@ -1,0 +1,18 @@
+# REQUIRES: profile
+# FOLDSIM_PROFILE build, no --profile: a design with covers (an immediate cover in an always_ff that also assigns a
+# register, a cover property) folds as it would without them: a process whose only effect is covers is gone
+# (its covers erased in Moore IR on a second, two-step import: foldsim-profile-covers{drop}), and
+# foldsim-remove-dead-state keeps what a live process reads (it aborted: "operation destroyed but still has uses").
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/Inputs/events/top.sv --top Top --out %t/plain --static Leaf > %t/plain.log 2>&1
+# RUN: FileCheck %s < %t/plain/models.mlir
+# CHECK-LABEL: hw.module @Leaf
+# CHECK-NOT: llhd.
+# CHECK-NOT: verif.
+# CHECK-NOT: foldsim_obs
+#
+# The same design with covers and without: the same models and simulator.
+# RUN: foldsim --src %S/Inputs/events/covers.sv --define COV --top Top --out %t/cov --static Leaf > %t/cov.log 2>&1
+# RUN: foldsim --src %S/Inputs/events/covers.sv --top Top --out %t/nocov --static Leaf > %t/nocov.log 2>&1
+# RUN: diff %t/cov/models.mlir %t/nocov/models.mlir
+# RUN: diff %t/cov/foldsim_sim.mlir %t/nocov/foldsim_sim.mlir

@@ -1,0 +1,63 @@
+# foldsim_profile_topdown.py (FOLDSIM_PROFILE, C8): cycle accounting with user-defined categories over counting events.
+# (The random sweep in profile-table.test also requires a histogram's bins, as categories, to account for every
+# target cycle: unattributed exactly 0.)
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/p.csv
+# RUN: printf -- '-,100,Core,0,top/c0,,issue,acc,40\n-,100,Core,0,top/c0,,stall_mem,acc,30\n-,100,Core,0,top/c0,,stall_dep,acc,10\n' >> %t/p.csv
+# RUN: printf -- '-,200,Core,0,top/c0,,issue,acc,90\n-,200,Core,0,top/c0,,stall_mem,acc,70\n-,200,Core,0,top/c0,,stall_dep,acc,20\n' >> %t/p.csv
+# RUN: printf -- '-,100,Core,0,top/c1,,issue,acc,70\n-,100,Core,0,top/c1,,stall_mem,acc,10\n-,100,Core,0,top/c1,,stall_dep,acc,0\n' >> %t/p.csv
+# RUN: printf -- '-,200,Core,0,top/c1,,issue,acc,150\n-,200,Core,0,top/c1,,stall_mem,acc,20\n-,200,Core,0,top/c1,,stall_dep,acc,0\n' >> %t/p.csv
+# RUN: printf -- '-,200,Bank,0,top/m0,,hit,acc,5\n' >> %t/p.csv
+# RUN: printf 'total = "cycles"\n[[category]]\nname = "issued"\nevents = ["issue"]\n' > %t/c.toml
+# RUN: printf '[[category]]\nname = "memory"\ngroup = "stalled"\nevents = ["stall_mem"]\n' >> %t/c.toml
+# RUN: printf '[[category]]\nname = "dependency"\ngroup = "stalled"\nevents = ["stall_dep"]\n' >> %t/c.toml
+#
+# Per instance over [0, 200): shares of the target cycles; the bank has none of the events and is left out.
+# RUN: python3 %foldsim_tools/foldsim_profile_topdown.py %t/p.csv --categories %t/c.toml --csv %t/a.csv --svg %t/a.svg 2>&1 | FileCheck %s --check-prefix=SUM
+# SUM: foldsim_profile_topdown: 2 rows, 3 categories, target cycles [0, 200)
+# RUN: FileCheck %s --check-prefix=ALL --match-full-lines < %t/a.csv
+# ALL: config,rtl_path,group,category,count,total,share
+# ALL-NEXT: -,top/c0,,issued,90,200,0.45
+# ALL-NEXT: -,top/c0,stalled,memory,70,200,0.35
+# ALL-NEXT: -,top/c0,stalled,dependency,20,200,0.1
+# ALL-NEXT: -,top/c0,,unattributed,20,200,0.1
+# ALL-NEXT: -,top/c1,,issued,150,200,0.75
+# ALL-NEXT: -,top/c1,stalled,memory,20,200,0.1
+# ALL-NEXT: -,top/c1,stalled,dependency,0,200,0
+# ALL-NEXT: -,top/c1,,unattributed,30,200,0.15
+# RUN: FileCheck %s --check-prefix=SVG < %t/a.svg
+# SVG: <title>top/c0: memory 70 of 200 (35.0%)</title>
+#
+# An interval (the bank's event, in no category, needs no sample at 100), and the sum over a class's instances.
+# RUN: python3 %foldsim_tools/foldsim_profile_topdown.py %t/p.csv --categories %t/c.toml --from 100 --to 200 --csv %t/i.csv 2>/dev/null
+# RUN: FileCheck %s --check-prefix=INT < %t/i.csv
+# INT: -,top/c0,,issued,50,100,0.5
+# INT: -,top/c0,,unattributed,0,100,0
+# INT: -,top/c1,,issued,80,100,0.8
+# INT: -,top/c1,,unattributed,10,100,0.1
+# RUN: not python3 %foldsim_tools/foldsim_profile_topdown.py %t/p.csv --categories %t/c.toml --from 50 --csv %t/i.csv 2>&1 | FileCheck %s --check-prefix=NOSAMP
+# NOSAMP: top/c0:issue (config -) has no sample at target cycle 50
+# RUN: python3 %foldsim_tools/foldsim_profile_topdown.py %t/p.csv --categories %t/c.toml --by-class --csv %t/k.csv 2>/dev/null
+# RUN: FileCheck %s --check-prefix=CLS --match-full-lines < %t/k.csv
+# CLS: -,Core[*],,issued,240,400,0.6
+# CLS-NEXT: -,Core[*],stalled,memory,90,400,0.225
+# CLS-NEXT: -,Core[*],stalled,dependency,20,400,0.05
+# CLS-NEXT: -,Core[*],,unattributed,50,400,0.125
+#
+# The whole as an event; categories that overlap are refused by name.
+# RUN: printf 'total = "issue"\n[[category]]\nname = "dep"\nevents = ["stall_dep"]\n' > %t/t.toml
+# RUN: python3 %foldsim_tools/foldsim_profile_topdown.py %t/p.csv --categories %t/t.toml --csv %t/t.csv 2>/dev/null
+# RUN: FileCheck %s --check-prefix=TOT < %t/t.csv
+# TOT: -,top/c0,,dep,20,90,0.222222
+# RUN: printf '[[category]]\nname = "a"\nevents = ["issue", "stall_mem"]\n[[category]]\nname = "b"\nevents = ["stall_mem"]\n' > %t/o.toml
+# RUN: not python3 %foldsim_tools/foldsim_profile_topdown.py %t/p.csv --categories %t/o.toml --csv %t/o.csv 2>&1 | FileCheck %s --check-prefix=OVER
+# OVER: top/c0 (config -): categories a, b add up to 230, more than the total 200: they overlap
+#
+# An instance a run (config) leaves out is absent, not zero.
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\nk,10,Core,0,top/c0,,issue,acc,absent\nk,10,Core,0,top/c1,,issue,acc,4\n' > %t/f.csv
+# RUN: printf '[[category]]\nname = "issued"\nevents = ["issue"]\n' > %t/f.toml
+# RUN: python3 %foldsim_tools/foldsim_profile_topdown.py %t/f.csv --categories %t/f.toml --csv %t/f.out 2>/dev/null
+# RUN: FileCheck %s --check-prefix=ABS --match-full-lines < %t/f.out
+# ABS: k,top/c0,,absent,absent,absent,absent
+# ABS-NEXT: k,top/c1,,issued,4,10,0.4
+# ABS-NEXT: k,top/c1,,unattributed,6,10,0.6

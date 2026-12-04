@@ -1,0 +1,37 @@
+# REQUIRES: verilator, profile
+# C8 host tools on a real simulator run: the folded simulator's profile stream (--profile), decoded by
+# foldsim_profile.py, through foldsim_profile_table.py, _topdown.py and _heatmap.py; the tables are checked
+# against the UNFOLDED design's own observers (the bench's ref.csv): every event's value at the last sample, its
+# interval counts adding up to it, every RTL path at every sample cycle (a consistent cut). Runs of 400 target
+# cycles: no 16-bit counter or tick wraps, so ref.csv's raw values are totals.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_late
+#
+# Three copies, zero-latency links and chains, bubbles and stalls; a sample every 8 target cycles.
+# RUN: foldsim --srcs top.f --top Top --out %t/c3 --static --profile --bubbles --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/c3.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/c3/foldsim_sim.json --target target -o %t/c3/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/c3 -Mdir %t/c3/obj %S/Inputs/tb_prof_late.sv top.sv %t/c3/foldsim_sim.sv > %t/c3/build.log 2>&1
+# RUN: %t/c3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +bubble=90 +stall=20 +mask=7 +dir=%t/c3 > /dev/null
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/c3/foldsim_sim.json %t/c3/profile.hex -o %t/c3/profile.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_table.py %t/c3/profile.csv --wide %t/c3/w.csv --intervals %t/c3/i.csv --summary %t/c3/s.csv 2>&1 | FileCheck %s --check-prefix=TAB
+# TAB: foldsim_profile_table: 350 samples, 7 events, 50 sample cycles, 1 configurations
+# RUN: python3 %S/../Driver/Inputs/profile/e2e_check.py %t/c3/ref.csv %t/c3/s.csv %t/c3/i.csv %t/c3/w.csv | FileCheck %s --check-prefix=C3
+# C3: e2e: MATCH 7 events, 50 sample cycles, 4 counting events, 4 RTL paths
+# RUN: printf '[[category]]\nname = "big"\nevents = ["big"]\n' > %t/c.toml
+# RUN: python3 %foldsim_tools/foldsim_profile_topdown.py %t/c3/profile.csv --categories %t/c.toml --by-class --csv %t/c3/t.csv 2>&1 | FileCheck %s --check-prefix=TD
+# TD: 1 rows, 1 categories, target cycles [0, 400)
+# RUN: FileCheck %s --check-prefix=TDC < %t/c3/t.csv
+# TDC: -,Leaf[*],,big,{{[0-9]+}},1200,
+# RUN: python3 %foldsim_tools/foldsim_profile_heatmap.py %t/c3/profile.csv --event big -o %t/c3/h.svg 2>&1 | FileCheck %s --check-prefix=HEAT
+# HEAT: foldsim_profile_heatmap: 3 rows x 50 columns
+#
+# One copy; one exact cut at target cycle 137.
+# RUN: foldsim --srcs top.f --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_late.sv top.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=30 +pstall=50 +mask=65535 +phase=137 +dir=%t/one > /dev/null
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/profile.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_table.py %t/one/profile.csv --wide %t/one/w.csv --intervals %t/one/i.csv --summary %t/one/s.csv 2>/dev/null
+# RUN: python3 %S/../Driver/Inputs/profile/e2e_check.py %t/one/ref.csv %t/one/s.csv %t/one/i.csv %t/one/w.csv | FileCheck %s --check-prefix=ONE
+# ONE: e2e: MATCH 7 events, 1 sample cycles, 4 counting events, 4 RTL paths
+# RUN: FileCheck %s --check-prefix=CUT < %t/one/s.csv
+# CUT: ,137,

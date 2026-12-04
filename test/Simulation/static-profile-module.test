@@ -1,0 +1,34 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE: an observer MODULE (C9). A monitor written as ordinary SV
+# (prof_mon's GapMon: private state -- the cycles since the last event, the
+# last value -- and two sampled registers named as observers: the longest
+# gap, a count of repeats) is instantiated in a class and in the top. It
+# needs no pass of its own: flattened into its parent, its named registers
+# are observers, and the registers only they read are kept with them (and go
+# with them: the build's one check). Its logic is built once a copy and its
+# state is an instance's, written at the state pass: at every sampled target
+# cycle the profile holds what the unfolded target's monitors hold, for every
+# instance, with one copy and with nested sequencers over three chained
+# copies under bubbles; the frame is the frame without --profile.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_mon
+# RUN: foldsim --srcs top.f --top Top --out %t/plain --static Leaf > %t/plain.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/one.log
+# RUN: grep -o 'II = [0-9]*' %t/plain/schedule.txt | head -1 > %t/plain.ii
+# RUN: grep -o 'II = [0-9]*' %t/one/schedule.txt | head -1 | cmp - %t/plain.ii
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_late.sv top.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +mask=7 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: grep -c 'foldsim_obs_mod__gm,gap,max' %t/one/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --profile --bubbles --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/nest.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/nest/foldsim_sim.json --target target -o %t/nest/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/nest -Mdir %t/nest/obj %S/Inputs/tb_prof_late.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build.log 2>&1
+# RUN: %t/nest/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +bubble=50 +mask=3 +phase=1 +dir=%t/nest | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nest/foldsim_sim.json %t/nest/profile.hex -o %t/nest/sim.csv
+# RUN: env LC_ALL=C sort %t/nest/ref.csv | cmp - %t/nest/sim.csv
+# RUN: test -s %t/nest/sim.csv
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SAME: foldsim: profile check: observers removed, the models are the build's without --profile

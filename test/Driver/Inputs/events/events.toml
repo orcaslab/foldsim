@@ -1,0 +1,12 @@
+[[event]]
+module = "Leaf"
+expr = "v & ~r"
+label = "wait"
+desc = "valid without ready"
+
+[[event]]
+module = "Leaf"
+expr = "$countones(d)"
+label = "ones"
+kind = "histogram:0,1,3"
+width = 12

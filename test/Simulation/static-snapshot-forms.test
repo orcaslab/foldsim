@@ -1,0 +1,90 @@
+# REQUIRES: verilator, profile
+# State snapshot (C10) of the fold's other stores, read by the back door
+# (foldsim_snapshot.py check: STATE-MATCH, REPLAY-MATCH, END-MATCH as in
+# static-snapshot.test), with the simulator's device memory a model in the
+# harness (rows {instance, row} of each vm port, answered 2 to 25 host cycles
+# late, out of room on 10% of the host cycles; a pause is held only once no
+# read is in flight):
+# - state in RAM: a register's runs of bits in the rows of <prefix>_sir;
+# - pages: its runs in the pages of <prefix>_pages, on chip at row
+#   {instance, page}, or off chip (pages=hbm) in a vm port's row {instance,
+#   page}; the last pass's pages are written in the next frame, so while
+#   <prefix>_writeback_valid is set the instance <prefix>_write_inst has them
+#   in <reg>_writeback (where its <reg>_wen is set);
+# - a memory's rows moved into registers (<mem>_row<a>), on chip or in device
+#   memory (sir-rows=hbm), its read through <mem>_rdata / <mem>_raddr;
+# - a virtual memory (device memory): row = address, its lanes unpadded, its
+#   read in <vm>_rdata;
+# - PP rows (state-in-ram-pp on chip): pp_col<c> at {instance, row};
+# - folded pipelines' stores in device memory (fold-store-hbm): row
+#   {instance, slot}, the last edge's results in <store>_landing while
+#   <prefix>_hbm_wvalid is set (row <prefix>_hbm_wslot); streamed
+#   (fold-store-stream) the writes not sent yet are the landing ring's
+#   entries (<store>_lmeta, <store>_landing: an entry per instance or a ring
+#   of L from <store>_lcnt);
+# and the refusals by name: PP columns streamed from device memory (a state
+# scratch) are not mapped.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/paged
+# RUN: foldsim --srcs top.f --top Top --out %t/p2 --static --bubbles --snapshot --page 2 Leaf > %t/p2.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/p2 --work %t/p2/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s
+# RUN: FileCheck %s --check-prefix=PAGED < %t/p2/snapshot_map.json
+# RUN: foldsim --srcs top.f --top Top --out %t/h2 --static --bubbles --snapshot --page 2 --storage Leaf:pages=hbm Leaf > %t/h2.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/h2 --work %t/h2/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: FileCheck %s --check-prefix=OFFCHIP < %t/h2/snapshot_map.json
+# RUN: foldsim --srcs top.f --top Top --out %t/h3 --static --bubbles --snapshot --page 3 --storage Leaf:pages=hbm --modulo --page-hbm-column-bits 32 Leaf > %t/h3.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/h3 --work %t/h3/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 4 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/prof_page
+# RUN: foldsim --srcs top.f --top Top --out %t/r1 --static --bubbles --snapshot --state-in-ram Leaf::1 Leaf > %t/r1.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/r1 --work %t/r1/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s
+# RUN: FileCheck %s --check-prefix=SIR < %t/r1/snapshot_map.json
+# RUN: cd %S/../Driver/Inputs/sirrows
+# RUN: foldsim --srcs top.f --top Top --out %t/s3h --static --bubbles --snapshot --state-in-ram Leaf::3 --storage Leaf:sir-rows=hbm --modulo Leaf > %t/s3h.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/s3h --work %t/s3h/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/vmem
+# RUN: foldsim --srcs top.f --top Top --out %t/v2 --static --bubbles --snapshot --virtual-memories ram --ready-ahead --room-ahead --modulo Leaf > %t/v2.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/v2 --work %t/v2/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: FileCheck %s --check-prefix=VIRTUAL < %t/v2/snapshot_map.json
+# RUN: cd %S/../Driver/Inputs/pp_rows
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top.f --top Top --out %t/pp8 --static --bubbles --snapshot --state-in-ram Leaf::8 --state-in-ram-pp --pp-write-reg Leaf > %t/pp8.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/pp8 --work %t/pp8/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 top.sv | FileCheck %s
+# RUN: FileCheck %s --check-prefix=PP < %t/pp8/snapshot_map.json
+# RUN: cd %S/../Driver/Inputs/fold_hbm
+# RUN: foldsim --srcs top.f --top Top --out %t/fh --static --fold-store-hbm 1 --state-scratch-bits 0 --copies Leaf:2 --snapshot --bubbles Leaf > %t/fh.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/fh --work %t/fh/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 5 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: grep -c "^F " %t/fh/w/snap_77.txt | FileCheck %s --check-prefix=FH
+# RUN: foldsim --srcs top.f --top Top --out %t/fs --static --fold-store-hbm 1 --fold-store-stream --state-scratch-bits 0 --snapshot --bubbles Leaf > %t/fs.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/fs --work %t/fs/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 5 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: cd %S/../Driver/Inputs/fold_stream
+# RUN: foldsim --srcs top.f --top Top --out %t/ring --static --fold-store-stream --snapshot Leaf > %t/ring.log 2>&1
+# RUN: FileCheck %s --check-prefix=RING < %t/ring.log
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/ring --work %t/ring/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 5 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/ring2 --static --state-in-ram Leaf::4 --fold-store-stream --fold-store-rings 4 --snapshot Leaf > %t/ring2.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/ring2 --work %t/ring2/w --verilator %verilator --at 30,77 --window 40 --cycles 200 --seed 5 --stall 20 --bubble 20 --vm-latency 2:25 --vm-full 10 top.sv | FileCheck %s
+# Refused by name: PP columns streamed through a landing window (a state
+# scratch in device memory).
+# RUN: cd %S/../Driver/Inputs/fixedscratch
+# RUN: env FOLDSIM_PP_ROWS=balanced foldsim --srcs top128.f --top Top --out %t/ps --static --state-in-ram Leaf::8 --state-in-ram-pp --storage Leaf:sir=block --state-scratch-bits 40000 --state-scratch-fixed --snapshot Leaf > %t/ps.log 2>&1
+# RUN: FileCheck %s --check-prefix=STREAMED < %t/ps/snapshot_map.json
+# RUN: not python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/ps --work %t/ps/w --verilator %verilator --at 30 --window 40 --cycles 200 leaf.sv top128.sv 2>&1 | FileCheck %s --check-prefix=REFUSED
+# PAGED: "form": "paged"
+# PAGED: "store": "{{.*}}_pages"
+# OFFCHIP: "offchip": true
+# OFFCHIP: "pending": "{{.*}}_writeback_valid"
+# SIR: "form": "state-in-ram"
+# SIR: "store": "{{.*}}_sir"
+# VIRTUAL: "form": "virtual"
+# VIRTUAL: "read_buffer": "{{.*}}_rdata"
+# PP: "form": "pp-rows"
+# PP: "store": "pp_col{{[0-9]+}}"
+# FH: 28
+# RING: landing ring of 8 entries
+# STREAMED: "form": "pp-streamed"
+# REFUSED: rows of state streamed from device memory through a landing window
+# CHECK: at 30: STATE-MATCH
+# CHECK-NEXT: at 30: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 30: end: STATE-MATCH
+# CHECK-NEXT: at 77: STATE-MATCH
+# CHECK-NEXT: at 77: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 77: end: STATE-MATCH
+# CHECK-NOT: MISMATCH
+# CHECK-NOT: REFUSED

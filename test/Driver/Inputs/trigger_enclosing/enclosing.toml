@@ -1,0 +1,40 @@
+# FOLDSIM_PROFILE C7: Stage's events under triggers of enclosing instances (top.sv).
+[[trigger]]
+module = "Core"
+name = "act"
+start = "busy"
+stop = "!busy"
+
+[[trigger]]
+module = "Core"
+name = "early"
+cycles = "3:40"
+
+[[trigger]]
+module = "Mid"
+name = "early"
+cycles = "5:30"
+
+[[event]]
+module = "Stage"
+expr = "v"
+label = "v_act"
+trigger = "act"
+
+[[event]]
+module = "Stage"
+expr = "d"
+label = "d_act"
+kind = "max"
+trigger = "act"
+
+[[event]]
+module = "Stage"
+expr = "v"
+label = "v_early"
+trigger = "early"
+
+[[event]]
+module = "Stage"
+expr = "v"
+label = "v_all"

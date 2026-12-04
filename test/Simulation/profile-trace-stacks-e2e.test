@@ -1,0 +1,70 @@
+# REQUIRES: verilator, profile
+# C8 + C6 end to end: call stacks from a folded simulator's trace port. Driver/Inputs/trace_stacks is a chain of
+# call machines whose pc walks a fixed RISC-V program (main calls f and g, f calls g, g recurses to depth 4; each
+# instance's branches follow its data; random resets restart main). Its trace record `ex` (the pc of every
+# executed instruction) leaves the simulator on the profile stream with --profile-stall; foldsim_trace.py decodes
+# it and foldsim_profile_stacks.py reads the decoded file as it is (--context instance --cycle target_cycle --pc
+# pc: pc is a field of the packed `fields` column) against the program's ELF. The stacks, per-function table and
+# calls equal, byte for byte, those of the unfolded target's own records (the models exported with firtool, under
+# Verilator), and they agree with the trace itself: every entry to f or g is one call, main spans every cycle.
+# A reset in the middle of a function shows as a resynchronisation (counted, reported). Two copies (stalled
+# channels, bubbles, a held stream), and one instance.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/trace_stacks
+# RUN: python3 %S/../Driver/Inputs/profile/trace_stacks_elf.py elf %t/prog.elf
+# RUN: foldsim --srcs top.f --top Top --out %t/c2 --static --bubbles --profile --profile-stall --profile-tick-bits 6 --copies Leaf:2 Leaf > %t/c2.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/c2/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/c2/trace_ref.svh
+# RUN: firtool --format=mlir %t/c2/models.mlir --preserve-values=named -o %t/c2/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/c2 -Mdir %t/c2/obj %S/Inputs/tb_trace_rec.sv %t/c2/target.sv %t/c2/foldsim_sim.sv > %t/c2/build.log 2>&1
+# RUN: %t/c2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+11 +stall=20 +bubble=20 +pstall=60 +dir=%t/c2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --from 2 --json %t/c2/foldsim_sim.json %t/c2/profile.hex -o %t/c2/sim.csv
+# RUN: printf 'target_cycle,class,copy,instance,path,record,fields\n' > %t/c2/ref.h.csv
+# RUN: env LC_ALL=C sort -t, -k1,1n %t/c2/ref.csv >> %t/c2/ref.h.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/c2/sim.csv --context instance --cycle target_cycle --pc pc --elf %t/prog.elf --rules riscv \
+# RUN:   --collapsed %t/c2/sim.col --functions %t/c2/sim.fn --calls %t/c2/sim.calls 2>&1 | FileCheck %s --check-prefix=SUM
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/c2/ref.h.csv --context instance --cycle target_cycle --pc pc --elf %t/prog.elf --rules riscv \
+# RUN:   --collapsed %t/c2/ref.col --functions %t/c2/ref.fn --calls %t/c2/ref.calls 2>&1 | FileCheck %s --check-prefix=SUM
+# RUN: cmp %t/c2/sim.col %t/c2/ref.col
+# RUN: cmp %t/c2/sim.fn %t/c2/ref.fn
+# RUN: cmp %t/c2/sim.calls %t/c2/ref.calls
+# The compiled core (--core compiled) on the decoded trace: the same files, byte for byte.
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/c2/sim.csv --context instance --cycle target_cycle --pc pc --elf %t/prog.elf --rules riscv \
+# RUN:   --core compiled --collapsed %t/c2/core.col --functions %t/c2/core.fn --calls %t/c2/core.calls 2>&1 | FileCheck %s --check-prefix=SUM
+# RUN: cmp %t/c2/sim.col %t/c2/core.col
+# RUN: cmp %t/c2/sim.fn %t/c2/core.fn
+# RUN: cmp %t/c2/sim.calls %t/c2/core.calls
+# RUN: python3 %S/../Driver/Inputs/profile/trace_stacks_elf.py check %t/c2/sim.csv %t/c2/sim.fn | FileCheck %s --check-prefix=OK
+# RUN: FileCheck %s --check-prefix=REC < %t/c2/sim.col
+#
+# One instance.
+# RUN: foldsim --srcs top.f --top Top --out %t/n1 --static --bubbles --profile --profile-stall --define N=1 Leaf > %t/n1.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/n1/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/n1/trace_ref.svh
+# RUN: firtool --format=mlir %t/n1/models.mlir --preserve-values=named -o %t/n1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/n1 -Mdir %t/n1/obj %S/Inputs/tb_trace_rec.sv %t/n1/target.sv %t/n1/foldsim_sim.sv > %t/n1/build.log 2>&1
+# RUN: %t/n1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+12 +stall=30 +bubble=30 +pstall=80 +dir=%t/n1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --from 2 --json %t/n1/foldsim_sim.json %t/n1/profile.hex -o %t/n1/sim.csv
+# RUN: printf 'target_cycle,class,copy,instance,path,record,fields\n' > %t/n1/ref.h.csv
+# RUN: env LC_ALL=C sort -t, -k1,1n %t/n1/ref.csv >> %t/n1/ref.h.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/n1/sim.csv --context instance --cycle target_cycle --pc pc --elf %t/prog.elf --rules riscv --functions %t/n1/sim.fn --collapsed %t/n1/sim.col 2>/dev/null
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/n1/ref.h.csv --context instance --cycle target_cycle --pc pc --elf %t/prog.elf --rules riscv --functions %t/n1/ref.fn --collapsed %t/n1/ref.col 2>/dev/null
+# RUN: cmp %t/n1/sim.col %t/n1/ref.col
+# RUN: cmp %t/n1/sim.fn %t/n1/ref.fn
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/n1/sim.csv --context instance --cycle target_cycle --pc pc --elf %t/prog.elf --rules riscv --core compiled --functions %t/n1/core.fn --collapsed %t/n1/core.col 2>/dev/null
+# RUN: cmp %t/n1/sim.col %t/n1/core.col
+# RUN: cmp %t/n1/sim.fn %t/n1/core.fn
+# RUN: python3 %S/../Driver/Inputs/profile/trace_stacks_elf.py check %t/n1/sim.csv %t/n1/sim.fn | FileCheck %s --check-prefix=OK1
+#
+# A field the record lacks, and a trace decoded --lossy, are refused by name.
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/n1/sim.csv --context instance --cycle target_cycle --pc npc --elf %t/prog.elf --rules riscv --functions %t/x.fn 2>&1 | FileCheck %s --check-prefix=NOFIELD
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/n1/sim.csv --context instance --cycle target_cycle --pc npc --elf %t/prog.elf --rules riscv --functions %t/x.fn --core compiled 2>&1 | FileCheck %s --check-prefix=NOFIELD
+# RUN: sed -e '2s/^[0-9]*,/~5,/' %t/n1/sim.csv > %t/lossy.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/lossy.csv --context instance --cycle target_cycle --pc pc --elf %t/prog.elf --rules riscv --functions %t/x.fn 2>&1 | FileCheck %s --check-prefix=LOSSY
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/lossy.csv --context instance --cycle target_cycle --pc pc --elf %t/prog.elf --rules riscv --functions %t/x.fn --core compiled 2>&1 | FileCheck %s --check-prefix=LOSSY
+# CHECK-NOT: MISMATCH
+# CHECK: MATCH 698 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# SUM: foldsim-stacks: {{[0-9]+}} records, 5 contexts, {{[0-9]+}} cycles, 3 functions, rules riscv
+# OK: CHECK OK 5 contexts, {{[1-9][0-9]*}} calls of f and g
+# OK1: CHECK OK 1 contexts, {{[1-9][0-9]*}} calls of f and g
+# REC: ;main;g;g;g;g {{[0-9]+$}}
+# REC: ;main;f;g;g;g {{[0-9]+$}}
+# NOFIELD: sim.csv:2: no column npc and no field npc in its fields (pc=
+# LOSSY: lossy.csv:2: cycle ~5 is known only modulo the tick (a trace decoded --lossy); exact cycles need --profile-stall in the build

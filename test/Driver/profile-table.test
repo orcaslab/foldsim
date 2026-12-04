@@ -1,0 +1,74 @@
+# foldsim_profile_table.py and foldsim_profile_heatmap.py (FOLDSIM_PROFILE, C8): counter samples (profile.csv,
+# docs/profiling.md, "The CSV") as tables labelled by RTL path, and per-instance heatmaps.
+#
+# Random profiles with known truth (classes of 1 to 9 instances on hierarchical paths; acc with increments up to
+# 4, histogram bins, val, max; 1 to 7 samples at random target cycles; one run and 1, 3, 5
+# runs (configs) that leave instances out; lines shuffled and repeated): the counts in every sample interval
+# equal the simulated ones, the summary holds every last value, both heatmap views draw.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/profile/profile_sweep.py %foldsim_tools %t/sweep --seeds 3 | FileCheck %s --check-prefix=SWEEP
+# SWEEP-NOT: DIFFERS
+# SWEEP: profile sweep: 12 of 12 cases exact
+#
+# A small profile by hand: two instances of one class, one histogram, one instance absent at configuration b.
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/p.csv
+# RUN: printf 'a,100,Leaf,0,top/l0,u_sub,stall,acc,10\na,200,Leaf,0,top/l0,u_sub,stall,acc,35\n' >> %t/p.csv
+# RUN: printf 'a,100,Leaf,0,top/l1,,stall,acc,0\na,200,Leaf,0,top/l1,,stall,acc,50\n' >> %t/p.csv
+# RUN: printf 'a,200,Leaf,0,top/l1,,occ,hist1,7\na,200,Leaf,0,top/l1,,lvl,val,3\n' >> %t/p.csv
+# RUN: printf 'b,200,Leaf,0,top/l0,u_sub,stall,acc,absent\nb,200,Leaf,0,top/l1,,stall,acc,44\n' >> %t/p.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_table.py %t/p.csv --long %t/long.csv --wide %t/wide.csv \
+# RUN:   --intervals %t/int.csv --summary %t/sum.csv 2>&1 | FileCheck %s --check-prefix=SUM
+# SUM: foldsim_profile_table: 8 samples, 6 events, 2 sample cycles, 2 configurations
+# RUN: FileCheck %s --check-prefix=LONG < %t/long.csv
+# LONG: config,target_cycle,rtl_path,event,class,copy,label,kind,value
+# LONG: a,200,top/l1,top/l1:occ[1],Leaf,0,occ,hist1,7
+# LONG: b,200,top/l0/u_sub,top/l0/u_sub:stall,Leaf,0,stall,acc,absent
+# RUN: FileCheck %s --check-prefix=WIDE --match-full-lines < %t/wide.csv
+# WIDE: config,target_cycle,rtl_path,lvl,occ[1],stall
+# WIDE-NEXT: a,100,top/l0/u_sub,,,10
+# WIDE-NEXT: a,100,top/l1,,,0
+# WIDE-NEXT: a,200,top/l0/u_sub,,,35
+# WIDE-NEXT: a,200,top/l1,3,7,50
+# WIDE-NEXT: b,200,top/l0/u_sub,,,absent
+# WIDE-NEXT: b,200,top/l1,,,44
+# RUN: FileCheck %s --check-prefix=INT --match-full-lines < %t/int.csv
+# INT: config,event,rtl_path,label,from_cycle,to_cycle,count,rate
+# INT-NEXT: a,top/l0/u_sub:stall,top/l0/u_sub,stall,0,100,10,0.1
+# INT-NEXT: a,top/l0/u_sub:stall,top/l0/u_sub,stall,100,200,25,0.25
+# INT-NEXT: a,top/l1:occ[1],top/l1,occ[1],0,200,7,0.035
+# INT-NEXT: a,top/l1:stall,top/l1,stall,0,100,0,0
+# INT-NEXT: a,top/l1:stall,top/l1,stall,100,200,50,0.5
+# INT-NEXT: b,top/l0/u_sub:stall,top/l0/u_sub,stall,0,200,absent,absent
+# INT-NEXT: b,top/l1:stall,top/l1,stall,0,200,44,0.22
+# RUN: FileCheck %s --check-prefix=RANK --match-full-lines < %t/sum.csv
+# RANK: config,event,rtl_path,label,kind,target_cycle,value
+# RANK-NEXT: a,top/l1:lvl,top/l1,lvl,val,200,3
+# RANK-NEXT: a,top/l1:occ[1],top/l1,occ[1],hist1,200,7
+# RANK-NEXT: a,top/l1:stall,top/l1,stall,acc,200,50
+# RANK-NEXT: a,top/l0/u_sub:stall,top/l0/u_sub,stall,acc,200,35
+# RANK-NEXT: b,top/l1:stall,top/l1,stall,acc,200,44
+# RANK-NEXT: b,top/l0/u_sub:stall,top/l0/u_sub,stall,acc,200,absent
+#
+# Heatmaps: one configuration at a time; the absent instance is hatched.
+# RUN: not python3 %foldsim_tools/foldsim_profile_heatmap.py %t/p.csv --at last -o %t/h.svg 2>&1 | FileCheck %s --check-prefix=CFG
+# CFG: 2 configurations in the file; choose one with --config (a, b)
+# RUN: python3 %foldsim_tools/foldsim_profile_heatmap.py %t/p.csv --at last --config b -o %t/h.svg 2>&1 | FileCheck %s --check-prefix=HEAT
+# HEAT: foldsim_profile_heatmap: 2 rows x 1 columns
+# RUN: FileCheck %s --check-prefix=HATCH < %t/h.svg
+# HATCH: <title>top/l0/u_sub:stall = absent (acc) at target cycle 200</title>{{.*}}fill="url(#absent)"
+# RUN: not python3 %foldsim_tools/foldsim_profile_heatmap.py %t/p.csv --event nope --config a -o %t/h.svg 2>&1 | FileCheck %s --check-prefix=NOEV
+# NOEV: no event labelled 'nope' (labels: lvl, occ[1], stall)
+#
+# Refused by name: a counting value that falls (counts are cumulative), two different samples of one event at
+# one target cycle, a file without the columns, Parquet without pyarrow (only where pyarrow is missing).
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n-,10,L,0,i,,e,acc,5\n-,20,L,0,i,,e,acc,4\n' > %t/fall.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_table.py %t/fall.csv 2>&1 | FileCheck %s --check-prefix=FALL
+# FALL: i:e (config -) falls from 5 at target cycle 10 to 4 at 20: counting values are cumulative
+# RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n-,10,L,0,i,,e,acc,5\n-,10,L,0,i,,e,acc,6\n' > %t/dup.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_table.py %t/dup.csv 2>&1 | FileCheck %s --check-prefix=DUP
+# DUP: i:e at target cycle 10 (config -): two samples differ (5 and 6)
+# RUN: printf 'cycle,value\n1,2\n' > %t/cols.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_table.py %t/cols.csv 2>&1 | FileCheck %s --check-prefix=COLS
+# COLS: the header must name the columns config,target_cycle,class,copy,instance,path,label,kind,value
+# RUN: python3 -c "import pyarrow" 2>/dev/null || not python3 %foldsim_tools/foldsim_profile_table.py %t/p.csv --long %t/l.parquet 2>&1 | FileCheck %s --check-prefix=PQ
+# PQ: Parquet output needs the Python package pyarrow; write .csv instead

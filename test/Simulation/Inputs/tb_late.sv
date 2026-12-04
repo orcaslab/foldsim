@@ -5,7 +5,8 @@
 // registers have no reset). Prints MATCH or the first difference. With
 // BUBBLES defined, `advance` is low on +bubble=<percent> of the host cycles
 // (+burst=<n>: in runs of up to n). With VMBIND, the simulator's virtual
-// memories, static ports and engines bound by vmem_bind.py.
+// memories, static ports and engines bound by vmem_bind.py. With PROF: the
+// observer rows against the target's (prof_hooks.svh).
 module tb;
   localparam T = 200, W = 4;
   function automatic logic [7:0] stim_x(int t);
@@ -19,11 +20,26 @@ module tb;
   logic [7:0] ref_y [T];
   bit ref_done = 0;
   Top target(.clk(rclk), .x(rx), .y(ry));
+`ifdef PROF
+`include "prof_hooks.svh"
+  `PROF_DECL
+`include "ref_dump.svh"
+`else
+`define PROF_REF_OPEN
+`define PROF_REF_STEP(t)
+`define PROF_REF_CLOSE
+`define PROF_PORTS
+`define PROF_STREAM(clk_, rst_)
+`define PROF_FLUSH(clk_)
+`endif
   initial begin
+    `PROF_REF_OPEN;
     for (int t = 0; t < T; t++) begin
       rx = stim_x(t);
       #1; ref_y[t] = ry; rclk = 1; #1; rclk = 0;
+      `PROF_REF_STEP(t);
     end
+    `PROF_REF_CLOSE;
     ref_done = 1;
   end
   logic clk = 0, rst = 1;
@@ -52,7 +68,9 @@ module tb;
 `ifdef BUBBLES
     .advance(adv),
 `endif
+    `PROF_PORTS
     .profile_finish());
+  `PROF_STREAM(clk, rst)
   int stall = 0, bubble = 0;
   // +cmax=<host cycles>: the run's cap (TIMEOUT past it; default 2,000,000).
   int cmax = 2000000;
@@ -85,6 +103,7 @@ module tb;
     automatic bit ok = 1;
     do @(posedge clk); while (iy < T && cyc < cmax);
     wait (ref_done);
+    `PROF_FLUSH(clk);
     if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; end
     for (int t = W; t < T; t++)
       if (ok && sim_y[t] !== ref_y[t]) begin

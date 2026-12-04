@@ -1,0 +1,34 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C7 v2a end to end: a host window (Driver/Inputs/trigger with HOST: foldsim_cycles = "host") gates
+# an accumulator and an extreme; its bounds are the simulator's input prof_hin, which the bench changes while the
+# target runs. A change no instance has reached is exact (the decoded stream equals the unfolded models' observers
+# with the change at the least bound it moves) and prof_hin_late stays 0; a late change raises it. One copy with
+# stalls and a held stream; two copies with bubbles, the change one cycle before the bound.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --define HOST --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=JSON < %t/one/profile_sources.json
+# JSON: "host_inputs": [{"name": "foldsim_obs_hin__hw_hi", "lsb": 0, "width": 16}, {"name": "foldsim_obs_hin__hw_lo", "lsb": 16, "width": 16}]
+# RUN: FileCheck %s --check-prefix=EV < %t/one/profile_events.json
+# EV: "trigger_def": "host window"
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/one/ref.svh > %t/one/ref_dump.svh
+# RUN: firtool --format=mlir %t/one/models.mlir --preserve-values=named -o %t/one/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DHOST -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_events.sv %t/one/target.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=7 +stall=20 +hlo1=50 +hhi1=300 +hlo2=50 +hhi2=450 +hat=150 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +mask=7 +pstall=30 +hlo1=500 +hhi1=520 +hlo2=200 +hhi2=400 +hat=100 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=7 +hlo1=50 +hhi1=300 +hlo2=50 +hhi2=150 +hat=200 +dir=%t/one | FileCheck %s --check-prefix=LATE
+# LATE: LATE 1
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --define HOST --top Top --out %t/two --static --bubbles --copies Leaf:2 --profile Leaf > %t/two.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/two/foldsim_sim.json --target target -o %t/two/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/two/ref.svh > %t/two/ref_dump.svh
+# RUN: firtool --format=mlir %t/two/models.mlir --preserve-values=named -o %t/two/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DHOST -DBUBBLES -I%t/two -Mdir %t/two/obj %S/Inputs/tb_prof_events.sv %t/two/target.sv %t/two/foldsim_sim.sv > %t/two/build.log 2>&1
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=1 +bubble=60 +stall=10 +hlo1=50 +hhi1=300 +hlo2=50 +hhi2=450 +hat=299 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# CHECK: LATE 0
+# CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0

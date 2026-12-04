@@ -1,0 +1,49 @@
+# REQUIRES: profile, verilator
+# FOLDSIM_PROFILE C7: an event's trigger that its own scope does not define is the trigger of the nearest
+# enclosing scope of the flat module (its class) that defines one of the name: a core's busy window over the events
+# of the stages inside it (Inputs/trigger_enclosing: Core > Mid > Stage, tap file enclosing.toml). Mid's stages take
+# Mid's `early`, the Stage directly in Core takes Core's; a Stage with a trigger of its own takes its own. The JSON
+# names the scope of a trigger taken from an enclosing one ("trigger_scope", "/" = the module itself).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/Inputs/trigger_enclosing/top.sv --top Top --out %t/rtl --static --events %S/Inputs/trigger_enclosing/enclosing.toml --schedule-only Core > %t/rtl.log 2>&1
+# RUN: FileCheck %s --check-prefix=JSON < %t/rtl/profile_events.json
+# JSON:      "name": "m/g_s_0.s/foldsim_obs_acc__v_act"
+# JSON:      "trigger_def": "start/stop"
+# JSON-NEXT: "trigger_scope": "/"
+# JSON:      "name": "m/g_s_0.s/foldsim_obs_acc__v_early"
+# JSON:      "trigger_def": "cycles 5:30"
+# JSON-NEXT: "trigger_scope": "m"
+# JSON:      "name": "s/foldsim_obs_acc__v_early"
+# JSON:      "trigger_def": "cycles 3:40"
+# JSON-NEXT: "trigger_scope": "/"
+# RUN: foldsim --src %S/Inputs/trigger_enclosing/top.sv --define OWN --top Top --out %t/own --static --events %S/Inputs/trigger_enclosing/enclosing.toml --schedule-only Core > %t/own.log 2>&1
+# RUN: FileCheck %s --check-prefix=OWN < %t/own/profile_events.json
+# OWN:     "name": "s/foldsim_obs_acc__v_act"
+# OWN-NOT: trigger_scope
+# OWN:     "name": "s/foldsim_obs_max__d_act"
+#
+# Exact at the RTL: the observers of the unfolded, flattened design against the definitions (tb_enclosing.sv).
+# RUN: circt-opt %t/rtl/design.mlir --symbol-dce --hw-flatten-modules --symbol-dce --canonicalize --cse -o %t/flat.mlir
+# RUN: foldsim-opt %t/flat.mlir --foldsim-profile-events -o %t/obs.mlir
+# RUN: firtool --format=mlir %t/obs.mlir --preserve-values=named -o %t/obs.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/obj %S/Inputs/trigger_enclosing/tb_enclosing.sv %t/obs.sv > %t/build.log 2>&1
+# RUN: %t/obj/Vtb +seed=1 +cycles=20000 | FileCheck %s --check-prefix=EXACT
+# RUN: %t/obj/Vtb +seed=2 +cycles=3000 | FileCheck %s --check-prefix=EXACT
+# EXACT-NOT: MISMATCH
+# EXACT: EXACT {{[0-9]+}} cycles, 2 cores, 3 stages, 4 observers each
+# With Stage's own `act` the bench (Core's busy) no longer matches: the own trigger was taken.
+# RUN: circt-opt %t/own/design.mlir --symbol-dce --hw-flatten-modules --symbol-dce --canonicalize --cse -o %t/oflat.mlir
+# RUN: foldsim-opt %t/oflat.mlir --foldsim-profile-events -o %t/oobs.mlir
+# RUN: firtool --format=mlir %t/oobs.mlir --preserve-values=named -o %t/oobs.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/oobj %S/Inputs/trigger_enclosing/tb_enclosing.sv %t/oobs.sv > %t/obuild.log 2>&1
+# RUN: %t/oobj/Vtb +seed=1 +cycles=2000 | FileCheck %s --check-prefix=OWNEXACT
+# OWNEXACT: MISMATCH {{.*}}v_act
+#
+# Refused by name: a trigger no enclosing scope defines (Mid's `early` for the Stage directly in Core), and one
+# only another class defines (Top's, above the class Core).
+# RUN: printf '[[trigger]]\nmodule = "Mid"\nname = "mid"\ncycles = "1:9"\n[[event]]\nmodule = "Stage"\nexpr = "v"\nlabel = "x"\ntrigger = "mid"\n' > %t/mid.toml
+# RUN: not foldsim --src %S/Inputs/trigger_enclosing/top.sv --top Top --out %t/m --static --events %t/mid.toml --schedule-only Core 2>&1 | FileCheck %s --check-prefix=MID
+# MID: event 'x' counts under trigger 'mid', which scope s does not define (nor any scope of Core enclosing it)
+# RUN: printf '[[trigger]]\nmodule = "Top"\nname = "top"\ncycles = "1:9"\n[[event]]\nmodule = "Stage"\nexpr = "v"\nlabel = "x"\ntrigger = "top"\n' > %t/top.toml
+# RUN: not foldsim --src %S/Inputs/trigger_enclosing/top.sv --top Top --out %t/t --static --events %t/top.toml --schedule-only Core 2>&1 | FileCheck %s --check-prefix=TOP
+# TOP: event 'x' counts under trigger 'top', which scope {{.*}} does not define (nor any scope of Core enclosing it)

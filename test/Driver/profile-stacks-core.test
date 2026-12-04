@@ -1,0 +1,18 @@
+# REQUIRES: profile
+# foldsim_profile_stacks.py --core compiled (FOLDSIM_PROFILE, C8): the compiled core foldsim_profile_stacks_core (built with
+# FOLDSIM_PROFILE=ON, beside the script) gives the Python reference's results byte for byte. core_parity.py runs
+# both cores on random programs (both rule sets, 1 to 64 contexts, --merge-contexts, --end-cycle), on DWARF 4 and
+# 5 programs with --inline, --lines and both, and on hand-written traces for every corner of the CSV reader and
+# every refusal: exit status, stderr and every output (collapsed, calls, functions, SVG) identical. The two sweeps
+# then run on the compiled core and must stay exact.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/stacks/core_parity.py %foldsim_tools/foldsim_profile_stacks.py %t/par --seeds 1 | FileCheck %s
+# CHECK-NOT: DIFFERS
+# CHECK: core parity: [[#N:]] of
+# CHECK-SAME: {{^}} [[#N]] cases identical
+# RUN: python3 %S/Inputs/stacks/stacks_sweep.py %foldsim_tools/foldsim_profile_stacks.py %t/sw --seeds 1 --core compiled | FileCheck %s --check-prefix=SWEEP
+# SWEEP-NOT: DIFFERS
+# SWEEP: stacks sweep: 96 of 96 cases exact
+# RUN: python3 %S/Inputs/stacks/stacks_sweep.py %foldsim_tools/foldsim_profile_stacks.py %t/swd --seeds 1 --dwarf --core compiled | FileCheck %s --check-prefix=DWARF
+# DWARF-NOT: DIFFERS
+# DWARF: stacks sweep (DWARF): 36 of 36 cases exact

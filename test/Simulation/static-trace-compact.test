@@ -1,0 +1,131 @@
+# REQUIRES: verilator, profile
+# C6c, --trace-compact: the trace records of Driver/Inputs/trace_rec (static-trace.test's design: Leaf's `st`, 5 bits,
+# and the top's `out`, 16 bits, leave in batches, kind 7; Leaf's `ev`, 102 bits, keeps the full form, kind 2, named in
+# the log) on the same stream. The same bench run (same seeds: stalled channels, bubbles, a held stream) of the v1
+# build and the compact one decodes to the same rows, the unfolded target's at every cycle and instance, from fewer
+# words; with short batches and 2-bit differences (many batches ended by a difference that does not fit); three
+# copies, interleaved copies, one instance, 4 to 6 tick bits (many wraps: marks in batches). The frame is the v1
+# build's. A forced loss (no stall, queues of 2): the record after a loss starts a batch whose header says so; the
+# decoder refuses by name, and with --lossy every record is the target's (dated modulo 2^Wt after the loss).
+# Off is v1: with the switch but no trace record the simulator is the build's without it.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/trace_rec
+# RUN: foldsim --srcs top.f --top Top --out %t/v1 --static --bubbles --profile --profile-stall --profile-tick-bits 6 Leaf > %t/v1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/cp --static --bubbles --profile --profile-stall --profile-tick-bits 6 --trace-compact Leaf > %t/cp.log 2>&1
+# RUN: FileCheck %s --check-prefix=FULLFORM < %t/cp.log
+# RUN: grep -o "II = [0-9]*" %t/v1.log > %t/v1.ii && grep -o "II = [0-9]*" %t/cp.log | cmp - %t/v1.ii
+# RUN: FileCheck %s --check-prefix=JSON < %t/cp/foldsim_sim.json
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/cp/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/cp/trace_ref.svh
+# RUN: firtool --format=mlir %t/cp/models.mlir --preserve-values=named -o %t/cp/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/cp -Mdir %t/cp/obj %S/Inputs/tb_trace_rec.sv %t/cp/target.sv %t/cp/foldsim_sim.sv > %t/cp/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/v1/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/v1/trace_ref.svh
+# RUN: firtool --format=mlir %t/v1/models.mlir --preserve-values=named -o %t/v1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/v1 -Mdir %t/v1/obj %S/Inputs/tb_trace_rec.sv %t/v1/target.sv %t/v1/foldsim_sim.sv > %t/v1/build.log 2>&1
+# RUN: %t/v1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +bubble=20 +pstall=60 +dir=%t/v1 | FileCheck %s
+# RUN: %t/cp/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +bubble=20 +pstall=60 +dir=%t/cp | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/v1/foldsim_sim.json %t/v1/profile.hex -o %t/v1/sim.csv
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/cp/foldsim_sim.json %t/cp/profile.hex -o %t/cp/sim.csv
+# RUN: cmp %t/v1/sim.csv %t/cp/sim.csv
+# RUN: env LC_ALL=C sort %t/cp/ref.csv | cmp - %t/cp/sim.csv
+# RUN: test -s %t/cp/sim.csv
+# RUN: python3 %s.py %foldsim_tools %t/v1/foldsim_sim.json %t/v1/profile.hex %t/cp/foldsim_sim.json %t/cp/profile.hex | FileCheck %s --check-prefix=WORDS
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/cp/foldsim_sim.json %t/cp/profile.hex -o %t/cp/rows.csv
+# RUN: %t/cp/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 +pstall=85 +dir=%t/cp | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/cp/foldsim_sim.json %t/cp/profile.hex -o %t/cp/sim.csv
+# RUN: env LC_ALL=C sort %t/cp/ref.csv | cmp - %t/cp/sim.csv
+#
+# Short batches (3 records) and 2-bit differences; three copies of seven instances, 5 tick bits.
+# RUN: foldsim --srcs top.f --top Top --out %t/c3 --static --bubbles --profile --profile-stall --profile-tick-bits 5 --trace-compact --trace-batch 3 --trace-delta-bits 2 --define N=7 --copies Leaf:3 Leaf > %t/c3.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/c3/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/c3/trace_ref.svh
+# RUN: firtool --format=mlir %t/c3/models.mlir --preserve-values=named -o %t/c3/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/c3 -Mdir %t/c3/obj %S/Inputs/tb_trace_rec.sv %t/c3/target.sv %t/c3/foldsim_sim.sv > %t/c3/build.log 2>&1
+# RUN: %t/c3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 +bubble=10 +pstall=70 +dir=%t/c3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/c3/foldsim_sim.json %t/c3/profile.hex -o %t/c3/sim.csv
+# RUN: env LC_ALL=C sort %t/c3/ref.csv | cmp - %t/c3/sim.csv
+# RUN: python3 %s.py %foldsim_tools %t/c3/foldsim_sim.json %t/c3/profile.hex | FileCheck %s --check-prefix=MANYBATCH
+#
+# Interleaved copies; one instance at 4 tick bits (a batch of one source's marks and records only).
+# RUN: foldsim --srcs top.f --top Top --out %t/c2i --static --bubbles --profile --profile-stall --trace-compact --define N=9 --copies Leaf:2 --interleave-copies Leaf > %t/c2i.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/c2i/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/c2i/trace_ref.svh
+# RUN: firtool --format=mlir %t/c2i/models.mlir --preserve-values=named -o %t/c2i/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/c2i -Mdir %t/c2i/obj %S/Inputs/tb_trace_rec.sv %t/c2i/target.sv %t/c2i/foldsim_sim.sv > %t/c2i/build.log 2>&1
+# RUN: %t/c2i/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=10 +pstall=30 +dir=%t/c2i | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/c2i/foldsim_sim.json %t/c2i/profile.hex -o %t/c2i/sim.csv
+# RUN: env LC_ALL=C sort %t/c2i/ref.csv | cmp - %t/c2i/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/n1 --static --bubbles --profile --profile-stall --profile-tick-bits 4 --trace-compact --define N=1 Leaf > %t/n1.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/n1/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/n1/trace_ref.svh
+# RUN: firtool --format=mlir %t/n1/models.mlir --preserve-values=named -o %t/n1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/n1 -Mdir %t/n1/obj %S/Inputs/tb_trace_rec.sv %t/n1/target.sv %t/n1/foldsim_sim.sv > %t/n1/build.log 2>&1
+# RUN: %t/n1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=40 +bubble=30 +pstall=80 +dir=%t/n1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/n1/foldsim_sim.json %t/n1/profile.hex -o %t/n1/sim.csv
+# RUN: env LC_ALL=C sort %t/n1/ref.csv | cmp - %t/n1/sim.csv
+#
+# A forced loss: no stall, queues of 2.
+# RUN: foldsim --srcs top.f --top Top --out %t/ls --static --trace-depth 2 --profile-tick-bits 6 --trace-compact Leaf > %t/ls.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/ls/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/ls/trace_ref.svh
+# RUN: firtool --format=mlir %t/ls/models.mlir --preserve-values=named -o %t/ls/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/ls -Mdir %t/ls/obj %S/Inputs/tb_trace_rec.sv %t/ls/target.sv %t/ls/foldsim_sim.sv > %t/ls/build.log 2>&1
+# RUN: %t/ls/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +pstall=50 +dir=%t/ls | FileCheck %s --check-prefix=LOST
+# RUN: python3 %s.py %foldsim_tools %t/ls/foldsim_sim.json %t/ls/profile.hex | FileCheck %s --check-prefix=LOSTBATCH
+# RUN: not %foldsim_tools/foldsim_trace.py decode --json %t/ls/foldsim_sim.json %t/ls/profile.hex 2>&1 | FileCheck %s --check-prefix=REFUSE
+# RUN: %foldsim_tools/foldsim_trace.py decode --lossy --sort --from 2 --json %t/ls/foldsim_sim.json %t/ls/profile.hex -o %t/ls/sim.csv
+# RUN: python3 %S/static-trace.test.py %t/ls/ref.csv %t/ls/sim.csv 6 | FileCheck %s --check-prefix=SUBSET
+#
+# C9 prints ride the same batches (static-profile-prints.test's design and bench, counter rows sampled on the same
+# stream, which foldsim_profile.py walks): the texts equal Verilator's of the RTL.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/rtl %S/../Driver/Inputs/print/top.sv %S/../Driver/Inputs/assert/tb_ref.sv > %t/rtl.log 2>&1
+# RUN: %t/rtl/Vtb +marks > %t/rtl.out 2> %t/rtl.err
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py vl %t/rtl.out > %t/vl.out
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py vl %t/rtl.err > %t/vl.err
+# RUN: foldsim --src %S/../Driver/Inputs/print/top.sv --top Top --out %t/pr --static --bubbles --profile --profile-prints --profile-stall --trace-compact Leaf > %t/pr.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/pr/foldsim_sim.json --target target -o %t/pr/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/pr/ref.svh > %t/pr/ref_dump.svh
+# RUN: firtool --format=mlir %t/pr/models.mlir --preserve-values=named -o %t/pr/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DTRACE -I%t/pr -Mdir %t/pr/obj %S/Inputs/tb_prof_events.sv %t/pr/target.sv %t/pr/foldsim_sim.sv > %t/pr/build.log 2>&1
+# RUN: %t/pr/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=7 +bubble=40 +stall=20 +pstall=30 +dir=%t/pr | FileCheck %s --check-prefix=PRSIM
+# RUN: python3 %s.py %foldsim_tools %t/pr/foldsim_sim.json %t/pr/profile.hex | FileCheck %s --check-prefix=PRBATCH
+# RUN: %foldsim_tools/foldsim_trace.py prints --json %t/pr/foldsim_sim.json %t/pr/profile.hex -o %t/pr/prints.csv
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/pr/prints.csv --fd - | diff - %t/vl.out
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/pr/prints.csv --fd 80000002 | diff - %t/vl.err
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/pr/foldsim_sim.json %t/pr/profile.hex | FileCheck %s --check-prefix=ROWS
+#
+# Refused by name; the switch alone, with no trace record, changes nothing (the stall bench's kernel design).
+# RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --profile --trace-compact --trace-batch 0 Leaf 2>&1 | FileCheck %s --check-prefix=BADBATCH
+# RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --profile --trace-batch 4 Leaf 2>&1 | FileCheck %s --check-prefix=NOCOMPACT
+# RUN: not %foldsim_tools/foldsim_trace.py decode --json %t/v1/foldsim_sim.json %t/cp/profile.hex 2>&1 | FileCheck %s --check-prefix=NOTCOMPACT
+# RUN: cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/pk --static --profile --profile-stall --bubbles --env-sinks host_rsp_valid,host_rsp_data,running Leaf > /dev/null 2>&1
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/pkc --static --profile --profile-stall --bubbles --trace-compact --env-sinks host_rsp_valid,host_rsp_data,running Leaf > /dev/null 2>&1
+# RUN: cmp %t/pk/foldsim_sim.mlir %t/pkc/foldsim_sim.mlir
+# RUN: sed -e "s#%t/pkc/#%t/pk/#g" %t/pkc/foldsim_sim.sv | cmp - %t/pk/foldsim_sim.sv
+# FULLFORM: trace-compact: Leaf ev: a record of 102 bits (a batch's slot holds 61 at most), in the full form (kind 2)
+# FULLFORM-NOT: trace-compact: {{.*}} st:
+# JSON: "trace_batch": 16
+# JSON: "record": "ev",
+# JSON-NOT: "compact"
+# JSON: "record": "st",
+# JSON: "compact": {
+# JSON-NEXT: "key_bits": 9,
+# JSON-NEXT: "delta_bits": 8,
+# JSON-NEXT: "slot_bits": 15
+# JSON: "record": "out",
+# JSON: "compact": {
+# JSON-NEXT: "key_bits": 6,
+# JSON-NEXT: "delta_bits": 6,
+# JSON-NEXT: "slot_bits": 24
+# CHECK-NOT: MISMATCH
+# CHECK: MATCH 698 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# WORDS: WORDS {{[0-9]+}} FULL {{[1-9][0-9]*}} BATCHES 0 COMPACT 0 LOST 0
+# WORDS-NEXT: WORDS {{[0-9]+}} FULL {{[1-9][0-9]*}} BATCHES {{[1-9][0-9]*}} COMPACT {{[1-9][0-9]*}} LOST 0
+# WORDS-NEXT: FEWER
+# MANYBATCH: WORDS {{[0-9]+}} FULL {{[1-9][0-9]*}} BATCHES {{[1-9][0-9]*}} COMPACT {{[1-9][0-9]*}} LOST 0
+# LOST: MATCH 698 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost {{[1-9][0-9]*}}
+# LOSTBATCH: BATCHES {{[1-9][0-9]*}} COMPACT {{[1-9][0-9]*}} LOST {{[1-9][0-9]*}}
+# REFUSE: lost entries (its queue was full): later cycles are unknown
+# SUBSET: SUBSET {{[1-9][0-9]*}} records, {{[1-9][0-9]*}} dated modulo
+# PRSIM-NOT: MISMATCH
+# PRSIM: MATCH
+# PRBATCH: BATCHES {{[1-9][0-9]*}} COMPACT {{[1-9][0-9]*}} LOST 0
+# ROWS: config,target_cycle,class,copy,instance,path,label,kind,value
+# BADBATCH: foldsim: --trace-batch is 1 to 255
+# NOCOMPACT: foldsim: --trace-batch and --trace-delta-bits go with --trace-compact
+# NOTCOMPACT: a batch (kind 7) of source {{[0-9]+}}, which the JSON does not list as compact

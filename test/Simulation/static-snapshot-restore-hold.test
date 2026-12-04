@@ -1,0 +1,57 @@
+# REQUIRES: verilator, profile
+# State restore, then a snapshot (C10, the checkpoint use): a simulator
+# restored at F (foldsim_snapshot.py check --restore: from the unbroken run's
+# snapshot at F, its hold cycle, released) runs on and is held again at
+# F2 = F + D (--rehold D) and read out. With --hold-at it holds itself (its
+# count of frames started, hold_at_frames, is restored too: the engine's last
+# word is F - 1 and the hold cycle's frame makes it F, so hold_at_cycle is a
+# cycle of the unbroken run: HELD at F2 frames) and its readout is on the
+# profile stream (kind 6); without --profile its tokens are withheld at F2 and
+# the readout port is read. Its state at F2 is the unbroken run's held at F2
+# (SAME-STATE) and the design's own (STATE-MATCH), and the design loaded with
+# it replays F2..F2+K (REPLAY-MATCH, end: STATE-MATCH). Stalls and bubbles at
+# random. Shapes: a ring (copies, zero-latency links and chains), folded
+# pipelines (with copies), a memory in banks.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_mix
+# RUN: foldsim --srcs top.f --top Top --out %t/h7c3 --static --bubbles --profile-self --hold-at --snapshot-port --snapshot-restore --define N=7 --copies Cell:3 --zero-latency-links --zero-latency-chains Cell > %t/h7c3.log 2>&1
+# RUN: FileCheck %s --check-prefix=FRAMES < %t/h7c3/snapshot_restore.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --rehold 30 --hold-at --gen %t/h7c3 --work %t/h7c3/w --verilator %verilator --define N=7 --at 3,77 --window 40 --cycles 200 --seed 8 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefixes=HOLD,ALL
+# Refused by name: a restore into a simulator that counts its frames without
+# the state's cycle.
+# RUN: not python3 %foldsim_tools/foldsim_snapshot.py restore --map %t/h7c3/w/map.json --layout %t/h7c3/snapshot_restore.json --sim-list %t/h7c3/w/sim.list %t/h7c3/w/snap_3.txt -o %t/h7c3/x.txt | FileCheck %s --check-prefix=NOF
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py restore --map %t/h7c3/w/map.json --layout %t/h7c3/snapshot_restore.json --sim-list %t/h7c3/w/sim.list --frames 3 %t/h7c3/w/snap_3.txt -o %t/h7c3/x.txt
+# RUN: cmp %t/h7c3/x.txt %t/h7c3/w/rwords_snapshot_3.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/n7c3 --static --bubbles --snapshot-port --snapshot-restore --define N=7 --copies Cell:3 --zero-latency-links --zero-latency-chains Cell > %t/n7c3.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --rehold 30 --gen %t/n7c3 --work %t/n7c3/w --verilator %verilator --define N=7 --at 3,77 --window 40 --cycles 200 --seed 8 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefixes=ALL
+# RUN: cd %S/../Driver/Inputs/snapshot_pipe
+# RUN: foldsim --srcs top.f --top Top --out %t/hp5c --static --bubbles --profile-self --hold-at --snapshot-port --snapshot-restore --define N=5 --define S=6 --copies Stage:2 Stage > %t/hp5c.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --rehold 41 --hold-at --gen %t/hp5c --work %t/hp5c/w --verilator %verilator --define N=5 --define S=6 --at 60,131 --window 40 --cycles 250 --seed 14 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefixes=HOLD,ALL
+# RUN: foldsim --srcs top.f --top Top --out %t/p4 --static --bubbles --snapshot-port --snapshot-restore Stage > %t/p4.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --rehold 41 --gen %t/p4 --work %t/p4/w --verilator %verilator --at 60,131 --window 40 --cycles 250 --seed 5 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefixes=ALL
+# RUN: cd %S/../Driver/Inputs/snapshot_bank
+# RUN: foldsim --srcs top.f --top Top --out %t/hb16 --static --bubbles --profile-self --hold-at --snapshot-port --snapshot-restore Leaf > %t/hb16.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --rehold 33 --hold-at --gen %t/hb16 --work %t/hb16/w --verilator %verilator --at 40,77 --window 40 --cycles 200 --seed 15 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefixes=HOLD,ALL
+# RUN: foldsim --srcs top.f --top Top --out %t/b16 --static --bubbles --snapshot-port --snapshot-restore Leaf > %t/b16.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --rehold 33 --gen %t/b16 --work %t/b16/w --verilator %verilator --at 40,77 --window 40 --cycles 200 --seed 15 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefixes=ALL
+# FRAMES: "kind": "frames"
+# NOF: refused: the simulator counts its frames (--hold-at)
+# ALL: at [[F:[0-9]+]]: restore from the snapshot: RESTORE-MATCH
+# ALL-NEXT: at [[F]]: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# HOLD-NEXT: at [[F]]: rehold at [[F2:[0-9]+]] (restored): HELD-MATCH HELD at [[F2]] frames
+# ALL-NEXT: at [[F]]: rehold at [[F2:[0-9]+]] (restored): READOUT-MATCH
+# HOLD-NEXT: at [[F]]: rehold at [[F2]] (unbroken): HELD-MATCH HELD at [[F2]] frames
+# ALL-NEXT: at [[F]]: rehold at [[F2]] (unbroken): READOUT-MATCH
+# ALL-NEXT: at [[F]]: rehold at [[F2]]: SAME-STATE, STATE-MATCH
+# ALL-NEXT: at [[F]]: rehold at [[F2]]: REPLAY-MATCH 40 cycles
+# ALL-NEXT: at [[F]]: rehold at [[F2]]: end: STATE-MATCH
+# ALL: at [[G:[0-9]+]]: restore from the snapshot: RESTORE-MATCH
+# ALL-NEXT: at [[G]]: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# HOLD-NEXT: at [[G]]: rehold at [[G2:[0-9]+]] (restored): HELD-MATCH HELD at [[G2]] frames
+# ALL-NEXT: at [[G]]: rehold at [[G2:[0-9]+]] (restored): READOUT-MATCH
+# HOLD-NEXT: at [[G]]: rehold at [[G2]] (unbroken): HELD-MATCH HELD at [[G2]] frames
+# ALL-NEXT: at [[G]]: rehold at [[G2]] (unbroken): READOUT-MATCH
+# ALL-NEXT: at [[G]]: rehold at [[G2]]: SAME-STATE, STATE-MATCH
+# ALL-NEXT: at [[G]]: rehold at [[G2]]: REPLAY-MATCH 40 cycles
+# ALL-NEXT: at [[G]]: rehold at [[G2]]: end: STATE-MATCH
+# ALL-NOT: MISMATCH
+# ALL-NOT: DIFFER

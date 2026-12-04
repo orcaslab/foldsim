@@ -1,0 +1,14 @@
+# REQUIRES: profile
+# FOLDSIM_PROFILE: an observer the target reads is refused by name, and so is
+# an observer in a class whose state the state pass does not write whole.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: not foldsim-opt %S/Inputs/prof_bad.mlir --pass-pipeline='builtin.module(foldsim-observers)' -o /dev/null 2>&1 | FileCheck %s
+# RUN: foldsim-opt %S/Inputs/prof_ok.mlir --pass-pipeline='builtin.module(foldsim-observers{tick-bits=12})' | FileCheck %s --check-prefix=TICK
+# RUN: foldsim-opt %S/Inputs/prof_ok.mlir --pass-pipeline='builtin.module(foldsim-observers,foldsim-strip-observers,canonicalize)' | FileCheck %s --check-prefix=STRIP
+# RUN: foldsim-opt %S/Inputs/prof_ok.mlir --pass-pipeline='builtin.module(hw.module(foldsim-remove-dead-state))' | FileCheck %s --check-prefix=STRIP
+# RUN: foldsim-opt %S/Inputs/prof_ok.mlir --pass-pipeline='builtin.module(hw.module(foldsim-remove-dead-state{keep-observers}))' | FileCheck %s --check-prefix=KEEP
+# CHECK: profile: Bad: the target reads observer 'foldsim_obs_acc__n' (register 'r')
+# TICK: %foldsim_obs_tick__t = seq.firreg {{.*}} preset 0 : i12
+# STRIP-NOT: foldsim_obs
+# STRIP: hw.output %r
+# KEEP: %foldsim_obs_acc__n = seq.firreg

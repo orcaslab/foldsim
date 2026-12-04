@@ -1,0 +1,62 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE's MMIO drain under a card's wide reads: T2 card run
+# 1203_042935 showed the card's control path reading more than the register
+# asked for (a read of PROF_STATUS read PROF_WORD_HI too), so the version-1
+# block, whose PROF_WORD_HI read popped the head, lost words there. Version 2
+# (shell/rtl/foldsim_prof.sv): no read has a side effect, and the host pops by
+# writing PROF_WORDS with the pops so far plus one (any other value, as a
+# repeated write, pops nothing). The host (shell/test/foldsim_prof --wide)
+# reads each profile register's whole 16-byte window in address order:
+#   - version 2: the stream is the unfolded RTL's (as shell-profile.test), the
+#     block's pops are the host's words, and repeated or empty pops pop nothing;
+#   - the version-1 block (Inputs/prof_kernel/foldsim_prof_v1.sv, frozen) with
+#     its own drain (--v1) passes with plain reads and FAILS with wide ones:
+#     the emulation reproduces the card's failure;
+#   - foldsim_prof_drain refuses the version-1 block by name.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/pk --static --profile --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/pk.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/pk -o %t/pk/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/pk -o %t/pk/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/pk -o %t/pk/kernel_srcs.f
+# RUN: sed 's#^.*/foldsim_prof\.sv$#%S/Inputs/prof_kernel/foldsim_prof_v1.sv#' %t/pk/kernel_srcs.f > %t/pk/kernel_srcs_v1.f
+# RUN: grep -q 'foldsim_prof_v1.sv' %t/pk/kernel_srcs_v1.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/pk/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/pk/obj -o ../host > %t/pk/build.log 2>&1
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/pk/kernel_srcs_v1.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/pk/obj1 -o ../host1 > %t/pk/build1.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/pk/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/pk/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/pk -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/pk/ref > %t/pk/ref.log 2>&1
+#
+# Version 2, wide reads: exact.
+# RUN: mkdir -p %t/w
+# RUN: %t/pk/host %t/w --wide 2>&1 | FileCheck %s
+# RUN: %t/pk/ref/Vtb +run=%t/w/run1.txt +out=%t/w/ref1 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pk/foldsim_sim.json %t/w/profile1.bin -o %t/w/sim1.csv
+# RUN: env LC_ALL=C sort %t/w/ref1.csv > %t/w/ref1.s
+# RUN: env LC_ALL=C sort %t/w/ref1_edge.csv > %t/w/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/w/sim1.csv %t/w/edge1.s | cmp %t/w/ref1.s -
+# RUN: env LC_ALL=C sort %t/w/ref1.csv %t/w/ref1_edge.csv | env LC_ALL=C comm -23 %t/w/sim1.csv - | count 0
+# RUN: test -s %t/w/ref1.s
+# RUN: %t/pk/ref/Vtb +run=%t/w/run2.txt +out=%t/w/ref2 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pk/foldsim_sim.json %t/w/profile2.bin -o %t/w/sim2.csv
+# RUN: env LC_ALL=C sort %t/w/ref2.csv > %t/w/ref2.s
+# RUN: env LC_ALL=C sort %t/w/ref2_edge.csv > %t/w/edge2.s
+# RUN: env LC_ALL=C comm -23 %t/w/sim2.csv %t/w/edge2.s | cmp %t/w/ref2.s -
+# RUN: env LC_ALL=C sort %t/w/ref2.csv %t/w/ref2_edge.csv | env LC_ALL=C comm -23 %t/w/sim2.csv - | count 0
+#
+# Version 1 with its own drain: plain reads pass, wide reads fail.
+# RUN: mkdir -p %t/v1 %t/v1w %t/v1r
+# RUN: %t/pk/host1 %t/v1 --v1 2>&1 | FileCheck %s --check-prefix=V1
+# RUN: not %t/pk/host1 %t/v1w --v1 --wide 2>&1 | FileCheck %s --check-prefix=V1WIDE
+# Version 1 under foldsim_prof_drain: refused by name.
+# RUN: not %t/pk/host1 %t/v1r 2>&1 | FileCheck %s --check-prefix=REFUSE
+#
+# CHECK: profile: tick bits 16, version 2, FIFO 2^10 words
+# CHECK: run 1: target cycles {{[0-9]+}} to {{[0-9]+}}, go at {{[0-9]+}}; [[W1:[0-9]+]] words ({{[1-9][0-9]*}} drained while running), PROF_WORDS [[W1]], popped [[W1]], lost 0; empty WORD_HI 0x0
+# CHECK: run 2: target cycles {{[0-9]+}} to {{[0-9]+}}, go at {{[0-9]+}}; [[W2:[0-9]+]] words ({{[1-9][0-9]*}} drained while running), PROF_WORDS [[W2]], popped [[W2]], lost 0; empty WORD_HI 0x0
+# CHECK-NEXT: PASSED
+# RTL: RTL: {{[0-9]+}} target cycles, go at {{[0-9]+}}, sum {{[0-9a-f]+}}
+# V1: profile: tick bits 16, version 1,
+# V1: run 1: {{.*}}; [[V:[0-9]+]] words ({{.*}}), PROF_WORDS [[V]], popped [[V]], lost 0
+# V1: PASSED
+# V1WIDE: profile: tick bits 16, version 1,
+# V1WIDE: FAILED
+# REFUSE: foldsim_prof_drain: refused: the kernel's profile block is version 1 (PROF_INFO 0x{{[0-9a-f]+}}); this host pops by a write of PROF_WORDS (version 2): rebuild the image

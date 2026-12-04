@@ -18,6 +18,7 @@
 `include "foldsim_sim.vh"
 // Every virtual memory the design has (foldsim_sim.vh) is served, whether or
 // not its VM<k> is given: a port left undriven would only hang the run.
+// With PROF: the observer rows against the target's (prof_hooks.svh).
 `ifdef FOLDSIM_VMEM_1_IW
 `ifndef VM1
 `define VM1
@@ -294,12 +295,27 @@ module tb;
   bit ref_done = 0;
   logic rrst;
   Top target(.clk(rclk), .rst(rrst), .x(rx), .y(ry));
+`ifdef PROF
+`include "prof_hooks.svh"
+  `PROF_DECL
+`include "ref_dump.svh"
+`else
+`define PROF_REF_OPEN
+`define PROF_REF_STEP(t)
+`define PROF_REF_CLOSE
+`define PROF_PORTS
+`define PROF_STREAM(clk_, rst_)
+`define PROF_FLUSH(clk_)
+`endif
   initial begin
+    `PROF_REF_OPEN;
     for (int t = 0; t < T; t++) begin
       rx = stim_x(t);
       rrst = t < 2;
       #1; ref_y[t] = ry; rclk = 1; #1; rclk = 0;
+      `PROF_REF_STEP(t);
     end
+    `PROF_REF_CLOSE;
     ref_done = 1;
   end
   logic clk = 0, rst = 1;
@@ -366,7 +382,9 @@ module tb;
 `ifdef VM7
     `VM_PORTS(7)
 `endif
+    `PROF_PORTS
     .profile_finish());
+  `PROF_STREAM(clk, rst)
   always @(negedge clk) begin
     vx = ix < T && ($urandom % 100 >= stall);
     vr = ir < T && ($urandom % 100 >= stall);
@@ -390,6 +408,7 @@ module tb;
     void'($value$plusargs("cmax=%d", cmax));
     do @(posedge clk); while (iy < T && cyc < cmax);
     wait (ref_done);
+    `PROF_FLUSH(clk);
     if (iy < T) begin $display("TIMEOUT at %0d tokens", iy); $finish; forever #1; end
     for (int t = W; t < T; t++)
       if (ok && sim_y[t] !== ref_y[t]) begin

@@ -1,0 +1,14 @@
+# FOLDSIM_PROFILE C9 (b): HsMon bound to every Leaf (its handshake) and to the Top (two leaves' outputs).
+[[monitor]]
+module = "Leaf"
+monitor = "HsMon"
+label = "hs"
+src = "hs_mon.sv"
+ports = { clk = "clk", rst = "rst", valid = "v", ready = "r", data = "d" }
+
+[[monitor]]
+module = "Top"
+monitor = "HsMon"
+label = "pair"
+params = { W = "8" }
+ports = { clk = "clk", rst = "rst", valid = "v[0]", ready = "v[1]", data = "{qs[0], qs[1]}" }

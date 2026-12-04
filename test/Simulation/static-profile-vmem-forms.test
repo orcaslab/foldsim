@@ -1,0 +1,52 @@
+# REQUIRES: verilator, profile
+# C4/C6 observers on upstream's fixed-engine forms, one form at a time, each on upstream's
+# own design and bench with PROF (Inputs/prof_hooks.svh): every observer row (structural `active`, every model) at
+# the sampled target cycles equals the unfolded target's (the models netlist with its observers, exported by firtool;
+# foldsim_profile.py refgen's paths onto it by Inputs/ref_paths.py), with stalls, bubbles and
+# memory answers late, and the target's outputs MATCH. (Rows of the benches' last target cycle, 200, are left out:
+# the bench stops offering inputs there, and the cut of the cycle a target stops in may lack instances that had not
+# taken their state pass yet, foldsim_regs.h PROF; every row given is exact all the same.) (vmem-sir-engine with observers stays refused by name;
+# --snapshot with these two forms is refused by name: Driver/snapshot-forms.test.)
+# - vmem-link-engine (Driver/Inputs/linkeng, late links on fixed link engines, vmem_bind.py's AXI models):
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/linkeng
+# RUN: foldsim --srcs top.f --top Top --out %t/le --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::8 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine --profile --profile-structural active node lvl1 lvl2 > %t/le.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/le/foldsim_sim.json --target target -o %t/le/ref.svh
+# RUN: firtool --format=mlir %t/le/models.mlir --preserve-values=named -o %t/le/target.sv
+# RUN: python3 %S/Inputs/ref_paths.py %t/le/ref.svh %t/le/target.sv Top -o %t/le/ref_dump.svh
+# RUN: python3 %S/Inputs/vmem_bind.py %t/le/foldsim_sim.json %t/le
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DPROF -DVMBIND -DSIMULATION -DBUBBLES --top-module tb -I%t/le -I%S/Inputs -Mdir %t/le/obj %S/Inputs/tb_late.sv %S/Inputs/vport_axi_model.sv %S/../../shell/rtl/foldsim_vmem_engine.sv %t/le/target.sv %t/le/foldsim_sim.sv > %t/le/build.log 2>&1
+# RUN: %t/le/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=1 +dir=%t/le | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/le/foldsim_sim.json %t/le/profile.hex > %t/le/sim1.csv
+# RUN: grep -v "^-,200," %t/le/ref.csv | env LC_ALL=C sort > %t/le/ref_sim1.csv
+# RUN: grep -v "^-,200," %t/le/sim1.csv | cmp %t/le/ref_sim1.csv -
+# RUN: %t/le/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +mask=7 +stall=30 +bubble=20 +burst=8 +dir=%t/le | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/le/foldsim_sim.json %t/le/profile.hex > %t/le/sim2.csv
+# RUN: grep -v "^-,200," %t/le/ref.csv | env LC_ALL=C sort > %t/le/ref_sim2.csv
+# RUN: grep -v "^-,200," %t/le/sim2.csv | cmp %t/le/ref_sim2.csv -
+# - vmem-fixed (Driver/Inputs/linkengine, HBM mailboxes on the fixed shell's page and link engines). Both sides from
+#   zero state (+verilator+rand+reset+0, as the other observer tests). From random state (+verilator+rand+reset+2) the
+#   counts since target cycle 1 are exact (rows_after.py: each row minus its source's count at cycle 1, every cycle
+#   sampled); only the first edge (cycle 0, the reset) differs where it does, because each side starts from its own
+#   uninitialised values, so whether the reset changes an instance's state is not the design's (documented by name:
+#   docs/limitations.md item 9, "Profile counts over a cycle that starts from uninitialised state").
+# RUN: cd %S/../Driver/Inputs/linkengine
+# RUN: foldsim --srcs top.f --top Top --out %t/fx --static --nest --modulo --compact-links --csf-mailbox-hbm --bubbles --page-engines 8 --link-engines --vmem-fixed --vmem-min-frame 192 --profile --profile-structural active Unit Vnit Reader > %t/fx.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/fx/foldsim_sim.json --target target -o %t/fx/ref.svh
+# RUN: firtool --format=mlir %t/fx/models.mlir --preserve-values=named -o %t/fx/target.sv
+# RUN: python3 %S/Inputs/ref_paths.py %t/fx/ref.svh %t/fx/target.sv Top -o %t/fx/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DPROF --top-module tb -I%t/fx -I%S/Inputs -DVM1 -DVM2 -DVM3 -DVM4 -DBUBBLES -Mdir %t/fx/obj %S/Inputs/tb_mailbox_hbm.sv %t/fx/target.sv %t/fx/foldsim_sim.sv > %t/fx/build.log 2>&1
+# RUN: %t/fx/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +mask=1 +stall=30 +lo=1 +hi=20 +full=20 +bubble=20 +dir=%t/fx | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/fx/foldsim_sim.json %t/fx/profile.hex > %t/fx/sim1.csv
+# RUN: grep -v "^-,200," %t/fx/ref.csv | env LC_ALL=C sort > %t/fx/ref_sim1.csv
+# RUN: grep -v "^-,200," %t/fx/sim1.csv | cmp %t/fx/ref_sim1.csv -
+# RUN: %t/fx/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=7 +lo=1 +hi=60 +dir=%t/fx | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/fx/foldsim_sim.json %t/fx/profile.hex > %t/fx/sim2.csv
+# RUN: grep -v "^-,200," %t/fx/ref.csv | env LC_ALL=C sort > %t/fx/ref_sim2.csv
+# RUN: grep -v "^-,200," %t/fx/sim2.csv | cmp %t/fx/ref_sim2.csv -
+# RUN: %t/fx/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +mask=0 +stall=20 +lo=1 +hi=20 +full=20 +bubble=20 +dir=%t/fx | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/fx/foldsim_sim.json %t/fx/profile.hex > %t/fx/sim3.csv
+# RUN: python3 %S/Inputs/rows_after.py %t/fx/ref.csv %t/fx/sim3.csv 1 200 | FileCheck %s --check-prefix=AFTER
+# AFTER: SAME 9504 rows
+
+# CHECK-NOT: LOST
+# CHECK: {{^}}MATCH

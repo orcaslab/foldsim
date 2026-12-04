@@ -1,0 +1,10 @@
+# foldsim_profile_stacks.py (FOLDSIM_PROFILE, C8): call stacks from instruction traces are exact. Random RISC-V programs (RV32 and
+# RV64, with and without the compressed forms; calls and tail calls in every jal/jalr/c.* form, links x1 and x5,
+# recursion, loops, size-less labels) run by stacks_gen.py's executor with its own call stack, over 1 to 64
+# interleaved contexts, call depths 1 to 16 and random stall gaps. The collapsed stacks and the call list must
+# equal the executor's exactly, with no resynchronisation. The entry rule set is swept on programs without tail
+# calls or recursion, the shapes it is defined to be exact on.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/stacks/stacks_sweep.py %foldsim_tools/foldsim_profile_stacks.py %t --seeds 1 | FileCheck %s
+# CHECK-NOT: DIFFERS
+# CHECK: stacks sweep: 96 of 96 cases exact

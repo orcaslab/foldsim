@@ -1,0 +1,56 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE (--lift-counters cut, C5): a read-out counter's readout is
+# cut (the target reads zero where it read the counter: a trade-off the user
+# asks for) and the counter, dead now, is lifted as a dead one, so it leaves
+# the links. prof_cut's leaf reads its counter perf out onto a status port,
+# its top its counter reads; both reach the output by selections alone. The
+# cut build matches its reference (the RTL with the readouts zeroed by hand:
+# CUT_REF) at every token, and its profile holds the values the reference's
+# registers have, for every instance, with one copy and with three chained
+# copies under bubbles: exact as watch. The counts equal watch's on the same
+# inputs (cut changes no count). The frame is the frame of the cut target without --profile (CUT_REF: here
+# II 9, where the target with its readouts, and watch, have 10: the status links are gone).
+# A readout that feeds a count (through a status register: REFUSE) is
+# refused by name.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_cut
+# RUN: foldsim --srcs top.f --define CUT_REF --top Top --out %t/plain --static Leaf > %t/plain.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/plain/schedule.txt | head -1 > %t/plain.ii
+# RUN: foldsim --srcs top.f --top Top --out %t/cut --static --profile --lift-counters cut Leaf > %t/cut.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/cut/schedule.txt | head -1 | cmp - %t/plain.ii
+# RUN: %python -c "import json,sys; [print(f['label'], f['kind'], f['rtl']) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields']]" %t/cut/foldsim_sim.json | FileCheck %s --check-prefix=CUT
+# RUN: %python -c "import json,sys; [print(e['rtl'], e.get('readout', '-')) for e in json.load(open(sys.argv[1]))]" %t/cut/profile_events.json | FileCheck %s --check-prefix=REPORT
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/cut/foldsim_sim.json --target target -o %t/cut/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DCUT_REF -I%t/cut -Mdir %t/cut/obj %S/Inputs/tb_prof_late.sv top.sv %t/cut/foldsim_sim.sv > %t/cut/build.log 2>&1
+# RUN: %t/cut/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=20 +mask=3 +dir=%t/cut | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/cut/foldsim_sim.json %t/cut/profile.hex -o %t/cut/sim.csv
+# RUN: env LC_ALL=C sort %t/cut/ref.csv | cmp - %t/cut/sim.csv
+# RUN: grep -c ',perf,cnt,' %t/cut/sim.csv
+# The same inputs with watch: the same counts (kind reg there, cnt here).
+# RUN: foldsim --srcs top.f --top Top --out %t/watch --static --profile --lift-counters watch Leaf > %t/watch.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/watch/schedule.txt | head -1 | FileCheck %s --check-prefix=WII
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/watch/foldsim_sim.json --target target -o %t/watch/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/watch -Mdir %t/watch/obj %S/Inputs/tb_prof_late.sv top.sv %t/watch/foldsim_sim.sv > %t/watch/build.log 2>&1
+# RUN: %t/watch/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=20 +mask=3 +dir=%t/watch | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/watch/foldsim_sim.json %t/watch/profile.hex -o %t/watch/sim.csv
+# RUN: sed 's/,reg,/,cnt,/' %t/watch/sim.csv | env LC_ALL=C sort > %t/watch/norm.csv
+# RUN: env LC_ALL=C sort %t/cut/sim.csv | cmp - %t/watch/norm.csv
+# Three chained copies under bubbles.
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --profile --lift-counters cut --bubbles --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/nest.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/nest/foldsim_sim.json --target target -o %t/nest/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DCUT_REF -I%t/nest -Mdir %t/nest/obj %S/Inputs/tb_prof_late.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build.log 2>&1
+# RUN: %t/nest/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=50 +stall=20 +mask=3 +phase=1 +dir=%t/nest | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nest/foldsim_sim.json %t/nest/profile.hex -o %t/nest/sim.csv
+# RUN: env LC_ALL=C sort %t/nest/ref.csv | cmp - %t/nest/sim.csv
+# RUN: test -s %t/nest/sim.csv
+# RUN: not foldsim --src top.sv --define REFUSE --top Top --out %t/ref --static --profile --lift-counters cut Leaf > %t/ref.log 2>&1
+# RUN: FileCheck %s --check-prefix=REFUSE < %t/ref.log
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# CUT-DAG: perf cnt perf
+# CUT-DAG: hits cnt hits
+# CUT-DAG: reads cnt reads
+# REPORT-DAG: perf cut
+# REPORT-DAG: reads cut
+# REPORT-DAG: hits -
+# REFUSE: foldsim-lift-counters cut: the readout of {{.*}}perf feeds the count of {{.*}}echo: cutting it would change that count (not exact); use watch
+# WII: II = 10

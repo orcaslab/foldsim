@@ -1,0 +1,55 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C9 (b): a monitor bound by the tap file (Driver/Inputs/monitor: monitors.toml binds hs_mon.sv's
+# HsMon, ordinary SV, to every Leaf and to the Top of a design no monitor is written into). The driver instantiates
+# it in the module's source copy (<out>/events_src) as foldsim_obs_mod__<label>, with the module's expressions on
+# its inputs; flattened into the module, its named registers are observers and its assert is one (C9 a), folded
+# with the class. Three references: (1) the decoded stream equals the unfolded models' observers at every sample
+# and instance; (2) the monitor's own observers equal the RTL's (events_src, the monitors in it, run as the
+# target, its assert off; refgen --rename to the RTL's generate names; the assert's observers, which the passes
+# make, left out);
+# (3) its assert's failures and first failing cycle equal Verilator's (--assert) report of that RTL. One copy with
+# stalls and a held stream, two copies with bubbles. The build's check: without its observers (the monitors with
+# them), the models are the plain build's.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/../Driver/Inputs/monitor/top.sv --top Top --out %t/one --static --events %S/../Driver/Inputs/monitor/monitors.toml Leaf > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/one.log
+# SAME: profile check: observers removed, the models are the build's without --profile
+# RUN: FileCheck %s --check-prefix=SRC < %t/one/events_src/top.sv
+# SRC: HsMon foldsim_obs_mod__hs (.clk(clk), .rst(rst), .valid(v), .ready(r), .data(d));
+# SRC: HsMon #(.W(8)) foldsim_obs_mod__pair (.clk(clk), .rst(rst), .valid(v[0]), .ready(v[1]), .data({qs[0], qs[1]}));
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/\.foldsim_obs_mod__\([a-z]*\)\.foldsim_obs/.foldsim_obs_mod__\12Ffoldsim_obs/g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/one/ref.svh > %t/one/ref_dump.svh
+# RUN: firtool --format=mlir %t/one/models.mlir --preserve-values=named -o %t/one/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_events.sv %t/one/target.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=7 +stall=20 +pstall=30 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: grep -c 'foldsim_obs_mod__hs,xfers,acc' %t/one/sim.csv
+# (2) The RTL with its monitors, as the target: the monitor's own observers.
+# RUN: mkdir -p %t/one/rtl && %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --rename 'u_(\d+)=u[\1]' --target target -o %t/one/rtl/all.svh
+# RUN: grep -v a_stable %t/one/rtl/all.svh > %t/one/rtl/ref_dump.svh
+# RUN: %verilator --binary --timing --no-assert -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one/rtl -Mdir %t/one/rtl/obj %S/Inputs/tb_prof_events.sv %t/one/events_src/top.sv %S/../Driver/Inputs/monitor/hs_mon.sv %t/one/foldsim_sim.sv > %t/one/rtl/build.log 2>&1
+# RUN: %t/one/rtl/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=7 +stall=20 +pstall=30 +dir=%t/one/rtl | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/rtl/profile.hex -o %t/one/rtl/sim.csv
+# RUN: grep -v a_stable %t/one/rtl/sim.csv > %t/one/rtl/sim_mon.csv
+# RUN: env LC_ALL=C sort %t/one/rtl/ref.csv | cmp - %t/one/rtl/sim_mon.csv
+# (3) Its assert, against Verilator's report of the RTL.
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --top-module tb -Mdir %t/vl %t/one/events_src/top.sv %S/../Driver/Inputs/monitor/hs_mon.sv %S/../Driver/Inputs/assert/tb_ref.sv > %t/vl.log 2>&1
+# RUN: %t/vl/Vtb +verilator+error+limit+1000000 > %t/vl.txt 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py asserts --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/vl.txt --like %t/one/asserts.csv | diff - %t/one/asserts.csv
+# RUN: FileCheck %s --check-prefix=ASSERTS < %t/one/asserts.csv
+# ASSERTS: logic,foldsim_obs_mod__pair,a_stable,assert,{{[1-9][0-9]*}},{{[0-9]+}}
+# ASSERTS: u_3.l,foldsim_obs_mod__hs,a_stable,assert,{{[1-9][0-9]*}},{{[0-9]+}}
+#
+# RUN: foldsim --src %S/../Driver/Inputs/monitor/top.sv --top Top --out %t/two --static --bubbles --copies Leaf:2 --events %S/../Driver/Inputs/monitor/monitors.toml Leaf > %t/two.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/two/foldsim_sim.json --target target -o %t/two/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/\.foldsim_obs_mod__\([a-z]*\)\.foldsim_obs/.foldsim_obs_mod__\12Ffoldsim_obs/g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/two/ref.svh > %t/two/ref_dump.svh
+# RUN: firtool --format=mlir %t/two/models.mlir --preserve-values=named -o %t/two/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/two -Mdir %t/two/obj %S/Inputs/tb_prof_events.sv %t/two/target.sv %t/two/foldsim_sim.sv > %t/two/build.log 2>&1
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=3 +bubble=60 +stall=20 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py asserts --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/vl.txt --like %t/two/asserts.csv | diff - %t/two/asserts.csv
+# CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0

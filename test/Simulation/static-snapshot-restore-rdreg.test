@@ -1,0 +1,55 @@
+# REQUIRES: verilator, profile
+# State restore (C10): which register a memory is read through comes from its
+# read port's structure. Each of three dual-port RAMs of depth 2 (in a class)
+# is read through an address register of one bit. Above them sits 1-bit
+# state the model has not by name: a wire tied to 0, which the design's
+# simulation keeps as a variable. Under --snapshot-restore the hold pass
+# (foldsim-restore-prime) reads each RAM again in the hold cycle, because its
+# address is logic of registers' next values. Its report names those
+# registers (`#through`: raddr_r). The map takes the memory as read through
+# them when every one is in the map by name. It does not search the state
+# left over for a register of the address's width, which here would be the
+# tied wire, and which was ambiguous on Vortex (cp_mem_busy and its
+# neighbours). The round trip is then exact: the snapshot, the restore from
+# it and from the design, and a second hold after the restore.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_rdreg
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --bubbles --snapshot-port --snapshot-restore Cell > %t/g.log 2>&1
+# RUN: FileCheck %s --check-prefix=REPORT < %t/g/restore_prime.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --rehold 20 --gen %t/g --work %t/g/w --verilator %verilator --at 5,61 --window 30 --cycles 150 --seed 3 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s
+# RUN: FileCheck %s --check-prefix=MAP < %t/g/w/map.json
+# REPORT: "#through": {
+# REPORT: "ram/ram": [
+# REPORT-NEXT: "ram/raddr_r"
+# REPORT: "ram/ram": "reread"
+# MAP: "other_state": [
+# MAP-NEXT: [
+# MAP-NEXT: "hub.tied_busy"
+# MAP: "model_reads": [
+# MAP: "memory": "ram/ram",
+# MAP: "unnamed": []
+# CHECK-NOT: REFUSED
+# CHECK: at 5: READOUT-MATCH
+# CHECK-NEXT: at 5: STATE-MATCH
+# CHECK-NEXT: at 5: REPLAY-MATCH 30 cycles
+# CHECK-NEXT: at 5: end: STATE-MATCH
+# CHECK-NEXT: at 5: restore words: MATCH
+# CHECK-NEXT: at 5: restore from the snapshot: RESTORE-MATCH 145 cycles
+# CHECK-NEXT: at 5: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# CHECK-NEXT: at 5: rehold at 25 (restored): READOUT-MATCH
+# CHECK-NEXT: at 5: rehold at 25 (unbroken): READOUT-MATCH
+# CHECK-NEXT: at 5: rehold at 25: SAME-STATE, STATE-MATCH
+# CHECK-NEXT: at 5: rehold at 25: REPLAY-MATCH 30 cycles
+# CHECK-NEXT: at 5: rehold at 25: end: STATE-MATCH
+# CHECK-NEXT: at 5: restore from the design: RESTORE-MATCH 145 cycles
+# CHECK-NEXT: at 5: restore from the design: end: SAME-STATE, STATE-MATCH
+# CHECK: at 61: restore from the snapshot: RESTORE-MATCH 89 cycles
+# CHECK-NEXT: at 61: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# CHECK-NEXT: at 61: rehold at 81 (restored): READOUT-MATCH
+# CHECK-NEXT: at 61: rehold at 81 (unbroken): READOUT-MATCH
+# CHECK-NEXT: at 61: rehold at 81: SAME-STATE, STATE-MATCH
+# CHECK-NEXT: at 61: rehold at 81: REPLAY-MATCH 30 cycles
+# CHECK-NEXT: at 61: rehold at 81: end: STATE-MATCH
+# CHECK-NEXT: at 61: restore from the design: RESTORE-MATCH 89 cycles
+# CHECK-NEXT: at 61: restore from the design: end: SAME-STATE, STATE-MATCH
+# CHECK-NOT: MISMATCH
+# CHECK-NOT: DIFFER

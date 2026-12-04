@@ -1,0 +1,51 @@
+# FOLDSIM_PROFILE C7: top.sv's triggers and events, from a tap file (top.sv with TAP defined carries none).
+[[trigger]]
+module = "Leaf"
+name = "win"
+start = "v && d == 4'd5"
+stop = "d == 4'd9"
+
+[[trigger]]
+module = "Leaf"
+name = "early"
+cycles = "3:40"
+
+[[event]]
+module = "Leaf"
+expr = "v & r"
+label = "fire_w"
+trigger = "win"
+
+[[event]]
+module = "Leaf"
+expr = "d"
+label = "d_max"
+kind = "max"
+trigger = "win"
+
+[[event]]
+module = "Leaf"
+expr = "d"
+label = "d_min"
+kind = "min"
+trigger = "win"
+
+[[event]]
+module = "Leaf"
+expr = "d"
+label = "d_val"
+kind = "identity"
+trigger = "win"
+
+[[event]]
+module = "Leaf"
+expr = "d"
+label = "d_hist"
+kind = "histogram:3,7"
+trigger = "win"
+
+[[event]]
+module = "Leaf"
+expr = "v"
+label = "vv"
+trigger = "early"

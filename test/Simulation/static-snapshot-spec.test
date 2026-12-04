@@ -1,0 +1,106 @@
+# REQUIRES: verilator, profile
+# C10: holding a simulator whose environment speculates (design D's recipe: --axi-spec, also --announced-env and
+# --lane-scan). With spec groups an AXI port's R/AR/AW/W inputs are offered for target cycle t before the fires
+# (rvalid & rready) of the D cycles before are known: a token holds a value for each combination of them, and the
+# simulator loads the one its own fires chose. So at a hold of F frames the tokens of frames F+1.. may already sit in
+# its input queues (shown below: <input>_held of every member is 1, at II 2 it is 2), with the values of fires that
+# never happen beside the one that will. The question: is the held state past F
+# committed? It is not in the state at all: those queues are the sequencer's, not the target's, a frame's value is
+# loaded only when the frame starts (and the hold starts none past F), and the value a frame loads is chosen by its
+# own committed fires. Checked here end to end: Driver/Inputs/snapshot_spec (an AXI read port under back-pressure,
+# its beats folded into four Lane instances in turn, lane-scan's glue, a RAM a lane) in the replay harness, whose
+# environment is closed-loop and speculates as the kernel's endpoints do (foldsim_replay.cpp +spec, from
+# <out>/snapshot_spec.json), with stalls, bubbles, late answers (+late: an offer held back after it may be made) and
+# announcements left out (+soonless): at each F the simulator holds with exactly F frames (HELD-MATCH), its readout
+# is its state (READOUT-MATCH), that state is the design's own at F under the stimulus the run resolved (STATE-MATCH),
+# the design loaded with it replays the simulator's outputs (REPLAY-MATCH) and ends in the design's state (end:
+# STATE-MATCH); the whole run's outputs are the design's. F: 0, cycles next to each other, the one before the last.
+# - a2: D's recipe (--axi-spec=2, lane-scan, zero-latency links and chains) with --announced-env, II 4;
+# - d1: --axi-spec=1, the readout on the profile stream (--profile: kind 6), II 5;
+# - ii: --axi-spec=2 --announced-env, short lead, unstaged environment, Lane in 4 copies: II 2, two frames' tokens
+#   queued at the hold (frames decided before they load).
+# - pc: no spec groups, Lane in 4 copies, each lane's seed a constant (CONST_SEED), held up to the run's end. With
+#   copies Lane's register s is also the copy's output port s (`output logic s` written in always_ff): the fold names
+#   the register s_state (its store's `sim`), else the emitted Verilog gives the name to the port and a read of the
+#   simulator by name (the back door, the map) took the port's next value for the register's. A constant seed is an
+#   input port the design's harness sees keep a value written to it: an instance's input port is no state
+#   (snapshot_map.json's `inputs`), else the map took it for the read register of Lane's RAM. F = 299 and 300, the
+#   last frames of a 300-cycle run whose outputs are registers' (every output of the run leaves before frame 299
+#   ends): the run goes on to the hold. F beyond the run: refused by name.
+# The outputs of the reset's cycles (power-up values) are not compared (--skip 4).
+# Control: the design on the stimulus of an environment that never learns a fire (every member the value offered for
+# no fire) differs from the simulator's run, so a frame that loaded another fire's value would show.
+# Refused by name: --snapshot-restore with spec groups (a restored simulator would choose its first D frames' values
+# by its reset's fires, not the run's). Without the snapshot switches no snapshot_spec.json is written.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_spec
+# RUN: foldsim --srcs top.f --top Top --out %t/a2 --static --bubbles --profile-self --axi-spec=2 --announced-env --lane-scan --zero-latency-links --zero-latency-chains --hold-at --snapshot-port Lane > %t/a2.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/a2.log
+# RUN: FileCheck %s --check-prefix=SPEC < %t/a2/snapshot_spec.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/a2 --work %t/a2/w --verilator %verilator --hold-at --at 0,1,2,37,38,150,298 --window 40 --cycles 300 --seed 3 --stall 20 --bubble 20 --late 30:12 --soonless 30 --skip 4 --reset rst:4 top.sv | FileCheck %s
+# RUN: grep -c '^R m_r[a-z]*_held 1$' %t/a2/w/sim_150.txt | FileCheck %s --check-prefix=HELD1
+# RUN: %python %S/Inputs/spec_lane_control.py %foldsim_tools %t/a2/foldsim_sim.json %t/a2/w 300
+# RUN: tail -n +5 %t/a2/w/sim.trace > %t/a2/w/sim5.trace
+# RUN: tail -n +5 %t/a2/w/ref.trace | cmp - %t/a2/w/sim5.trace
+# RUN: tail -n +5 %t/a2/w/lane0.trace | not cmp - %t/a2/w/sim5.trace
+# RUN: foldsim --srcs top.f --top Top --out %t/d1 --static --bubbles --profile --profile-self --axi-spec=1 --hold-at --snapshot-port Lane > %t/d1.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/d1 --work %t/d1/w --verilator %verilator --hold-at --at 0,3,37,150,298 --window 40 --cycles 300 --seed 5 --stall 25 --bubble 25 --late 40:20 --skip 4 --reset rst:4 top.sv | FileCheck %s --check-prefix=SOME
+# RUN: foldsim --srcs top.f --top Top --out %t/ii --static --bubbles --profile-self --axi-spec=2 --announced-env --short-lead --unstaged-env --zero-latency-links --copies Lane:4 --hold-at --snapshot-port Lane > %t/ii.log 2>&1
+# RUN: FileCheck %s --check-prefix=II2 < %t/ii.log
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/ii --work %t/ii/w --verilator %verilator --hold-at --at 0,3,37,150,298 --window 40 --cycles 300 --seed 7 --stall 25 --bubble 25 --late 40:20 --soonless 50 --skip 4 --reset rst:4 top.sv | FileCheck %s --check-prefix=SOME
+# RUN: grep -c '^R m_r[a-z]*_held 2$' %t/ii/w/sim_150.txt | FileCheck %s --check-prefix=HELD2
+# RUN: foldsim --srcs top.f --top Top --out %t/pc --define CONST_SEED --static --bubbles --profile-self --copies Lane:4 --hold-at --snapshot-port Lane > %t/pc.log 2>&1
+# RUN: FileCheck %s --check-prefix=PCSIM < %t/pc/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/pc --work %t/pc/w --verilator %verilator --hold-at --at 0,37,150,299,300 --window 40 --cycles 300 --seed 7 --stall 25 --bubble 25 --skip 4 --define CONST_SEED --reset rst:4 top.sv | FileCheck %s --check-prefix=PC
+# RUN: not grep seed %t/pc/w/classified.txt
+# RUN: not python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/pc --work %t/pc/w2 --verilator %verilator --hold-at --at 150,301 --cycles 300 --define CONST_SEED --reset rst:4 top.sv 2>&1 | FileCheck %s --check-prefix=BEYOND
+# Refusals, and nothing written without the snapshot switches.
+# RUN: not foldsim --srcs top.f --top Top --out %t/rs --static --bubbles --axi-spec=2 --snapshot-restore Lane 2>&1 | FileCheck %s --check-prefix=RESTORE
+# RUN: foldsim --srcs top.f --top Top --out %t/plain --static --bubbles --axi-spec=2 Lane > %t/plain.log 2>&1
+# RUN: not test -e %t/plain/snapshot_spec.json
+# LOG: lane-scan: cell Top_lane_Lane
+# LOG: II = 4
+# II2: II = 2
+# SPEC: "depth": 2
+# SPEC: "select": "m_rready"
+# SPEC: "valid": "m_rvalid"
+# HELD1: 5
+# HELD2: 5
+# RESTORE: --snapshot-restore with spec groups (--axi-spec, --spec-groups): not supported
+# CHECK: RESOLVED 300 cycles: {{[1-9][0-9]*}} fires, {{[1-9][0-9]*}} cycles whose offered value is not the first
+# CHECK-NEXT: at 0: HELD-MATCH HELD at 0 frames
+# CHECK-NEXT: at 0: READOUT-MATCH
+# CHECK-NEXT: at 0: STATE-MATCH
+# CHECK-NEXT: at 0: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 0: end: STATE-MATCH
+# CHECK-NEXT: at 1: HELD-MATCH HELD at 1 frames
+# CHECK: at 2: HELD-MATCH HELD at 2 frames
+# CHECK: at 37: HELD-MATCH HELD at 37 frames
+# CHECK-NEXT: at 37: READOUT-MATCH
+# CHECK-NEXT: at 37: STATE-MATCH
+# CHECK-NEXT: at 37: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 37: end: STATE-MATCH
+# CHECK-NEXT: at 38: HELD-MATCH HELD at 38 frames
+# CHECK: at 150: HELD-MATCH HELD at 150 frames
+# CHECK: at 298: HELD-MATCH HELD at 298 frames
+# CHECK-NEXT: at 298: READOUT-MATCH
+# CHECK-NEXT: at 298: STATE-MATCH
+# CHECK-NEXT: at 298: REPLAY-MATCH 2 cycles
+# CHECK-NEXT: at 298: end: STATE-MATCH
+# CHECK-NOT: MISMATCH
+# SOME: RESOLVED 300 cycles: {{[1-9][0-9]*}} fires, {{[1-9][0-9]*}} cycles whose offered value is not the first
+# SOME-COUNT-5: HELD-MATCH
+# SOME-NOT: MISMATCH
+# PCSIM: "sim": "s_state"
+# PC: at 0: HELD-MATCH
+# PC: at 37: HELD-MATCH
+# PC: at 150: HELD-MATCH
+# PC: at 299: HELD-MATCH HELD at 299 frames
+# PC-NEXT: at 299: READOUT-MATCH 34 values
+# PC-NEXT: at 299: STATE-MATCH
+# PC-NEXT: at 299: REPLAY-MATCH 1 cycles
+# PC-NEXT: at 299: end: STATE-MATCH
+# PC-NEXT: at 300: HELD-MATCH HELD at 300 frames
+# PC-NEXT: at 300: READOUT-MATCH 34 values
+# PC-NEXT: at 300: STATE-MATCH
+# PC-NOT: MISMATCH
+# BEYOND: --at 301: beyond the run's 300 cycles

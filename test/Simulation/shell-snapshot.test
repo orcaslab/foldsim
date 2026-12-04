@@ -1,0 +1,88 @@
+# REQUIRES: verilator, profile
+# C10 through the kernel: a state snapshot taken as a runtime would. shell-profile-stall.test's kernel (Kern around
+# prof_chain.sv, the control endpoint's run) with --hold-at and --snapshot-port (and --profile-stall, the ring): the
+# host (shell/test/foldsim_snap) sets PROF_HOLD_AT and enable, starts the run and, at each F (target cycles since
+# the simulator's reset; `+N`: the go cycle + N - 1), sees the simulator held with exactly F frames started (and
+# staying so), starts the readout (PROF_SNAP_CTRL) and drains the stream, then moves the hold on. Sampling is on at
+# every target cycle (mask 0) while the host drains slowly, so --profile-stall holds the target too (its bubbles
+# land mid-frame; the hold at F only at a frame boundary). The readout's words come on the profile stream as records
+# of kind 6 between the counter rows' records: through the FIFO (MMIO pops), then through the ring in device memory
+# (2^9 words, wrapping).
+# - foldsim_profile.py snapshot decodes each sweep (its records in order, at F frames).
+# - snap_replay.py: each snapshot is the RTL's own state at F (STATE-MATCH: Kern's registers, the leaves', the
+#   observers the design names), and differs from the RTL's at F - 1 and F + 1 (OFF-BY-ONE-MISMATCH); the RTL from
+#   random contents loaded with it replays the window to the next F (REPLAY-MATCH; end STATE-MATCH) and ends in the
+#   state the kernel itself read out at the next F (SIM-STATE-MATCH).
+# - The counter rows of the same stream are exact (as in shell-profile-stall.test): the readout's records do not
+#   disturb the drain's.
+# - Without --hold-at and --snapshot-port the kernel has neither (HOLD_CTRL / SNAP_CTRL PRESENT clear:
+#   shell-profile-stall.test's kernel is unchanged, its VH has neither define).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/st --static --profile --profile-stall --bubbles --profile-ring --hold-at --snapshot-port --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/st.log 2>&1
+# RUN: FileCheck %s --check-prefix=VH < %t/st/foldsim_sim.vh
+# RUN: %python -c "import json, sys; s = [x for x in json.load(open(sys.argv[1]))['profile']['sources'] if x['kind'] == 6]; print(len(s), s[0]['words'], s[0]['chunk'], s[0]['frames'])" %t/st/foldsim_sim.json | FileCheck %s --check-prefix=SRC
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/st -o %t/st/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/st/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_snap/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_PROF_RING_MASTERS=1" --Mdir %t/st/obj -o ../host > %t/st/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/st/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/st/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/st -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/st/ref > %t/st/ref.log 2>&1
+#
+# Through the FIFO.
+# RUN: mkdir -p %t/st/fifo
+# RUN: %t/st/host %t/st/fifo --at +40,+77,+150,+151 --mask 0 2>&1 | FileCheck %s --check-prefix=HOST
+# RUN: %foldsim_tools/foldsim_profile.py snapshot --json %t/st/foldsim_sim.json %t/st/fifo/profile.bin --sweep 3 -o %t/st/fifo/last.txt 2>&1 | FileCheck %s --check-prefix=SWEEP
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/st --work %t/st/fifo/r --run %t/st/fifo/run.txt --stream %t/st/fifo/profile.bin -f prof_chain.f | FileCheck %s --check-prefix=REPLAY
+# RUN: %t/st/ref/Vtb +run=%t/st/fifo/prof_run.txt +out=%t/st/fifo/ref > %t/st/fifo/ref.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/st/foldsim_sim.json %t/st/fifo/profile.bin -o %t/st/fifo/sim.csv
+# RUN: env LC_ALL=C sort %t/st/fifo/ref.csv > %t/st/fifo/ref.s
+# RUN: env LC_ALL=C sort %t/st/fifo/ref_edge.csv > %t/st/fifo/edge.s
+# RUN: env LC_ALL=C comm -23 %t/st/fifo/sim.csv %t/st/fifo/edge.s | cmp %t/st/fifo/ref.s -
+#
+# Through the ring (2^9 words), other cycles (+2: just after the go cycle; at the go cycle itself the
+# design is idle, its state that of the cycle before, so the off-by-one control could not tell them apart).
+# RUN: mkdir -p %t/st/ring
+# RUN: %t/st/host %t/st/ring --at +2,+33,+120 --mask 0 --ring 9 2>&1 | FileCheck %s --check-prefixes=HOST,RING
+# (The ring's replays from a run-length stimulus, `<hex>*<n>` lines: the harness's reference run from the reset with
+# its preroll and two dumps, as a run of 10^9 cycles needs; the same stimulus written both ways is the same.)
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/st --work %t/st/ring/r --run %t/st/ring/run.txt --stream %t/st/ring/profile.bin -f prof_chain.f --rle | FileCheck %s --check-prefix=REPLAY
+# RUN: grep -c '\*' %t/st/ring/r/stim.hex | FileCheck %s --check-prefix=RLE
+# RUN: %foldsim_tools/foldsim_snapshot.py stim --sim-json %t/st/foldsim_sim.json --cycles 300 --set rst=1:0:64 --set go=1:100:101 --set host_req_data=7:90:95 -o %t/st/ring/plain.hex
+# RUN: %foldsim_tools/foldsim_snapshot.py stim --rle --sim-json %t/st/foldsim_sim.json --cycles 300 --set rst=1:0:64 --set go=1:100:101 --set host_req_data=7:90:95 -o %t/st/ring/rle.hex
+# RUN: %python -c "import sys; sys.stdout.write(''.join((h + '\n') * int(n or 1) for h, _, n in (l.strip().partition('*') for l in open(sys.argv[1]) if l.strip())))" %t/st/ring/rle.hex > %t/st/ring/rle_expanded.hex
+# RUN: cmp %t/st/ring/plain.hex %t/st/ring/rle_expanded.hex
+# RUN: %t/st/ref/Vtb +run=%t/st/ring/prof_run.txt +out=%t/st/ring/ref > %t/st/ring/ref.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/st/foldsim_sim.json %t/st/ring/profile.bin -o %t/st/ring/sim.csv
+# RUN: env LC_ALL=C sort %t/st/ring/ref.csv > %t/st/ring/ref.s
+# RUN: env LC_ALL=C sort %t/st/ring/ref_edge.csv > %t/st/ring/edge.s
+# RUN: env LC_ALL=C comm -23 %t/st/ring/sim.csv %t/st/ring/edge.s | cmp %t/st/ring/ref.s -
+#
+# VH: `define FOLDSIM_PROF_TICK_BITS 16
+# VH-NEXT: `define FOLDSIM_PROF_HOLD
+# VH-NEXT: `define FOLDSIM_PROF_HOLD_AT
+# VH-NEXT: `define FOLDSIM_PROF_SNAP
+# SRC: 1 26 64 True
+# RLE: {{^[1-9][0-9]*$}}
+# HOST: HOLD_CTRL 0x4 (present 1), SNAP_CTRL 0x4 (present 1)
+# HOST: at [[F1:[0-9]+]]: held, frames [[F1]] then [[F1]] (exact); readout done
+# HOST-NEXT: at [[F2:[0-9]+]]: held, frames [[F2]] then [[F2]] (exact); readout done
+# HOST-NEXT: at [[F3:[0-9]+]]: held, frames [[F3]] then [[F3]] (exact); readout done
+# RING: ring of 2^9 words: {{[0-9]+}} words read, {{[1-9][0-9]*}} wraps
+# HOST: lost 0
+# HOST-NEXT: PASSED
+# SWEEP: snapshot: sweep 3 of 4: 26 words, at {{[0-9]+}} frames
+# REPLAY: at [[F1:[0-9]+]]: STATE-MATCH 21 registers
+# REPLAY-NEXT: at [[F1]]: REPLAY-MATCH
+# REPLAY-NEXT: at [[F1]]: end: STATE-MATCH 21 registers
+# REPLAY: at [[F1]]: end: SIM-STATE-MATCH 21 registers
+# REPLAY-NEXT: at [[F1]]: against the RTL at {{[0-9]+}}: OFF-BY-ONE-MISMATCH
+# REPLAY-NEXT: at [[F1]]: against the RTL at {{[0-9]+}}: OFF-BY-ONE-MISMATCH
+# REPLAY: at [[F2:[0-9]+]]: STATE-MATCH 21 registers
+# REPLAY-NEXT: at [[F2]]: REPLAY-MATCH
+# REPLAY-NEXT: at [[F2]]: end: STATE-MATCH 21 registers
+# REPLAY: at [[F2]]: end: SIM-STATE-MATCH 21 registers
+# REPLAY: at [[F3:[0-9]+]]: STATE-MATCH 21 registers
+# REPLAY-NEXT: at [[F3]]: REPLAY-MATCH
+# REPLAY-NEXT: at [[F3]]: end: STATE-MATCH 21 registers
+# REPLAY-NOT: {{MISMATCH|NOT TOLD|FAILED}}
+# REPLAY: PASSED

@@ -1,0 +1,78 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C6 end to end: the trace records of Driver/Inputs/trace_rec (SV attributes foldsim_kind = "trace" /
+# "field:<record>": two records of the class Leaf, one of the top) leave the folded simulator on the profile stream
+# (kind 2, a source per copy and record) and, decoded by foldsim_trace.py, equal the unfolded target's records (the
+# models exported with firtool) at every target cycle and instance: with --profile-stall exact under stalled
+# channels, bubbles and a held stream; target cycles that wrap many times (4 to 6 tick bits, by marks at T = 0);
+# one instance, three copies, interleaved copies. Without the stall a full queue drops entries: the decoder refuses
+# the stream by name, and with --lossy dates the records after the loss modulo 2^Wt only. The frame is the frame
+# of the same build without --profile.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/trace_rec
+# RUN: foldsim --srcs top.f --top Top --out %t/st --static --bubbles --profile --profile-stall --profile-tick-bits 6 Leaf > %t/st.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/stp --static --bubbles Leaf > %t/stp.log 2>&1
+# RUN: grep -o "II = [0-9]*" %t/st.log > %t/st.ii && grep -o "II = [0-9]*" %t/stp.log | cmp - %t/st.ii
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/st/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/st/trace_ref.svh
+# RUN: firtool --format=mlir %t/st/models.mlir --preserve-values=named -o %t/st/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/st -Mdir %t/st/obj %S/Inputs/tb_trace_rec.sv %t/st/target.sv %t/st/foldsim_sim.sv > %t/st/build.log 2>&1
+# RUN: %t/st/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +bubble=20 +pstall=60 +dir=%t/st | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/st/foldsim_sim.json %t/st/profile.hex -o %t/st/sim.csv
+# RUN: env LC_ALL=C sort %t/st/ref.csv | cmp - %t/st/sim.csv
+# RUN: test -s %t/st/sim.csv
+# RUN: %t/st/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=40 +pstall=85 +dir=%t/st | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/st/foldsim_sim.json %t/st/profile.hex -o %t/st/sim.csv
+# RUN: env LC_ALL=C sort %t/st/ref.csv | cmp - %t/st/sim.csv
+#
+# Three copies of seven instances, 5 tick bits.
+# RUN: foldsim --srcs top.f --top Top --out %t/c3 --static --bubbles --profile --profile-stall --profile-tick-bits 5 --define N=7 --copies Leaf:3 Leaf > %t/c3.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/c3p --static --bubbles --define N=7 --copies Leaf:3 Leaf > %t/c3p.log 2>&1
+# RUN: grep -o "II = [0-9]*" %t/c3.log > %t/c3.ii && grep -o "II = [0-9]*" %t/c3p.log | cmp - %t/c3.ii
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/c3/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/c3/trace_ref.svh
+# RUN: firtool --format=mlir %t/c3/models.mlir --preserve-values=named -o %t/c3/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/c3 -Mdir %t/c3/obj %S/Inputs/tb_trace_rec.sv %t/c3/target.sv %t/c3/foldsim_sim.sv > %t/c3/build.log 2>&1
+# RUN: %t/c3/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 +bubble=10 +pstall=70 +dir=%t/c3 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/c3/foldsim_sim.json %t/c3/profile.hex -o %t/c3/sim.csv
+# RUN: env LC_ALL=C sort %t/c3/ref.csv | cmp - %t/c3/sim.csv
+#
+# Interleaved copies; one instance at 4 tick bits.
+# RUN: foldsim --srcs top.f --top Top --out %t/c2i --static --bubbles --profile --profile-stall --define N=9 --copies Leaf:2 --interleave-copies Leaf > %t/c2i.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/c2i/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/c2i/trace_ref.svh
+# RUN: firtool --format=mlir %t/c2i/models.mlir --preserve-values=named -o %t/c2i/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/c2i -Mdir %t/c2i/obj %S/Inputs/tb_trace_rec.sv %t/c2i/target.sv %t/c2i/foldsim_sim.sv > %t/c2i/build.log 2>&1
+# RUN: %t/c2i/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +stall=10 +pstall=30 +dir=%t/c2i | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/c2i/foldsim_sim.json %t/c2i/profile.hex -o %t/c2i/sim.csv
+# RUN: env LC_ALL=C sort %t/c2i/ref.csv | cmp - %t/c2i/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/n1 --static --bubbles --profile --profile-stall --profile-tick-bits 4 --define N=1 Leaf > %t/n1.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/n1/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/n1/trace_ref.svh
+# RUN: firtool --format=mlir %t/n1/models.mlir --preserve-values=named -o %t/n1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/n1 -Mdir %t/n1/obj %S/Inputs/tb_trace_rec.sv %t/n1/target.sv %t/n1/foldsim_sim.sv > %t/n1/build.log 2>&1
+# RUN: %t/n1/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +stall=40 +bubble=30 +pstall=80 +dir=%t/n1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --from 2 --json %t/n1/foldsim_sim.json %t/n1/profile.hex -o %t/n1/sim.csv
+# RUN: env LC_ALL=C sort %t/n1/ref.csv | cmp - %t/n1/sim.csv
+#
+# No stall, short queues: entries are dropped; refused by name, or dated modulo 2^Wt with --lossy (each record
+# still one of the target's).
+# RUN: foldsim --srcs top.f --top Top --out %t/ls --static --trace-depth 2 --profile-tick-bits 6 Leaf > %t/ls.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/ls/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/ls/trace_ref.svh
+# RUN: firtool --format=mlir %t/ls/models.mlir --preserve-values=named -o %t/ls/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/ls -Mdir %t/ls/obj %S/Inputs/tb_trace_rec.sv %t/ls/target.sv %t/ls/foldsim_sim.sv > %t/ls/build.log 2>&1
+# RUN: %t/ls/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +pstall=50 +dir=%t/ls | FileCheck %s --check-prefix=LOST
+# RUN: not %foldsim_tools/foldsim_trace.py decode --json %t/ls/foldsim_sim.json %t/ls/profile.hex 2>&1 | FileCheck %s --check-prefix=REFUSE
+# RUN: %foldsim_tools/foldsim_trace.py decode --lossy --sort --from 2 --json %t/ls/foldsim_sim.json %t/ls/profile.hex -o %t/ls/sim.csv
+# RUN: python3 %s.py %t/ls/ref.csv %t/ls/sim.csv 6 | FileCheck %s --check-prefix=SUBSET
+#
+# C7's trigger wires (`trg`, one bit) ride on the same live tap: a record's valid renamed to a trigger stays on
+# the copy's obs_live (the ev record's 103 bits + 1) and is no trace record; a wider one is refused by name.
+# RUN: sed -e 's/foldsim_obs_trv__st\b/foldsim_obs_trg__st/g' -e 's/foldsim_obs_trf__st_low/st_low_plain/g' %t/st/models.mlir > %t/trg.mlir
+# RUN: foldsim-opt %t/trg.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim profile profile-report=%t/trg.json})' -o %t/trg.sim.mlir > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=TRG < %t/trg.sim.mlir
+# RUN: FileCheck %s --check-prefix=TRGJSON < %t/trg.json
+# RUN: sed -e 's/foldsim_obs_trv__st\b/foldsim_obs_trg__st_v/g' -e 's/foldsim_obs_trf__st_low/foldsim_obs_trg__st_low/g' %t/st/models.mlir > %t/trgw.mlir
+# RUN: not foldsim-opt %t/trgw.mlir --pass-pipeline='builtin.module(foldsim-fold-static{module=Top sim=foldsim_sim profile})' -o /dev/null 2>&1 | FileCheck %s --check-prefix=TRGWIDE
+# TRG: out obs_live : i104
+# TRGJSON-NOT: "record": "st"
+# TRGWIDE: live wire foldsim_obs_trg__st_low: a record's valid, a trigger and an assert are one bit, a field is an integer
+# CHECK-NOT: MISMATCH
+# CHECK: MATCH 698 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# LOST: MATCH 698 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost {{[1-9][0-9]*}}
+# REFUSE: lost entries (its queue was full): later cycles are unknown
+# SUBSET: SUBSET {{[1-9][0-9]*}} records, {{[1-9][0-9]*}} dated modulo

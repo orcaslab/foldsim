@@ -1,0 +1,36 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE (--profile-self, C15): the simulator's own host cycles by
+# cause, one more record of the profile stream at the start of each sampled
+# frame. At every record the causes (a position of a frame, idle for an
+# input's token, for an output's room, the idle position with neither
+# wanting, a bubble) sum to the host cycles out of reset, and the busy ones
+# are II a frame started (prof_self_check.py); the observers' rows beside
+# them are exact as without it. With stalled channels and a held stream, and
+# with bubbles over three chained copies and nested sequencers.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_late
+# RUN: foldsim --srcs top.f --top Top --out %t/one --static --profile --profile-self Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_late.sv top.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +mask=15 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex | grep -v ',self,' > %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/one/full.csv 9 | FileCheck %s --check-prefix=SELF
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +mask=7 +stall=30 +pstall=20 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/one/full.csv 9 | FileCheck %s --check-prefix=SELF
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --profile --profile-self --bubbles --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/nest.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/nest/foldsim_sim.json --target target -o %t/nest/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/nest -Mdir %t/nest/obj %S/Inputs/tb_prof_late.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build.log 2>&1
+# RUN: %t/nest/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=3 +bubble=60 +burst=8 +dir=%t/nest | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nest/foldsim_sim.json %t/nest/profile.hex | grep -v ',self,' > %t/nest/sim.csv
+# RUN: env LC_ALL=C sort %t/nest/ref.csv | cmp - %t/nest/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/nest/foldsim_sim.json %t/nest/profile.hex -o %t/nest/full.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/nest/full.csv %t/nest/schedule.txt > %t/nest/self.txt
+# RUN: FileCheck %s --check-prefix=SELF < %t/nest/self.txt
+# RUN: FileCheck %s --check-prefix=BUBBLE < %t/nest/self.txt
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SELF: records; last T
+# SELF-SAME: closure+busy==II*T OK
+# BUBBLE: 'bubble': {{[1-9][0-9][0-9][0-9]}}

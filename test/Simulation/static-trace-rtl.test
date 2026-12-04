@@ -1,0 +1,36 @@
+# REQUIRES: verilator, profile
+# C6 against the RTL itself (image D6's check, D6/post_D6.py): a tap file's trace records (Inputs/trace_rec_tap.toml:
+# the target's ports a cycle, inp and outp, and a record of Leaf) decoded from the folded simulator's stream
+# (tb_trace_rec.sv, stalls and bubbles) are the design's own: its ports' records made its stimulus
+# (foldsim_snapshot.py ports), the design (the tap file's sources, <out>/events_src) run from its reset in the
+# design's harness (foldsim_replay.cpp) with every record read from its nets each cycle (foldsim_trace.py refgen
+# --vpi, the harness's +probe: foldsim_trc_<record>[_<field>]) gives the same records line for line, and its outputs
+# are the traced outputs. The cycles compared start after the reset (before it the simulator's registers are its
+# power-up values). A record's fields are named in the record only: Leaf's lf and the attribute record ev both
+# have a field pc (and acc), each named so (no pc_1).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/trace_rec
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --bubbles --profile --profile-stall --events %S/Inputs/trace_rec_tap.toml Leaf > %t/g.log 2>&1
+# RUN: %foldsim_tools/foldsim_trace.py refgen --json %t/g/foldsim_sim.json --target target --rename '^target\.logic\.=target.logic_0.' -o %t/g/trace_ref.svh
+# RUN: firtool --format=mlir %t/g/models.mlir --preserve-values=named -o %t/g/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTALL -I%t/g -Mdir %t/g/obj %S/Inputs/tb_trace_rec.sv %t/g/target.sv %t/g/foldsim_sim.sv > %t/g/build.log 2>&1
+# RUN: %t/g/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +bubble=20 +pstall=60 +dir=%t/g | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --json %t/g/foldsim_sim.json %t/g/profile.hex -o %t/g/sim_all.csv
+# RUN: cd %t/g && python3 %foldsim_tools/foldsim_snapshot.py ports --sim-json foldsim_sim.json --trace sim_all.csv --from 0 --to 700 --stim stim.rle --expect expect.txt
+# RUN: cd %t/g && python3 %foldsim_tools/foldsim_snapshot.py build ref --sim-json foldsim_sim.json --verilator %verilator --out ref events_src/top.sv
+# RUN: %foldsim_tools/foldsim_trace.py refgen --vpi --json %t/g/foldsim_sim.json --records inp,outp,lf --rename 'foldsim_obs_tr[vf]__=foldsim_trc_' --rename 'g_(\d+)=g[\1]' -o %t/g/probe.txt
+# RUN: FileCheck %s --check-prefix=PROBE < %t/g/probe.txt
+# RUN: %python %S/Inputs/run_ref_probe.py %foldsim_tools %t/g 700
+# RUN: grep -E '^[0-9]+,[^,]*,[^,]*,[^,]*,[^,]*,(inp|outp|lf),' %t/g/sim_all.csv | grep -vE '^[01],' > %t/g/sim.csv
+# RUN: grep -vE '^[01],' %t/g/ref.csv | env LC_ALL=C sort | cmp - %t/g/sim.csv
+# RUN: grep -c ',lf,acc=[0-9a-f]*;pc=' %t/g/sim.csv | FileCheck %s --check-prefix=MANY
+# RUN: tail -n +3 %t/g/expect.txt > %t/g/expect2.txt
+# RUN: tail -n +3 %t/g/ref.trace | cmp - %t/g/expect2.txt
+# Not a record of the stream: refused by name.
+# RUN: not %foldsim_tools/foldsim_trace.py refgen --vpi --json %t/g/foldsim_sim.json --records inp,nope 2>&1 | FileCheck %s --check-prefix=NOREC
+# CHECK: MATCH 698 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# PROBE: Leaf,Leaf,g_0.l,,lf{{	}}g[0].l.foldsim_trc_lf{{	}}acc=g[0].l.foldsim_trc_lf_acc{{	}}pc=g[0].l.foldsim_trc_lf_pc
+# PROBE: Top_model,Top_model,logic,,inp{{	}}foldsim_trc_inp{{	}}rst=foldsim_trc_inp_rst{{	}}x=foldsim_trc_inp_x
+# PROBE: Top_model,Top_model,logic,,outp{{	}}foldsim_trc_outp{{	}}y=foldsim_trc_outp_y
+# PROBE-NOT: ,ev{{	}}
+# MANY: {{[0-9][0-9][0-9]+}}
+# NOREC: refgen: no record nope

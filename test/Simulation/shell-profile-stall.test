@@ -1,0 +1,100 @@
+# REQUIRES: verilator, profile
+# The profile stream through the kernel at a rate its host cannot drain:
+# shell-profile.test's kernel and host, sampling EVERY target cycle (mask 0),
+# the host popping words by MMIO (two register reads a word, each 250 kernel
+# cycles in the emulator) while the simulator makes nine rows of two words a
+# target cycle.
+# - With --profile-stall (and --bubbles) the simulator's prof_hold holds its
+#   frames (foldsim_afu: advance & ~prof_hold) while a sample queue is nearly
+#   full: no row is lost, and the stream equals the unfolded RTL's observers
+#   at every target cycle from the stop sampling was set at to the stop after
+#   the run (but the cuts of those two cycles, which may be partial, as in
+#   shell-profile.test: there a subset).
+# - Without it (--bubbles alone, the same kernel otherwise) the target is
+#   never slowed: rows are dropped (PROF_STATUS LOST, PROF_LOST > 0) and every
+#   row that arrives is still exact (a subset of the reference).
+# - --profile-self (the simulator's own host cycles by cause, stream kind 5)
+#   through the kernel: every record's causes sum to its host cycles and its
+#   busy ones are II a target cycle (prof_self_check.py), the observers' rows
+#   beside them exact.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/st --static --profile --profile-stall --bubbles --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/st.log 2>&1
+# RUN: FileCheck %s --check-prefix=VH < %t/st/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/st -o %t/st/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/st/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/st/obj -o ../host > %t/st/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/st/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/st/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/st -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/st/ref > %t/st/ref.log 2>&1
+# RUN: mkdir -p %t/st/run
+# RUN: %t/st/host %t/st/run --mask 0 2>&1 | FileCheck %s --check-prefix=STALL
+# RUN: %t/st/ref/Vtb +run=%t/st/run/run1.txt +out=%t/st/run/ref1 > %t/st/run/ref1.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/st/foldsim_sim.json %t/st/run/profile1.bin -o %t/st/run/sim1.csv
+# RUN: env LC_ALL=C sort %t/st/run/ref1.csv > %t/st/run/ref1.s
+# RUN: env LC_ALL=C sort %t/st/run/ref1_edge.csv > %t/st/run/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/st/run/sim1.csv %t/st/run/edge1.s | cmp %t/st/run/ref1.s -
+# RUN: env LC_ALL=C sort %t/st/run/ref1.csv %t/st/run/ref1_edge.csv | env LC_ALL=C comm -23 %t/st/run/sim1.csv - | count 0
+# A cut at every T from the start's (go + 1: after the go cycle) to c1, the
+# stop's edge cut c1 + 1 aside (9 rows a cut: 4 leaves x 2, the top).
+# RUN: %python -c "import sys; g, c1 = map(int, open(sys.argv[1]).read().split()[:2]); n = sum(1 for _ in open(sys.argv[2])); print('cuts', n // 9, 'cycles', c1 - g, 'rows', n % 9)" %t/st/run/run1.txt %t/st/run/ref1.s | FileCheck %s --check-prefix=EVERY
+#
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/dr --static --profile --bubbles --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/dr.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOHOLD < %t/dr/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/dr -o %t/dr/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/dr -o %t/dr/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/dr -o %t/dr/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/dr/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/dr/obj -o ../host > %t/dr/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/dr/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/dr/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/dr -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/dr/ref > %t/dr/ref.log 2>&1
+# RUN: mkdir -p %t/dr/run
+# RUN: %t/dr/host %t/dr/run --mask 0 --lost 2>&1 | FileCheck %s --check-prefix=DROP
+# RUN: %t/dr/ref/Vtb +run=%t/dr/run/run1.txt +out=%t/dr/run/ref1 > %t/dr/run/ref1.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/dr/foldsim_sim.json %t/dr/run/profile1.bin -o %t/dr/run/sim1.csv
+# RUN: env LC_ALL=C sort %t/dr/run/ref1.csv %t/dr/run/ref1_edge.csv | env LC_ALL=C comm -23 %t/dr/run/sim1.csv - | count 0
+# RUN: test -s %t/dr/run/sim1.csv
+#
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/sf --static --profile --profile-self --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/sf.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/sf -o %t/sf/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/sf -o %t/sf/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/sf -o %t/sf/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/sf/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/sf/obj -o ../host > %t/sf/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/sf/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/sf/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/sf -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/sf/ref > %t/sf/ref.log 2>&1
+# RUN: mkdir -p %t/sf/run
+# RUN: %t/sf/host %t/sf/run 2>&1 | FileCheck %s --check-prefix=SELFHOST
+# RUN: %t/sf/ref/Vtb +run=%t/sf/run/run1.txt +out=%t/sf/run/ref1 > %t/sf/run/ref1.log
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/sf/foldsim_sim.json %t/sf/run/profile1.bin | grep -v ',self,' > %t/sf/run/sim1.csv
+# RUN: env LC_ALL=C sort %t/sf/run/ref1.csv > %t/sf/run/ref1.s
+# RUN: env LC_ALL=C sort %t/sf/run/ref1_edge.csv > %t/sf/run/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/sf/run/sim1.csv %t/sf/run/edge1.s | cmp %t/sf/run/ref1.s -
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/sf/foldsim_sim.json %t/sf/run/profile1.bin -o %t/sf/run/full1.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/sf/run/full1.csv %t/sf/schedule.txt | FileCheck %s --check-prefix=SELF
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/sf/foldsim_sim.json %t/sf/run/profile2.bin -o %t/sf/run/full2.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/sf/run/full2.csv %t/sf/schedule.txt | FileCheck %s --check-prefix=SELF
+# --profile-self v2 (C15) with --profile-stall through the kernel: the host
+# cycles the kernel's advance & ~prof_hold stops are the profile's own
+# (`trace`), apart from the kernel's bubbles; the causes still close.
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/ss --static --profile --profile-self --profile-stall --bubbles --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/ss.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/ss -o %t/ss/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/ss -o %t/ss/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/ss -o %t/ss/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/ss/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/ss/obj -o ../host > %t/ss/build.log 2>&1
+# RUN: mkdir -p %t/ss/run
+# RUN: %t/ss/host %t/ss/run --mask 0 2>&1 | FileCheck %s --check-prefix=STALL
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/ss/foldsim_sim.json %t/ss/run/profile1.bin -o %t/ss/run/full1.csv
+# RUN: %python %S/Inputs/prof_self_check.py %t/ss/run/full1.csv %t/ss/schedule.txt --json %t/ss/foldsim_sim.json | FileCheck %s --check-prefix=SELF --check-prefix=SELFTRACE
+#
+# VH: `define FOLDSIM_PROF_TICK_BITS 16
+# VH-NEXT: `define FOLDSIM_PROF_HOLD
+# NOHOLD-NOT: FOLDSIM_PROF_HOLD
+# STALL: run 1: {{.*}}; [[W1:[0-9]+]] words ({{[1-9][0-9]*}} drained while running), PROF_WORDS [[W1]], popped [[W1]], lost 0; empty WORD_HI 0x0
+# STALL: run 2: {{.*}}, lost 0; empty WORD_HI 0x0
+# STALL-NEXT: PASSED
+# EVERY: cuts [[C:[0-9]+]] cycles [[C]] rows 0
+# DROP: run 1: {{.*}}, lost {{[1-9][0-9]*}} (LOST); empty WORD_HI 0x0
+# DROP: PASSED
+# SELFHOST: run 1: {{.*}}, lost 0; empty WORD_HI 0x0
+# SELFHOST: PASSED
+# SELF: records; last T
+# SELFTRACE-SAME: 'trace': {{[1-9][0-9]*}}
+# SELF-SAME: OK

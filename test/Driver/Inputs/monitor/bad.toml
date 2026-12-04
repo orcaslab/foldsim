@@ -1,0 +1,5 @@
+[[monitor]]
+module = "Leaf"
+monitor = "Leaf"
+label = "self"
+ports = { clk = "clk" }

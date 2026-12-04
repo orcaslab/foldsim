@@ -1,0 +1,60 @@
+# foldsim_profile_stacks.py (FOLDSIM_PROFILE, C8): what it refuses by name, what it reports, and its output formats.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/stacks/stacks_gen.py %t/p --seed 7 --xlen 64 --compressed --contexts 2 --records 300
+#
+# The outputs: collapsed stacks rooted at the context, per-function CSV, call CSV, an SVG.
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/p/trace.csv --elf %t/p/prog.elf --rules riscv \
+# RUN:   --collapsed %t/c.txt --functions %t/f.csv --calls %t/k.csv --svg %t/g.svg 2>&1 | FileCheck %s --check-prefix=SUM
+# SUM: foldsim-stacks: {{[0-9]+}} records, 2 contexts, {{[0-9]+}} cycles, {{[0-9]+}} functions, rules riscv, 0 resynchronisations
+# RUN: diff %t/p/expect.collapsed %t/c.txt
+# RUN: FileCheck %s --check-prefix=COL < %t/c.txt
+# COL: {{^}}ctx0;fn_0 {{[0-9]+$}}
+# RUN: FileCheck %s --check-prefix=FN < %t/f.csv
+# FN: context,function,calls,inclusive_cycles,exclusive_cycles
+# FN-NEXT: ctx0,fn_0,1,
+# RUN: FileCheck %s --check-prefix=SVG < %t/g.svg
+# SVG: <svg xmlns="http://www.w3.org/2000/svg"
+# SVG: <title>ctx0 ({{[0-9]+}} cycles, {{[0-9.]+}}%)</title>
+#
+# --merge-contexts leaves the context out.
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/p/trace.csv --elf %t/p/prog.elf --rules riscv --merge-contexts \
+# RUN:   --collapsed %t/m.txt 2>/dev/null && FileCheck %s --check-prefix=MERGE < %t/m.txt
+# MERGE-NOT: ctx
+# MERGE: {{^}}fn_0 {{[0-9]+$}}
+#
+# A trace with other column names (as a decoded C6 trace has them) reads the same with --context/--cycle/--pc;
+# several context columns are joined with /.
+# RUN: python3 -c "import csv,sys; r=list(csv.DictReader(open(sys.argv[1]))); w=csv.writer(sys.stdout); w.writerow(['config','target_cycle','instance','lane','kind','pc']); [w.writerow(['-',x['cycle'],x['context'],'w1','trace',x['pc']]) for x in r]" %t/p/trace.csv > %t/c6.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/c6.csv --context instance --cycle target_cycle --elf %t/p/prog.elf --rules riscv --collapsed %t/c6.txt 2>/dev/null
+# RUN: diff %t/p/expect.collapsed %t/c6.txt
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/c6.csv --context instance,lane --cycle target_cycle --elf %t/p/prog.elf --rules riscv --collapsed %t/c6l.txt 2>/dev/null
+# RUN: FileCheck %s --check-prefix=LANE < %t/c6l.txt
+# LANE: {{^}}ctx0/w1;fn_0 {{[0-9]+$}}
+#
+# A transfer the rules do not explain is resynchronised and counted, never hidden: here a record jumps from
+# fn_0's entry straight into the middle of another function.
+# RUN: python3 -c "import csv,sys; r=list(csv.reader(open(sys.argv[1]))); print('context,cycle,pc'); print('h,0,' + r[1][2]); print('h,1,0x7fffffff')" %t/p/trace.csv > %t/bad.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/bad.csv --elf %t/p/prog.elf --rules riscv --collapsed %t/b.txt 2>&1 | FileCheck %s --check-prefix=RESYNC
+# RESYNC: 1 resynchronisations
+# RESYNC: resynchronised 1 x: control left a function without a jump
+# RUN: FileCheck %s --check-prefix=NOSYM < %t/b.txt
+# NOSYM: h;fn_0;[no symbol] 1
+#
+# Refused by name: records out of order in a context, a trace without the columns, the RISC-V rules on another ISA.
+# RUN: printf 'context,cycle,pc\nh,5,0x0\nh,4,0x0\n' > %t/order.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/order.csv --elf %t/p/prog.elf --rules riscv 2>&1 | FileCheck %s --check-prefix=ORDER
+# ORDER: context h: cycle 4 after 5 (records out of order)
+# RUN: printf 'hart,time,addr\n0,0,0\n' > %t/cols.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/cols.csv --elf %t/p/prog.elf --rules riscv 2>&1 | FileCheck %s --check-prefix=COLS
+# COLS: no column context, cycle, pc (columns: hart, time, addr; name them with --context, --cycle, --pc)
+# RUN: python3 -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[18:20]=(62).to_bytes(2,'little'); open(sys.argv[2],'wb').write(d)" %t/p/prog.elf %t/x86.elf
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/p/trace.csv --elf %t/x86.elf --rules riscv 2>&1 | FileCheck %s --check-prefix=ISA
+# ISA: --rules riscv needs a RISC-V ELF (e_machine 243); got 62. Use --rules entry for other ISAs.
+#
+# --core compiled with no compiled core beside the script (a copy of the script alone) is refused by name; the
+# compiled core is never chosen without the flag.
+# RUN: mkdir -p %t/solo && cp %foldsim_tools/foldsim_profile_stacks.py %t/solo/
+# RUN: not python3 %t/solo/foldsim_profile_stacks.py %t/p/trace.csv --elf %t/p/prog.elf --rules riscv --core compiled 2>&1 | FileCheck %s --check-prefix=NOCORE
+# NOCORE: foldsim-stacks: --core compiled: no foldsim_profile_stacks_core beside this script ({{.*}}solo); it is built with -DFOLDSIM_PROFILE=ON. --core python needs none.
+# RUN: python3 %t/solo/foldsim_profile_stacks.py %t/p/trace.csv --elf %t/p/prog.elf --rules riscv --collapsed %t/solo.txt 2>/dev/null
+# RUN: diff %t/p/expect.collapsed %t/solo.txt

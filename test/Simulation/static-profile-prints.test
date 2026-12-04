@@ -1,0 +1,45 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C9 (c), --profile-prints: each $display / $write / $fwrite of Driver/Inputs/print (in the leaves,
+# of every format the design has, and in the top) becomes a print record on the C6 trace stream: its arguments in
+# the target cycles it runs in. The host's text (foldsim_trace.py prints, formatted from the record's message)
+# equals Verilator's output of the RTL (Driver/Inputs/assert/tb_ref.sv +marks, the same stimulus), stdout ($display,
+# $write) and stderr ($fwrite to 80000002) apart, cycle by cycle (by_cycle.py: a cycle's lines sorted, the order of
+# two instances' prints in one cycle being the simulator's own). One copy, two copies; bubbles, stalls and a held
+# stream (--profile-stall: no record lost).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/rtl %S/../Driver/Inputs/print/top.sv %S/../Driver/Inputs/assert/tb_ref.sv > %t/rtl.log 2>&1
+# RUN: %t/rtl/Vtb +marks > %t/rtl.out 2> %t/rtl.err
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py vl %t/rtl.out > %t/vl.out
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py vl %t/rtl.err > %t/vl.err
+#
+# RUN: foldsim --src %S/../Driver/Inputs/print/top.sv --top Top --out %t/one --static --bubbles --profile --profile-prints --profile-stall Leaf > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/one.log
+# SAME: profile check: observers removed, the models are the build's without --profile
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/one/ref.svh > %t/one/ref_dump.svh
+# RUN: firtool --format=mlir %t/one/models.mlir --preserve-values=named -o %t/one/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DTRACE -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_events.sv %t/one/target.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=7 +bubble=40 +stall=20 +pstall=30 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py prints --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/prints.csv
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/one/prints.csv --fd - | diff - %t/vl.out
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/one/prints.csv --fd 80000002 | diff - %t/vl.err
+# RUN: FileCheck %s --check-prefix=TEXT < %t/one/prints.csv
+# TEXT: target_cycle,instance,path,task,fd,text
+# TEXT-DAG: ,u_0.l,,display,-,'leaf cnt=
+# TEXT-DAG: ,logic,,display,-,'top tq=
+# TEXT-DAG: ,fwrite,80000002,'err
+# RUN: %foldsim_tools/foldsim_trace.py prints --text --fd - --json %t/one/foldsim_sim.json %t/one/profile.hex | head -1 | FileCheck %s --check-prefix=PLAIN
+# PLAIN: leaf cnt=0 d={{[0-9a-f]}} v=1 dd={{ *[0-9]+}}
+#
+# RUN: foldsim --src %S/../Driver/Inputs/print/top.sv --top Top --out %t/two --static --bubbles --copies Leaf:2 --profile --profile-prints --profile-stall Leaf > %t/two.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/two/foldsim_sim.json --target target -o %t/two/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/two/ref.svh > %t/two/ref_dump.svh
+# RUN: firtool --format=mlir %t/two/models.mlir --preserve-values=named -o %t/two/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DTRACE -I%t/two -Mdir %t/two/obj %S/Inputs/tb_prof_events.sv %t/two/target.sv %t/two/foldsim_sim.sv > %t/two/build.log 2>&1
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +mask=3 +bubble=70 +stall=20 +pstall=40 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_trace.py prints --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/prints.csv
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/two/prints.csv --fd - | diff - %t/vl.out
+# RUN: python3 %S/../Driver/Inputs/print/by_cycle.py host %t/two/prints.csv --fd 80000002 | diff - %t/vl.err
+#
+# CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# LATE: MATCH 396 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
