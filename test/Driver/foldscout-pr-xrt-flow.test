@@ -1,0 +1,38 @@
+# REQUIRES: foldscout_pr
+# FOLDSCOUT_PR's image flow for XRT cards (flow/xrt-pr; Vivado, v++ and the card are not run here).
+# The child partition's rectangle of clock regions (pr_child_rect.tcl): never one that cuts the rest of its SLR in
+# two, then the fewest regions with SLR-crossing sites, the fewest regions, the fewest sides shared with the rest.
+# RUN: tclsh %S/Inputs/pr_rect/rect.tcl %foldsim_tools/flow/xrt-pr/pr_child_rect.tcl | FileCheck %s --check-prefix=RECT
+# RECT: split: 0 4 1 5 SLR1
+# RECT-NEXT: block: 2 4 3 5 SLR1
+# RECT-NEXT: laguna: 1 5 2 6 SLR1
+# RECT-NEXT: order: 1 4 2 5 SLR1
+# RECT-NEXT: none: <>
+# RECT-NEXT: dsp: 1 4 3 4 SLR1
+#
+# pr_build.sh's inputs from a --reconfigurable fold (Driver/Inputs/rc_backends, three backends of Mac): the kernel's
+# list gains the region of the enable's default (B0 = 0) after the static part; the backends B0 first. Stub tools
+# stand in for Vivado (step 1 then fails, which ends the run).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/rc_backends
+# RUN: foldsim --srcs top.f --top Top --out %t/a1 --static --models-only --alternative-of BK --define BK=1 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out Mac > %t/a1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a2 --static --models-only --alternative-of BK --define BK=2 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out Mac > %t/a2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --define BK=0 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir --reconfigurable Mac Mac > %t/r.log 2>&1
+# RUN: printf '+incdir+shell\nr/foldsim_sim.sv\nshell/foldsim_ctrl.sv\nr/foldsim_afu.sv\n' > %t/kernel_srcs.f
+# RUN: printf '[connectivity]\nnk=foldsim_afu:1:foldsim_afu_1\n' > %t/link.cfg
+# RUN: not bash %S/Inputs/pr_rect/stubbed.sh %foldsim_tools/flow/xrt-pr/pr_build.sh --fold %t/r --kernel-srcs %t/kernel_srcs.f --link %t/link.cfg --platform p --part xcu55c-fsvh2892-2L-e --out %t/w > %t/w.log 2>&1
+# RUN: FileCheck %s --check-prefix=RUN1 < %t/w.log
+# RUN: FileCheck %s --check-prefix=LIST < %t/w/kernel_srcs.f
+# RUN1: class Mac (copy Mac_static), backends BK = 0 1 2 (B0 0)
+# RUN1: FAIL: step 1
+# LIST: +incdir+{{.*}}/shell
+# LIST-NEXT: {{.*}}/r/foldsim_sim.sv
+# LIST-NEXT: {{.*}}/r/regions/Mac/BK_0/Mac_static.sv
+# LIST-NEXT: {{.*}}/shell/foldsim_ctrl.sv
+#
+# Refused: a list that already names a region; a class of two copy instances (one child partition is one copy).
+# RUN: printf 'r/foldsim_sim.sv\nr/regions/Mac/BK_1/Mac_static.sv\n' > %t/bad.f
+# RUN: not bash %S/Inputs/pr_rect/stubbed.sh %foldsim_tools/flow/xrt-pr/pr_build.sh --fold %t/r --kernel-srcs %t/bad.f --link %t/link.cfg --platform p --part x --out %t/w2 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: already names a region
+# RUN: foldsim --srcs top.f --top Top --out %t/k --static --copies Mac:2 --define BK=0 --class-backends Mac=Mac_pipe,Mac_mem,Mac_bad,Mac_out --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir --reconfigurable Mac Mac > %t/k.log 2>&1
+# RUN: not bash %S/Inputs/pr_rect/stubbed.sh %foldsim_tools/flow/xrt-pr/pr_build.sh --fold %t/k --kernel-srcs %t/kernel_srcs.f --link %t/link.cfg --platform p --part x --out %t/w3 2>&1 | FileCheck %s --check-prefix=TWO
+# TWO: the class has 2 copy instances

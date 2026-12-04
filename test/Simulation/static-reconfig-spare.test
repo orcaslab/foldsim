@@ -1,0 +1,54 @@
+# REQUIRES: verilator, foldscout, foldscout_pr
+# FOLDSCOUT_PR spare lanes: a backend made after the static part is built.
+# --reserve-values 3 puts a value no backend has yet in the static part's key
+# table and guard (the reserved value taken to have every instance); a later
+# build lists the old values and the new one with --static-part <old>: the
+# same key table, and its static part is refused unless it is the old one bit
+# for bit (then each region of either build fits the old static part: each is
+# exact against its own union). Driver/Inputs/prof_backends: Mac_lite at BK=3,
+# Mac's interface and latency; with FIXED_LAT the top's logic is the same at
+# every BK; without it the top's delay follows BK (another static part).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_backends
+# RUN: foldsim --srcs top.f --top Top --out %t/a1 --static --models-only --alternative-of BK --define BK=1 --define MAC=Mac_pipe --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/a1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a2 --static --models-only --alternative-of BK --define BK=2 --define MAC=Mac_mem --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/a2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a3 --static --models-only --alternative-of BK --define BK=3 --define MAC=Mac_lite --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/a3.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --define BK=0 --define MAC=Mac --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir --reserve-values 3 --reconfigurable Mac Mac Src > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=RESERVED < %t/s/schedule.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/n --static --define BK=0 --define MAC=Mac --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir,3=%t/a3/flat.mlir --static-part %t/s --reconfigurable Mac Mac Src > %t/n.log 2>&1
+# RUN: FileCheck %s --check-prefix=LATER < %t/n.log
+# The later region beside the OLD static part, and an old region beside it, against the RTL at their values.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBK=3 -DMAC=Mac_lite -DFIXED_LAT -Mdir %t/f3 %S/Inputs/tb_enable_ref.sv top.sv > %t/f3.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DBK=1 -DMAC=Mac_pipe -DFIXED_LAT -Mdir %t/f1 %S/Inputs/tb_enable_ref.sv top.sv > %t/f1.log 2>&1
+# RUN: %t/f3/Vtb_enable_ref +seed=3 +out=%t/f_3.txt > /dev/null
+# RUN: %t/f1/Vtb_enable_ref +seed=1 +out=%t/f_1.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/s3 %S/Inputs/tb_enable.sv %t/s/foldsim_sim.sv %t/n/regions/Mac/BK_3/Mac_static.sv > %t/s3.log 2>&1
+# RUN: %t/s3/Vtb +verilator+rand+reset+2 +verilator+seed+5 +segments=1 +v0=3 +ref0=%t/f_3.txt +s0=3 +stall=40 | FileCheck %s --check-prefix=M3
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_BK -DPARAM_W=2 -Mdir %t/s1 %S/Inputs/tb_enable.sv %t/s/foldsim_sim.sv %t/s/regions/Mac/BK_1/Mac_static.sv > %t/s1.log 2>&1
+# RUN: %t/s1/Vtb +verilator+rand+reset+2 +verilator+seed+6 +segments=1 +v0=1 +ref0=%t/f_1.txt +s0=1 +stall=40 | FileCheck %s --check-prefix=M1
+# The guard: the old static part at the reserved value with an old region loaded starts no frame.
+# RUN: %t/s1/Vtb +segments=1 +v0=3 +ref0=%t/f_3.txt +s0=3 | FileCheck %s --check-prefix=GUARD
+# The top's logic following BK: another static part, refused by name.
+# RUN: foldsim --srcs top.f --top Top --out %t/b1 --static --models-only --alternative-of BK --define BK=1 --define MAC=Mac_pipe --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/b1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/b2 --static --models-only --alternative-of BK --define BK=2 --define MAC=Mac_mem --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/b2.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/b3 --static --models-only --alternative-of BK --define BK=3 --define MAC=Mac_lite --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite Mac Src > %t/b3.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/bs --static --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/b1/flat.mlir,2=%t/b2/flat.mlir --reserve-values 3 --reconfigurable Mac Mac Src > %t/bs.log 2>&1
+# RUN: not foldsim --srcs top.f --top Top --out %t/bn --static --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/b1/flat.mlir,2=%t/b2/flat.mlir,3=%t/b3/flat.mlir --static-part %t/bs --reconfigurable Mac Mac Src > %t/bn.log 2>&1
+# RUN: FileCheck %s --check-prefix=OTHER < %t/bn.log
+# RUN: not test -e %t/bn/foldsim_sim.sv
+# Options refused by name.
+# RUN: not foldsim --srcs top.f --top Top --out %t/o1 --static --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/a1/flat.mlir --reserve-values 1 --reconfigurable Mac Mac Src 2>&1 | FileCheck %s --check-prefix=LISTED
+# RUN: not foldsim --srcs top.f --top Top --out %t/o2 --static --define BK=0 --define MAC=Mac --runtime-enables BK=0:1=%t/a1/flat.mlir --reserve-values 3 Mac Src 2>&1 | FileCheck %s --check-prefix=NEEDS
+# RUN: not foldsim --srcs top.f --top Top --out %t/s --static --define BK=0 --define MAC=Mac --define FIXED_LAT --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/a1/flat.mlir,2=%t/a2/flat.mlir,3=%t/a3/flat.mlir --static-part %t/s/. --reconfigurable Mac Mac Src 2>&1 | FileCheck %s --check-prefix=SAME
+# RUN: not foldsim --srcs top.f --top Top --out %t/o3 --static --define BK=0 --define MAC=Mac --class-backends Mac=Mac_pipe,Mac_mem,Mac_lite --runtime-enables BK=0:1=%t/a1/flat.mlir --static-part %t/a1 --reconfigurable Mac Mac Src 2>&1 | FileCheck %s --check-prefix=NOPART
+
+# RESERVED: runtime input Mac:foldscout_BK (2 bits): param_BK = 0: 0, 1: 1, 2: 2, 3: 3
+# RESERVED-NOT: left out
+# LATER: foldsim: --reconfigurable Mac: the static part in {{.*}} (copies Mac_static x1), a region a value of BK: 0 (10 registers, 1 memories), 1 (16 registers, 3 memories), 2 (16 registers, 4 memories), 3 (10 registers, 1 memories)
+# M3: MATCH segment 0 at 3: 297 cycles
+# M1: MATCH segment 0 at 1: 297 cycles
+# GUARD: TIMEOUT segment 0 at 0 tokens
+# OTHER: foldsim: --static-part {{.*}}/bs: refused: this build's static part is not that one ({{[0-9]+}} lines differ, first: {{.*}}): the new backend changes what stays on the FPGA (its schedule, the logic that follows the value outside Mac, or its observers beyond the old row: --profile-spare): rebuild the static part
+# LISTED: foldsim: --reserve-values: 1 already a value of --runtime-enables
+# NEEDS: foldsim: --reserve-values needs --reconfigurable (FOLDSCOUT_PR)
+# SAME: foldsim: --static-part {{.*}} is this build's --out: the static part to keep would be overwritten before it is compared; build into another directory
+# NOPART: foldsim: --static-part {{.*}}/a1: no reconfig.json there (the output of a --reconfigurable build)

@@ -1,0 +1,3 @@
+#!/bin/sh
+# a stand-in for the Vitis tool of this name (foldscout-pr-xrt-flow.test): fails
+exit 1

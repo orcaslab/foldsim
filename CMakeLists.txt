@@ -54,6 +54,20 @@ if(FOLDSCOUT_MULTISCHED)
   add_compile_definitions(FOLDSCOUT_MULTISCHED=1)
 endif()
 
+# FOLDSCOUT_PR: a class's backends (implementations of one interface,
+# the values of a run-time enable) as reconfigurable regions: the simulator's
+# static part once, and the class's copy one region per backend, loaded as a
+# partial image, instead of every backend side by side (--reconfigurable).
+# Off unless asked for; it needs FoldScout.
+option(FOLDSCOUT_PR "Build a class's backends as reconfigurable regions (needs FOLDSCOUT_ENABLE)" OFF)
+if(FOLDSCOUT_PR)
+  if(NOT FOLDSCOUT_ENABLE)
+    message(FATAL_ERROR "FOLDSCOUT_PR (a class's backends as reconfigurable regions) is an extension of "
+                        "FoldScout: configure with -DFOLDSCOUT_ENABLE=ON too, or leave FOLDSCOUT_PR OFF")
+  endif()
+  add_compile_definitions(FOLDSCOUT_PR=1)
+endif()
+
 # FOLDSIM_PROFILE: profiling of the target, out of band (observers: counters
 # and other state the target cannot read, folded with the class they watch;
 # sampled at an exact target cycle and drained on a stream of their own;
