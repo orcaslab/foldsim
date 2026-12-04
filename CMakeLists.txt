@@ -27,6 +27,17 @@ include_directories(${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
 link_directories(${LLVM_BUILD_LIBRARY_DIR})
 add_definitions(${LLVM_DEFINITIONS})
 
+# foldscout build configs
+# FoldScout: one simulator for a range of a design's hardware parameters (a
+# run-time instance count, a run-time pipeline latency; the `foldscout` tool
+# that checks a range against the design). An extension of foldsim that is
+# off unless asked for: without it, foldsim-fold-static refuses FoldScout's
+# options, the tool and its pass are not built in, and its tests do not run.
+option(FOLDSCOUT_ENABLE "Build FoldScout (run-time hardware parameters)" OFF)
+if(FOLDSCOUT_ENABLE)
+  add_compile_definitions(FOLDSCOUT_ENABLE=1)
+endif()
+
 # FOLDSIM_PROFILE: profiling of the target, out of band (observers: counters
 # and other state the target cannot read, folded with the class they watch;
 # sampled at an exact target cycle and drained on a stream of their own;
