@@ -1,7 +1,9 @@
 add_mlir_library(FoldsimTransforms
+  Chains.cpp
   BlackBoxes.cpp
   ProfileEvents.cpp
   ProfileStructural.cpp
+  CollapsePipelines.cpp
   Compose.cpp
   LocalizeReadAddresses.cpp
   ExtractModels.cpp
@@ -10,8 +12,13 @@ add_mlir_library(FoldsimTransforms
   MemoriesToRegisters.cpp
   MergeMemories.cpp
   FuseModels.cpp
+  GeneralizeSizes.cpp
+  ModelWiring.cpp
   Observers.cpp
   LiftCounters.cpp
+  SplitWiredOutputs.cpp
+  SplitWords.cpp
+  WidenPorts.cpp
   LaneScan.cpp
   LowerWideNegation.cpp
   NarrowShiftAmounts.cpp
@@ -25,6 +32,7 @@ add_mlir_library(FoldsimTransforms
   Pipelines.cpp
   OutlineScopes.cpp
   RemoveDeadState.cpp
+  ShareAlternatives.cpp
   SplitArrayRegisters.cpp
   ReplicateControls.cpp
   RestorePrime.cpp
@@ -32,6 +40,7 @@ add_mlir_library(FoldsimTransforms
   SplitRegisterBits.cpp
   TrackRegisterBits.cpp
   TableRoms.cpp
+  UnionAlternatives.cpp
   SlrSplit.cpp
   Sort.cpp
   PassSplit.cpp
