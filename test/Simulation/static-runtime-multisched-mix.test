@@ -1,0 +1,70 @@
+# REQUIRES: verilator, foldscout, foldscout_multisched
+# FOLDSCOUT_MULTISCHED (--multi-schedule) composed with the other run-time
+# mechanisms: each value of an enable its own schedule, its fold carrying the
+# counts (frames per count), sizes, widths and latencies beside
+# it; the values' simulators united, each value's sequencer with its own
+# count tables. foldscout checks every combination of the enable and the
+# others; every row of the run matrix is run switched in one run (all the
+# run-time inputs changed in reset between rows), plain and stalled,
+# against the RTL elaborated at that row.
+#
+# Driver/Inputs/mix_multi: an enable of three values (E: P late at 0, Q at
+# 1, two R stages at 2 only) beside a count over a range across powers of
+# two (N = 1..5 units), a size (DEPTH = 3, 4, 6) and a latency (L = 2..4, a
+# reset chain). Frames per value at or below the design's own built plain
+# (6, 9, 6); one schedule for every value: 15.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/mix_multi
+# RUN: foldscout --param E=0,1,2 --param N=1..5 --param DEPTH=3,4,6 --param L=2..4 --srcs top.f --top Top --out %t/m --multi-schedule P Q R Unit > %t/m.log 2>&1
+# RUN: FileCheck %s --check-prefix=MPLAN < %t/m/schedule.txt
+# RUN: python3 %S/Inputs/run_switch.py --json %t/m/foldscout.json --verilator %verilator --work %t/msw --jobs 4 top.sv %t/m/foldsim_sim.sv | FileCheck %s --check-prefix=MSW
+# MPLAN: II = 8
+# MPLAN-NEXT: separate schedules (FOLDSCOUT_MULTISCHED) param_E: 0: II 5, 1: II 8, 2: II 5
+# MPLAN: == param_E = 2
+# MPLAN: runtime count Unit: 1..5
+# MPLAN-NEXT: count 1: frame 4
+# MPLAN: count 5: frame 5
+# MSW: inputs: count_Unit,latency_Unit_chain0,param_DEPTH,param_E
+# MSW: 135 of 135 segments match
+# MSW: stalled: 135 of 135 segments match
+# MSW: ALL 135 segments match
+# One sequencer: one position counter for every value (the values at a
+# narrower frame folded at the longest one's width).
+# RUN: grep -cE '%%pos3(_[0-9]+)? = seq.firreg' %t/m/foldsim_sim.mlir | FileCheck %s --check-prefix=ONEPOS
+# ONEPOS: {{^}}1{{$}}
+#
+# Driver/Inputs/mix_multi_width: an enable of two values (B: a buffer class
+# or the top's logic) beside a count (N = 1..5) and a run-time width
+# (W = 1..6, --runtime-widths).
+# RUN: cd %S/../Driver/Inputs/mix_multi_width
+# RUN: foldscout --param N=1..5 --param W=1..6 --param B=0,1 --runtime-widths --srcs top.f --top Top --out %t/w --multi-schedule Unit Buf > %t/w.log 2>&1
+# The modes of the union's timing (flow/v80/key_modes.tcl): a mode a value,
+# the simulator's register of the selected schedule at it.
+# RUN: FileCheck %s --check-prefix=WMODES < %t/w/foldsim_modes.txt
+# WMODES: mode param_B = 1
+# WMODES-NEXT: select foldscout_schedule_B 1
+# WMODES-NEXT: key param_B 1
+# WMODES-NEXT: mode param_B = 0
+# WMODES-NEXT: select foldscout_schedule_B 0
+# WMODES-NEXT: key param_B 0
+# RUN: python3 %S/Inputs/run_switch.py --json %t/w/foldscout.json --verilator %verilator --work %t/wsw --jobs 4 top.sv %t/w/foldsim_sim.sv | FileCheck %s --check-prefix=WSW
+# WSW: ALL 60 segments match
+#
+# Driver/Inputs/mix_flip (count, enable, size; tb_mix's design of two
+# outputs): every row of the matrix, plain and stalled.
+# RUN: cd %S/../Driver/Inputs/mix_flip
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --param DEPTH=3,4,6 --srcs top.f --top Top --out %t/f --multi-schedule Leaf Buf > %t/f.log 2>&1
+# RUN: FileCheck %s --check-prefix=FJSON < %t/f/foldsim_sim.json
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/f/foldscout.json --verilator %verilator --work %t/frun --jobs 4 %S/Inputs/tb_mix.sv top.sv %t/f/foldsim_sim.sv | FileCheck %s --check-prefix=FMATRIX
+# FJSON: "frames": [
+# FJSON: "Leaf": 4,
+# FJSON-NEXT: "param_BUF": 1
+# FJSON-NEXT: },
+# FJSON-NEXT: "frame": 6
+# FMATRIX: ALL 24 of 24 configurations match
+#
+# Driver/Inputs/mix_form (mix_flip with a helper module the flip brings from
+# three leaves on only: an enable at every combination all the same).
+# RUN: cd %S/../Driver/Inputs/mix_form
+# RUN: foldscout --param N=1..4 --param BUF=0,1 --param DEPTH=3,4,6 --srcs top.f --top Top --out %t/h --multi-schedule Leaf Buf > %t/h.log 2>&1
+# RUN: python3 %S/Inputs/run_matrix.py --json %t/h/foldscout.json --verilator %verilator --work %t/hrun --jobs 4 --pick 0,5,12,17,23 %S/Inputs/tb_mix.sv top.sv %t/h/foldsim_sim.sv | FileCheck %s --check-prefix=HMATRIX
+# HMATRIX: ALL 5 of 24 configurations match

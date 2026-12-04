@@ -1,0 +1,64 @@
+# REQUIRES: verilator, foldscout, foldscout_multisched
+# FOLDSCOUT_MULTISCHED (separate schedules for run-time enables): with
+# --multi-schedule each value of a run-time enable is scheduled on its
+# own (foldsim-fold-static enable-schedule: that value's instances alone, each
+# late output waiting only for the inputs the model bound at that value
+# reads), from the same united models, and the values' simulators are united
+# (foldsim-union-schedules): one simulator whose frame is each value's own.
+# Driver/Inputs/ssrt_order: E = 0, 1, 2; a chain of three P, then (at E = 2)
+# two R, then three Q; P's output late at 0, Q's at 1, R's at 2. Built on its
+# own each value's frame waits for its own late chain (6, 9, 6); one schedule
+# of the three united waits for every value's (15 at each); separate
+# schedules 7, 11, 7. Switched through every value twice in one run, with and
+# without stalls, it matches the RTL at each value with that value's frame.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/ssrt_order
+# RUN: foldsim --srcs top.f --top Top --out %t/a0 --static --models-only --alternative-of E --define E=0 P Q R > %t/a0.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/a1 --static --models-only --alternative-of E --define E=1 P Q R > %t/a1.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/u --static --define E=2 --runtime-enables E=2:0=%t/a0/flat.mlir,1=%t/a1/flat.mlir P Q R > %t/u.log 2>&1
+# RUN: FileCheck %s --check-prefix=UNITED < %t/u/schedule.txt
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --define E=2 --runtime-enables E=2:0=%t/a0/flat.mlir,1=%t/a1/flat.mlir --multi-schedule P Q R > %t/s.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAN < %t/s/schedule.txt
+# RUN: FileCheck %s --check-prefix=JSON < %t/s/foldsim_sim.json
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DE=0 -Mdir %t/r0 %S/Inputs/tb_enable_ref.sv top.sv > %t/r0.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DE=1 -Mdir %t/r1 %S/Inputs/tb_enable_ref.sv top.sv > %t/r1.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb_enable_ref -DE=2 -Mdir %t/r2 %S/Inputs/tb_enable_ref.sv top.sv > %t/r2.log 2>&1
+# RUN: %t/r0/Vtb_enable_ref +seed=0 +out=%t/f_0_0.txt > /dev/null
+# RUN: %t/r1/Vtb_enable_ref +seed=1 +out=%t/f_1_1.txt > /dev/null
+# RUN: %t/r2/Vtb_enable_ref +seed=2 +out=%t/f_2_2.txt > /dev/null
+# RUN: %t/r0/Vtb_enable_ref +seed=3 +out=%t/f_0_3.txt > /dev/null
+# RUN: %t/r1/Vtb_enable_ref +seed=4 +out=%t/f_1_4.txt > /dev/null
+# RUN: %t/r2/Vtb_enable_ref +seed=5 +out=%t/f_2_5.txt > /dev/null
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DPARAM_PORT=param_E -DPARAM_W=2 -Mdir %t/t %S/Inputs/tb_enable.sv %t/s/foldsim_sim.sv > %t/t.log 2>&1
+# RUN: %t/t/Vtb +verilator+rand+reset+2 +segments=6 +v0=0 +ref0=%t/f_0_0.txt +s0=0 +v1=1 +ref1=%t/f_1_1.txt +s1=1 +v2=2 +ref2=%t/f_2_2.txt +s2=2 +v3=1 +ref3=%t/f_1_4.txt +s3=4 +v4=0 +ref4=%t/f_0_3.txt +s4=3 +v5=2 +ref5=%t/f_2_5.txt +s5=5 | FileCheck %s --check-prefix=SEG
+# RUN: %t/t/Vtb +verilator+rand+reset+2 +verilator+seed+3 +segments=6 +v0=2 +ref0=%t/f_2_5.txt +s0=5 +v1=2 +ref1=%t/f_2_2.txt +s1=2 +v2=0 +ref2=%t/f_0_3.txt +s2=3 +v3=1 +ref3=%t/f_1_1.txt +s3=1 +v4=0 +ref4=%t/f_0_0.txt +s4=0 +v5=1 +ref5=%t/f_1_4.txt +s5=4 +stall=30 | FileCheck %s --check-prefix=SEGSTALL
+# RUN: %t/t/Vtb +segments=1 +v0=0 +ref0=%t/f_1_1.txt +s0=1 | FileCheck %s --check-prefix=WRONG
+
+# UNITED: II = 15
+# PLAN: II = 8
+# PLAN-NEXT: separate schedules (FOLDSCOUT_MULTISCHED) param_E: 0: II 4, 1: II 8, 2: II 4
+# PLAN: == param_E = 0
+# PLAN-NEXT: II = 4
+# PLAN: == param_E = 1
+# PLAN-NEXT: II = 8
+# PLAN: == param_E = 2
+# PLAN-NEXT: II = 4
+# JSON: "frames": [
+# JSON: "param_E": 0
+# JSON: "frame": 4
+# JSON: "param_E": 1
+# JSON: "frame": 8
+# JSON: "param_E": 2
+# JSON: "frame": 4
+# SEG: MATCH segment 0 at 0: {{.*}} H 4.00
+# SEG: MATCH segment 1 at 1: {{.*}} H 8.00
+# SEG: MATCH segment 2 at 2: {{.*}} H 4.00
+# SEG: MATCH segment 3 at 1: {{.*}} H 8.00
+# SEG: MATCH segment 4 at 0: {{.*}} H 4.00
+# SEG: MATCH segment 5 at 2: {{.*}} H 4.00
+# SEGSTALL: MATCH segment 0 at 2
+# SEGSTALL: MATCH segment 1 at 2
+# SEGSTALL: MATCH segment 2 at 0
+# SEGSTALL: MATCH segment 3 at 1
+# SEGSTALL: MATCH segment 4 at 0
+# SEGSTALL: MATCH segment 5 at 1
+# WRONG: MISMATCH

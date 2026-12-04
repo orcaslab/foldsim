@@ -1,0 +1,38 @@
+# FOLDSCOUT_MULTISCHED: the timing of a simulator of several schedules
+# (flow/v80/key_modes.tcl, foldsim_modes.txt of --key-schedules and
+# --multi-schedule; the files themselves are checked where they are written:
+# Simulation/static-runtime-key-schedules.test, static-runtime-multisched-mix.test).
+# A path that passes, for every mode, an input pin dead in that mode is taken
+# at no key: a false path through those pins, in every order of the modes. A
+# pin dead in every mode marks nothing. Here the modes' lists are given (as a
+# mode's timing run leaves them) and Vivado's commands are stood in for.
+#
+# Three modes: each pin dead in two of them; x/I0 in all three.
+# RUN: tclsh %S/Inputs/key_modes/run.tcl %foldsim_tools/flow/v80/key_modes.tcl %S/Inputs/key_modes/three.txt %S/Inputs/key_modes/three | FileCheck %s --check-prefix=THREE
+# THREE: mode: {every key} {param_N 2} {foldscout_schedule_KEYS_param_N 0}
+# THREE: mode: {param_N = 3} {param_N 3} {foldscout_schedule_KEYS_param_N 2}
+# THREE: mode: {param_N = 7} {param_N 7} {foldscout_schedule_KEYS_param_N 3}
+# THREE: KEYMODES: mode 0 (every key): 3 bits held, 3 arcs dead
+# THREE: KEYMODES: mode 0: 2 arcs dead in it alone or with some modes, 2 pins found
+# THREE: set_false_path -through {u/I0 v/I1} -through {v/I1 w/I2} -through {u/I0 w/I2}
+# THREE-NEXT: set_false_path -through {u/I0 v/I1} -through {u/I0 w/I2} -through {v/I1 w/I2}
+# THREE-NEXT: set_false_path -through {v/I1 w/I2} -through {u/I0 v/I1} -through {u/I0 w/I2}
+# THREE-NEXT: set_false_path -through {v/I1 w/I2} -through {u/I0 w/I2} -through {u/I0 v/I1}
+# THREE-NEXT: set_false_path -through {u/I0 w/I2} -through {u/I0 v/I1} -through {v/I1 w/I2}
+# THREE-NEXT: set_false_path -through {u/I0 w/I2} -through {v/I1 w/I2} -through {u/I0 v/I1}
+# THREE-NEXT: KEYMODES: 6 exceptions set over 3 modes
+# THREE-NEXT: exceptions: 6
+#
+# Two modes: the pin of the held bit itself (dead in both) marks nothing.
+# RUN: tclsh %S/Inputs/key_modes/run.tcl %foldsim_tools/flow/v80/key_modes.tcl %S/Inputs/key_modes/two.txt %S/Inputs/key_modes/two | FileCheck %s --check-prefix=TWO
+# TWO: set_false_path -through {a/I0} -through {b/I1}
+# TWO-NEXT: set_false_path -through {b/I1} -through {a/I0}
+# TWO-NEXT: KEYMODES: 2 exceptions set over 2 modes
+# TWO-NEXT: exceptions: 2
+#
+# A mode that holds no bit (its keys share none, and the simulator has no
+# register of the selected schedule): nothing is relaxed.
+# RUN: tclsh %S/Inputs/key_modes/run.tcl %foldsim_tools/flow/v80/key_modes.tcl %S/Inputs/key_modes/two.txt %S/Inputs/key_modes/none | FileCheck %s --check-prefix=NONE
+# NONE: KEYMODES: mode 1 holds no bit: nothing relaxed
+# NONE-NEXT: exceptions: 0
+# NONE-NOT: set_false_path

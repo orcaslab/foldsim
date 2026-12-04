@@ -218,6 +218,19 @@ struct Class {
   /// box), and the inputs it depends on combinationally.
   SmallVector<bool> late;
   SmallVector<llvm::BitVector> deps;
+#ifdef FOLDSCOUT_MULTISCHED
+  /// FOLDSCOUT_MULTISCHED `enable-schedule`: the inputs the model bound at
+  /// the value reads at all (empty: every input), what its state pass waits
+  /// for; an input only other values' logic reads is read by nothing the
+  /// value's outputs or state come from.
+  llvm::BitVector boundReads;
+  /// Per output, late in the model bound at the value (empty: as `late`);
+  /// and the inputs bound there, with their values.
+  SmallVector<bool> boundLate;
+  SmallVector<std::pair<unsigned, APInt>> boundInputs;
+  /// Per output, late in the united model (before the value's was taken).
+  SmallVector<bool> unitedLate;
+#endif
   /// Per output, its producer; per input, its consumer (-1 for the clock).
   SmallVector<int> producerOf, consumerOf;
   /// Logic levels, estimated: from each input to the state it reaches, and
@@ -682,6 +695,52 @@ public:
   SmallVector<std::string> runtimeInputSpecs;
   /// `runtime-enable`: the port that selects the enable's value.
   std::string runtimeEnablePort;
+#ifdef FOLDSCOUT_MULTISCHED
+  /// FOLDSCOUT_MULTISCHED `enable-schedule`: the key of the one value of the enable
+  /// this simulator is scheduled for (-1: every value, one schedule).
+  int64_t enableScheduleKey = -1;
+  bool enableScheduleForward = true;
+  /// `enable-schedule-frame`: the longest value's frame, whose width the
+  /// position counter takes (0: this frame's).
+  int64_t enableScheduleFrame = 0;
+  /// The outputs forwardWires read from their drives.
+  unsigned wiresForwarded = 0;
+  /// The other values' instances taken out of the netlist (dropOtherValues).
+  LogicalResult dropOtherValues();
+  /// The models no instance is left of: the options' rules that name them
+  /// (built for every value) are another value's, passed over here.
+  llvm::StringSet<> takenOutModels;
+  /// Each output's inputs with the enable's run-time inputs of class `cls`
+  /// at `enableScheduleKey` (false: the class reads none).
+  bool boundDeps(Class &cls, SmallVectorImpl<llvm::BitVector> &deps);
+  void forwardWires();
+  /// `schedule-keys`: the keys of each run-time port this simulator is
+  /// scheduled for (a port not named: every key).
+  SmallVector<std::string> scheduleKeySpecs;
+  std::map<std::string, SmallVector<uint64_t>> scheduleKeys;
+  /// The models whose counts were restricted to those keys' (a count may
+  /// then be of one instance, or have one value).
+  llvm::StringSet<> scheduleCounted;
+  /// One value's, or one group of keys', schedule.
+  bool oneSchedule() const { return enableScheduleKey >= 0 || !scheduleKeys.empty(); }
+  /// The value a run-time input has at whatever this simulator is scheduled
+  /// for: the enable's key's, or the one value over a port's scheduled keys.
+  std::optional<APInt> scheduledValue(StringRef port, ArrayRef<std::pair<uint64_t, APInt>> table) const;
+  /// The counts listed on a port of `schedule-keys` keep those keys' rows.
+  LogicalResult restrictToScheduleKeys();
+  /// `copy-state-gaps`, `copy-frame`: the least state gap of each class and
+  /// the shortest frame over every group's schedule: a copy is built for
+  /// those, so that it is the same module in every group's simulator.
+  std::map<std::string, int> copyStateGaps;
+  /// `copy-rings`: the classes whose copies keep their registers in a ring
+  /// in every group's schedule (ringEligible in each).
+  std::set<std::string> copyRings;
+  uint64_t copyFrame = 0;
+  uint64_t copyFrameOf() const {
+    uint64_t frame = shortestFrame ? shortestFrame : ii;
+    return copyFrame ? std::min(frame, copyFrame) : frame;
+  }
+#endif
   /// `runtime-chains`: <model>:<c>:<min> (moveChainsOf).
   SmallVector<std::string> runtimeChainSpecs;
   /// `pass-split`: <glob>:<passes>.
@@ -5129,6 +5188,27 @@ LogicalResult StaticFolder::analyze(Class &cls) {
     if (auto memory = dyn_cast<seq::FirMemOp>(op))
       if (memory.getReadLatency() > 0)
         cls.syncReads = true;
+#ifdef FOLDSCOUT_MULTISCHED
+  // FOLDSCOUT_MULTISCHED: one value's schedule. The copy is the united model, whose
+  // outputs are its selected value's (a select by the enable's run-time
+  // input, the one value's key here): a late output waits for the inputs
+  // that value's logic reads. (Which outputs are late stays the united
+  // model's: a late output computed in its pass is exact whenever it would
+  // be ready earlier, and the copy is built for the united model.)
+  {
+    SmallVector<llvm::BitVector> deps;
+    if (oneSchedule() && boundDeps(cls, deps)) {
+      cls.deps.assign(deps.begin(), deps.end());
+      // An output late in the united model but not at the value (another
+      // value's logic reads an input there): early, its copy's output built
+      // from its cone at the value (buildCopy).
+      cls.unitedLate.assign(cls.late.begin(), cls.late.end());
+      if (!getenv("FOLDSIM_MULTISCHED_UNITED_LATE"))
+        for (auto [o, late] : llvm::enumerate(cls.late))
+          late = late && cls.boundLate[o];
+    }
+  }
+#endif
   for (auto [o, late] : llvm::enumerate(cls.late))
     producers[cls.producerOf[o]].late = late;
 
@@ -6446,6 +6526,11 @@ LogicalResult StaticFolder::parseLinkKinds() {
              << rule
              << "' is not <producer model>:<reader model>:"
                 "distributed|block|ultra[:<page 2..64>]|hbm";
+#ifdef FOLDSCOUT_MULTISCHED
+    // (FOLDSCOUT_MULTISCHED: a rule of another value's models.)
+    if (takenOutModels.contains(parts[0]) || takenOutModels.contains(parts[1]))
+      continue;
+#endif
     for (StringRef m : {parts[0], parts[1]})
       if (!models.count(m.str()))
         return netlist.emitError("link-kinds: no class model '") << m << "'";
@@ -10238,6 +10323,10 @@ void StaticFolder::frameGraph(ArrayRef<bool> ready, ReadyWrites &writes,
     // The inputs this pass reads: all of them for the state pass, those the
     // outputs it writes depend on for a ready pass.
     llvm::BitVector reads(cls.inputNames.size(), node.pass == kState);
+#ifdef FOLDSCOUT_MULTISCHED
+    if (node.pass == kState && !cls.boundReads.empty())
+      reads = cls.boundReads;
+#endif
     if (node.pass == kReady)
       for (auto [o, late] : llvm::enumerate(cls.late)) {
         unsigned p = cls.producerOf[o];
@@ -12146,6 +12235,10 @@ LogicalResult StaticFolder::parseSlrSpecs(unsigned groups) {
   slrMore.assign(n, {});
   for (auto &spec : slrSiteSpecs) {
     auto [name, count] = StringRef(spec).rsplit(':');
+#ifdef FOLDSCOUT_MULTISCHED
+    if (takenOutModels.contains(name))
+      continue;
+#endif
     int c = -1;
     for (auto [i, cls] : llvm::enumerate(classes))
       if (cls.name == name)
@@ -15012,7 +15105,14 @@ LogicalResult StaticFolder::schedule() {
     return failure();
   if (slrGroups && failed(chooseGroups()))
     return failure();
+#ifdef FOLDSCOUT_MULTISCHED
+  findNeverRun();
+#endif
   Choice best = searchReady();
+#ifdef FOLDSCOUT_MULTISCHED
+  if (best.length && neverRunCount)
+    padNeverRun(best);
+#endif
   if (best.tried) {
     // The report gives the chosen schedule's search (the last one placed may
     // be another choice's).
@@ -15214,6 +15314,10 @@ LogicalResult StaticFolder::schedule() {
   std::string text;
   llvm::raw_string_ostream os(text);
   os << "foldsim-fold-static: II = " << ii << "\n";
+#ifdef FOLDSCOUT_MULTISCHED
+  if (wiresForwarded)
+    os << "enable-schedule: " << wiresForwarded << " outputs that are wires at the value read from their drives\n";
+#endif
   if (moduloTried)
     os << "modulo search: lower bound " << moduloLower << ", " << moduloTried
        << " periods tried (" << moduloTotal << " over the ready-pass search)\n";
@@ -16641,6 +16745,93 @@ static Value nextValue(ImplicitLocOpBuilder &b, Value root,
   return nexts.lookup(root);
 }
 
+#ifdef FOLDSCOUT_MULTISCHED
+/// FOLDSCOUT_MULTISCHED: the value `root` takes with the values in `bound` (inputs
+/// bound to constants) in place, built by folding: a mux whose condition
+/// folds to a constant is its chosen operand (the other is not visited), an
+/// op of constant operands its folded constant, an op of unchanged operands
+/// itself; registers, memories' reads and instances are themselves.
+static Value bindCone(ImplicitLocOpBuilder &b, Value root, DenseMap<Value, Value> &bound) {
+  auto constantOf = [](Value v) -> Attribute {
+    if (auto c = v.getDefiningOp<hw::ConstantOp>())
+      return c.getValueAttr();
+    return {};
+  };
+  // (0: the condition of a mux first; 1: its operands; 2: done.)
+  SmallVector<std::pair<Value, int>> stack{{root, 0}};
+  while (!stack.empty()) {
+    auto [value, state] = stack.pop_back_val();
+    if (bound.count(value))
+      continue;
+    auto *op = value.getDefiningOp();
+    if (!op || op->getNumOperands() == 0 ||
+        isa<seq::FirRegOp, seq::CompRegOp, seq::FirMemReadOp, hw::InstanceOp>(op) ||
+        op->getNumRegions()) {
+      bound[value] = value;
+      continue;
+    }
+    if (auto mux = dyn_cast<comb::MuxOp>(op)) {
+      if (state == 0) {
+        stack.push_back({value, 1});
+        if (!bound.count(mux.getCond()))
+          stack.push_back({mux.getCond(), 0});
+        continue;
+      }
+      if (auto c = dyn_cast_or_null<IntegerAttr>(constantOf(bound.lookup(mux.getCond())))) {
+        Value chosen = c.getValue().isZero() ? mux.getFalseValue() : mux.getTrueValue();
+        if (!bound.count(chosen)) {
+          stack.push_back({value, 1});
+          stack.push_back({chosen, 0});
+          continue;
+        }
+        bound[value] = bound.lookup(chosen);
+        continue;
+      }
+    }
+    bool pending = false;
+    if (state < 2) {
+      for (auto operand : op->getOperands())
+        if (!bound.count(operand)) {
+          if (!pending)
+            stack.push_back({value, 2});
+          pending = true;
+          stack.push_back({operand, 0});
+        }
+      if (pending)
+        continue;
+    }
+    if (llvm::all_of(op->getOperands(), [&](Value x) { return bound.lookup(x) == x; })) {
+      for (auto result : op->getResults())
+        bound[result] = result;
+      continue;
+    }
+    // Constant operands: folded where the op folds.
+    SmallVector<Attribute> attrs;
+    for (auto operand : op->getOperands())
+      attrs.push_back(constantOf(bound.lookup(operand)));
+    SmallVector<OpFoldResult> folded;
+    if (op->getNumResults() == 1 && llvm::all_of(attrs, [](Attribute a) { return bool(a); }) &&
+        succeeded(op->fold(attrs, folded)) && folded.size() == 1) {
+      if (auto a = dyn_cast_or_null<IntegerAttr>(dyn_cast<Attribute>(folded[0]))) {
+        if (a.getType() == op->getResult(0).getType()) {
+          bound[op->getResult(0)] = hw::ConstantOp::create(b, a);
+          continue;
+        }
+      } else if (auto v = dyn_cast<Value>(folded[0])) {
+        bound[op->getResult(0)] = bound.lookup(v) ? bound.lookup(v) : v;
+        continue;
+      }
+    }
+    IRMapping mapping;
+    for (auto operand : op->getOperands())
+      mapping.map(operand, bound.lookup(operand));
+    auto *clone = b.clone(*op, mapping);
+    for (auto [old, cloned] : llvm::zip(op->getResults(), clone->getResults()))
+      bound[old] = cloned;
+  }
+  return bound.lookup(root);
+}
+#endif
 
 /// A registered read's previous row (--vmem-skip-held-reads): the row the
 /// read took in the previous target cycle. Found where the address is a
@@ -20956,6 +21147,17 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   // instance before it, where every count's frame leaves those host cycles
   // before the next instance's first pass (countTurnsFit); else a store.
   bool onePass = true;
+#ifdef FOLDSCOUT_MULTISCHED
+  // (A schedule a group of keys: the copy for the least state gap of any
+  // group's schedule, and a ring only where every group's schedule passes
+  // the copy's instances in a ring order (`copy-rings`), so that every
+  // group's fold builds the same copy and the union keeps it one. A bypass
+  // built for a shorter gap serves a longer one.)
+  if (auto pin = copyStateGaps.find(cls.name); pin != copyStateGaps.end()) {
+    cls.stateGap = std::min(cls.stateGap, pin->second);
+    onePass = copyRings.count(cls.name) != 0;
+  }
+#endif
   bool ringMasked = activityMasked(int(&cls - classes.data()));
   bool ring = onePass && ringEligible(cls);
   cls.ringTurns = ring && ringMasked;
@@ -21370,7 +21572,26 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
   ImplicitLocOpBuilder mb(model.getLoc(), modelOutput);
   DenseMap<Value, Value> nexts;
   SmallVector<Value> results;
+#ifdef FOLDSCOUT_MULTISCHED
+  // (FOLDSCOUT_MULTISCHED: an output early at the value alone is its cone
+  // with the enable's inputs at the value, its other values' branches gone.)
+  DenseMap<Value, Value> boundAt;
+  if (!cls.boundInputs.empty()) {
+    auto *body = model.getBodyBlock();
+    for (auto &[i, v] : cls.boundInputs)
+      boundAt[body->getArgument(i)] = hw::ConstantOp::create(mb, v);
+  }
+#endif
   for (auto [o, value] : llvm::enumerate(modelOutput->getOperands())) {
+#ifdef FOLDSCOUT_MULTISCHED
+    // (An output early in the united model too is its cone as it is, the
+    // same in every value's or group's copy.)
+    if (!cls.late[o] && !cls.boundInputs.empty() &&
+        (o >= cls.unitedLate.size() || cls.unitedLate[o])) {
+      results.push_back(nextValue(mb, bindCone(mb, value, boundAt), nexts));
+      continue;
+    }
+#endif
     results.push_back(cls.late[o] ? value : nextValue(mb, value, nexts));
   }
 
@@ -21519,7 +21740,11 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
       // after its issue, and is first read its slots of edges after, a frame
       // apart (the shortest of any count), less a frame plus the state gap.
       unsigned least = rl->min - (rl->stored ? 0 : 1);
+#ifdef FOLDSCOUT_MULTISCHED
+      uint64_t frame = copyFrameOf();
+#else
       uint64_t frame = shortestFrame ? shortestFrame : ii;
+#endif
       uint64_t need = uint64_t(fold.outAt) + 2;
       uint64_t gap = uint64_t(std::max(cls.stateGap, 0));
       uint64_t slots = need > gap ? (need - gap + frame - 1) / frame + 1 : 1;
@@ -22541,7 +22766,11 @@ LogicalResult StaticFolder::buildCopy(Class &cls) {
     // any count's. Without them the shortest frame is the schedule's.)
     auto landed = [&](unsigned lead) {
       uint64_t slots = fold.lastSlot ? fold.least : fold.depth;
+#ifdef FOLDSCOUT_MULTISCHED
+      uint64_t frame = copyFrameOf();
+#else
       uint64_t frame = shortestFrame ? shortestFrame : ii;
+#endif
       return (slots - 1) * frame + uint64_t(std::max(gap, 0)) >=
              uint64_t(fold.outAt) + lead + 2;
     };
@@ -28324,6 +28553,10 @@ LogicalResult StaticFolder::resolveRuntimeInputs() {
     auto [head, table] = StringRef(spec).split('@');
     auto [name, port] = head.split('=');
     auto [model, input] = name.split(':');
+#ifdef FOLDSCOUT_MULTISCHED
+    if (takenOutModels.contains(model))
+      continue;
+#endif
     RuntimeInput ri;
     ri.model = model.str();
     ri.input = input.str();
@@ -28558,6 +28791,21 @@ LogicalResult StaticFolder::resolveRuntimeCounts() {
     auto [name, least] = StringRef(one).split(':');
     StringRef listed = StringRef(spec).split('=').second;
     unsigned min = 1;
+#ifdef FOLDSCOUT_MULTISCHED
+    // (FOLDSCOUT_MULTISCHED: a count of a model none of the value's instances is of
+    // is not this value's; a group in lock step is taken out whole or not.)
+    if (enableScheduleKey >= 0) {
+      SmallVector<StringRef> group;
+      StringRef(spec).split('=').first.split(':').first.split(group, '+');
+      unsigned out = llvm::count_if(group, [&](StringRef g) { return takenOutModels.contains(g); });
+      if (out && out != group.size())
+        return netlist.emitError("runtime-counts: '")
+               << spec << "': enable-schedule " << enableScheduleKey
+               << ": some of the models in lock step are of other values only";
+      if (out)
+        continue;
+    }
+#endif
     if (name.empty() || (!least.empty() && (least.getAsInteger(10, min) || !min)))
       return netlist.emitError("runtime-counts: '")
              << spec << "' is not <model>:<min>";
@@ -28604,6 +28852,11 @@ LogicalResult StaticFolder::resolveRuntimeCounts() {
     }
     rc.max = total / rc.groups;
     bool few = rc.max < 2;
+#ifdef FOLDSCOUT_MULTISCHED
+    // (schedule-keys: a count restricted to a group of keys may be of one
+    // instance, at one value.)
+    few = few && !scheduleCounted.contains(name);
+#endif
     if (few || min > rc.max) {
       auto diag = netlist.emitError("runtime-counts: model '")
                   << name << "' has " << rc.max << " instances";
@@ -29010,7 +29263,477 @@ std::string StaticFolder::countsName(ArrayRef<unsigned> counts) const {
   return name;
 }
 
+#ifdef FOLDSCOUT_MULTISCHED
+// FOLDSCOUT_MULTISCHED: separate schedules for run-time enables. A run-time enable's
+// one simulator (foldsim-union-alternatives) is scheduled once for every
+// value, so a united model's output is late if it is late at any value and
+// every value runs the slowest value's pass structure. With
+// `enable-schedule=<key>`, the fold builds the simulator for that value
+// alone, from the same united models (the copies are the united design's,
+// their outputs selected by the enable's run-time input): the instances of
+// other values are taken out, and each output's lateness is as the value's
+// logic makes it. The driver builds one such simulator a value and unites
+// them (foldsim-union-schedules): one set of copies where the values' are
+// the same, each value's sequencer and links, the outputs the selected
+// value's. Defined on structure only: which instances elaborate at which
+// value (`foldscout.values`) and which inputs carry the enable.
 
+LogicalResult StaticFolder::dropOtherValues() {
+  // An instance not of the value: nothing of the value reads it -- what
+  // reads it is another value's logic, or a select of another value's drive
+  // (the check of the united design, foldsim-bind-alternative, takes such
+  // instances off and finds no read that survives) -- so its outputs are
+  // zero here, and it has no positions.
+  auto *body = netlist.getBodyBlock();
+  unsigned dropped = 0;
+  llvm::SmallDenseSet<StringAttr> gone;
+  for (auto instance : llvm::make_early_inc_range(body->getOps<hw::InstanceOp>())) {
+    auto values = instance->getAttrOfType<ArrayAttr>("foldscout.values");
+    if (!values ||
+        llvm::any_of(values.getAsRange<IntegerAttr>(), [&](IntegerAttr key) {
+          return key.getValue().getZExtValue() == uint64_t(enableScheduleKey);
+        }))
+      continue;
+    OpBuilder b(instance);
+    for (auto result : instance.getResults()) {
+      int64_t bits = hw::getBitWidth(result.getType());
+      if (result.use_empty())
+        continue;
+      if (bits < 0)
+        return instance.emitError("enable-schedule: an output of an instance of other values is of a type "
+                                  "without bits: '")
+               << instance.getInstanceName() << "'";
+      Value zero = hw::ConstantOp::create(b, instance.getLoc(), APInt::getZero(std::max<int64_t>(bits, 1)));
+      if (!isa<IntegerType>(result.getType()) || bits == 0)
+        zero = hw::BitcastOp::create(b, instance.getLoc(), result.getType(), zero);
+      result.replaceAllUsesWith(zero);
+    }
+    gone.insert(instance.getModuleNameAttr().getAttr());
+    containerOf.erase(instance);
+    logicInstances.erase(instance);
+    instance.erase();
+    ++dropped;
+  }
+  // (A model no instance of the netlist is left of: not the simulator's. Its
+  // module may still be instantiated where a netlist of classes was inlined
+  // from, which is no part of the simulator.)
+  for (auto name : gone) {
+    bool used = llvm::any_of(body->getOps<hw::InstanceOp>(), [&](hw::InstanceOp inst) {
+      return inst.getModuleNameAttr().getAttr() == name;
+    });
+    if (!used)
+      takenOutModels.insert(name.getValue());
+  }
+  llvm::errs() << "foldsim-fold-static: enable-schedule " << runtimeEnablePort << " = "
+               << enableScheduleKey << ": " << dropped << " instances of other values taken out\n";
+  forwardWires();
+  return success();
+}
+
+void StaticFolder::forwardWires() {
+  // An output of an instance that, with the enable's inputs at the value,
+  // is one of the instance's inputs (a select between other values' drives
+  // that is a wire at this one): its readers read that input's drive. The
+  // same value in the same target cycle, so exact; the reader then waits
+  // for the drive's producer alone, as the design elaborated at the value
+  // wires it, not for a pass of the instance's class between them.
+  // (enable-schedule-forward=false: every read through the instance; the
+  // driver folds a value both ways where this forwards any and keeps the
+  // shorter frame: the reads' new producers may place otherwise.)
+  if (!enableScheduleForward)
+    return;
+  auto top = netlist->getParentOfType<ModuleOp>();
+  // The enable's inputs of each model, with their values at the value.
+  std::map<std::string, SmallVector<std::pair<std::string, uint64_t>>> boundOf;
+  auto parse = [&](StringRef model, StringRef entry) {
+    auto [head, table] = entry.split('@');
+    auto [input, port] = head.split('=');
+    if (port != runtimeEnablePort)
+      return;
+    for (auto row : llvm::split(table, '/')) {
+      auto [key, value] = row.split('=');
+      uint64_t k = 0, v = 0;
+      if (!key.getAsInteger(10, k) && !value.getAsInteger(10, v) && k == uint64_t(enableScheduleKey))
+        boundOf[model.str()].push_back({input.str(), v});
+    }
+  };
+  for (auto &spec : runtimeInputSpecs) {
+    auto [model, rest] = StringRef(spec).split(':');
+    parse(model, rest);
+  }
+  std::map<std::string, SmallVector<int>> wiresOf;
+  unsigned forwarded = 0;
+  for (auto instance : netlist.getBodyBlock()->getOps<hw::InstanceOp>()) {
+    std::string name = instance.getModuleName().str();
+    auto model = top.lookupSymbol<hw::HWModuleOp>(name);
+    if (!model)
+      continue;
+    auto it = wiresOf.find(name);
+    if (it == wiresOf.end()) {
+      SmallVector<std::pair<std::string, uint64_t>> bound = boundOf[name];
+      if (auto own = model->getAttrOfType<ArrayAttr>("foldsim.runtime_inputs"))
+        for (auto entry : own.getAsValueRange<StringAttr>()) {
+          auto before = boundOf[name].size();
+          parse(name, entry);
+          bound.append(boundOf[name].begin() + before, boundOf[name].end());
+        }
+      SmallVector<int> wires(model.getNumOutputPorts(), -1);
+      if (!bound.empty()) {
+        OwningOpRef<ModuleOp> scratch = ModuleOp::create(model.getLoc());
+        auto copy = cast<hw::HWModuleOp>(model->clone());
+        scratch->push_back(copy);
+        Block *body = copy.getBodyBlock();
+        OpBuilder b(copy.getContext());
+        b.setInsertionPointToStart(body);
+        llvm::SmallDenseSet<unsigned> bare;
+        for (auto &[input, value] : bound)
+          for (unsigned i = 0; i < copy.getNumInputPorts(); ++i)
+            if (copy.getInputName(i) == input)
+              if (auto type = dyn_cast<IntegerType>(body->getArgument(i).getType())) {
+                body->getArgument(i).replaceAllUsesWith(
+                    hw::ConstantOp::create(b, copy.getLoc(), APInt(type.getWidth(), value)).getResult());
+                bare.insert(i);
+              }
+        PassManager pm(copy.getContext(), ModuleOp::getOperationName());
+        pm.enableVerifier(false);
+        if (succeeded(parsePassPipeline("hw.module(canonicalize)", pm)) && succeeded(pm.run(*scratch)))
+          for (auto [o, operand] : llvm::enumerate(body->getTerminator()->getOperands()))
+            if (auto arg = dyn_cast<BlockArgument>(operand))
+              if (!bare.count(arg.getArgNumber()))
+                wires[o] = int(arg.getArgNumber());
+      }
+      it = wiresOf.emplace(name, std::move(wires)).first;
+    }
+    for (auto [o, i] : llvm::enumerate(it->second)) {
+      if (i < 0)
+        continue;
+      Value result = instance.getResult(o), drive = instance.getOperand(i);
+      if (result.getType() != drive.getType() || result.use_empty())
+        continue;
+      if (getenv("FOLDSIM_MULTISCHED_DEBUG")) {
+        std::string from = "an input of the netlist";
+        if (auto producer = drive.getDefiningOp<hw::InstanceOp>())
+          from = (producer.getInstanceName() + "." +
+                  producer.getOutputName(cast<OpResult>(drive).getResultNumber()).getValue())
+                     .str();
+        else if (drive.getDefiningOp())
+          from = "logic";
+        llvm::errs() << "foldsim-fold-static: enable-schedule: " << instance.getInstanceName() << "."
+                     << instance.getOutputName(o) << " read from " << from << "\n";
+      }
+      result.replaceAllUsesWith(drive);
+      ++forwarded;
+    }
+  }
+  wiresForwarded = forwarded;
+  if (forwarded)
+    llvm::errs() << "foldsim-fold-static: enable-schedule " << runtimeEnablePort << " = "
+                 << enableScheduleKey << ": " << forwarded << " outputs that are wires at the value read "
+                 << "from their drives\n";
+}
+
+bool StaticFolder::boundDeps(Class &cls, SmallVectorImpl<llvm::BitVector> &deps) {
+  unsigned c = unsigned(&cls - classes.data());
+  unsigned numInputs = cls.inputNames.size();
+  SmallVector<std::pair<unsigned, APInt>> bound;
+  for (unsigned i = 0; i < numInputs; ++i)
+    if (auto *ri = runtimeInputOf(c, i))
+      if (auto value = scheduledValue(ri->port, ri->table))
+        bound.push_back({i, *value});
+  if (bound.empty())
+    return false;
+  cls.boundInputs = bound;
+  cls.boundLate.clear();
+  // The model with those inputs at the value's, canonicalized: the other
+  // values' logic falls away from the outputs.
+  hw::HWModuleOp united = cls.model;
+  auto *ctx = united.getContext();
+  OwningOpRef<ModuleOp> scratch = ModuleOp::create(united.getLoc());
+  auto model = cast<hw::HWModuleOp>(united->clone());
+  scratch->push_back(model);
+  Block *body = model.getBodyBlock();
+  OpBuilder b(ctx);
+  b.setInsertionPointToStart(body);
+  for (auto &[i, value] : bound)
+    body->getArgument(i).replaceAllUsesWith(
+        hw::ConstantOp::create(b, model.getLoc(), value).getResult());
+  PassManager pm(ctx, ModuleOp::getOperationName());
+  pm.enableVerifier(false);
+  if (failed(parsePassPipeline("hw.module(canonicalize)", pm)) || failed(pm.run(*scratch)))
+    return false;
+  // (The inputs anything of the value reads: its state pass's.)
+  cls.boundReads.resize(numInputs);
+  for (unsigned i = 0; i < numInputs; ++i)
+    if (!body->getArgument(i).use_empty())
+      cls.boundReads.set(i);
+  // Depth first from each output, through the logic, stopping at registers,
+  // registered reads and constants (as analyze does).
+  struct Info {
+    llvm::BitVector inputs;
+    bool memory = false, box = false;
+  };
+  DenseMap<Value, Info> info;
+  auto visit = [&](Value root) -> const Info & {
+    SmallVector<std::pair<Value, bool>> stack{{root, false}};
+    while (!stack.empty()) {
+      auto [value, expanded] = stack.pop_back_val();
+      if (!expanded && info.count(value))
+        continue;
+      Info result;
+      result.inputs.resize(numInputs);
+      SmallVector<Value> operands;
+      if (auto arg = dyn_cast<BlockArgument>(value)) {
+        if (int(arg.getArgNumber()) != cls.clockInput && !cls.staticInput[arg.getArgNumber()])
+          result.inputs.set(arg.getArgNumber());
+        info[value] = result;
+        continue;
+      }
+      auto *op = value.getDefiningOp();
+      if (isa<seq::FirRegOp, hw::ConstantOp, hw::AggregateConstantOp>(op)) {
+        info[value] = result;
+        continue;
+      }
+      if (auto read = dyn_cast<seq::FirMemReadOp>(op)) {
+        result.memory = true;
+        auto memory = read.getMemory().getDefiningOp<seq::FirMemOp>();
+        if (memory && memory.getReadLatency() > 0) {
+          info[value] = result;
+          continue;
+        }
+        operands.push_back(read.getAddress());
+        if (read.getEnable())
+          operands.push_back(read.getEnable());
+      } else if (isa<hw::InstanceOp>(op)) {
+        result.box = true;
+        info[value] = result;
+        continue;
+      } else {
+        operands.append(op->operand_begin(), op->operand_end());
+      }
+      if (!expanded) {
+        info[value] = result;
+        stack.push_back({value, true});
+        for (auto operand : operands)
+          if (!info.count(operand))
+            stack.push_back({operand, false});
+        continue;
+      }
+      for (auto operand : operands) {
+        auto &from = info[operand];
+        result.inputs |= from.inputs;
+        result.memory |= from.memory;
+        result.box |= from.box;
+      }
+      info[value] = result;
+    }
+    return info[root];
+  };
+  auto *output = body->getTerminator();
+  unsigned now = 0, was = 0;
+  for (auto [o, operand] : llvm::enumerate(output->getOperands())) {
+    auto &at = visit(operand);
+    deps.push_back(at.inputs);
+    cls.boundLate.push_back(at.inputs.any() || at.memory || at.box ||
+                            startLate.contains({cls.model.getOperation(), unsigned(o)}));
+    now += deps.back().count();
+    was += cls.deps[o].count();
+  }
+  if (now != was) {
+    if (enableScheduleKey >= 0)
+      llvm::errs() << "foldsim-fold-static: enable-schedule " << runtimeEnablePort << " = "
+                   << enableScheduleKey;
+    else
+      llvm::errs() << "foldsim-fold-static: schedule-keys";
+    llvm::errs() << ": " << cls.name << ": outputs read " << now << " of " << was
+                 << " inputs at the value\n";
+  }
+  return true;
+}
+
+std::optional<APInt> StaticFolder::scheduledValue(StringRef port,
+                                                  ArrayRef<std::pair<uint64_t, APInt>> table) const {
+  if (enableScheduleKey >= 0 && port == runtimeEnablePort) {
+    for (auto &[key, value] : table)
+      if (key == uint64_t(enableScheduleKey))
+        return value;
+    return std::nullopt;
+  }
+  auto keys = scheduleKeys.find(port.str());
+  if (keys == scheduleKeys.end())
+    return std::nullopt;
+  // One value over the keys scheduled for (each of them listed).
+  std::optional<APInt> one;
+  for (uint64_t k : keys->second) {
+    auto row = llvm::find_if(table, [&](auto &e) { return e.first == k; });
+    if (row == table.end() || (one && *one != row->second))
+      return std::nullopt;
+    one = row->second;
+  }
+  return one;
+}
+
+// `schedule-keys`: a schedule a group of a run-time port's keys. A count
+// listed on the port takes, at those keys, the counts their rows list: the
+// spec keeps those rows, and an instance past the most of them -- with what
+// it holds -- is evaluated at none of the keys: it stays in its class and
+// is laid out of the frame (findNeverRun).
+LogicalResult StaticFolder::restrictToScheduleKeys() {
+  for (auto &spec : scheduleKeySpecs) {
+    auto [port, list] = StringRef(spec).split('=');
+    SmallVector<uint64_t> keys;
+    bool bad = port.empty() || list.empty() || scheduleKeys.count(port.str());
+    for (auto part : llvm::split(list, '/')) {
+      uint64_t k = 0;
+      bad |= part.getAsInteger(10, k);
+      keys.push_back(k);
+    }
+    if (bad)
+      return netlist.emitError("schedule-keys: '")
+             << spec << "' is not <port>=<key>/<key>/..., each port once";
+    scheduleKeys[port.str()] = keys;
+  }
+  for (auto &spec : runtimeCountSpecs) {
+    StringRef text(spec);
+    if (!text.contains('@'))
+      continue;
+    auto [head, table] = text.split('@');
+    auto [models, port] = head.split('=');
+    auto keys = scheduleKeys.find(port.str());
+    if (keys == scheduleKeys.end())
+      continue;
+    // (Every key of the port keeps its row -- a port's tables list the same
+    // keys --, a key of another group at the most of this group's counts:
+    // this simulator is not selected there.)
+    SmallVector<std::pair<StringRef, unsigned>> listed;
+    unsigned most = 0;
+    for (auto row : llvm::split(table, '/')) {
+      auto [key, value] = row.split('=');
+      uint64_t k = 0;
+      unsigned n = 0;
+      if (key.getAsInteger(0, k) || value.getAsInteger(0, n))
+        return netlist.emitError("runtime-counts: '") << spec << "': a row is not <key>=<count>";
+      listed.push_back({key, n});
+      if (llvm::is_contained(keys->second, k))
+        most = std::max(most, n);
+    }
+    if (!most)
+      return netlist.emitError("schedule-keys: '")
+             << spec << "' lists a count at none of the keys of '" << port << "' scheduled for";
+    std::string rows;
+    for (auto &[key, n] : listed)
+      rows += (rows.empty() ? "" : "/") + key.str() + "=" + std::to_string(std::min(n, most));
+    SmallVector<StringRef> group;
+    models.split(':').first.split(group, '+');
+    for (auto model : group)
+      scheduleCounted.insert(model);
+    spec = (head + "@" + rows).str();
+  }
+  std::string what;
+  for (auto &[port, keys] : scheduleKeys)
+    what += (what.empty() ? "" : ", ") + port + " = " +
+            llvm::join(llvm::map_range(keys, [](uint64_t k) { return std::to_string(k); }), "/");
+  llvm::errs() << "foldsim-fold-static: schedule-keys " << what << "\n";
+  return success();
+}
+#endif
+
+#ifdef FOLDSCOUT_MULTISCHED
+void StaticFolder::findNeverRun() {
+  neverRun.clear();
+  neverRunCount = 0;
+  if (scheduleKeys.empty() || countCombinations.empty())
+    return;
+  // (Where a pass is more than a slot of the frame, or a copy's slots are
+  // not its class's alone, every instance keeps its slots, as before.)
+  if (numResources > classes.size() || csfMailboxes ||
+      llvm::any_of(serialSpacing(), [](uint64_t k) { return k > 1; }))
+    return;
+  for (auto &cls : classes)
+    if (cls.stages || cls.page || cls.pp || cls.linkPage)
+      return;
+  neverRun.resize(classes.size());
+  for (auto [c, cls] : llvm::enumerate(classes)) {
+    neverRun[c].assign(cls.threads(), -1);
+    for (unsigned i = 0; i < cls.threads(); ++i)
+      if (llvm::none_of(countCombinations,
+                        [&](auto &counts) { return countActive(unsigned(c), i, counts); }))
+        neverRun[c][i] = int(neverRunCount++);
+  }
+  if (!neverRunCount)
+    neverRun.clear();
+}
+
+void StaticFolder::padNeverRun(Choice &best) {
+  int frame = int(best.length);
+  // A position for each pass of the instances never run of the copy with
+  // the most such passes: a copy's, one after the other, each instance's in
+  // their order, from the first of these positions on (none of them is
+  // left with no pass: a position nothing is at is kept by the counts).
+  int pad = 0;
+  for (unsigned c = 0; c < classes.size(); ++c)
+    pad = std::max(pad, int(llvm::count_if(neverRun[c], [](int n) { return n >= 0; }) *
+                            (1 + best.writes.passes[c])));
+  auto rowsOf = [&](unsigned c) {
+    SmallVector<unsigned, 4> rows{c * 2 + unsigned(kReady), c * 2 + unsigned(kState)};
+    for (unsigned l = 1; l < best.writes.passes[c]; ++l)
+      rows.push_back(best.writes.row(c, kReady, l));
+    return rows;
+  };
+  auto run = [&](unsigned c, unsigned i) { return neverRun[c][i] < 0; };
+  // The blocks go before position `gap`: past the first position and not
+  // past the last, which every count keeps (planRuntimeCounts), and where
+  // the fewest instances have passes on both sides (a ring's order).
+  int gap = std::min(1, frame - 1) ? 1 : frame;
+  unsigned fewest = ~0u;
+  for (int g = 1; g < frame; ++g) {
+    unsigned across = 0;
+    for (unsigned c = 0; c < classes.size(); ++c)
+      for (unsigned i = 0; i < classes[c].threads(); ++i) {
+        if (!run(c, i))
+          continue;
+        bool before = false, after = false;
+        for (unsigned r : rowsOf(c))
+          if (int s = best.slots[r][i]; s >= 0)
+            (s % frame < g ? before : after) = true;
+        across += before && after;
+      }
+    if (across <= fewest) {
+      fewest = across;
+      gap = g;
+    }
+  }
+  auto moved = [&](int s) {
+    if (s < 0)
+      return s;
+    int at = s % frame;
+    return (s / frame) * (frame + pad) + (at < gap ? at : at + pad);
+  };
+  for (unsigned c = 0; c < classes.size(); ++c) {
+    int next = gap;
+    for (unsigned i = 0; i < classes[c].threads(); ++i) {
+      auto rows = rowsOf(c);
+      if (run(c, i)) {
+        for (unsigned r : rows)
+          best.slots[r][i] = moved(best.slots[r][i]);
+        continue;
+      }
+      llvm::erase_if(rows, [&](unsigned r) { return best.slots[r][i] < 0; });
+      llvm::stable_sort(rows, [&](unsigned x, unsigned y) {
+        return best.slots[x][i] < best.slots[y][i];
+      });
+      for (unsigned r : rows)
+        best.slots[r][i] = next++;
+    }
+  }
+  for (int &s : best.outputSlot)
+    s = moved(s);
+  best.length = unsigned(frame + pad);
+  llvm::errs() << "foldsim-fold-static: schedule-keys: " << neverRunCount
+               << " instances that none of the keys' counts runs: a frame of " << frame
+               << " for the others, theirs at positions " << gap << ".." << gap + pad - 1
+               << " (left out at every count)\n";
+}
+#endif
 
 #ifdef FOLDSIM_PROFILE
 LogicalResult StaticFolder::layoutRow(Class &cls, ArrayRef<std::pair<std::string, Value>> got,
@@ -29035,6 +29758,17 @@ LogicalResult StaticFolder::resolveRuntimeEnable() {
     if (!llvm::is_contained(enable.keys, row.first))
       enable.keys.push_back(row.first);
   llvm::sort(enable.keys);
+#ifdef FOLDSCOUT_MULTISCHED
+  // (FOLDSCOUT_MULTISCHED: one value's simulator. Its other values' instances are
+  // gone; nothing is left out by the value, the frame is that value's own.)
+  if (enableScheduleKey >= 0) {
+    if (!llvm::is_contained(enable.keys, uint64_t(enableScheduleKey)))
+      return netlist.emitError("enable-schedule: ")
+             << enableScheduleKey << " is no key of '" << runtimeEnablePort << "'";
+    enable.keys.clear();
+    return success();
+  }
+#endif
   if (enable.keys.size() < 2 || enable.keys.size() > 64)
     return success();
   enable.port = sel->port;
@@ -29853,6 +30587,10 @@ LogicalResult StaticFolder::planRuntimeCounts(const Choice &best,
   auto readsOf = [&](unsigned c, Pass pass, unsigned level) {
     auto &cls = classes[c];
     llvm::BitVector reads(cls.inputNames.size(), pass == kState);
+#ifdef FOLDSCOUT_MULTISCHED
+    if (pass == kState && !cls.boundReads.empty())
+      reads = cls.boundReads;
+#endif
     if (pass == kReady)
       for (auto [o, late] : llvm::enumerate(cls.late)) {
         unsigned p = cls.producerOf[o];
@@ -31926,6 +32664,13 @@ LogicalResult StaticFolder::buildSim() {
   // frames; the frame's parity with it. A frame starts when every input has
   // its token and every output room for one.
   unsigned posWidth = llvm::Log2_32_Ceil(ii + 1);
+#ifdef FOLDSCOUT_MULTISCHED
+  // (enable-schedule-frame: the position as wide as the longest value's, so
+  // that the values' positions are one register, read alike, in the united
+  // simulator.)
+  if (oneSchedule() && enableScheduleFrame > int64_t(ii))
+    posWidth = llvm::Log2_32_Ceil(enableScheduleFrame + 1);
+#endif
   auto go = backedges.get(i1);
   // With bubbles, a host cycle `advance` is low the position stays and the
   // slot tables read `ii` the host cycle after (a bubble): every control
@@ -45065,6 +45810,12 @@ LogicalResult StaticFolder::run() {
   if (failed(splitCsfReadyCones()))
     return failure();
   inlineNetlists();
+#ifdef FOLDSCOUT_MULTISCHED
+  if (enableScheduleKey >= 0 && failed(dropOtherValues()))
+    return failure();
+  if (!scheduleKeySpecs.empty() && failed(restrictToScheduleKeys()))
+    return failure();
+#endif
   if (failed(collect()) || failed(resolveEnvironment()) || failed(resolvePortFold()) ||
       failed(parseRegisteredLinks()) || failed(parseSplitLatency()) ||
       failed(parseSerialize()) ||
@@ -45252,6 +46003,21 @@ LogicalResult StaticFolder::run() {
   reportStateInRam();
   exportTransfers();
   if (scheduleOnly) {
+#ifdef FOLDSCOUT_MULTISCHED
+    // (A schedule a group of keys: the classes whose copies would keep
+    // their registers in a ring, for the driver's `copy-rings`.)
+    if (!reportPath.empty() && (!scheduleKeySpecs.empty() || !runtimeCounts.empty())) {
+      std::error_code ec;
+      llvm::raw_fd_ostream file(reportPath, ec, llvm::sys::fs::OF_Append);
+      if (!ec) {
+        file << "  copy rings:";
+        for (auto &cls : classes)
+          if (ringEligible(cls))
+            file << " " << cls.name;
+        file << "\n";
+      }
+    }
+#endif
     // The page engines the build would take (and the link streams they
     // carry), in the report too: a cost model prices a schedule as built.
     if (pageEngineCap) {
@@ -45475,6 +46241,33 @@ void FoldStaticPass::runOnOperation() {
         return signalPassFailure();
       }
   }
+#ifdef FOLDSCOUT_MULTISCHED
+  folder.enableScheduleKey = enableSchedule;
+  folder.scheduleKeySpecs.assign(scheduleKeys.begin(), scheduleKeys.end());
+  folder.copyFrame = copyFrame;
+  folder.copyRings.insert(copyRings.begin(), copyRings.end());
+  for (auto &entry : copyStateGaps) {
+    auto [name, gap] = StringRef(entry).rsplit(':');
+    int g = 0;
+    if (name.empty() || gap.getAsInteger(10, g)) {
+      top.emitError("copy-state-gaps: '") << entry << "' is not <class>:<gap>";
+      return signalPassFailure();
+    }
+    folder.copyStateGaps[name.str()] = g;
+  }
+  folder.enableScheduleForward = enableScheduleForward;
+  folder.enableScheduleFrame = enableScheduleFrame;
+  // (A schedule of the united simulator: enable-schedule's, schedule-keys'
+  // or the every-key schedule beside them, which has neither.)
+  if (profileSchedule >= 0 && !profileSelf) {
+    top.emitError("profile-schedule needs profile-self");
+    return signalPassFailure();
+  }
+  if (enableSchedule >= 0 && runtimeEnable.empty()) {
+    top.emitError("enable-schedule needs runtime-enable");
+    return signalPassFailure();
+  }
+#endif
 #else
   if (!runtimeCounts.empty() || !runtimeLatencies.empty() || !runtimeChains.empty() ||
       !runtimeInputs.empty()) {
@@ -45484,6 +46277,7 @@ void FoldStaticPass::runOnOperation() {
     return signalPassFailure();
   }
 #endif
+#ifndef FOLDSCOUT_MULTISCHED
   if (!scheduleKeys.empty() || !copyStateGaps.empty() ||
       !copyRings.empty() || copyFrame) {
     top.emitError("schedule-keys (and copy-state-gaps, copy-rings, copy-frame) is "
@@ -45501,6 +46295,7 @@ void FoldStaticPass::runOnOperation() {
                   "which this foldsim is built without (cmake -DFOLDSCOUT_MULTISCHED=ON)");
     return signalPassFailure();
   }
+#endif
   folder.passSplitSpecs.assign(passSplit.begin(), passSplit.end());
   folder.stateInRamSpecs.assign(stateInRam.begin(), stateInRam.end());
   folder.splitLatencySpecs.assign(splitLatency.begin(), splitLatency.end());
