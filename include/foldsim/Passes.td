@@ -395,6 +395,70 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "Decide a frame three host cycles before its first slot instead "
            "of four: the slot tables read the frame's position as the "
            "decision makes it, not a register of it">,
+    Option<"profile", "profile", "bool", "false",
+           "FOLDSIM_PROFILE: build the observers' taps and their drain. An "
+           "observer (foldsim/Observers.h, checked by foldsim-observers) is "
+           "state of its model that the target cannot read; each copy gives "
+           "the sampled observers' values at its state passes, a row an "
+           "instance, and the simulator moves the rows sampled at the target "
+           "cycles `prof_mask` and `prof_phase` name (inputs, with "
+           "`prof_enable`) onto a stream of 64-bit words (`prof_valid`, "
+           "`prof_ready`, `prof_bits`) that never holds the target back: a "
+           "row with no room is dropped and counted (`prof_lost`, "
+           "`prof_lost_count`). No slot is added to the frame">,
+    Option<"traceDepth", "trace-depth", "unsigned", "64",
+           "FOLDSIM_PROFILE (C6): the records each trace record's queue of a "
+           "copy holds (a power of two, at least 2)">,
+    Option<"traceCompact", "trace-compact", "bool", "false",
+           "FOLDSIM_PROFILE (C6c): trace records in batches (stream kind 7): "
+           "a source's records bit-packed after one header with the first's "
+           "target cycle and instance (the key), each later one's key a "
+           "difference to the one before. Off: the stream is v1's">,
+    Option<"traceBatch", "trace-batch", "unsigned", "16",
+           "C6c, with trace-compact: the most records a batch (1 to 255)">,
+    Option<"traceDeltaBits", "trace-delta-bits", "unsigned", "8",
+           "C6c, with trace-compact: the bits of a record's key difference "
+           "(signed; a difference that does not fit starts a batch)">,
+    Option<"profileStall", "profile-stall", "bool", "false",
+           "With profile and bubbles: never drop a row; the output prof_hold "
+           "asks for bubbles while a sample queue is nearly full (the kernel "
+           "holds `advance` low while it is high)">,
+    Option<"holdAt", "hold-at", "bool", "false",
+           "With profile and bubbles (C10): the simulator holds itself after "
+           "a target cycle the host sets -- inputs `hold_at_enable` and "
+           "`hold_at_cycle` (64 bits), outputs `hold_at_held` and "
+           "`hold_at_frames` (the frames started since the simulator's "
+           "reset, 64 bits) -- by `prof_hold` (the kernel holds `advance` "
+           "low while it is high), raised only at a frame's boundary: held, "
+           "exactly hold_at_cycle frames have started and every one of them "
+           "has taken all its positions">,
+    Option<"profileSelf", "profile-self", "bool", "false",
+           "With profile: the simulator's own host cycles by cause (a position "
+           "of a frame, idle for an input's token or an output's room, a "
+           "bubble, of it the virtual memories' waits and the profile's own "
+           "hold), one more source of the stream, sampled at the start of "
+           "each sampled frame">,
+    Option<"profileTickBits", "profile-tick-bits", "unsigned", "16",
+           "profile-self with no observer in any model: the bits of the "
+           "self record's frame count (the observers' target-cycle counter's "
+           "otherwise)">,
+    Option<"profileReport", "profile-report", "std::string", "",
+           "profile: a file to write the stream's sources to (JSON: each "
+           "copy's instances and its row's fields)">,
+    Option<"profileRowRead", "profile-row-read", "bool", "false",
+           "With profile and bubbles: no queue of a copy's sampled rows. At "
+           "each sampled frame's boundary the simulator holds itself "
+           "(prof_hold) while every instance's row is read out of the "
+           "observers' own stores (their read ports, taken while held) into "
+           "a queue of two entries: threads x (1 + the row's words) host "
+           "cycles of hold and more a sample, for the queue's memory">,
+    ListOption<"profileRowStore", "profile-row-store", "std::string",
+               "With profile: classes (globs on the model's name; a copy goes "
+               "by its class's) as <glob>[:block|ultra]. A matching class of "
+               "more than one instance keeps its observers in one row an "
+               "instance of one memory (block RAM unless ultra is given), "
+               "written whole at each state pass, instead of a store each. "
+               "Needs a state gap of 4 (refused by name otherwise)">,
     Option<"bubbles", "bubbles", "bool", "false",
            "An input `advance`: a host cycle it is low puts an idle slot (a "
            "bubble) into the frame where its position is decided; the frame "
@@ -479,6 +543,13 @@ def FoldStatic : Pass<"foldsim-fold-static", "::mlir::ModuleOp"> {
            "a member whose writes precede its reads by at least (c + 1) x 2^FS "
            "positions reads in fence class c (at most 15); 0 waits for every "
            "earlier write's B">,
+    Option<"snapshotMap", "snapshot-map", "std::string", "\"\"",
+           "State snapshot (FOLDSIM_PROFILE): write where the simulator keeps "
+           "the target's state to this JSON file -- each class's instances by "
+           "thread (their paths in the design) and state passes, and each "
+           "register and memory of its model with the store it becomes -- for "
+           "foldsim_snapshot.py, which reads a held simulator's state as the "
+           "design's. A report: the simulator is the same with it. Empty: none">,
     Option<"vmemReadyReads", "vmem-ready-reads", "bool", "false",
            "A virtual memory that no ready pass reads (its read data outside "
            "the cone of every output written at a ready pass, as the paged "
@@ -2755,10 +2826,419 @@ def RemoveDeadState : Pass<"foldsim-remove-dead-state", "::circt::hw::HWModuleOp
     counter (`VX_stream_xbar`'s collision count, quadratic in its inputs)
     keeps its whole cone. Registers and memories with a symbol stay.
   }];
+  let options = [
+    Option<"keepObservers", "keep-observers", "bool", "false",
+           "FOLDSIM_PROFILE: observers (foldsim/Observers.h: registers and "
+           "wires named foldsim_obs_<kind>__<label>) and what they read stay: "
+           "they are read out of band">,
+  ];
   let statistics = [
     Statistic<"numRemoved", "removed", "Ops removed">,
   ];
   let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect"];
+}
+
+def Observers : Pass<"foldsim-observers", "::mlir::ModuleOp"> {
+  let summary = "Check each module's observers and give it its target cycle";
+  let description = [{
+    FOLDSIM_PROFILE. An observer (foldsim/Observers.h: a register or wire
+    named `foldsim_obs_<kind>__<label>`) is state and logic beside the target
+    that the target must not read: a counter of an event, a monitor. For each
+    module with observers the pass checks that nothing but observers, and
+    logic only they read, depends on one (a register, a memory's port, an
+    instance or an output that does is refused by name: with that, the module
+    without its observers computes the same outputs in every cycle), that
+    their names are unique and that they are on one clock without a reset;
+    and adds the module's target-cycle counter (`foldsim_obs_tick__t`,
+    `tick-bits` bits, an accumulator of one), by which `foldsim-fold-static`
+    samples every instance at the same target cycle.
+  }];
+  let options = [
+    Option<"tickBits", "tick-bits", "unsigned", "16",
+           "The bits of a module's target-cycle counter: a sample is at most "
+           "2^tick-bits target cycles after the one before">,
+  ];
+  let statistics = [
+    Statistic<"numModules", "modules", "Modules with observers">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect"];
+}
+
+def LiftCounters : Pass<"foldsim-lift-counters", "::mlir::ModuleOp"> {
+  let summary = "Make the design's own counters observers, read out of band";
+  let description = [{
+    FOLDSIM_PROFILE. A counter is found by structure: a register whose next
+    value, through the selections of its reset, clear and enable, is itself
+    plus or minus something. A dead one (no output of its module depends on
+    it; `foldsim-remove-dead-state` would delete it) becomes an observer of
+    kind `cnt` (foldsim/Observers.h), the dead registers its cone reads its
+    `aux` state, its reset a selection in its next value. With `watch`, a
+    live one whose value the target only selects (into a register, a
+    memory's write data, an output; never an operand of arithmetic, a
+    comparison, a selector or an address) keeps its place in the target and
+    is named `foldsim_obs_reg__<label>`: `foldsim-fold-static profile` samples
+    it with the observers, at no state of its own. With `cut`, such a
+    counter's readout is cut instead (the target reads zero where it read the
+    counter) and the counter, dead now, is lifted as a dead one: it leaves
+    the links. Refused by name when a count (of any counter) depends on a
+    readout, or when the counter's cone holds a memory.
+
+    `split` (the user's list, `MODULE.REG[:instead]`): each named counter
+    whose increment sums events of several child instances gets a counter
+    per child as well (or, `:instead`, in place of its own lifting): an
+    observer of kind `cnt` in the same module, labelled `<reg>_<child>`,
+    whose next value is the counter's with the register replaced by the
+    child's counter and each sum restricted to that child's terms (its
+    reset, clear and enable shared), so it counts exactly the child's share.
+    A term (after taking sums, low bits and zero extensions apart) is a
+    child's when its logic in the module, through registers, reads the
+    ports of one instance alone. Refused by name: a register that is no
+    counter of that shape (a reset, clear or load to a value other than
+    zero; a value written into it, by software or from other state; its own
+    value selecting its next, as a saturating counter or one that wraps at
+    a bound of its own; a count down; other arithmetic on its own value), a
+    term of no child (the module's own event, or a child flattened into it),
+    a term two children share, a term through a memory. Wrapping at its
+    width is kept: a child's counter has the counter's width. Report records
+    `source: split`, `split_of` (the counter's RTL name), `child`. With
+    `split-only`, nothing else is lifted. Runs before
+    `foldsim-remove-dead-state{keep-observers}`. `report` is the events list
+    the renamed are appended to, each with the name it had (`rtl`).
+  }];
+  let options = [
+    Option<"watch", "watch", "bool", "false",
+           "Also sample the live counters the target only reads out">,
+    Option<"cut", "cut", "bool", "false",
+           "Cut the target's readout of the read-out counters (it reads zero) and lift them "
+           "as dead ones; refused by name where a count depends on a readout">,
+    Option<"cutOnly", "cut-only", "bool", "false",
+           "Only cut the readouts as `cut` does (no observer, no report): the target of a "
+           "`cut` build without its observers">,
+    Option<"report", "report", "std::string", "\"\"",
+           "The events list (JSON) to append the lifted counters to">,
+    ListOption<"split", "split", "std::string",
+               "Counters to split into a counter per child instance: MODULE.REG, or "
+               "MODULE.REG:instead (the counter itself not lifted); refused by name where "
+               "the split is not exact">,
+    Option<"splitOnly", "split-only", "bool", "false",
+           "Only split the `split` counters (lift no other counter)">,
+  ];
+  let statistics = [
+    Statistic<"numLifted", "lifted", "Dead counters made observers">,
+    Statistic<"numSplit", "split", "Per-child counters made of split counters">,
+    Statistic<"numWatched", "watched", "Read-out counters sampled in place">,
+    Statistic<"numLeft", "left", "Dead counters left dead (their cone holds a memory)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect"];
+}
+
+def StripObservers : Pass<"foldsim-strip-observers", "::mlir::ModuleOp"> {
+  let summary = "Remove every observer and the logic only observers read";
+  let description = [{
+    FOLDSIM_PROFILE. The design without its observers
+    (`foldsim-observers`): each observer, the logic between observers, and
+    the logic that then feeds nothing. What is left is the target, to
+    compare with the design before any observer was added. `names`: a
+    foldsim-lift-counters report (JSON); each watched register (kind `reg`,
+    the target's own) is given its RTL name (`rtl`) back.
+  }];
+  let options = [
+    Option<"names", "names", "std::string", "",
+           "foldsim-lift-counters' report: the watched registers' RTL names">,
+  ];
+  let statistics = [
+    Statistic<"numRemoved", "removed", "Ops removed">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect"];
+}
+
+def ProfileStructural : Pass<"foldsim-profile-structural", "::mlir::ModuleOp"> {
+  let summary = "Events every model has, found by structure (FOLDSIM_PROFILE, C4)";
+  let description = [{
+    FOLDSIM_PROFILE, on models.mlir (after the models are extracted and
+    optimised, before foldsim-observers). For each model (each `modules`, or
+    every one but the netlist), the observers (foldsim/Observers.h) of the
+    `events` asked for: `active` (target cycles in which the instance's state
+    changes: a register's next value differs, or a memory write port is
+    enabled), `toggles` (the register bits that change, summed: a switching
+    proxy of the state), `memports` (per memory, its read ports and its write
+    ports enabled in a cycle) and `links` (per output port, cycles in which
+    it differs from the cycle before; an `aux` register keeps the value
+    before). Observers are left out of every event. A model with no clock
+    or several is skipped (refused by name when named in `modules`). The
+    observers' metadata is appended to `report` (profile_events.json).
+  }];
+  let options = [
+    Option<"events", "events", "std::string", "\"active\"",
+           "Comma-separated: active, toggles, memports, links">,
+    Option<"modules", "modules", "std::string", "\"\"",
+           "Comma-separated models (empty: every model but the netlist)">,
+    Option<"width", "width", "unsigned", "16", "The accumulators' bits">,
+    Option<"togglesChunk", "toggles-chunk", "unsigned", "0",
+           "toggles: one counter a chunk of this many state bits (their sum is "
+           "the count; a shallower popcount each), 0: one counter">,
+    Option<"report", "report", "std::string", "",
+           "profile_events.json: the list the observers are appended to">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect"];
+}
+
+def SnapshotPort : Pass<"foldsim-snapshot-port", "::mlir::ModuleOp"> {
+  let summary = "A sweep engine that reads a held simulator's state out";
+  let description = [{
+    State snapshot (C10). In the static fold's simulator `sim`, every store of
+    target state that the fold's snapshot map (`foldsim-fold-static
+    snapshot-map`) names is read out as 64-bit words in a fixed order, on
+    `snap_valid` / `snap_ready` / `snap_bits`, from a pulse on `snap_start`
+    to `snap_done`. The simulator must be held between frames while the sweep
+    runs (no input token offered, or `advance` low): the engine takes the
+    stores' read addresses. Each word is held `hold` host cycles before it is
+    offered. The order goes to `layout` (JSON) for the host.
+  }];
+  let options = [
+    Option<"sim", "sim", "std::string", "\"foldsim_sim\"",
+           "The simulator's top module">,
+    Option<"map", "map", "std::string", "\"\"",
+           "The fold's snapshot map (snapshot-map)">,
+    Option<"layoutFile", "layout", "std::string", "\"\"",
+           "Where the order of the words is written (JSON)">,
+    Option<"hold", "hold", "unsigned", "4",
+           "Host cycles a word's address is held before the word is offered">,
+    Option<"ownPorts", "own-ports", "bool", "false",
+           "Each memory is read through a read port of its own at the "
+           "engine's address (no select on its first read port's address: "
+           "the simulator's read paths keep their depth; a second read port "
+           "costs area: a LUT RAM is duplicated)">,
+    Option<"profile", "profile", "std::string", "\"\"",
+           "The fold's profile sources (profile-report): with it, and a "
+           "simulator with a profile stream (prof_valid / prof_ready / "
+           "prof_bits), the words go on that stream as records of kind 6 "
+           "(a source of their own, the next id after the report's), not on "
+           "snap_valid / snap_ready / snap_bits">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect"];
+}
+
+def SnapshotRestore : Pass<"foldsim-snapshot-restore", "::mlir::ModuleOp"> {
+  let summary = "A write engine that restores a held simulator's state";
+  let description = [{
+    State restore (C10). In the static fold's simulator `sim`, every store of
+    target state the fold's snapshot map names (the readout's stores, in the
+    readout's order) is written from 64-bit words the host offers on
+    `restore_valid` / `restore_ready` / `restore_bits`, from a pulse on
+    `restore_start` to `restore_done`; each store's first write port (or a
+    register's next value) behind a select. The simulator must be held while
+    the words are taken. The design is built with foldsim-restore-prime: the
+    host then runs one target cycle with the hold input at 1 (its outputs
+    discarded), which computes what the simulator keeps between frames from
+    the restored state. The order goes to `layout` (JSON).
+  }];
+  let options = [
+    Option<"sim", "sim", "std::string", "\"foldsim_sim\"",
+           "The simulator's top module">,
+    Option<"map", "map", "std::string", "\"\"",
+           "The fold's snapshot map (snapshot-map)">,
+    Option<"layoutFile", "layout", "std::string", "\"\"",
+           "Where the order of the words is written (JSON)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect"];
+}
+
+def ProfileCovers : Pass<"foldsim-profile-covers", "::mlir::ModuleOp"> {
+  let summary = "An immediate cover in a clocked procedure becomes a counter "
+                "(FOLDSIM_PROFILE, C1; Moore IR)";
+  let description = [{
+    FOLDSIM_PROFILE, on circt-verilog --ir-moore's output (the driver then
+    lowers it with foldsim-moore-to-hw). Each immediate `cover (c)` in an
+    always_ff or always procedure clocked on one posedge becomes
+    `foldsim_cov_<label> <= foldsim_cov_<label> + c` at its place, on a new
+    variable of `width` bits starting at zero: the lowering makes it a
+    register of the procedure (a cover left in the procedure would keep it
+    from being lowered at all), which foldsim-profile-events names an `acc`
+    observer. The label is read from the source at the cover's location
+    (`cover_l<line>` without one). A cover in a procedure with another event
+    (an asynchronous reset) or a negedge is refused by name.
+  }];
+  let options = [
+    Option<"width", "width", "unsigned", "16", "The counters' bits">,
+    Option<"drop", "drop", "bool", "false",
+           "Erase every cover (immediate, deferred, property) instead: a build "
+           "without --profile, whose covers have no effect on the target">,
+    Option<"prints", "prints", "bool", "false",
+           "C9: each $display / $write / $fwrite in a clocked procedure a "
+           "print record (a trace record; --profile-prints); else dropped">,
+    Option<"printsReport", "prints-report", "std::string", "",
+           "profile_prints.json: each print record's message for the host">,
+  ];
+  // (The Moore dialect: declared by the pass itself, built only with
+  // FOLDSIM_PROFILE.)
+}
+
+def MooreToHW : Pass<"foldsim-moore-to-hw", "::mlir::ModuleOp"> {
+  let summary = "circt-verilog's lowering from --ir-moore to --ir-hw "
+                "(FOLDSIM_PROFILE)";
+  let description = [{
+    The pipelines circt-verilog runs after --ir-moore
+    (populateMooreToCorePipeline, populateLlhdToCorePipeline) with the
+    options the driver gives circt-verilog, so that an import in two steps
+    with a Moore pass between is the import in one with that pass.
+  }];
+  let options = [
+    Option<"detectMemories", "detect-memories", "bool", "true",
+           "circt-verilog --detect-memories">,
+    Option<"preserveUnpackedPorts", "preserve-unpacked-ports", "bool", "false",
+           "circt-verilog --preserve-unpacked-ports">,
+    Option<"maxUnrollTripCount", "max-unroll-trip-count", "unsigned", "1024",
+           "circt-verilog --max-unroll-trip-count">,
+    Option<"partsReport", "parts-report", "std::string", "\"\"",
+           "State snapshot (C10): a register the import makes of a part of a "
+           "signal (an `always` block per bit or element of a vector) is "
+           "named `<signal>__part<lsb>`, not `<signal>` which its other parts "
+           "share, and where it is in the signal is written here (JSON: per "
+           "module, per register: signal, lsb, bits, signal_bits)">,
+  ];
+}
+
+def ProfileEventsImport
+    : Pass<"foldsim-profile-events-import", "::mlir::ModuleOp"> {
+  let summary = "The events of the RTL become named taps (FOLDSIM_PROFILE, C1)";
+  let description = [{
+    FOLDSIM_PROFILE, run by the driver right after circt-verilog --ir-hw and
+    only with --events / --profile. Each net or register with the SV
+    attribute `foldsim_event = "label"` (`foldsim_kind`: accumulate (the
+    default), identity, max, min or histogram:B1,B2,...; `foldsim_width`:
+    the counter's bits), each `cover property` of one cycle clocked on a
+    posedge (`disable iff` leaves its cycles out), and each immediate `cover`
+    in a process clocked on one posedge or in always_comb (counted when the
+    process reaches it and it holds), becomes a tap: an `hw.wire` with an
+    inner symbol and a `foldsim.event` {label, kind, origin, src[, width]},
+    which flattening keeps and names by its instance path. A cover's label is
+    read from the source at its location (circt-verilog drops it: import with
+    --mlir-print-debuginfo); an unlabelled one is `cover_l<line>`. Shapes that
+    are not one value a target cycle are refused by name. The covers go, and
+    a process left without effect with them.
+  }];
+  let options = [
+    Option<"report", "report", "std::string", "",
+           "Write the taps (module, label, kind, width, symbol, source) as "
+           "JSON here">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect"];
+}
+
+def ProfileEvents : Pass<"foldsim-profile-events", "::mlir::ModuleOp"> {
+  let summary = "The taps of the flat design become observers (FOLDSIM_PROFILE, C1)";
+  let description = [{
+    FOLDSIM_PROFILE, on the flat design (each tap of
+    `foldsim-profile-events-import` now in a class module or the top): each
+    tap becomes the observer of its kind (foldsim/Observers.h: `acc`, `val`,
+    `max`, `min`, `hist<k>`) on the module's one clock, named
+    `<path>/foldsim_obs_<kind>__<label>` by its instance path and generate
+    scopes, and is removed. A module with no clock or several is refused by
+    name. The observers' metadata is appended to `report`
+    (profile_events.json).
+  }];
+  let options = [
+    Option<"width", "width", "unsigned", "16",
+           "The bits of an accumulator whose event names none">,
+    Option<"report", "report", "std::string", "",
+           "profile_events.json: the list the observers are appended to">,
+    Option<"tickBits", "tick-bits", "unsigned", "16",
+           "The bits of a target cycle (--profile-tick-bits): a host window's "
+           "bounds (C7)">,
+    Option<"triggerWindow", "trigger-window", "unsigned", "8",
+           "A global trigger's ring of armed bits (--profile-trigger-window; "
+           "a power of two, 2 to 64)">,
+    Option<"triggerLatency", "trigger-latency", "unsigned", "2",
+           "A global trigger's gate in cycle T is the armed value from the "
+           "conditions of cycles before T - L + 1 (--profile-trigger-latency)">,
+    Option<"assertStop", "assert-stop", "bool", "false",
+           "C9: each assert's failure also an `asf` wire, which the fold's "
+           "simulator ORs into prof_hold (--profile-assert-stop)">,
+  ];
+  // (sv: an observer wire's attribute.)
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect", "circt::sv::SVDialect"];
+}
+
+def RestorePrime : Pass<"foldsim-restore-prime", "::mlir::ModuleOp"> {
+  let summary = "A target input that holds every register and memory (restore)";
+  let description = [{
+    State restore (C10). The design's top `top` gains the input `port`, passed
+    down to every module that keeps state: while it is 1 every register keeps
+    its value (its next value itself, its reset off), no memory is written and
+    no registered read takes a new word; while it is 0 the design is the
+    design. A simulator whose stores were written with a snapshot
+    (foldsim-snapshot-restore) runs one target cycle with it at 1: its own
+    logic then computes every value it keeps from frame to frame from the
+    restored state (early links, early output tokens), and the next cycle is
+    the snapshot's. Refused by name: instances of modules without a body,
+    asynchronous resets, read-write memory ports, other forms of state.
+  }];
+  let options = [
+    Option<"top", "top", "std::string", "\"\"", "The design's top module">,
+    Option<"port", "port", "std::string", "\"restore_prime\"",
+           "The input's name">,
+    Option<"report", "report", "std::string", "\"\"",
+           "Where each memory's registered reads under the hold are written "
+           "(JSON: per module, `reread` -- a register retimed into the "
+           "memory, read again at its value -- or `hold`)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect"];
+}
+
+def SplitRegisterBits : Pass<"foldsim-split-register-bits", "::mlir::ModuleOp"> {
+  let summary = "Every register as one register per bit (an analysis)";
+  let description = [{
+    State snapshot (C10). Each register of more than one bit becomes a
+    register per bit named `<name>@<bit>`. Run before the driver's own passes
+    on a copy of the design, it tells which bits of a register those passes
+    leave (they keep a narrowed register's name, not its bits). Never part of
+    a simulator. `report`: every register's bits and reset value (JSON).
+  }];
+  let options = [
+    Option<"report", "report", "std::string", "\"\"",
+           "Where the registers' bits and reset values are written (JSON)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect"];
+}
+
+def TrackRegisterBits : Pass<"foldsim-track-register-bits", "::mlir::ModuleOp"> {
+  let summary = "Follow each register's bits through the passes (an analysis)";
+  let description = [{
+    State snapshot (C10). Put around the driver's own passes in a run of the
+    same pipeline on the same design: `step=start` tags each register (in its
+    location, which no pass reads and the output does not print); after each
+    pass `step=after pass=<its name>` accounts for every register: unchanged,
+    narrowed by seq-reg-const-prop (the bits it keeps and its other bits'
+    constants, from the value it leaves in the register's place), removed as
+    unread (foldsim-remove-dead-state; symbol-dce), cut into a class's model
+    (foldsim-extract-models) or a memory's read (seq-retime-firmem-reads);
+    anything else makes its bits unknown. `step=reparse`: the design printed
+    and read again, as between two tools (the order of a value's uses, which
+    some passes follow, is then as the next tool has it).
+    `step=canonicalize` runs the canonicalizer as `canonicalize` does, with a
+    listener for what a register is replaced with (its constant) or erased
+    (unread). `step=end report=<file>`: per register left, the design's bits it
+    holds; per register of the design, its removed bits' constants (JSON).
+  }];
+  let options = [
+    Option<"step", "step", "std::string", "\"after\"",
+           "start, after, canonicalize, reparse or end">,
+    Option<"pass", "pass", "std::string", "\"\"",
+           "step=after: the pass just run (its name)">,
+    Option<"report", "report", "std::string", "\"\"",
+           "step=end: where the report is written (JSON)">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect",
+                           "circt::comb::CombDialect"];
 }
 
 #endif // FOLDSIM_PASSES

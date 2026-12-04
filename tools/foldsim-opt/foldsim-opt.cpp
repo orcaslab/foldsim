@@ -19,6 +19,22 @@
 #include "circt/Conversion/Passes.h"
 #include "circt/Dialect/Comb/CombPasses.h"
 #include "circt/Dialect/HW/HWPasses.h"
+#ifdef FOLDSIM_PROFILE
+#include "circt/Dialect/LLHD/LLHDDialect.h"
+#include "circt/Dialect/LTL/LTLDialect.h"
+#include "circt/Dialect/Sim/SimDialect.h"
+#include "circt/Dialect/Verif/VerifDialect.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
+#include "circt/Dialect/Debug/DebugDialect.h"
+#include "circt/Dialect/Moore/MooreDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/UB/IR/UBOps.h"
+#endif
 #include "circt/Dialect/SV/SVDialect.h"
 #include "circt/Dialect/SV/SVPasses.h"
 #include "circt/Dialect/Seq/SeqPasses.h"
@@ -36,6 +52,21 @@ int main(int argc, char **argv) {
   registry.insert<circt::comb::CombDialect, circt::hw::HWDialect,
                   circt::seq::SeqDialect, circt::sv::SVDialect,
                   circt::synth::SynthDialect>();
+#ifdef FOLDSIM_PROFILE
+  // (What circt-verilog makes of covers, asserts and prints, for
+  // foldsim-profile-events-import.)
+  registry.insert<circt::llhd::LLHDDialect, circt::ltl::LTLDialect,
+                  circt::sim::SimDialect, circt::verif::VerifDialect,
+                  mlir::cf::ControlFlowDialect>();
+  // (circt-verilog's --ir-moore output and its lowering: foldsim-profile-
+  // covers, foldsim-moore-to-hw.)
+  registry.insert<circt::moore::MooreDialect, circt::debug::DebugDialect,
+                  mlir::arith::ArithDialect, mlir::func::FuncDialect,
+                  mlir::LLVM::LLVMDialect, mlir::scf::SCFDialect,
+                  mlir::ub::UBDialect>();
+  mlir::func::registerInlinerExtension(registry);
+  mlir::LLVM::registerInlinerInterface(registry);
+#endif
 
   foldsim::registerFoldsimPasses();
   beacon::registerBeaconPasses();
