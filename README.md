@@ -39,7 +39,7 @@ the GPU foldsim folds.
 | `shell/rtl` | the FPGA shell around a simulator: the control endpoint (target reset, start, register writes, busy), a memory endpoint per AXI4 port with its DRAM bank timing model, and the token plumbing |
 | `shell/include`, `shell/emul` | the shell's register map for a host runtime, and the shell simulated in-process with Verilator |
 | `shell/model` | the normative DRAM bank model the memory endpoint implements, in C++ |
-| `shell/test` | the memory endpoint against that model, per endpoint configuration (`check-foldsim-shell`) |
+| `shell/test` | the memory endpoint against that model, per endpoint configuration (`check-foldsim-shell`); a host of FoldScout's configuration registers on the emulated kernel (`foldsim_cfg`, run by `test/Simulation/shell-config.test`) |
 | `examples/picorv32-array` | the quick-start demo: four PicoRV32 tiles folded into one copy, gated cycle-exact against the unfolded RTL |
 | `test` | lit tests (`check-foldsim`): the passes' output, and simulators run with Verilator |
 | `docs` | the documentation: user guides, architecture, tooling, the V80 platform, results and a glossary ([docs/README.md](docs/README.md)) |
@@ -232,6 +232,303 @@ The full documentation is in [`docs/`](docs/README.md). Start with
 [image flow](docs/flow_guide.md), the [verified results](docs/results.md)
 and the [known limitations](docs/limitations.md) are there too. To make a
 change, read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## FoldScout
+
+FoldScout is an extension of FoldSim. It builds **one** statically scheduled FPGA simulator that
+covers a range of a design's hardware parameters, so a sweep over those parameters needs one FPGA
+image instead of one image per configuration. Each parameter becomes a run-time input of the
+simulator, set through the shell's configuration registers. At every value it accepts, the
+simulator matches the RTL elaborated at that value, cycle for cycle. FoldScout keeps two
+guarantees:
+
+- **Exact or refused.** Before anything is scheduled, every value is checked against the design
+  elaborated there. A shape that cannot be made exact is refused by name, never approximated.
+- **Static schedule.** Only bounds become registers: an instance count, a pipeline latency, a
+  chain's depth, a size. The schedule itself stays static, and the frame at each value stays close
+  to what plain FoldSim builds at that value.
+
+FoldScout works on RTL structure, not on what a parameter means. It handles instance counts,
+latencies, sizes, replication packed into a wide word, run-time widths, and generate conditions
+that switch units on or off. The same machinery therefore serves any design: a GPU's core or
+thread count, a systolic array's PE count, or a CPU's cache or predictor size.
+
+### Building it
+
+FoldScout is off by default. A build without it is plain FoldSim: FoldScout's options are refused
+by name, its passes refuse to run, the `foldscout` tool is not installed, and its tests are
+unsupported.
+
+    cmake -G Ninja -B build <the usual FoldSim options> -DFOLDSCOUT_ENABLE=ON
+    ninja -C build && ninja -C build check-foldsim
+
+| CMake option | Default | What it adds |
+|---|---|---|
+| `FOLDSCOUT_ENABLE` | OFF | FoldScout: the driver's `--runtime-*` options, its passes (`foldsim-generalize-sizes`, `foldsim-union-alternatives`, `foldsim-equiv`, ...), the `foldscout` tool, and its lit tests (feature `foldscout`) |
+| `FOLDSCOUT_MULTISCHED` | OFF | A separate schedule for each value of a run-time enable (`--runtime-enables`), each with its own frame inside the one simulator. Needs `FOLDSCOUT_ENABLE=ON` (lit feature `foldscout_multisched`) |
+| `FOLDSCOUT_PR` | OFF | A class's backends (implementations of one interface, the values of a run-time enable) as reconfigurable regions: the static part once, a region a backend (`--reconfigurable`). Needs `FOLDSCOUT_ENABLE=ON` (lit feature `foldscout_pr`) |
+
+| `FOLDSCOUT_DSE_PRUNE` | OFF | Profile-guided design-space pruning: probe configurations run first, and their exact counters discard the points that general rules (unused, idle, saturate) show to be dominated. Every pruned point gets a reason. The kept set is swept exhaustively (`foldscout_dse_prune.py`; docs/design_space.md). Host tools only. Needs `FOLDSCOUT_ENABLE=ON` (lit feature `foldscout_dse_prune`) |
+| `FOLDSCOUT_DSE_BO` | OFF | Bayesian optimisation over the same design space: from the profiles of the configurations run so far, the next ones to run (`foldscout_dse_bo.py`: `gp`, `rf`, `gp-size`, multi-objective `parego` and `ehvi`). `--within` takes pruning's kept set (prune, then BO). With `FOLDSCOUT_DSE_PRUNE` too, `foldscout_dse_compare.py` evaluates the two. Needs numpy, scipy and scikit-learn on the host (refused by name without them; `FOLDSCOUT_DSE_BO_PYTHON` for the tests, lit feature `dse_bo_deps`). Host tools only. Needs `FOLDSCOUT_ENABLE=ON` (lit feature `foldscout_dse_bo`) |
+
+`FOLDSCOUT_PR_VERIF` (an environment switch of FOLDSCOUT_PR's XRT flow, `flow/xrt-pr`; off by default): `pr_verify`
+of every backend's configuration against the first one's after the build, a dev-mode check, skipped when off.
+
+### Using it
+
+    foldscout --param N=1..8 --srcs top.f --top Top --out out [foldsim options and classes]
+
+`foldscout` elaborates the design across the range and finds what each parameter drives. It
+checks every value, then builds `out/foldsim_sim.sv`. The simulator has a `count_<model>`,
+`latency_<model>_fold<k>` or `param_<P>` input for each parameter, and `out/foldscout.json` says
+what follows each parameter. Several `--param` options are checked at all their combinations.
+The driver's own options (`--runtime-counts`, `--runtime-latencies`, `--runtime-chains`,
+`--runtime-inputs`, `--runtime-sizes`, `--runtime-enables`) are described below.
+
+**Not supported yet:** FoldScout's run-time parameters together with FoldSim
+options that came after FoldScout was built and that it has not been tested
+with (among them `pp-idle-skip`, `link-engines`, `stream-masters`, the
+`slr-cross-*` options, `go-partials`, `--class-auto`). The driver and
+`foldsim-fold-static` refuse each such combination by name.
+
+### Options
+
+- `foldsim --static --runtime-counts <model>:<min>[,...]`: the instance count
+  of a model is an input of the simulator (`count_<model>`), which then
+  matches the design built with that many instances, cycle for cycle. The
+  model may be in copies (`--copies`); several models each have their count;
+  with `--nest`, a model under a class of several instances (lanes in each
+  core) is counted by its parent, the same count under all.
+- `foldsim --static --runtime-latencies <model>:<k>:<min>`: the latency of a
+  folded pipeline is an input (`latency_<model>_fold<k>`), for pipelines
+  whose stages past their logic are delay alone. A gated pipeline's valid
+  chain (with a reset) follows its latency.
+- `foldsim --static --runtime-chains <model>:<c>:<min>`: the depth of a
+  group of reset shift chains (a valid bit and its tags delayed with a
+  reset) is an input (`latency_<model>_chain<c>`): the chain keeps its
+  elements and is read at the depth given.
+- `foldsim --static --runtime-inputs <model>:<input>[=<port>][@<key>=<value>/...]`:
+  an input of a model that the design ties to a constant (a bound) is fed by
+  an input of the simulator instead: its value, or the value listed for the
+  key (a parameter's value) the port carries. A key that is none of the
+  listed values (a size or a bound the simulator was not built for) is
+  refused by the simulator itself: while the port holds one, no frame
+  starts, no output token leaves, and its output `<port>_unlisted` is high
+  (the schedule report says so for each such port).
+- `foldsim --static --runtime-sizes <model>:<param>=<value>:<v>=<models>,...`:
+  a model sized by a parameter (a queue's depth, a table's entries) is
+  generalized over the listed values (`foldsim-generalize-sizes`): the
+  constants that follow the parameter are run-time inputs fed from the
+  simulator's input `param_<param>`, registers and memories are the widest
+  value's, a field boundary that moves is a shift by a run-time amount. The
+  driver checks every value before it schedules or builds anything (also
+  with `--copies auto` and `--schedule-only`): the generalized model with
+  the value's constants bound must be the model the design elaborates
+  there -- this design's own models at `<value>`, the models given at each
+  other listed value (taken as the design's there: the driver does not
+  elaborate those again), and, for a value that `--runtime-sizes-extra`
+  gives by its numbers alone, the design the driver elaborates itself with
+  `--define <param>=<v>`. The parameter must be a macro that the command
+  line defines first at `<value>` (`--define <param>=<value>`) and that the
+  source list does not define. A value that differs is refused with what
+  differs, and no simulator is built. A size goes with `--runtime-counts`
+  and `--runtime-latencies` of the same class in one simulator (the other
+  values' models elaborated at the largest count and latency).
+- `foldsim --static --runtime-enables <param>=<value>:<v>=<flat.mlir>,...`:
+  a parameter that flips a generate condition (a unit present or absent,
+  another body, other ports, any number of values) is no bound: every
+  value's design is built and the simulator's input `param_<param>` selects
+  one (`foldsim-union-alternatives`). The other values' designs are the
+  flat.mlir that a run of the same options with `--alternative-of <param>`
+  (a class absent at its value left out) wrote at each. A module the same at
+  every value it is in stays one; any other is built with every value's
+  body, its outputs the selected value's; class instances of one name and
+  module are shared, their inputs the selected value's drives; a module
+  whose ports change type is built apart for each value. The design's own
+  ports must be the same at every value. Before anything is scheduled, every
+  value is checked: the united design with the value selected must be the
+  design elaborated there (`foldsim-bind-alternative`, after the
+  canonicalizer), or nothing is built. What costs: every value's differing
+  modules sit side by side on the FPGA, and their instances take their
+  frame positions; a switch of value is a configuration change, applied
+  while the target is held in reset (the shell's configuration registers).
+- `foldsim --static --runtime-enables ... --reconfigurable <class>`
+  (FOLDSCOUT_PR): the enable's values are implementations of the
+  class of one interface (its backends: the same ports, names and widths;
+  any latency, state and area), and only one of them is on the FPGA at a
+  time. The simulator is built once as the enable's union -- one schedule,
+  frame, set of links and sequencers -- then cut at the class's copy
+  modules: `<out>/foldsim_sim.sv` is the static part (the copies external),
+  the same netlist for every backend, and
+  `<out>/regions/<class>/<P>_<V>/<copy>.sv` each backend's region: the
+  union's copy with the selected value the constant V and the other
+  backends' logic and state taken out, of the same ports and host-cycle
+  timing (`<out>/reconfig.json`). Each backend is exact as the union is at
+  its value (checked before the build). While a loaded region is not the
+  backend that `param_<P>` holds, no frame starts and `param_<P>_unlisted`
+  is high. Backends of their own module names are given to every run with
+  `--class-backends <class>=<module>,...` (each renamed the class at its
+  value). Backends of the same outputs whose inputs differ are made one
+  interface: each is given the inputs the others have, unread and driven
+  with zeros at its instances (`foldsim-pad-inputs`); the union then selects
+  that input's drive by the backend, which costs nothing when the drives are
+  known before the frame (constants, run-time inputs) and may cost a frame
+  when one comes from the same target cycle. Backends of other outputs, or
+  of an input of one name and other types, are refused with what differs. A switch
+  of backend is loading another region's image and a configuration change
+  to its value; on a device where a region cannot be a partition of its own
+  (the V80: nested DFX is not supported on Versal), each backend's image is
+  the static part and that region built whole.
+  On an XRT (Alveo, UltraScale+) card the region is a partition of its own:
+  `flow/xrt-pr/pr_build.sh --fold <out> --kernel-srcs <list> --link <cfg>
+  --platform <name> --out <work>` builds the kernel once with the backend of
+  the enable's default (B0) in a child partition of the platform's dynamic
+  region (UG909 nested DFX; Vivado step hooks in v++'s own implementation,
+  so the parent is placed and routed once), then every other backend's
+  region alone against the child's abstract shell, side by side, and writes
+  `bin/pr_parent.xclbin` and `bin/pr_child_<v>.xclbin` (the parent's with
+  the child's partial as its bitstream). The child's rectangle of clock
+  regions holds `--margin` (1.5) times the largest backend in every
+  resource; it takes no clock region of the static region's columns or next
+  to them, none with hard IP, and, of those that fit, one that leaves the
+  rest of its SLR connected, with the fewest SLR-crossing rows, the fewest
+  regions and the fewest sides shared with the rest (`--slr` picks the SLR
+  tried first; `--ip-cache <dir>` shares the platform's synthesized IPs between
+  builds, which then synthesize only the kernel). A switch of backend: load the backend's child xclbin
+  (`xbutil program`, or `xrt::device::load_xclbin`: XRT's own load writes
+  only the child's frames, the kernel's AXI gate frozen meanwhile), then the
+  configuration change to its value above; the child's registers start from
+  their initial values, and nothing of the target's state is kept across it.
+  A host's device buffer goes into the memory the kernel's masters are
+  linked to as a whole (a group of banks, e.g. `HBM[0:7]`, is one memory
+  index of its own), not into one of its banks. Setting
+  `FOLDSCOUT_PR_VERIF=1` in the flow's environment (off by default) adds
+  `pr_verify` of every backend's configuration against B0's, a check of the
+  flow itself that takes about an hour on a large design.
+- `foldscout --param NAME=LO..HI <foldsim options>` (or `NAME=V1,V2,...`):
+  elaborates the design across the range, checks that each value is the
+  largest one with instances left out, or with stages of delay taken off, or
+  -- for a size -- that the generalized model with the value's constants
+  bound is the model the design elaborates at that value
+  (`foldsim-bind-sizes`, `foldsim-narrow-widths`, `foldsim-same-model`), and
+  only then builds the simulator. Several `--param`, each a count, are
+  checked at their combinations. A bound that the design takes on an input
+  (a wrap value; a mask of the entries a table may use) is found from the
+  constants the netlist ties it to and checked the same way, entries past
+  the bound never valid included. A parameter at whose values an RTL module
+  is elaborated at some values only is an enable (`--runtime-enables`,
+  checked by the driver before the build); with `--enables`, so is one the
+  latency and size checks refuse. A design that does not fit is refused with
+  what differs; `foldscout.json` tells what follows the parameter and the
+  simulator's inputs.
+
+### FoldScout in the shell
+
+A simulator with run-time inputs describes them: `foldsim_sim.json` gains
+`foldscout` (each input in port order with its bits, kind -- count,
+latency, chain, size or input --, what it feeds, its legal values: least
+and most, and a size's listed keys -- and its default, the design as
+elaborated, which is the built maximum; and the frame, host cycles a target
+cycle, at the built maximum and at each combination of counts), and
+`foldsim_sim.vh` the same as `FOLDSIM_CFG_*` for the kernel. The kernel's
+top then has FoldScout's configuration registers (`shell/rtl/foldsim_cfg.sv`,
+`FOLDSIM_REG_CFG_*` from 0x1000 of the control port in `foldsim_regs.vh` and
+`shell/include/foldsim_regs.h`): a register an input, a descriptor each
+(bits, kind, least, most, default, listed values), reset to the defaults.
+A host sets a configuration as follows: set `CFG_CTRL` hold and wait for
+`CFG_STATUS` HELD; write the values; clear hold. A value written at any
+other time, or one out of its range (a size: not listed), is ignored and
+sets a sticky ERROR with its cause. Neither holding nor applying waits for
+a target cycle, so a simulator that takes no step -- one refusing a value
+its port holds, stalled, or waiting on memory -- can always be held,
+rewritten and applied: HELD comes at once (the target is in reset from its
+next cycle, if one comes: TARGET_HELD). Clearing hold applies the values in
+steps that wait only for device memory: the simulator side (the
+simulator, the control endpoint's token ends and current command) is held
+in reset with the new values; the virtual memories' controllers and the
+static ports are reset, which they take as the kernel's reset: each
+finishes the writes it took and writes its host cache's dirty rows back,
+answers nothing asked before it, and carries every AXI transaction to its
+end (its drain); once every one has drained and the memory ports' masters
+have had nothing in flight for a while (the simulator in reset sends them
+nothing more), the memory endpoints (each port's, or the folded ports'
+one) are reset; then the simulator side leaves its reset, every channel
+starting again at its first token as at the kernel's reset, and the
+target's reset is counted again from its start. APPLYING clears then. The
+simulator's inputs thus change only while it is itself in reset, never in
+a frame. Without run-time inputs none of it is in the kernel.
+
+Device memory across a switch. The kernel never writes device memory but
+for the target: the memory ports' data (the target's DRAM, at MEM_BASE) and
+the virtual memories' and static ports' region (VMEM_BASE) hold, after the
+apply, exactly what the previous configuration left in them, every write
+the target made included. The target's memory image is the host's, as
+after the kernel's reset: a run from the new configuration's reset sees
+what the host puts there. An apply leaves the virtual memories' region as
+the kernel's reset does -- not placed, VMEM_ZERO taken back -- so the
+simulator takes no step until the host places it again. A host switching
+configuration: (1) wait for the target to be idle (STATUS BUSY clear); (2)
+set `CFG_CTRL` hold, wait for `CFG_STATUS` HELD; (3) write the values and
+check that `CFG_STATUS` ERROR is clear; (4) clear hold; (5) wait for
+APPLYING to clear (from then on nothing of the kernel touches device
+memory); (6) restore the memory image as after the kernel's reset: the
+memory ports' data the target is to start from, and the virtual memories'
+region cleared (or loaded); (7) place the region again (VMEM_BASE_LO, then
+VMEM_BASE_HI), and write VMEM_ZERO 1 if it is clear; wait for STATUS
+VMEM_MOVE to clear; (8) wait for STATUS BUSY to clear (the target's reset),
+then run. A host that skips (6) runs the new configuration on the previous
+one's memory: what a target reads before writing it is then the previous
+run's (shell-config.test shows the mismatch). Kernels without virtual
+memories or static ports skip (7).
+
+State between configurations. A static simulator's state is its memories
+(the classes' state stores, the link memories, the folded pipelines' stores,
+the models' memories) and registers. The FPGA's configuration starts them at
+0 (or a register's preset); the simulator's reset (hostReset) restarts its
+control -- sequencer, position counters, channels, token queues -- and
+nothing in its memories. The target's state is not reset by either: it comes
+from the target's own reset, which the simulator applies as the design does,
+in every active instance (registers with a reset take their reset value; a
+preset is not modelled). Nothing else of the memories is relied on: every
+read of a link, state or pipeline entry is of one written earlier in the
+same frame or by an earlier frame (the static schedule), except in the first
+frame after the simulator's reset, where it reads what is there -- in the
+design, the registers' values before their first edge, which it leaves
+undefined. (The fold's tests run the simulator from random contents of every
+memory and register.) One kind of memory is cleared: a generalized model's
+memory whose bits follow a size (`--runtime-sizes`, `foldsim.cleared`) is
+read without a mask at a smaller value, so it must hold no bits above the
+value's; the simulator sweeps every such memory to zero after each of its
+resets -- a row a host cycle, the deepest one's rows, its own reset and
+every valid and ready of its ports held until then (foldsim-fold-static
+reports the sweep's length) -- a one-time wait per apply that no frame
+pays. Beyond that a switch needs nothing more than the reset of the
+target side above: after it the simulator matches the
+design built at the new configuration, run from its reset, cycle for cycle,
+in every output the design defines from its reset, its inputs and its
+memory image as the host restored it -- for a design whose registers all
+reset, every output from its reset on. What the
+design leaves undefined (a register without a reset before it is written, a
+memory row never written) may differ from a freshly configured FPGA, which
+starts them at 0: there they hold the previous configuration's values (rows
+of instances a count left out included). A clearing sweep returning every
+memory and register to 0 would make the two identical, at the cost of a
+write port's address, data and enable switched on every memory of the
+simulator, for nothing the design defines; it is paid only where it saves
+the masks of a memory's reads, above.
+
+`foldscout_overhead.py` (beside the driver) prices what FoldScout adds to a
+simulator with Beacon (`beacon-estimate-area`, `beacon-estimate-timing`):
+each mechanism on the designs of `test/Driver/Inputs`, built with and without
+its option at the same maximum.
+
+Without FOLDSCOUT_ENABLE none of this is built in: the driver refuses each
+of its options by name before it elaborates anything, foldsim-fold-static
+refuses its options, its passes (`foldsim-collapse-pipelines`,
+`foldsim-canonical-order`, `foldsim-generalize-sizes` and the three of its
+check: `foldsim-bind-sizes`, `foldsim-narrow-widths`, `foldsim-same-model`)
+refuse to run, the tool is not installed, and its tests are unsupported
+(test/Driver/foldscout-off.test checks all of this in such a build).
 
 ## License
 

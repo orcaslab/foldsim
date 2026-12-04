@@ -16,7 +16,7 @@ foldsim? Read [getting_started.md](getting_started.md), then
 | [cards.md](cards.md) | What every card shares and what is per card (V80 with SLASH, U55C with Vitis), and an XRT (U55C) image from build to run. |
 | [hbm_bandwidth.md](hbm_bandwidth.md) | How virtual memories reach HBM on each card, what limits a controller, pools and K, per-channel masters on XRT cards, and reading the telemetry to find the bound. |
 | [verification_guide.md](verification_guide.md) | How a simulator is shown exact: the Verilator gate, the H check, stressed memory, and how to read a gate log. |
-| [profiling.md](profiling.md) | Profiling the target out of band (`-DFOLDSIM_PROFILE=ON`, `foldsim --profile`): events and observers, sampling and the stream, traces, triggers, asserts and prints, snapshots and replay, the simulator's self-profile, the host tools, and what it costs. |
+| [design_space.md](design_space.md) | Exploring a FoldScout design space from profiles: pruning (`FOLDSCOUT_DSE_PRUNE`), Bayesian optimisation (`FOLDSCOUT_DSE_BO`), prune then BO, and their comparison. |
 | [porting_a_design.md](porting_a_design.md) | What a design must provide to be folded, the black-box and memory rules, and the common failure messages. |
 
 ## 2. Architecture: how it works

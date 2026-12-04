@@ -262,7 +262,9 @@ below is refused by name, not approximated.
 - **Stores the engine cannot write** (`foldsim-snapshot-restore`):
   - a memory without a write port, or with a read-write port
   - a simulator in SLR groups
-  - `--copies auto` (in `foldsim.py`)
+  - FoldScout's memories swept to zero after the reset (the sweep would
+    overwrite the restored stores)
+  - `--copies auto` and several schedules (in `foldsim.py`)
 - **A memory read through a register the map cannot name.** A memory whose
   read address is logic of registers' next values is read again in the
   hold cycle. The hold pass reports those registers (`#through` in
@@ -305,7 +307,9 @@ child's counter has the counter's width and wraps as it does, so at every
 sample the children's counters add up to the counter modulo 2^width. With
 `:instead` the counter itself is not lifted. Nothing is split without the
 switch. Each child's counter is exact against the RTL's own count of that
-child's events. `foldsim_profile.py
+child's events (`test/Simulation/static-profile-lift-split.test`: classes,
+nested classes over three copies under bubbles, a flattened parent, a
+run-time instance count, a run-time enable, a snapshot). `foldsim_profile.py
 refgen --split-ref FORMAT` names the bench's reference register beside the
 counter (by default `<counter>__<child>`).
 
@@ -336,6 +340,10 @@ is refused by name, not approximated:
   flattened module that ORs two of its leaves' events).
 - **A term read through a memory.** Whose child the memory's word holds is
   not known.
+- **A sum over instances a run-time count can leave out.** Here
+  `foldsim-fold-static runtime-counts` refuses it ("reads instance k of
+  'M', and at count n there is no instance for it to read"), split or not.
+  This also holds for the counter lifted alone (`--lift-counters`).
 
 What to do: split counters whose terms are each one child's event. For a
 shared or own term, count it with a counter of its own in the RTL.
