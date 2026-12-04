@@ -26,6 +26,12 @@ puts "INFO: attached pre-opt hook to impl_1: $pre_opt"
 set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
 set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore \
     [get_runs impl_1]
+# Bitgen needs the implicit hold-fix programming finalized after the last
+# routing change (DRC IMUX-1): post_route_finalize.tcl after post-route
+# phys_opt_design.
+set post_route_finalize [file join $hook_dir post_route_finalize.tcl]
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST $post_route_finalize [get_runs impl_1]
+puts "INFO: attached post-route finalize to impl_1: $post_route_finalize"
 
 # ---------------------------------------------------------------------------
 # DO NOT add an implementation-strategy override here, and do not pblock the
