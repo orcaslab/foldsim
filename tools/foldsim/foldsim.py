@@ -36,6 +36,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -453,6 +454,139 @@ def rewrite_sources(files, rewrites, outdir):
     return out
 
 
+def snapshot_spec(a, out):
+    """--snapshot with spec groups (--axi-spec, --spec-groups): <out>/snapshot_spec.json for the tools that drive
+    the simulator and the design apart (foldsim_snapshot.py, foldsim_replay.cpp): each group's select output, its
+    valid input and its members (the valid first), and the depth D: a member's token holds 2^D values (value c:
+    the fires, valid & select, of the D target cycles before were c's bits, the cycle before in bit 0), the design's
+    input one value's width. The simulator's own state at a hold holds none of them (the tokens of later frames
+    wait in its input queues, which are not the target's state; the value a frame loads is the one its own fires
+    chose): docs/state_and_memory.md "Holding a simulator whose environment speculates"."""
+    groups = []
+    for g in a.spec_groups.split(','):
+        sel, _, members = g.partition('=')
+        groups.append({'select': sel, 'valid': members.split(':')[0], 'members': members.split(':')})
+    with open(out('snapshot_spec.json'), 'w') as f:
+        json.dump({'depth': 2 if a.axi_spec == 2 else 1, 'groups': groups}, f, indent=1)
+
+
+def snapshot_bits(foldsim_opt, flat, pipeline, out, top, flat_passes):
+    """--snapshot: which bits of each register of the design the models keep, and the constant of each bit they
+    remove as one (the passes narrow a register under its name, or remove it). The same passes run again on the
+    design, each register followed through them (foldsim-track-register-bits: tagged first, then accounted for
+    after each pass; `canonicalize` run by it as `canonicalize` runs, with a listener): an analysis, nothing of the
+    simulator comes from it, and its output must be the models the simulator is built from, else nothing of it is
+    used. <out>/snapshot_bits.json: per model and register its bits in the design, the bits it keeps (in its own
+    bits' order), the constants of the bits removed; a register made of a part of a vector (the import's
+    `<signal>__part<lsb>`, <out>/snapshot_parts.json) is that part's bits of the vector; under "#gone", the
+    registers removed whole with their constants; "#refused": why none of it holds. The run starts from the
+    design before it is made flat (<out>/snapshot_flat.mlir.in, `flat_passes` the steps that made <flat> of it):
+    a register those steps remove is followed too, and their output must be <flat> for the models to be."""
+    report, models, plain = out('snapshot_bits_report.json'), out('snapshot_bits.mlir'), out('snapshot_bits_plain.mlir')
+    source = out('snapshot_flat.mlir.in')
+    # (--snapshot-restore's hold pass reports the simulator's reads: not this analysis's. It keeps every register
+    # as it is -- only their next values and resets are gated -- which the run below verifies after it like any
+    # pass: a register it removed, merged or narrowed would be refused by name.)
+    pipeline = [re.sub(r' report=[^ }]*', '', p) if p.startswith('foldsim-restore-prime{') else p for p in pipeline]
+    track = 'foldsim-track-register-bits'
+    tracked = [f'{track}{{step=start}}']
+    # (Each tool reads the design its step before printed: the steps that made <flat> and the models' passes
+    # are two.)
+    for p in flat_passes + ['reparse'] + pipeline:
+        if p == 'reparse':
+            tracked.append(f'{track}{{step=reparse}}')
+            continue
+        inner = p
+        while re.fullmatch(r'[\w.]+\((.*)\)', inner):
+            inner = re.fullmatch(r'[\w.]+\((.*)\)', inner).group(1)
+        name = inner if ',' in inner else re.match(r'[^{]*', inner).group(0)
+        tracked.append(f'{track}{{step=canonicalize}}' if p == 'canonicalize' else p)
+        tracked.append(f'{track}{{step=after pass={name}}}' if ',' not in name else f'{track}{{step=after}}')
+    tracked.append(f'{track}{{step=end report={report}}}')
+    run([foldsim_opt, source, '--mlir-print-op-on-diagnostic=false',
+         '--pass-pipeline=builtin.module(' + ','.join(tracked) + ')', '-o', models])
+    run([foldsim_opt, flat, '--mlir-print-op-on-diagnostic=false',
+         '--pass-pipeline=builtin.module(' + ','.join(pipeline) + ')', '-o', plain])
+    same = open(models).read() == open(plain).read()
+    # (Kept when they differ, to be looked at.)
+    for f in (models, plain, source, out('snapshot_memories.rpt')) if same else (out('snapshot_memories.rpt'),):
+        if os.path.exists(f):
+            os.remove(f)
+    info = {}
+    if not same:
+        info['#refused'] = 'the passes followed register by register made other models than the simulator\'s'
+        with open(out('snapshot_bits.json'), 'w') as f:
+            json.dump(info, f)
+        return
+    rep = json.load(open(report))
+    tracks = rep['tracks']
+    parts, imported = {}, {}
+    if os.path.exists(out('snapshot_parts.json')):
+        imported = json.load(open(out('snapshot_parts.json')))
+        for module, regs in imported.items():
+            for local, d in regs.items() if module != '#removed' else ():
+                parts.setdefault(local, set()).add((d['signal'], d['lsb'], d['bits']))
+
+    def entry(name, t):
+        e = {'bits': t['width'], 'reset': t['reset'], 'kept': t['kept'],
+             'consts': sorted([int(b), v] for b, v in t['gone'].items() if v in '01')}
+        if t['unknown']:
+            e['unknown'] = t['unknown']
+        # (A part of a vector: its bits are the vector's from lsb; the name the design has is the vector's.)
+        prefix, _, local = name.rpartition('/')
+        m = re.fullmatch(r'(.*)__part(\d+)(_\d+)?', local)
+        if m and local in parts:
+            got = [p for p in parts[local] if p[0] == m.group(1) and p[1] == int(m.group(2))]
+            if len(got) != 1 or m.group(3) or got[0][2] != t['width']:
+                e['unknown'] = e.get('unknown') or 'a part of a vector that more than one register holds'
+            else:
+                e['design'] = {'name': (prefix + '/' if prefix else '') + m.group(1), 'lsb': int(m.group(2))}
+        return e
+    for module, regs in rep['registers'].items():
+        info[module] = {name: entry(name, tracks[i]) for name, i in regs.items()}
+    gone = {}
+    for t in tracks:
+        if t['live'] or t['merged'] or not (t['unknown'] or any(v in '01' for v in t['gone'].values())):
+            continue
+        gone.setdefault(t['at_module'], {})[t['at_name']] = entry(t['at_name'], t)
+    # Registers the import itself removed (its canonicalizer, as constants), at every instance of their module in
+    # the design: by their whole name in it.
+    removed = imported.get('#removed', {})
+    if removed:
+        calls, module = {}, None
+        for line in open(out('design.mlir')):
+            m = re.match(r'\s*hw\.module (?:private )?@([^\s(<]+)', line)
+            if m:
+                module = m.group(1)
+                calls.setdefault(module, [])
+            for inst, callee in re.findall(r'hw\.instance "([^"]+)"(?: sym @\S+)? @([^\s(<]+)\(', line):
+                calls[module].append((inst, callee))
+        paths, stack = {}, [(top, [])]
+        while stack:
+            m, path = stack.pop()
+            paths.setdefault(m, []).append(path)
+            stack += [(callee, path + [inst]) for inst, callee in calls.get(m, [])]
+        flat = gone.setdefault('#design', {})
+        for module, regs in removed.items():
+            for name, d in regs.items():
+                for path in paths.get(module, [None]):
+                    full = '/'.join((path or [module + ':']) + [name])
+                    e = {'bits': d['bits'], 'kept': [], 'consts': [], 'design': {'name': '/'.join((path or []) + [d['signal']]),
+                                                                              'lsb': d['lsb']}}
+                    if path is None:
+                        e['unknown'] = 'its module is not in the design as the import named it'
+                    elif d.get('unknown'):
+                        e['unknown'] = d['unknown'] + ' (in the import)'
+                    else:
+                        e['consts'] = [[i, d['value'][d['bits'] - 1 - i]] for i in range(d['bits'])]
+                    flat[full] = e
+    info['#gone'] = gone
+    with open(out('snapshot_bits.json'), 'w') as f:
+        json.dump(info, f)
+
+
+
+
 def frame_options(a):
     """The fold-static options of the frame: the earlier one restored, or
     consecutive frames overlapped, if asked."""
@@ -509,6 +643,43 @@ def frame_options(a):
         fold += ' short-lead'
     if a.bubbles:
         fold += ' bubbles'
+    if getattr(a, 'profile', False):
+        fold += f' profile profile-report={os.path.join(a.out, "profile_sources.json")}'
+        if getattr(a, 'profile_self', False):
+            fold += f' profile-self profile-tick-bits={getattr(a, "profile_tick_bits", 16)}'
+        # (C2 cost cut (c): the classes whose observers are kept in one row an instance.)
+        if getattr(a, 'profile_row_store', None):
+            fold += f' profile-row-store={",".join(a.profile_row_store)}'
+        # (C2 cost cut (b): the rows read out of the stores at a sample, the simulator held.)
+        if getattr(a, 'profile_row_read', False):
+            fold += ' profile-row-read'
+        if getattr(a, 'profile_stall', False):
+            if not a.bubbles:
+                sys.exit('foldsim: --profile-stall needs --bubbles (the simulator holds itself by bubbles)')
+            fold += ' profile-stall'
+        if getattr(a, 'hold_at', False):
+            if not a.bubbles:
+                sys.exit('foldsim: --hold-at needs --bubbles (the simulator holds itself by bubbles)')
+            fold += ' hold-at'
+        if getattr(a, 'profile_assert_stop', False) and not a.bubbles:
+            sys.exit('foldsim: --profile-assert-stop needs --bubbles (the simulator holds itself by bubbles)')
+        if getattr(a, 'trace_depth', None) is not None:
+            d = a.trace_depth
+            if d < 2 or d & (d - 1):
+                sys.exit('foldsim: --trace-depth is a power of two, at least 2')
+            fold += f' trace-depth={d}'
+        if getattr(a, 'trace_compact', False):
+            fold += ' trace-compact'
+            if a.trace_batch is not None:
+                if not 1 <= a.trace_batch <= 255:
+                    sys.exit('foldsim: --trace-batch is 1 to 255')
+                fold += f' trace-batch={a.trace_batch}'
+            if a.trace_delta_bits is not None:
+                if a.trace_delta_bits < 1:
+                    sys.exit('foldsim: --trace-delta-bits is at least 1')
+                fold += f' trace-delta-bits={a.trace_delta_bits}'
+        elif getattr(a, 'trace_batch', None) is not None or getattr(a, 'trace_delta_bits', None) is not None:
+            sys.exit('foldsim: --trace-batch and --trace-delta-bits go with --trace-compact')
     if getattr(a, 'ready_ahead', False):
         fold += ' ready-ahead'
     if getattr(a, 'advance_partials', False):
@@ -662,6 +833,9 @@ def frame_options(a):
         fold += ' vmem-slr-groups=' + ','.join(f'{c}:{g}' for c, g in vmem_slr_map(a.vmem_slr_groups))
     if getattr(a, 'port_plan_out', None):
         fold += f' port-plan-out={os.path.abspath(a.port_plan_out)}'
+    # C10 (FOLDSIM_PROFILE): where the simulator keeps the target's state, for foldsim_snapshot.py.
+    if getattr(a, 'snapshot', False) or getattr(a, 'snapshot_port', False) or getattr(a, 'snapshot_restore', False):
+        fold += f' snapshot-map={os.path.abspath(os.path.join(a.out, "snapshot_map.json"))}'
     if getattr(a, 'vmem_ready_reads', False):
         fold += ' vmem-ready-reads'
     if getattr(a, 'vmem_members_out', None):
@@ -997,8 +1171,7 @@ def choose_copies(a, foldsim_opt, flat, passes, out):
     the LUT budget kept (foldsim_degree.py)."""
     import foldsim_degree
     models = out('models.mlir')
-    run([foldsim_opt, flat, f'--pass-pipeline=builtin.module({",".join(passes + OPTIMIZE)})',
-         '-o', models])
+    make_models(a, foldsim_opt, flat, passes + OPTIMIZE, models)
     fold = f'module={a.top} sim=foldsim_sim'
     if a.nest:
         fold += ' nest'
@@ -1047,8 +1220,7 @@ def choose_pages(a, foldsim_opt, flat, passes, out, fold):
     import foldsim_degree
     models = out('models.mlir')
     if not os.path.exists(models):
-        run([foldsim_opt, flat, f'--pass-pipeline=builtin.module({",".join(passes + OPTIMIZE)})',
-             '-o', models])
+        make_models(a, foldsim_opt, flat, passes + OPTIMIZE, models)
     base = out('schedule_page_base.txt')
     plain = fold.replace(f' report={out("schedule.txt")}', '')
     r = subprocess.run([foldsim_opt, models, NO_OP_DUMP, f'--pass-pipeline=builtin.module('
@@ -1288,8 +1460,7 @@ def choose_state(a, foldsim_opt, flat, passes, out, fold):
     policy = state_policy(a, out)
     models = out('models.mlir')
     if not os.path.exists(models):
-        run([foldsim_opt, flat, f'--pass-pipeline=builtin.module({",".join(passes + OPTIMIZE)})',
-             '-o', models])
+        make_models(a, foldsim_opt, flat, passes + OPTIMIZE, models)
     base = out('schedule_state_base.txt')
     plain = re.sub(r' report=\S+', '', fold).replace(' schedule-only', '')
     r = subprocess.run([foldsim_opt, models, NO_OP_DUMP, f'--pass-pipeline=builtin.module('
@@ -1493,8 +1664,7 @@ def domain_merge(a, foldsim_opt, flat, passes, fold, out):
     else:
         models = out('models.mlir')
         if not os.path.exists(models):
-            run([foldsim_opt, flat, f'--pass-pipeline=builtin.module({",".join(passes + OPTIMIZE)})',
-                 '-o', models])
+            make_models(a, foldsim_opt, flat, passes + OPTIMIZE, models)
         base = out('schedule_domain_merge.txt')
         plain = fold.replace(f' report={out("schedule.txt")}', '')
         r = subprocess.run([foldsim_opt, models, f'--pass-pipeline=builtin.module('
@@ -2825,6 +2995,39 @@ def build_parser():
                     help='before the import, the source F read from a copy (<out>/rewritten) with '
                          'every A replaced by B (A must occur): a construct the importer does not '
                          'lower, written as one it does, the design itself unchanged')
+    # FOLDSIM_PROFILE, C1 (foldsim_events.py): events named in a tap file, and those the RTL marks itself.
+    ap.add_argument('--events', default='', metavar='FILE',
+                    help='FOLDSIM_PROFILE: count the events of the tap file FILE (TOML, foldsim_events.py) and those '
+                         'of the RTL (nets and registers with the SV attribute foldsim_event, one-cycle covers) '
+                         'out of band, folded with their classes (<out>/profile_events.json)')
+    ap.add_argument('--profile-width', type=int, default=16, metavar='W',
+                    help='FOLDSIM_PROFILE: the bits of an event\'s accumulator when the event names none (1 to '
+                         '64; default 16): exact while the host samples it before it wraps twice')
+    ap.add_argument('--profile-structural', default='', metavar='LIST',
+                    help='FOLDSIM_PROFILE (C4): events every model has, no annotation: comma-separated of active '
+                         '(cycles the instance\'s state changes), toggles (state bits that change, summed), '
+                         'memports (per memory, ports that read / write a cycle), links (per output, cycles it '
+                         'changes); on every model (foldsim-profile-structural)')
+    ap.add_argument('--profile-trigger-window', type=int, default=8, metavar='W',
+                    help='FOLDSIM_PROFILE (C7): a global trigger\'s window of target cycles (a power of two, 2 to 64): '
+                         'how far an instance may run ahead of the slowest before its read of the gate is late '
+                         '(counted, <trigger>_late)')
+    ap.add_argument('--profile-trigger-latency', type=int, default=2, metavar='L',
+                    help='FOLDSIM_PROFILE (C7): a global trigger counts in cycle T by the conditions of every instance '
+                         'up to cycle T - L (default 2: the instances of a copy overlap a frame); an instance that '
+                         'gets there first counts it in <trigger>_late')
+    ap.add_argument('--profile-assert-stop', action='store_true',
+                    help='FOLDSIM_PROFILE (C9): an assert or assume failing in any instance holds the simulator by '
+                         'bubbles (needs --bubbles; its output prof_assert, sticky, and prof_hold) so that the host '
+                         'can read its state; off: asserts are counted (failures, first failing target cycle) only')
+    ap.add_argument('--profile-prints', action='store_true',
+                    help='FOLDSIM_PROFILE (C9): each $display / $write / $fwrite in a procedure clocked on one posedge '
+                         'a print record on the trace stream (C6: the arguments, at the target cycles the print runs '
+                         'in; foldsim_trace.py prints formats the text); off: prints are dropped, as without --profile')
+    ap.add_argument('--profile-toggles-chunk', type=int, default=0, metavar='N',
+                    help='FOLDSIM_PROFILE (C4): toggles as one counter a chunk of N state bits (the host sums them: '
+                         'foldsim_profile.py decode --groups): a popcount over N bits each instead of all, for models '
+                         'whose single popcount deepens the logic; 0 (default): one counter')
     ap.add_argument('--top', default='')
     ap.add_argument('--out', default='')
     ap.add_argument('--circt-bin', default='')
@@ -3107,6 +3310,104 @@ def build_parser():
                          'environment input under --slr-group-env (the first in the level, kept whole; the second '
                          'replicated into each SLR group that reads it), the room compare after them; the term then '
                          'asks for six entries more (fold-static room-regions)')
+    ap.add_argument('--models-only', action='store_true',
+                    help='with --static: stop once the netlist and its models are cut and optimized '
+                         '(<out>/models.mlir), before the fold')
+    ap.add_argument('--models', default='', metavar='MODELS.MLIR',
+                    help='with --static: fold this netlist and its models (as --models-only writes them, '
+                         'edited or written by hand) instead of the ones cut from the sources, which still '
+                         'name the design (its checks, the snapshot map\'s names): a form of the fold no '
+                         'design reaches through the front end, reached in a test')
+    ap.add_argument('--profile', action='store_true',
+                    help='with --static (FOLDSIM_PROFILE): build the observers\' taps and their drain. '
+                         'Observers (counters of events and other state the target cannot read: registers '
+                         'named foldsim_obs_<kind>__<label>, which an events file, structural events or '
+                         'lifted counters make) are folded with their class; the simulator samples every '
+                         'instance at the target cycles its inputs prof_mask / prof_phase / prof_enable '
+                         'name and moves the rows onto a stream of 64-bit words (prof_valid / prof_ready / '
+                         'prof_bits) that never holds the target back; <out>/foldsim_sim.json `profile` '
+                         'lists the sources (foldsim_profile.py decodes the stream)')
+    ap.add_argument('--lift-counters', choices=['dead', 'watch', 'cut'],
+                    help='with --profile: the design\'s own counters, found by structure (a register whose next '
+                         'value is itself plus or minus something, under its reset, clear and enable), are '
+                         'read out of band. A dead one (nothing of the target reads it; it is removed '
+                         'otherwise) is kept as an observer of kind cnt (`dead`). With `watch`, also every live one '
+                         'whose value the target only selects (a counter read through a status register): '
+                         'it stays the target\'s register and is sampled in place, at no state of its own. '
+                         'With `cut`, such a counter\'s readout is cut instead (the target reads zero there: a '
+                         'trade-off of the user\'s) and the counter is lifted as a dead one, so it leaves the '
+                         'links; refused by name when a count depends on a readout '
+                         '(foldsim-lift-counters)')
+    ap.add_argument('--split-counters', metavar='MODULE.REG[:instead],...',
+                    help='with --profile: each named counter whose increment sums events of several child '
+                         'instances (a perf counter adding each core\'s or bank\'s event bit) gets a counter per '
+                         'child as well (`:instead`: in its place, the counter itself not lifted): an observer of '
+                         'kind cnt labelled <reg>_<child>, in the module, counting exactly that child\'s share '
+                         '(the counter\'s reset, clear and enable; its width, wrapping as it does). A term is a '
+                         'child\'s when its logic reads the ports of that one instance (a child that is a class, '
+                         'so its ports are kept). Refused by name where the split is not exact: no counter of '
+                         'that shape (set or loaded with a value other than zero, written by software, '
+                         'saturating or wrapping at a bound of its own, counting down), a term of no child, a '
+                         'term two children share, a term through a memory (foldsim-lift-counters split). '
+                         'refgen\'s reference of a child\'s counter: --split-ref')
+    ap.add_argument('--profile-stall', action='store_true',
+                    help='with --profile and --bubbles: an exact profile whatever the stream\'s rate. The '
+                         'simulator never drops a row: its output prof_hold asks for bubbles while a sample '
+                         'queue is nearly full, and the kernel (or bench) holds `advance` low while it is '
+                         'high. The target is slowed by exactly the bubbles the profile needs; without the '
+                         'switch it is never slowed and full queues drop rows (counted)')
+    ap.add_argument('--hold-at', action='store_true',
+                    help='with --profile and --bubbles (C10): the simulator holds itself after a target cycle the '
+                         'host sets (inputs hold_at_enable, hold_at_cycle; outputs hold_at_held, hold_at_frames: the '
+                         'frames started), by prof_hold (the kernel holds `advance` low while it is high), raised '
+                         'only at a frame\'s boundary: held, exactly that many target cycles have been taken. The '
+                         'kernel\'s registers PROF_HOLD_* (foldsim_regs.h). Without it the simulator is unchanged')
+    ap.add_argument('--profile-ring', action='store_true',
+                    help='with --profile: the kernel also writes the profile stream (counter rows, trace '
+                         'records) to a ring in device memory, on a master of its own, for the host to read by '
+                         'DMA (registers PROF_RING_*, foldsim_prof.h); without it the host pops words by MMIO '
+                         'only. The simulator is the same')
+    ap.add_argument('--trace-depth', type=int, metavar='N',
+                    help='with --profile, for a design that marks trace records (C6): the entries each '
+                         'record\'s queue of a copy holds (a power of two; default 64). Without '
+                         '--profile-stall a full queue drops the record, and the next entry of that source says '
+                         'so (foldsim_trace.py refuses to date records after a loss)')
+    ap.add_argument('--profile-row-store', action='append', metavar='GLOB[:block|ultra]',
+                    help='with --profile: the classes (globs on the model\'s name) whose observers are kept in one '
+                         'row an instance of one memory, block RAM unless ultra is given, written whole at each '
+                         'state pass, instead of a store each (for a class of many instances: one RAM row in place '
+                         'of a distributed-RAM store per observer). Needs the class\'s state gap of 4 (refused by '
+                         'name otherwise). Repeatable')
+    ap.add_argument('--profile-row-read', action='store_true',
+                    help='with --profile and --bubbles: no queue of each copy\'s sampled rows (its memory saved). At each '
+                         'sampled frame\'s boundary the simulator holds itself (prof_hold) while every instance\'s row is '
+                         'read out of the observers\' own stores into a queue of two entries: about threads x (1 + the '
+                         'row\'s 64-bit words) host cycles of hold a sample, plus the passes in flight. The frame is '
+                         'unchanged; off by default')
+    ap.add_argument('--trace-compact', action='store_true',
+                    help='with --profile, for a design that marks trace records (C6c): a source\'s records in '
+                         'batches (stream kind 7), bit-packed after one header that holds the first one\'s target '
+                         'cycle and instance, each later one\'s a difference to the one before (--trace-delta-bits); '
+                         'a batch ends at a loss, a difference that does not fit, an empty queue or --trace-batch '
+                         'records. A source whose record has more than 61 bits keeps the full form (kind 2). '
+                         'Lossless: foldsim_trace.py decodes either to the same records. Without it the stream is '
+                         'v1\'s')
+    ap.add_argument('--trace-batch', type=int, metavar='N',
+                    help='with --trace-compact: the most records a batch (1 to 255; default 16): longer batches '
+                         'spend fewer header bits, shorter ones give the other sources the stream sooner')
+    ap.add_argument('--trace-delta-bits', type=int, metavar='D',
+                    help='with --trace-compact: the bits of a record\'s difference to the one before (signed, '
+                         'in units of an instance of a target cycle; default 8): fewer pack tighter, more start '
+                         'fewer batches')
+    ap.add_argument('--profile-self', action='store_true',
+                    help='with --profile: the simulator\'s own host cycles by cause (a position of a frame, '
+                         'idle for an input\'s token or for an output\'s room, a bubble), one more record '
+                         'of the profile stream at the start of each sampled frame (foldsim-fold-static '
+                         'profile-self)')
+    ap.add_argument('--no-profile-check', action='store_true', help=argparse.SUPPRESS)
+    ap.add_argument('--profile-tick-bits', type=int, default=16, metavar='N',
+                    help='with --profile: the bits of each model\'s target-cycle counter (1 to 20): two '
+                         'samples are at most 2^N target cycles apart (default 16)')
     ap.add_argument('--bubbles', action='store_true',
                     help='with --static: an input `advance`; a host cycle it is low puts an idle '
                          'slot in the frame (for slots that wait on data, e.g. memories off-chip)')
@@ -3360,6 +3661,30 @@ def build_parser():
     ap.add_argument('--vport-fence-shift', type=int, default=4, metavar='FS',
                     help='with --vport-engines: the ports\' fence sample interval\'s log2 (0: every read waits for '
                          'every earlier write)')
+    ap.add_argument('--snapshot-port', action='store_true',
+                    help='with --static (a build with FOLDSIM_PROFILE): --snapshot, and the simulator gains a sweep '
+                         'engine that reads every store of target state out as 64-bit words (snap_start, '
+                         'snap_valid/ready/bits, snap_done; the order in <out>/snapshot_port.json), to be run while '
+                         'the simulator is held between frames (foldsim-snapshot-port). Costs area: off, the '
+                         'simulator is unchanged')
+    ap.add_argument('--snapshot-own-ports', action='store_true',
+                    help='with --snapshot-port: each memory is read through a read port of its own (no select on the '
+                         'address of its first read port, which is otherwise the readout\'s cost on the simulator\'s '
+                         'read paths; a second read port costs area: a LUT RAM is duplicated)')
+    ap.add_argument('--snapshot-restore', action='store_true',
+                    help='with --static (a build with FOLDSIM_PROFILE): --snapshot, the design gains a hold input '
+                         '`restore_prime` (foldsim-restore-prime: at 1, a target cycle in which every register and '
+                         'memory keeps its value) and the simulator a write engine that restores every store of '
+                         'target state from 64-bit words (restore_start, restore_valid/ready/bits, restore_done; the '
+                         'order in <out>/snapshot_restore.json, the readout\'s) while it is held; the host then runs '
+                         'one cycle with restore_prime at 1 and discards its outputs (foldsim_snapshot.py restore). '
+                         'Costs area and a 1-bit input channel: off, the simulator is unchanged')
+    ap.add_argument('--snapshot', action='store_true',
+                    help='with --static (a build with FOLDSIM_PROFILE): also write <out>/snapshot_map.json, where the '
+                         'simulator keeps each register and memory of the design, so that a held simulator\'s state '
+                         'is read as the design\'s and replayed in Verilator (foldsim_snapshot.py); the simulator '
+                         'is the same with it but for names: a register the import makes of a part of a vector (an '
+                         '`always` block per bit) is named after its part, <signal>__part<lsb>')
     ap.add_argument('--vmem-ready-reads', action='store_true',
                     help='a virtual memory no ready pass reads is waited for by the state pass alone and needs its '
                          'answer by the next state pass (foldsim-fold-static vmem-ready-reads; exact): 11-20')
@@ -4107,6 +4432,327 @@ def build_parser():
     return ap
 
 
+# FOLDSIM_PROFILE: the models this run wrote from its netlist, by path: the netlist's digest, the
+# pipeline and the models' digest. The profile check takes the build's own models when they are still what
+# that pipeline made of that netlist (both digests), instead of making them again; any other content (a later
+# writer of the same file) is not taken.
+MODELS_MADE = {}
+# (And the plain side of the check, started once the pipeline is known: its process, the netlist's digest,
+# the pipeline and its output.)
+PLAIN_RUN = {}
+
+
+def file_digest(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def make_models(a, foldsim_opt, flat, pipeline, path, check=True, extra=()):
+    """The models of `flat` by `pipeline` into `path` (run's result); under --profile, noted (MODELS_MADE)."""
+    r = run([foldsim_opt, flat, *extra, f'--pass-pipeline=builtin.module({",".join(pipeline)})', '-o', path],
+            check=check)
+    if getattr(a, 'profile', False) and not r.returncode:
+        MODELS_MADE[os.path.abspath(path)] = (file_digest(flat), tuple(pipeline), file_digest(path))
+    return r
+
+
+def check_reports(ps, d):
+    """FOLDSIM_PROFILE: the check's own runs of a pipeline write its passes' reports (`report=`) into d, not
+    over the build's (the plain side's would otherwise be left as the build's)."""
+    seen = {}
+
+    def to(m):
+        f = seen.setdefault(m.group(2), os.path.join(d, f'{len(seen)}_{os.path.basename(m.group(2))}'))
+        return m.group(1) + f
+    return [re.sub(r'(\breport=)([^ },]+)', to, p) for p in ps]
+
+
+def plain_pipeline(passes, d):
+    return check_reports(plain_passes(passes) + plain_passes(OPTIMIZE), d)
+
+
+def profile_plain_start(a, foldsim_opt, flat, passes, out):
+    """FOLDSIM_PROFILE: the plain side of the check (the models as the build without --profile makes
+    them) started now, beside the rest of the build, which it does not read or write; profile_check takes it
+    when the netlist is still the one it read."""
+    d = out('profile_check_reports')
+    # (A pipeline plain_passes refuses -- a value's plain models missing -- is not started: the check
+    # refuses it in its place, after the build's own refusals.)
+    try:
+        pipeline = plain_pipeline(passes, d)
+    except SystemExit:
+        return
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    path = out('profile_check_plain.mlir')
+    cmd = [foldsim_opt, flat, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipeline)})', '-o', path]
+    print('+', ' '.join(cmd), '&', file=sys.stderr)
+    proc = subprocess.Popen(cmd, text=True)
+    PLAIN_RUN.update(proc=proc, flat=file_digest(flat), pipeline=tuple(pipeline), path=path, cmd=cmd)
+
+    # (Not taken -- the build ended before its check, or has none: stopped and its files removed.)
+    def drop():
+        if 'proc' in PLAIN_RUN:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for f in (path, d):
+                shutil.rmtree(f, ignore_errors=True) if os.path.isdir(f) else (
+                    os.path.exists(f) and os.remove(f))
+    import atexit
+    atexit.register(drop)
+
+
+def plain_passes(ps):
+    """FOLDSIM_PROFILE: a pipeline as the build without --profile runs it: no pass that makes or keeps
+    observers (lifted counters, structural events, the observers' check)."""
+    profile_only = ('foldsim-observers', 'foldsim-lift-counters', 'foldsim-profile-structural')
+    out = []
+    for p in ps:
+        # (--lift-counters cut changes the target: its readouts read zero. The target alone is that cut.)
+        if p.startswith('foldsim-lift-counters{cut '):
+            out.append('foldsim-lift-counters{cut-only}')
+            continue
+        if p.startswith(profile_only):
+            continue
+        out.append(p.replace('foldsim-remove-dead-state{keep-observers}', 'foldsim-remove-dead-state'))
+    return out
+
+
+def order_free(text):
+    """Each module of `text` (foldsim-opt's printed models) as its ports, the sorted digests of its
+    operations, each the digest of its text with every operand the digest of what defines it (a register's
+    or a memory's: its name -- the printed SSA name, which the printer gives it from its name attribute --
+    and type, which ends the recursion through state; an instance's result: the instance's name and the
+    result's place; a port: its name), so two modules compare equal whatever order their operations are in;
+    and whether a loop of operations is left that neither state nor an instance cuts (a combinational one, or
+    through a memory's read port), or two states of one name: such a module's digests do not determine it, and
+    the caller refuses it (never taken as the same unchecked). A value read
+    by several operations is shared, not a loop."""
+    import collections, hashlib
+    ref = re.compile(r'%[\w$.\-]+(?:#\d+)?')
+    lhs = re.compile(r'\s*((?:%[\w$.\-]+(?:, )?)+) = (.*)')
+    mods, modules, at = {}, [], None
+    for line in text.splitlines():
+        h = re.match(r'  hw\.module (?:private )?@([\w$.]+)(.*)', line)
+        if h:
+            at = (h.group(1), h.group(2), [])
+            modules.append(at)
+        elif line == '  }':
+            at = None
+        elif at:
+            at[2].append(line)
+    # (An input a module never reads does not change what an instance of it computes: its operand is no part
+    # of the instance, written %unread on either side, and a constant left read by nothing is dropped. The
+    # build without --profile may tie such an input to a constant where the profile side, whose observers
+    # read it before they were stripped, still passes the parent's value.)
+    unread = {}
+    for name, header, lines in modules:
+        body = '\n'.join(lines)
+        unread[name] = {p for p in re.findall(r'\bin (%[\w$.\-]+) :', header)
+                        if not re.search(re.escape(p) + r'(?![\w$.\-#])', body)}
+    for i, (name, header, lines) in enumerate(modules):
+        lines = list(lines)
+        for j, line in enumerate(lines):
+            inst = re.search(r'hw\.instance "[^"]+" @([\w$.]+)\(', line)
+            for p in unread.get(inst.group(1), ()) if inst else ():
+                line = re.sub(r'(\(|, )' + re.escape(p[1:]) + r': %[\w$.\-]+(?:#\d+)?:',
+                              lambda m: m.group(1) + p[1:] + ': %unread:', line, count=1)
+            lines[j] = line
+        while True:
+            used = collections.Counter(r for line in lines for r in ref.findall(line))
+            dead = [j for j, line in enumerate(lines)
+                    if re.match(r'\s*(%[\w$.\-]+) = hw\.constant ', line)
+                    and used[re.match(r'\s*(%[\w$.\-]+)', line).group(1)] == 1]
+            if not dead:
+                break
+            lines = [line for j, line in enumerate(lines) if j not in dead]
+        modules[i] = (name, header, lines)
+    for name, header, lines in modules:
+        defs, ops, keys = {}, [], {}
+        cyclic = [False]
+        STATE = re.compile(r'seq\.(firreg|firmem|compreg)(?![.\w])')
+        NAME = re.compile(r'name (?:= )?"([^"]*)"')
+        for line in lines:
+            d = lhs.match(line)
+            body = d.group(2) if d else line.strip()
+            if d and STATE.match(body):
+                # (A register or memory by its name: the attribute, or the SSA name the printer gave it from it
+                # when it elided the attribute -- one name either way, whichever of two states of one name kept
+                # it; the attribute is left out of the operation's text, which has the name so.)
+                x = ref.findall(d.group(1))[0]
+                named = NAME.search(body)
+                keys[x] = (named.group(1) if named else x[1:].split('#')[0]) + ' : ' + body.rsplit(' : ', 1)[-1]
+                body = re.sub(r' \{\}', '', NAME.sub('', body, count=1).replace('{, ', '{').replace(', }', '}')
+                              .replace('  ', ' '))
+                body = f'[{keys[x]}] ' + body
+            if d:
+                for k, n in enumerate(ref.findall(d.group(1))):
+                    defs[n] = (body, k)
+            ops.append(body)
+        states = dict(keys)
+        # (A read port of a memory that reads a cycle late (read latency 1 or more) is state too: its value is
+        # what the memory held at the address of a cycle before, so it cuts a loop as a register does. By its
+        # memory, told apart from the memory's other read ports by what it reads, as two states of one name.
+        # One that reads at once is logic: a loop through it is a loop.)
+        for x, (b, _) in defs.items():
+            port = re.match(r'seq\.firmem\.read_port (%[\w$.\-]+)\[', b)
+            mem = port and defs.get(port.group(1))
+            late = mem and re.match(r'\[[^\]]*\] seq\.firmem (\d+), ', mem[0])
+            if late and int(late.group(1)) > 0:
+                states[x] = 'read ' + states[port.group(1)] + ' : ' + b.rsplit(' : ', 1)[-1]
+
+        def digests(color):
+            """Every value's digest, each state's by `color` (what tells it apart), and the operations'."""
+            digest, path = {x: 'S' + c for x, c in color.items()}, set()
+
+            def of(v):
+                # (Iteratively, a model's logic being deep: depth first, `path` the operations whose operands
+                # are being digested. An operand met again while on the path closes a loop; one met again
+                # elsewhere -- a value read by two operations of one cone -- is no loop, only shared.)
+                stack = [(v, False)]
+                while stack:
+                    x, done = stack.pop()
+                    if done:
+                        path.discard(x)
+                        body, k = defs[x]
+                        text = ref.sub(lambda o: digest.get(o.group(0), o.group(0)), body)
+                        digest[x] = 'O' + hashlib.sha1(f'{text}#{k}'.encode()).hexdigest()
+                        continue
+                    if x in digest or x not in defs:
+                        continue
+                    if x in path:
+                        # (A loop no state or instance cuts: the module is checked by what it computes.)
+                        cyclic[0] = True
+                        continue
+                    body, k = defs[x]
+                    inst = re.match(r'hw\.instance "([^"]+)"', body)
+                    if inst:
+                        # (An instance's result by the instance's name and the result's place: the instance's
+                        # own operation, with its operands, is compared as every other.)
+                        digest[x] = 'I' + hashlib.sha1(f'{inst.group(1)}#{k}'.encode()).hexdigest()
+                        continue
+                    path.add(x)
+                    stack.append((x, True))
+                    stack.extend((o, False) for o in ref.findall(body) if o in defs and o not in digest and o != x)
+
+            out = []
+            for body in ops:
+                for o in ref.findall(body):
+                    of(o)
+                out.append(hashlib.sha1(ref.sub(lambda o: digest.get(o.group(0), o.group(0)), body)
+                                        .encode()).hexdigest())
+            return digest, out
+
+        # A state by its name and type. Two states of one name (an array's elements, split, keep its name)
+        # are told apart by what they take next: each state's color refined by the digest of its own
+        # operation under the colors so far, until the colors part the states no further. Then a state
+        # whose color another state of the module shares is not told apart -- what reads the one could read
+        # the other unseen -- and the module's digests do not determine it: checked by what it computes, as
+        # one with a loop. (Two circuits the same but for their order part their states alike: the colors
+        # are order-free.)
+        color = {x: hashlib.sha1(k.encode()).hexdigest() for x, k in states.items()}
+        digest, out = digests(color)
+        parts = len(set(color.values()))
+        while parts < len(color):
+            color = {x: hashlib.sha1((c + '|' + ref.sub(lambda o: digest.get(o.group(0), o.group(0)),
+                                                       defs[x][0])).encode()).hexdigest()
+                     for x, c in color.items()}
+            digest, out = digests(color)
+            if len(set(color.values())) == parts:
+                break
+            parts = len(set(color.values()))
+        # (Read ports left alike are one read -- one memory, the same address and enable at the same clock: one
+        # value, whichever is read. Registers left alike are not told apart.)
+        shared = collections.Counter(color.values())
+        if any(shared[c] > 1 and not states[x].startswith('read ') for x, c in color.items()):
+            cyclic[0] = True
+        mods[name] = (header, sorted(out), cyclic[0])
+    return mods
+
+
+def profile_same(foldsim_opt, profile, plain, profile_file=None, plain_file=None, work=None):
+    """FOLDSIM_PROFILE: the profile check's two texts, not the same text: (why, how) -- why they are not the
+    same models (None if they are), how they were shown the same. The two built along other ways (the plain
+    side with no profiling pass) may hold the same circuits with their operations in another order, which
+    the sort keeps: each module's operations compared as a multiset, each with its operands by what they are
+    (order_free). A module that differs so, or whose digests do not determine it (a loop no state or
+    instance cuts, two states of one name not told apart), refuses."""
+    canon = [order_free(t) for t in (profile, plain)]
+    loops = sorted({m for side in canon for m, (_, _, cyc) in side.items() if cyc})
+    if canon[0] == canon[1] and not loops:
+        return None, ', the same circuits with their operations in another order'
+    names = sorted(set(canon[0]) | set(canon[1]))
+    only = [m for m in names if (m in canon[0]) != (m in canon[1])]
+    if only:
+        return f'{only[0]}: a module of one side alone', None
+    differ = [m for m in names if canon[0][m] != canon[1][m]]
+    if differ:
+        return f'{", ".join(differ)}: not the same operations', None
+    return (f'{", ".join(loops)}: the same text but in another order, and the order-free comparison does not '
+            'determine it (a loop no state or instance cuts, or two states of one name not told apart)'), None
+
+
+def profile_check(a, foldsim_opt, tool, flat, passes, out):
+    """FOLDSIM_PROFILE: observers removed = the same models. Exits by name if not."""
+    norm = 'builtin.module(hw.module(foldsim-remove-dead-state),canonicalize,foldsim-sort,cse)'
+    # (A watched register, foldsim-lift-counters' `reg`, is the target's own under an observer's name:
+    # its RTL name again once the observers are stripped.)
+    strip = 'foldsim-strip-observers' + (f'{{names={out("profile_events.json")}}}'
+                                         if os.path.exists(out('profile_events.json')) else '')
+    # (Each side's models made once. The profile side: the build's own models (models.mlir) when they
+    # are still what passes + OPTIMIZE made of this netlist, its observers stripped -- the models the
+    # simulator is built from; else made here. The plain side: started beside the build
+    # (profile_plain_start) when the netlist is still the one it read; else made here. Either way the
+    # same pipeline of the same netlist, and the reports of the check's own runs kept apart.)
+    reports = out('profile_check_reports')
+    os.makedirs(reports, exist_ok=True)
+    flat_digest = file_digest(flat)
+    built = out('models.mlir')
+    made = MODELS_MADE.get(os.path.abspath(built))
+    reuse = (made is not None and made[:2] == (flat_digest, tuple(passes + OPTIMIZE))
+             and made[2] == file_digest(built))
+    plain = plain_pipeline(passes, reports)
+    texts = []
+    for name, src, pipeline in (('profile', built, [strip]) if reuse else
+                                ('profile', flat, check_reports(passes + OPTIMIZE, reports) + [strip]),
+                                ('plain', flat, plain)):
+        models = out(f'profile_check_{name}.mlir')
+        if name == 'plain' and PLAIN_RUN:
+            proc = PLAIN_RUN.pop('proc')
+            rc = proc.wait()
+            if PLAIN_RUN['flat'] != flat_digest or PLAIN_RUN['pipeline'] != tuple(plain):
+                src = flat
+            elif rc:
+                raise subprocess.CalledProcessError(rc, PLAIN_RUN['cmd'])
+            else:
+                src = None
+        if src is not None:
+            run([foldsim_opt, src, NO_OP_DUMP, f'--pass-pipeline=builtin.module({",".join(pipeline)})',
+                 '-o', models])
+        run([tool('circt-opt'), models, '--symbol-dce', '--hw-flatten-modules', '--symbol-dce',
+             '-o', models + '.flat'])
+        run([foldsim_opt, models + '.flat', NO_OP_DUMP, f'--pass-pipeline={norm}', '-o', models])
+        os.remove(models + '.flat')
+        texts.append(open(models).read())
+    how = ''
+    if texts[0] != texts[1]:
+        why, how = profile_same(foldsim_opt, *texts)
+        if why is not None:
+            sys.exit('foldsim: --profile: the models without their observers are NOT the models of the build '
+                     f'without --profile ({why}): compare {out("profile_check_profile.mlir")} and '
+                     f'{out("profile_check_plain.mlir")}')
+    print(f'foldsim: profile check: observers removed, the models are the build\'s without --profile '
+          f'({texts[0].count(chr(10))} lines{how})', file=sys.stderr)
+    for name in ('profile', 'plain'):
+        os.remove(out(f'profile_check_{name}.mlir'))
+    shutil.rmtree(reports, ignore_errors=True)
+
+
 def main():
     ap = build_parser()
     a = foldsim_manifest.parse_args(ap)
@@ -4127,6 +4773,61 @@ def main():
     here = os.path.dirname(os.path.realpath(__file__))
     foldsim_bin = a.foldsim_bin or (here if os.path.exists(os.path.join(here, 'foldsim-opt')) else '')
     foldsim_opt = os.path.join(foldsim_bin, 'foldsim-opt') if foldsim_bin else 'foldsim-opt'
+    dead_state = 'foldsim-remove-dead-state'
+    # FOLDSIM_PROFILE's options: refused by name if this foldsim-opt is built without it
+    # (cmake -DFOLDSIM_PROFILE=ON). With them, each model's observers are checked (the target reads
+    # none) and given their target cycle once the model is otherwise as it is folded.
+    # (--events and --profile-structural make observers: they imply --profile.)
+    # (The options as given, for the refusal by name below: --profile, else those that imply it.)
+    profile_opts = ['--profile'] if getattr(a, 'profile', False) else []
+    profile_opts += [o for o, on in (('--events', getattr(a, 'events', '')),
+                                     ('--profile-structural', getattr(a, 'profile_structural', '')),
+                                     ('--trace-depth', getattr(a, 'trace_depth', None) is not None),
+                                     ('--profile-ring', getattr(a, 'profile_ring', False)),
+                                     ('--hold-at', getattr(a, 'hold_at', False)),
+                                     ('--trace-compact', getattr(a, 'trace_compact', False))) if on]
+    if profile_opts:
+        a.profile = True
+    if not 1 <= getattr(a, 'profile_width', 16) <= 64:
+        sys.exit('foldsim: --profile-width is 1 to 64')
+    without_profile = []
+
+    def built_without_profile():
+        # (foldsim-opt built without FOLDSIM_PROFILE refuses its passes by name; asked once.)
+        if not without_profile:
+            try:
+                r = subprocess.run([foldsim_opt, '-', NO_OP_DUMP, '--pass-pipeline=builtin.module(foldsim-observers)',
+                                    '-o', os.devnull], input='module {}\n', text=True, capture_output=True)
+                without_profile.append("FOLDSIM_PROFILE's" in r.stderr)
+            except OSError:
+                without_profile.append(False)
+        return without_profile[0]
+    # C10: --snapshot's import (foldsim-moore-to-hw{parts-report}) is FOLDSIM_PROFILE's: refused by name before it.
+    snap_opts = [o for o, k in (('--snapshot', 'snapshot'), ('--snapshot-port', 'snapshot_port'),
+                                ('--snapshot-restore', 'snapshot_restore')) if getattr(a, k, False)]
+    if snap_opts and built_without_profile():
+        sys.exit(f'foldsim: {", ".join(snap_opts)}: FOLDSIM_PROFILE\'s (the snapshot of the target), which this '
+                 'foldsim is built without (cmake -DFOLDSIM_PROFILE=ON)')
+    if getattr(a, 'profile', False):
+        if not a.static:
+            sys.exit('foldsim: --profile needs --static')
+        if built_without_profile():
+            sys.exit(f'foldsim: {", ".join(profile_opts)}: FOLDSIM_PROFILE\'s (profiling of the target), which this '
+                     'foldsim is built without (cmake -DFOLDSIM_PROFILE=ON)')
+        # (Observers are dead state to the target: kept only when asked for.)
+        dead_state = 'foldsim-remove-dead-state{keep-observers}'
+        OPTIMIZE[:] = [f'hw.module({dead_state})' if p == 'hw.module(foldsim-remove-dead-state)' else p
+                       for p in OPTIMIZE]
+        if a.profile_structural:
+            # C4: the structural events of every model (its metadata written afresh at each run of the models).
+            if a.profile_toggles_chunk < 0:
+                sys.exit('foldsim: --profile-toggles-chunk: 0 or more state bits')
+            OPTIMIZE.append(f'foldsim-profile-structural{{events={a.profile_structural} width={a.profile_width} '
+                            f'toggles-chunk={a.profile_toggles_chunk} '
+                            f'report={os.path.join(a.out, "profile_structural.json")}}}')
+            if os.path.exists(os.path.join(a.out, 'profile_structural.json')):
+                os.remove(os.path.join(a.out, 'profile_structural.json'))
+        OPTIMIZE.append(f'foldsim-observers{{tick-bits={a.profile_tick_bits}}}')
     os.makedirs(a.out, exist_ok=True)
     out = lambda f: os.path.join(a.out, f)
 
@@ -4137,13 +4838,88 @@ def main():
     incdirs += ['-I' + d for d in a.incdir]
     files += a.src
     files = rewrite_sources(files, a.rewrite, out('rewritten'))
+    # FOLDSIM_PROFILE: the events (C1). Off (no --events / --profile): nothing here runs, the output unchanged.
+    a.profile_events = bool(a.events) or bool(getattr(a, 'profile', False))
+    if a.profile_events:
+        if os.path.exists(out('profile_events.json')):
+            os.remove(out('profile_events.json'))
+        if a.events:
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+            try:
+                import foldsim_events
+            except ImportError:
+                sys.exit('foldsim: --events is FOLDSIM_PROFILE\'s, which this foldsim is built without '
+                         '(cmake -DFOLDSIM_PROFILE=ON)')
+            files = foldsim_events.inject(files, foldsim_events.read(a.events), out('events_src'))
     design = out('design.mlir')
-    run([tool('circt-verilog'), '--ir-hw', f'--top={a.top}', '--allow-use-before-declare',
-         '--allow-hierarchical-const', '--ignore-uninstantiated-modules', '--detect-memories',
-         '--preserve-unpacked-ports',
-         *([f'-Xslang=--max-generate-steps={a.max_generate_steps}'] if a.max_generate_steps else []),
-         *([f'--max-unroll-trip-count={a.max_unroll_trip_count}'] if a.max_unroll_trip_count else []),
-         *defines, *incdirs, *files, '-o', design])
+
+    def import_design(moore, debuginfo=False):
+        run([tool('circt-verilog'), '--ir-moore' if moore else '--ir-hw', f'--top={a.top}',
+             '--allow-use-before-declare',
+             # (The events' cover labels: read at their source locations.)
+             *(['--mlir-print-debuginfo'] if debuginfo else []),
+             '--allow-hierarchical-const', '--ignore-uninstantiated-modules', '--detect-memories',
+             '--preserve-unpacked-ports',
+             *([f'-Xslang=--max-generate-steps={a.max_generate_steps}'] if a.max_generate_steps else []),
+             *([f'--max-unroll-trip-count={a.max_unroll_trip_count}'] if a.max_unroll_trip_count else []),
+             *defines, *incdirs, *files, '-o', design + '.moore' if moore else design])
+    trips = f' max-unroll-trip-count={a.max_unroll_trip_count}' if a.max_unroll_trip_count else ''
+    two_step = a.profile_events
+    # C10, --snapshot: a register the import makes of a part of a vector (an `always` block per bit) is named after
+    # its part, `<signal>__part<lsb>`, not after the vector as its other parts are, and where it is in the vector is
+    # in <out>/snapshot_parts.json (foldsim-moore-to-hw{parts-report}): so the import is in two steps.
+    snapshot = getattr(a, 'snapshot', False) or getattr(a, 'snapshot_port', False) \
+               or getattr(a, 'snapshot_restore', False)
+    parts = f' parts-report={out("snapshot_parts.json")}' if snapshot else ''
+    if not snapshot and os.path.exists(out('snapshot_parts.json')):
+        os.remove(out('snapshot_parts.json'))  # (an earlier build's)
+    if not two_step and snapshot:
+        import_design(True)
+        run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
+             'foldsim-profile-covers{drop=true},'
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{parts}}})', '-o', design])
+        os.remove(design + '.moore')
+        two_step = True
+    elif not two_step:
+        import_design(False)
+        # Covers (verification only) left in the design (a cover in a procedure that also assigns registers
+        # keeps that procedure from lowering): imported again in two steps, the covers erased in Moore IR
+        # (foldsim-profile-covers{drop}), so the design folds as it would without them. A design without
+        # covers keeps its one-step import. (C9: asserts, assumes and prints -- $display, $error -- alike.)
+        # (Both passes are FOLDSIM_PROFILE's: a foldsim built without it cannot read what the import leaves of
+        # them, and refuses the design by name.)
+        text = open(design).read()
+        if ('verif.' in text or 'sim.proc.print' in text) and built_without_profile():
+            sys.exit('foldsim: the design has covers, asserts or prints ($display, $error), which only a foldsim '
+                     'built with FOLDSIM_PROFILE folds (cmake -DFOLDSIM_PROFILE=ON); without them, it folds here')
+        if 'verif.' in text or 'sim.proc.print' in text:
+            import_design(True)
+            run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
+                 'foldsim-profile-covers{drop=true},'
+                 f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}}})', '-o', design])
+            os.remove(design + '.moore')
+            two_step = True
+    else:
+        import_design(True, debuginfo=True)
+        # FOLDSIM_PROFILE, C1: imported to Moore IR, a clocked procedure's covers made counters there
+        # (foldsim-profile-covers), lowered as circt-verilog --ir-hw lowers (foldsim-moore-to-hw: the same
+        # pipelines and options), then the events made taps (foldsim-profile-events-import); the design
+        # printed without its locations.
+        width = a.profile_width
+        prints = f' prints=true prints-report={out("profile_prints.json")}' if a.profile_prints else ''
+        if not a.profile_prints and os.path.exists(out('profile_prints.json')):
+            os.remove(out('profile_prints.json'))  # (an earlier build's)
+        run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
+             f'foldsim-profile-covers{{width={width}{prints}}},'
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{parts}}},'
+             f'foldsim-profile-events-import{{report={out("profile_taps.json")}}})', '-o', design])
+        os.remove(design + '.moore')
+    if two_step:
+        # (foldsim-opt ends the file with an empty line, circt-verilog does not: the same design, the same text.)
+        text = open(design).read()
+        if text.endswith('\n\n'):
+            with open(design, 'w') as f:
+                f.write(text.rstrip('\n') + '\n')
 
     # A module declared a black box (a core the synthesis flow provides) stays
     # an instance through flattening; foldsim-fame5 folds it by its contract.
@@ -4206,27 +4982,52 @@ def main():
     # --localize-read-addresses auto, which may convert more of them.
     run([tool('circt-opt'), flat + '.in', '--symbol-dce', '--hw-flatten-modules', '--symbol-dce',
          '--canonicalize', '--cse', '-o', flat + '.pre'])
-    os.remove(flat + '.in')
+    snapshot = getattr(a, 'snapshot', False) or getattr(a, 'snapshot_port', False) \
+        or getattr(a, 'snapshot_restore', False)
+    if snapshot:
+        os.replace(flat + '.in', out('snapshot_flat.mlir.in'))
+    else:
+        os.remove(flat + '.in')
     loc_mode = ' mode=auto' if a.localize_read_addresses == 'auto' and a.retime_memory_reads is not None else ''
     loc_bits = f' min-bits={a.retime_memory_reads}' if a.retime_memory_reads is not None else ''
     run([foldsim_opt, flat + '.pre',
          f'--pass-pipeline=builtin.module(foldsim-localize-read-addresses{{{loc_mode}{loc_bits} verbose}})',
          '-o', flat + '.loc'])
     os.remove(flat + '.pre')
-    run([tool('circt-opt'), flat + '.loc', f'--seq-retime-firmem-reads=report={out("memories.rpt")}'
-         + (f' mode=auto min-bits={a.retime_memory_reads}' if a.retime_memory_reads is not None else ''),
+    retime = f' mode=auto min-bits={a.retime_memory_reads}' if a.retime_memory_reads is not None else ''
+    run([tool('circt-opt'), flat + '.loc', f'--seq-retime-firmem-reads=report={out("memories.rpt")}' + retime,
          '--canonicalize', '--cse', '-o', flat])
     os.remove(flat + '.loc')
+    # (--snapshot: the same steps, for snapshot_bits to follow each register through them.)
+    flat_passes = ['symbol-dce', 'hw-flatten-modules', 'symbol-dce', 'canonicalize', 'cse',
+                   f'foldsim-localize-read-addresses{{{loc_mode}{loc_bits}}}',
+                   f'seq-retime-firmem-reads{{report={out("snapshot_memories.rpt")}{retime}}}', 'canonicalize', 'cse']
+    if a.profile_events:
+        # Each tap, now in its class's module or the top, the observer of its kind (foldsim-profile-events).
+        width = a.profile_width
+        run([foldsim_opt, flat, '--pass-pipeline=builtin.module(foldsim-profile-events'
+             f'{{width={width} tick-bits={a.profile_tick_bits} trigger-window={a.profile_trigger_window} '
+             f'trigger-latency={a.profile_trigger_latency} '
+             + ('assert-stop=true ' if a.profile_assert_stop else '') +
+             f'report={out("profile_events.json")}}})',
+             '-o', flat + '.ev'])
+        os.replace(flat + '.ev', flat)
+        # (snapshot_bits follows the registers through it too, its report not written again.)
+        flat_passes.append(f'foldsim-profile-events{{width={width} tick-bits={a.profile_tick_bits} '
+                           f'trigger-window={a.profile_trigger_window} trigger-latency={a.profile_trigger_latency}'
+                           + (' assert-stop=true' if a.profile_assert_stop else '') + '}')
     # The top's per-child glue folded: lanes, a lane cell class, scans.
     if a.lane_scan:
         lanes = f' lanes={a.lane_scan_modules}' if a.lane_scan_modules else ''
         r = run([foldsim_opt, flat, f'--pass-pipeline=builtin.module(foldsim-lane-scan{{module={a.top}{lanes}'
-                 f' min-lanes={a.lane_scan_min}}},hw.module(foldsim-remove-dead-state),canonicalize,cse)',
+                 f' min-lanes={a.lane_scan_min}}},hw.module({dead_state}),canonicalize,cse)',
                  '-o', flat + '.ls'], check=False, capture_output=True)
         sys.stderr.write(r.stderr)
         if r.returncode:
             sys.exit('foldsim: lane-scan failed')
         os.replace(flat + '.ls', flat)
+        flat_passes += [f'foldsim-lane-scan{{module={a.top}{lanes} min-lanes={a.lane_scan_min}}}',
+                        f'hw.module({dead_state})', 'canonicalize', 'cse']
         with open(out('lane_scan.txt'), 'w') as f:
             f.write(r.stderr)
         for cell in re.findall(r'^lane-scan: cell (\S+)$', r.stderr, re.M):
@@ -4269,7 +5070,29 @@ def main():
         order = [a.top]
     # State no output observes goes before the models are cut (their ports then
     # carry only what is read) and again in each model (OPTIMIZE).
-    passes = ['hw.module(foldsim-remove-dead-state)']
+    passes = [f'hw.module({dead_state})']
+    if getattr(a, 'profile_row_store', None) and not getattr(a, 'profile', False):
+        sys.exit('foldsim: --profile-row-store needs --profile')
+    if getattr(a, 'profile_row_read', False) and not (getattr(a, 'profile', False) and a.bubbles):
+        sys.exit('foldsim: --profile-row-read needs --profile and --bubbles (the simulator holds itself by bubbles)')
+    if getattr(a, 'lift_counters', None) or getattr(a, 'split_counters', None):
+        if not getattr(a, 'profile', False):
+            sys.exit('foldsim: ' + ('--lift-counters' if getattr(a, 'lift_counters', None) else '--split-counters')
+                     + ' needs --profile')
+        # (--split-counters: a counter per child of each named counter; without --lift-counters, nothing else.)
+        split = ','.join(x.strip() for x in (getattr(a, 'split_counters', None) or '').split(',') if x.strip())
+        passes.insert(0, 'foldsim-lift-counters{' + {'watch': 'watch ', 'cut': 'cut '}.get(a.lift_counters, '')
+                      + (f'split={split} ' if split else '')
+                      + ('split-only ' if not getattr(a, 'lift_counters', None) else '')
+                      + f'report={out("profile_events.json")}}}')
+    # C10 restore: the design's hold input (a target cycle that keeps every register and memory), before the
+    # models are cut: every model then has it, and the simulator computes what it keeps between frames from a
+    # restored state in a cycle with it at 1.
+    if getattr(a, 'snapshot_restore', False):
+        if not a.static:
+            sys.exit('foldsim: --snapshot-restore needs --static')
+        passes.insert(passes.index(f'hw.module({dead_state})'), f'foldsim-restore-prime{{top={a.top} '
+                                                                       f'report={os.path.abspath(out("restore_prime.json"))}}}')
     # Array registers read only by constant index in these modules: a register per element (absorb-registers can
     # then move one element's state into the model of the logic that reads it alone).
     if getattr(a, 'split_array_registers', ''):
@@ -4365,6 +5188,13 @@ def main():
         if not a.static:
             sys.exit('--axi-spec needs --static')
         a.spec_groups = axi_spec_groups(a.top, open(flat).read(), a.axi_spec)
+    if getattr(a, 'snapshot_restore', False) and getattr(a, 'spec_groups', ''):
+        # (C10: a held simulator's state is exact with spec groups -- the values a frame loads are the ones its own
+        # fires chose -- but a restored one starts from its reset's fires: the first D frames after the restore
+        # would load the values offered for no fire in the D cycles before, whatever the run's were.)
+        sys.exit('foldsim: --snapshot-restore with spec groups (--axi-spec, --spec-groups): not supported (a '
+                 'restored simulator chooses the offered values of its first D frames by its reset\'s fires, not '
+                 'by the fires of the run it was snapshotted from: their select history is not restored)')
     if a.copies == 'auto' and not a.static:
         sys.exit('--copies auto needs --static')
     if a.vmem_cache_rows is not None:
@@ -4416,6 +5246,13 @@ def main():
         sys.exit('--storage needs --static')
     if a.schedule_only and not a.static:
         sys.exit('--schedule-only needs --static')
+    if getattr(a, 'models', '') and not a.static:
+        sys.exit('--models needs --static')
+    # (Not where a choice is made of the cut models before the fold: those would not be the fold's.)
+    if getattr(a, 'models', '') and (a.copies == 'auto' or a.slr_groups or a.page == 'auto' or a.state == 'auto'
+                                     ):
+        sys.exit('foldsim: --models with a choice made of the cut models (--copies, --page or --state auto, SLR '
+                 'groups): not built')
     if getattr(a, 'domain_merge_lut', 0) and not getattr(a, 'physical_domains', False):
         sys.exit('--domain-merge-lut needs --physical-domains')
     # The SLR check's region (--region): the check runs on every static fold's netlist (--slr-policy).
@@ -4424,10 +5261,17 @@ def main():
         fold = f'module={a.top} sim=foldsim_sim report={out("schedule.txt")}'
         if a.region_bits:
             fold += f' region-bits={a.region_bits}'
+        # (FOLDSIM_PROFILE: the check's plain side starts now, beside the rest.)
+        if (getattr(a, 'profile', False) and not getattr(a, 'no_profile_check', False)
+                and not a.models_only and not a.schedule_only):
+            profile_plain_start(a, foldsim_opt, flat, passes, out)
+        if a.models_only:
+            # (The netlist and its models, cut and optimized, and nothing of the fold: --models reads them back.)
+            make_models(a, foldsim_opt, flat, passes + OPTIMIZE, out('models.mlir'))
+            return
         if a.schedule_only:
             models = out('models.mlir')
-            run([foldsim_opt, flat, f'--pass-pipeline=builtin.module({",".join(passes + OPTIMIZE)})',
-                 '-o', models])
+            make_models(a, foldsim_opt, flat, passes + OPTIMIZE, models)
             if a.copies and a.copies != 'auto':
                 fold += f' copies={a.copies}'
             # Storage rules that change the schedule (pages kept off chip) apply here too.
@@ -4471,8 +5315,7 @@ def main():
             fold += domain_merge(a, foldsim_opt, flat, passes, fold, out)
         if a.slr_groups or region:
             if a.copies != 'auto':
-                run([foldsim_opt, flat, f'--pass-pipeline=builtin.module({",".join(passes + OPTIMIZE)})',
-                     '-o', out('models.mlir')])
+                make_models(a, foldsim_opt, flat, passes + OPTIMIZE, out('models.mlir'))
             if a.slr_groups:
                 fold += slr_options(a, foldsim_opt, out('models.mlir'), fold, out)
         sll_fold = fold
@@ -4489,11 +5332,37 @@ def main():
                  if getattr(a, 'csf_merge_links', 0) else [])
         roms = ([f'hw.module(foldsim-table-roms{{min-depth={a.table_roms_min_depth} min-bits={a.table_roms}}})']
                 if getattr(a, 'table_roms', 0) else [])
-        pipeline = passes + OPTIMIZE + [f'foldsim-fold-static{{{fold}}}'] + merge + [SPLIT, replicate] + roms + [
+        if getattr(a, 'snapshot', False) or getattr(a, 'snapshot_port', False) or getattr(a, 'snapshot_restore', False):
+            snapshot_bits(foldsim_opt, flat, passes + OPTIMIZE, out, a.top,
+                          flat_passes)
+            if getattr(a, 'spec_groups', ''):
+                snapshot_spec(a, out)
+        port = []
+        if getattr(a, 'snapshot_own_ports', False) and not getattr(a, 'snapshot_port', False):
+            sys.exit('foldsim: --snapshot-own-ports needs --snapshot-port')
+        if getattr(a, 'snapshot_port', False):
+            if a.copies == 'auto':
+                sys.exit('foldsim: --snapshot-port with --copies auto: not built yet')
+            # (With --profile the words go on the profile stream, kind 6: the kernel's path to the host.)
+            stream = f' profile={os.path.abspath(out("profile_sources.json"))}' if getattr(a, 'profile', False) else ''
+            own = ' own-ports=true' if getattr(a, 'snapshot_own_ports', False) else ''
+            port = [f'foldsim-snapshot-port{{map={os.path.abspath(out("snapshot_map.json"))} '
+                    f'layout={os.path.abspath(out("snapshot_port.json"))}{stream}{own}}}']
+        if getattr(a, 'snapshot_restore', False):
+            if a.copies == 'auto':
+                sys.exit('foldsim: --snapshot-restore with --copies auto: not built yet')
+            port += [f'foldsim-snapshot-restore{{map={os.path.abspath(out("snapshot_map.json"))} '
+                     f'layout={os.path.abspath(out("snapshot_restore.json"))}}}']
+        pipeline = passes + OPTIMIZE + [f'foldsim-fold-static{{{fold}}}'] + merge + [SPLIT, replicate] + roms + port + [
                                         'canonicalize', 'foldsim-sort', 'cse']
         if a.copies == 'auto' or a.slr_groups or region:
             sim_input = out('models.mlir')
             pipeline = pipeline[len(passes) + len(OPTIMIZE):]
+        if getattr(a, 'models', ''):
+            shutil.copyfile(a.models, out('models.mlir'))
+            if sim_input != out('models.mlir'):
+                sim_input = out('models.mlir')
+                pipeline = pipeline[len(passes) + len(OPTIMIZE):]
     else:
         pipeline = passes + OPTIMIZE + [f'foldsim-compose{{{compose}}}', SPLIT,
                                         'canonicalize', 'foldsim-sort', 'cse']
@@ -4682,8 +5551,8 @@ def main():
     ps = re.search(r'foldsim\.pass_split = \[(.*?)\]', sim_text)
     splits = []
     for e in re.findall(r'"([^"]*)"', ps.group(1)) if ps else []:
-        prefix, span, passes, hold = e.rsplit(':', 3)
-        splits.append({'prefix': prefix, 'span': int(span), 'passes': int(passes), 'hold_bits': int(hold)})
+        prefix, span, npasses, hold = e.rsplit(':', 3)
+        splits.append({'prefix': prefix, 'span': int(span), 'passes': int(npasses), 'hold_bits': int(hold)})
     if splits:
         info['pass_split'] = splits
     write_multicycle_xdc(info['multicycle'], out('foldsim_multicycle.xdc'), splits)
@@ -4743,6 +5612,126 @@ def main():
         sched = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
         stream_master_of(info, sched, a.stream_masters, getattr(a, 'stream_move_bits', 0) or 32,
                          getattr(a, 'stream_stripe', 0) or 1)
+    # FOLDSIM_PROFILE: the profile stream's sources (foldsim-fold-static profile-report), each field with what
+    # the passes that made its observer recorded (<out>/profile_events.json, by name), and the longest sampling
+    # period (log2) at which no accumulator can wrap twice between two samples: its bits less its largest
+    # increment's, the target-cycle counter's at most.
+    if getattr(a, 'profile', False) and os.path.exists(out('profile_sources.json')):
+        prof = json.load(open(out('profile_sources.json')))
+        events = {}
+        own = set()
+        for d in [out('')]:
+            for f in ('profile_events.json', 'profile_structural.json'):  # (C1 / C5, and C4's)
+                if os.path.exists(os.path.join(d, f)):
+                    # (By module and name: two classes may hold observers of one name. A root model is
+                    # `<module>_model`.)
+                    for e in json.load(open(os.path.join(d, f))):
+                        if d == out(''):
+                            own.add(e['name'])
+                        events.setdefault(e['name'], e)
+                        events.setdefault((e.get('module'), e['name']), e)
+        period = prof['tick_bits']
+
+        def event_of(cls, name):
+            return (events.get((cls, name)) or events.get((cls.removesuffix('_model'), name))
+                    or events.get(name, {}))
+        # (A lifted register of a struct type that a pass split into a register per field -- named
+        # <name>.<field>: each its own field of the row -- is described by the register's record,
+        # the field by the record's counting field of that path.)
+        for src in prof['sources']:
+            for fld in src['fields']:
+                m = re.fullmatch(r'(.*foldsim_obs_[a-z0-9]+__[A-Za-z0-9_]+)\.([A-Za-z0-9_.]+)', fld['name'])
+                if m and not event_of(src['class'], fld['name']) and 'fields' in event_of(src['class'], m[1]):
+                    fld['split_from'], fld['split_field'] = m[1], m[2]
+        for src in prof['sources']:
+            for fld in src['fields']:
+                cls = src['class']
+                e = event_of(cls, fld.get('split_from', fld['name']))
+                fld['max_inc'] = int(e.get('max_inc', 1))
+                # (C9: an assert's observers: the assert, assert or assume, and count / fired / first. C4: the
+                # group of a chunked event, --profile-toggles-chunk: decode --groups sums its fields.)
+                for k in ('desc', 'source', 'bounds', 'rtl', 'rtl_lsb', 'assert', 'assert_kind', 'role', 'group',
+                          'split_of', 'child', 'split_lsb'):
+                    if k in e:
+                        fld[k] = e[k]
+                if fld['kind'] == 'acc' or fld['kind'].startswith('hist'):
+                    period = min(period, (((1 << fld['width']) - 1) // max(1, fld['max_inc'])).bit_length() - 1)
+        prof['max_period_log2'] = max(0, period)
+        # (C9: a print record's message, for the host: <out>/profile_prints.json, by module and record.)
+        if os.path.exists(out('profile_prints.json')):
+            prints = {(p_['module'], p_['record']): p_ for p_ in json.load(open(out('profile_prints.json')))}
+            for t in prof.get('traces', []):
+                # (Records are numbered across the design: a module flattened into the top's model, e.g.
+                # Kern_model's `core`, is found by its record alone.)
+                p_ = prints.get((t['class'], t['record'])) or prints.get((t['class'].removesuffix('_model'),
+                                                                          t['record'])) or \
+                    next((q for (m, r), q in prints.items() if r == t['record']), None)
+                if p_:
+                    t['print'] = {k: p_[k] for k in ('task', 'src', 'pieces', 'fields')}
+        # A lifted counter no source holds was lost on the way (a pass that rebuilt its register).
+        held = {fld.get('split_from', fld['name']) for src in prof['sources'] for fld in src['fields']}
+        gone = sorted({e['rtl'] if e.get('source') == 'lifted' else f"{e['split_of']} ({e['child']}'s)"
+                       for n, e in events.items()
+                       if isinstance(n, str) and n in own and e.get('source') in ('lifted', 'split')
+                       and n not in held})
+        if gone:
+            sys.exit('foldsim: --lift-counters/--split-counters: not in any model\'s sample row (its register did '
+                     'not keep its name through the passes): ' + ', '.join(gone))
+        # (A lifted register of a struct type: a field of the profile for each of its counting fields, at its
+        # bits of the register's -- a packed struct's, the first field highest -- and of the RTL's.)
+        for src in prof['sources']:
+            split = []
+            for fld in src['fields']:
+                cls = src['class']
+                e = event_of(cls, fld.get('split_from', fld['name']))
+                if e.get('source') != 'lifted' or 'fields' not in e:
+                    split.append(fld)
+                    continue
+                if 'split_from' in fld:
+                    # (A field's own register: the record's counting field of its path; one that does not count,
+                    # sampled, is no field of the profile, as in the whole register.)
+                    m = next((m for m in e['fields'] if m['field'] == fld['split_field']), None)
+                    path = fld.pop('split_field')
+                    del fld['split_from']
+                    if m is None:
+                        if any(x['field'].startswith(path + '.') for x in e['fields']):
+                            sys.exit(f'foldsim: --lift-counters: {e["rtl"]}: its field {path}, a struct of counting '
+                                     'fields, is one register of the row: not supported')
+                        continue
+                    if m['width'] != fld['width']:
+                        sys.exit(f'foldsim: --lift-counters: {e["rtl"]}.{path}: {fld["width"]} bits in the row, '
+                                 f'{m["width"]} in the register')
+                    split.append(dict(fld, label=f'{e["label"]}.{path}', rtl=e['rtl'], rtl_field=path,
+                                      rtl_lsb=e.get('rtl_lsb', 0) + m['lsb'], source='lifted',
+                                      desc=f'the design\'s counter {e["rtl"]}.{path}'))
+                    continue
+                if sum(m['width'] for m in e['fields']) > fld['width'] or \
+                        any(m['lsb'] + m['width'] > fld['width'] for m in e['fields']):
+                    sys.exit(f'foldsim: --lift-counters: {e["rtl"]}: its fields are not within its sampled bits '
+                             f'({fld["width"]})')
+                for m in e['fields']:
+                    sub = dict(fld, name=f'{fld["name"]}.{m["field"]}', label=f'{fld["label"]}.{m["field"]}',
+                               lsb=fld['lsb'] + m['lsb'], width=m['width'], rtl_field=m['field'],
+                               rtl_lsb=fld.get('rtl_lsb', 0) + m['lsb'],
+                               desc=f'the design\'s counter {e["rtl"]}.{m["field"]}')
+                    split.append(sub)
+            src['fields'] = split
+        # The one check of a profile build: the models with their observers removed are the models of the
+        # build without --profile (the target is the target; what the observers cost is ports and state
+        # beside it). Both flattened, since an observer that reads another model's signal adds a port.
+        if not getattr(a, 'no_profile_check', False):
+            profile_check(a, foldsim_opt, tool, flat, passes, out)
+        # (C10, --snapshot-port with --profile: the readout's words are a source of the stream, kind 6: records of
+        # at most `chunk` words, [47:28] the record's number in the sweep, T the frames started; the order of the
+        # words is snapshot_port.json's.)
+        if getattr(a, 'snapshot_port', False) and os.path.exists(out('snapshot_port.json')):
+            layout = json.load(open(out('snapshot_port.json')))
+            if 'stream' in layout:
+                st = layout['stream']
+                prof['sources'].append({'id': st['id'], 'kind': 6, 'what': 'snapshot', 'words': layout['words'],
+                                        'chunk': st['chunk'], 'frames': st['frames'],
+                                        'layout': 'snapshot_port.json', 'instances': [], 'fields': []})
+        info['profile'] = prof
     with open(out('foldsim_sim.json'), 'w') as f:
         json.dump(info, f, indent=1)
     # The kernel's view of it: how many classes report their finishes, bit c
@@ -4861,6 +5850,36 @@ def main():
                 for g, v in enumerate(info.get('vmem_groups', [])):
                     f.write(f'`define FOLDSIM_VMEM_G{g}_BYTES 64\'h{v["bytes"]:x}\n')
             f.write(f'`define FOLDSIM_VMEM_BYTES 64\'h{info["vmem_bytes"]:x}\n')
+        # (FOLDSIM_PROFILE, --profile: the simulator's prof_* ports, prof_mask and prof_phase this many bits; the
+        # kernel's profile registers, shell/rtl/foldsim_prof.sv.)
+        if info.get('profile'):
+            f.write(f'`define FOLDSIM_PROF_TICK_BITS {info["profile"]["tick_bits"]}\n')
+            # (--profile-stall: the simulator's prof_hold, which the kernel ANDs into its `advance`.)
+            if any(p['name'] == 'prof_hold' for p in info['ports']):
+                f.write('`define FOLDSIM_PROF_HOLD\n')
+            # (C10, --hold-at: the simulator's hold_at_* ports, the kernel's PROF_HOLD_* registers.)
+            if any(p['name'] == 'hold_at_enable' for p in info['ports']):
+                f.write('`define FOLDSIM_PROF_HOLD_AT\n')
+            # (C10, --snapshot-port: the readout's start and done, PROF_SNAP_CTRL; its words on the stream.)
+            if any(p['name'] == 'snap_start' for p in info['ports']):
+                f.write('`define FOLDSIM_PROF_SNAP\n')
+            # (C7, a host window: the simulator's input prof_hin, this many bits, and prof_hin_late: the kernel's
+            # PROF_HIN_* registers. C9, --profile-assert-stop: its sticky prof_assert, PROF_ASSERT.)
+            hin = [p for p in info['ports'] if p['name'] == 'prof_hin']
+            if hin:
+                if hin[0]['width'] > 32 * 32:
+                    raise SystemExit(f'foldsim: profile: host values of {hin[0]["width"]} bits: the kernel\'s '
+                                     'PROF_HIN registers hold 32 words (1024 bits)')
+                f.write(f'`define FOLDSIM_PROF_HIN_BITS {hin[0]["width"]}\n')
+            if any(p['name'] == 'prof_assert' for p in info['ports']):
+                f.write('`define FOLDSIM_PROF_ASSERT\n')
+            # (C6, trace records: the simulator's trace_enable, PROF_CTRL bit 1.)
+            if any(p['name'] == 'trace_enable' for p in info['ports']):
+                f.write('`define FOLDSIM_PROF_TRACE\n')
+            # (C6, --profile-ring: the kernel writes the stream to a ring in device memory on a master of its
+            # own: foldsim_prof_ring.sv; the flow counts the master, flow/v80/vmem_ports.py.)
+            if getattr(a, 'profile_ring', False):
+                f.write('`define FOLDSIM_PROF_RING\n')
     print(f'foldsim: {", ".join(f"{k} x{v}" for k, v in info["threads"].items())}', file=sys.stderr)
     if region:
         # The per-copy SLR / SLL check on the netlist just generated (its
