@@ -1,0 +1,20 @@
+# REQUIRES: verilator, foldscout, hbm-lanes
+# FoldScout's configuration registers beside 32 static ports direct on HBM
+# channels (the direct-HBM lane flow, FOLDSIM_HBM_LANES): a stand-in
+# simulator (vport_stub.py) given a run-time input's description
+# (Inputs/cfg_kernel/cfg_stub.vh): the kernel's top with the registers
+# elaborates (lint: no error), each port's drain in the apply's. The rest
+# of the registers' checks, on the virtual memories' masters included:
+# shell-config.test.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cfg_kernel
+# RUN: python3 %S/../Driver/Inputs/flow/vport_stub.py 32 %t/vpd
+# RUN: cat cfg_stub.vh >> %t/vpd/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %S/../Driver/Inputs/flow/vport32.toml --gen %t/vpd -o %t/vpd/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %S/../Driver/Inputs/flow/vport32.toml --gen %t/vpd -o %t/vpd/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/vpd -o %t/vpd/srcs.f
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/vpd/srcs.f > %t/vpd/lint.log 2>&1
+# RUN: not grep -q '^%%Error' %t/vpd/lint.log
+# RUN: %verilator -E -P -DSIMULATION -f %t/vpd/srcs.f --top-module foldsim_afu | FileCheck %s --check-prefix=VPDTOP
+#
+# VPDTOP: foldsim_vport
+# VPDTOP: .reset (vm_reset)

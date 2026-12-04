@@ -87,6 +87,59 @@
 // for p < 32: just past the device-memory telemetry of 24 ports.
 `define FOLDSIM_REG_MEM_DBG     12'h780
 
+// FoldScout's configuration registers (foldsim_cfg.sv): the simulator's
+// run-time inputs (foldsim_sim.vh FOLDSIM_CFG_*), in a kernel whose simulator
+// has them, from FOLDSIM_REG_CFG_BASE of the control port (16 address bits;
+// the endpoint above decodes 12, so on a kernel without the block these
+// offsets alias the first 4 KiB: CFG_INFO then reads FOLDSIM_ID, not
+// FOLDSIM_CFG_MAGIC in its top byte).
+//   CFG_INFO     (read) [15:0] the inputs, [23:16] the block's version (1),
+//                [31:24] FOLDSIM_CFG_MAGIC.
+//   CFG_CTRL     [0] hold: values may be written (HELD at once, whether
+//                the target takes steps or not); from the next target
+//                cycle on, if one comes, the target is in reset. Clearing it
+//                applies the values written, without waiting for a target
+//                cycle: the kernel's target side (the simulator, the memory
+//                endpoints once their masters are quiet, the virtual
+//                memories' controllers and static ports, the control
+//                endpoint's tokens and current command) is reset with the
+//                new values, and the target's reset counted from its start;
+//                the
+//                virtual memories' region is then not placed (VMEM_BASE to
+//                be written again, VMEM_ZERO taken back), as after the
+//                kernel's reset. APPLYING clears once every controller has
+//                drained: device memory is then the host's to restore.
+//   CFG_STATUS   (read) [0] HELD: hold is set, values may be written;
+//                [1] APPLYING; [2] ERROR, sticky: a value written was
+//                ignored, [3] because hold was not set (or a value was
+//                being applied), [4] because it was not legal; [5]
+//                TARGET_HELD: a target cycle in reset has come since hold
+//                (a report: a simulator that takes no step never gives
+//                one). A write of 1 clears each of [4:2].
+//   CFG_APPLIES  (read) the configurations applied since the kernel's reset.
+//   CFG_VALUE(i) input i's value, as written (the simulator has it from the
+//                next apply on); the reset value is its DEFAULT.
+//   CFG_DESC(i)  (read) input i's descriptor, four words: [7:0] its bits,
+//                [11:8] its FOLDSIM_CFG_KIND_*, [23:16] the values it lists
+//                (0: a range), [31:24] the first of them in CFG_LIST; then
+//                its least and its most legal value, and its DEFAULT (the
+//                design as elaborated, the built maximum).
+//   CFG_LIST(k)  (read) the listed values, a size's keys.
+`define FOLDSIM_REG_CFG_BASE     16'h3000
+`define FOLDSIM_REG_CFG_INFO     16'h3000
+`define FOLDSIM_REG_CFG_CTRL     16'h3004
+`define FOLDSIM_REG_CFG_STATUS   16'h3008
+`define FOLDSIM_REG_CFG_APPLIES  16'h300C
+`define FOLDSIM_REG_CFG_VALUE(i) (16'h3100 + 16'(4 * (i)))
+`define FOLDSIM_REG_CFG_DESC(i)  (16'h3200 + 16'(16 * (i)))
+`define FOLDSIM_REG_CFG_LIST(k)  (16'h3800 + 16'(4 * (k)))
+`define FOLDSIM_CFG_MAGIC        8'hC5
+`define FOLDSIM_CFG_KIND_COUNT   4'd0
+`define FOLDSIM_CFG_KIND_LATENCY 4'd1
+`define FOLDSIM_CFG_KIND_CHAIN   4'd2
+`define FOLDSIM_CFG_KIND_SIZE    4'd3
+`define FOLDSIM_CFG_KIND_INPUT   4'd4
+
 // The kernel's drain-then-reset (foldsim_afu_reset): the 32 bytes at 0x1000,
 // past the 4 KiB the control endpoint decodes. A kernel without them reads
 // its first registers there (0x1000 reads FOLDSIM_ID, not FOLDSIM_RST_ID),
@@ -156,8 +209,9 @@
 // The profile stream's registers (foldsim_prof.sv, FOLDSIM_PROFILE): in a
 // kernel whose simulator was built with --profile (foldsim_sim.vh
 // FOLDSIM_PROF_TICK_BITS), from FOLDSIM_REG_PROF_BASE of the control port (a
-// kernel without them aliases these offsets onto the first 4 KiB:
-// PROF_INFO then reads FOLDSIM_ID, not FOLDSIM_PROF_MAGIC in its top byte). The stream is the simulator's prof_* words (64 bits; a record a
+// kernel without them aliases these offsets onto the first 4 KiB, as for
+// CFG_INFO: PROF_INFO then reads FOLDSIM_ID, not FOLDSIM_PROF_MAGIC in its
+// top byte). The stream is the simulator's prof_* words (64 bits; a record a
 // header word and its payload words), held in a FIFO of words the host pops.
 //   PROF_INFO    (read) [7:0] the simulator's tick bits (Wt), [15:8] the
 //                block's version (2: the pop by a write), [23:16] log2 of
@@ -182,7 +236,8 @@
 //   PROF_WORDS   (read) the words popped since the kernel's reset; (write)
 //                that count plus one pops the head (any other value, as a
 //                write the path repeats, pops nothing).
-// The kernel's reset resets all of it.
+// The kernel's reset resets all of it; the simulator side's reset (FoldScout's
+// apply: foldsim_cfg) empties the FIFO with the simulator, the settings kept.
 `define FOLDSIM_REG_PROF_BASE    16'h2000
 `define FOLDSIM_REG_PROF_INFO    16'h2000
 `define FOLDSIM_REG_PROF_CTRL    16'h2004

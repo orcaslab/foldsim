@@ -90,8 +90,8 @@
 module foldsim_afu_reset #(
     parameter ADDR_W        = 16,
     // The address bits passed on (c_awaddr, c_araddr): the endpoint's 12, or
-    // more where another block sits behind here beside it (the profile
-    // stream's registers, FOLDSIM_PROFILE; foldsim_axil_split).
+    // more where another block sits behind here beside it (FoldScout's
+    // configuration registers, the profile stream's; foldsim_axil_split).
     parameter C_ADDR_W      = 12,
     parameter GATES         = 1,
     parameter TIMEOUT       = 1 << 20,
