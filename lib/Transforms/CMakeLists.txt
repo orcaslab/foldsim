@@ -5,6 +5,7 @@ add_mlir_library(FoldsimTransforms
   ProfileStructural.cpp
   CollapsePipelines.cpp
   Compose.cpp
+  Equiv.cpp
   LocalizeReadAddresses.cpp
   ExtractModels.cpp
   FAME5.cpp
@@ -41,6 +42,7 @@ add_mlir_library(FoldsimTransforms
   TrackRegisterBits.cpp
   TableRoms.cpp
   UnionAlternatives.cpp
+  ValidateSizes.cpp
   SlrSplit.cpp
   Sort.cpp
   PassSplit.cpp

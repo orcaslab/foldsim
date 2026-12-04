@@ -1,0 +1,103 @@
+# REQUIRES: foldscout
+# FoldScout's run-time sizes, pass by pass. foldsim-generalize-sizes makes one
+# model of a model elaborated at several values of a size parameter: here a
+# direct-mapped table of 16, 8, 4 and 2 entries (Driver/Inputs/size_table),
+# whose index and tag fields, valid bits and stores follow ENTRIES. The
+# constants that follow it become run-time inputs, listed with their value at
+# each value of the parameter; every node is built at its widest.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/size_table
+# RUN: foldsim --srcs top.f --top Top --out %t/16 --static --models-only --define ENTRIES=16 Table > %t/16.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/8 --static --models-only --define ENTRIES=8 Table > %t/8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/4 --static --models-only --define ENTRIES=4 Table > %t/4.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/2 --static --models-only --define ENTRIES=2 Table > %t/2.log 2>&1
+# RUN: foldsim-opt %t/16/models.mlir --pass-pipeline='builtin.module(foldsim-generalize-sizes{model=Table param=ENTRIES value=16 variants=8=%t/8/models.mlir,4=%t/4/models.mlir,2=%t/2/models.mlir report=%t/sizes.json},canonicalize,foldsim-sort,cse)' -o %t/sized.mlir
+# RUN: FileCheck %s --check-prefix=SIZED < %t/sized.mlir
+# RUN: FileCheck %s --check-prefix=REPORT < %t/sizes.json
+# The model at the fewest entries: 16 valid bits and rows, tags of 11 bits. A
+# field whose low bit moves (the tag) is a shift by a run-time amount; one
+# whose bits move (the index) is masked; a row's address is the index XOR the
+# mask (the design's rows are numbered from the top). The tag store, whose
+# bits follow ENTRIES, is read unmasked: it is cleared at every apply
+# (`foldsim.cleared`, each value's bits).
+# SIZED: hw.module @Table({{.*}}in %ENTRIES_k0 : i3, in %ENTRIES_k1 : i4, in %ENTRIES_k2 : i16, out hit : i1, out rdata : i8, out evict : i12) attributes {foldsim.runtime_inputs = ["ENTRIES_k0=param_ENTRIES@16=4/8=3/4=2/2=1", "ENTRIES_k1=param_ENTRIES@16=15/8=7/4=3/2=1", "ENTRIES_k2=param_ENTRIES@16=65535/8=255/4=15/2=3"]}
+# SIZED-DAG: [[AMOUNT:%.+]] = comb.concat %c0_i9, %ENTRIES_k0 : i9, i3
+# SIZED-DAG: [[SHIFTED:%.+]] = comb.shru %waddr, [[AMOUNT]] : i12
+# SIZED-DAG: [[WTAG:%.+]] = comb.extract [[SHIFTED]] from 0 : (i12) -> i11
+# SIZED-DAG: [[WIDX:%.+]] = comb.extract %waddr from 0 : (i12) -> i4
+# SIZED-DAG: [[WMASKED:%.+]] = comb.and [[WIDX]], %ENTRIES_k1 : i4
+# SIZED-DAG: [[WROW:%.+]] = comb.xor [[WMASKED]], %ENTRIES_k1 : i4
+# SIZED-DAG: %tags = seq.firmem 0, 1, undefined, undefined {foldsim.cleared = {"16" = 8 : i64, "2" = 11 : i64, "4" = 10 : i64, "8" = 9 : i64}} : <16 x 11, mask 1>
+# SIZED-DAG: seq.firmem.write_port %tags{{\[}}[[WROW]]] = [[WTAG]], clock %clk enable %wen : <16 x 11, mask 1>
+# SIZED-DAG: [[READ:%.+]] = seq.firmem.read_port %tags[{{%.+}}], clock %clk : <16 x 11, mask 1>
+# SIZED-DAG: %valid = seq.firreg {{%.+}} clock %clk : i16
+# An address put back together (the tag beside the index) is the tag shifted
+# left by the same amount, ORed with the index.
+# SIZED-DAG: [[TAGUP:%.+]] = comb.shl {{%.+}}, [[AMOUNT]] : i12
+# SIZED-DAG: comb.or bin {{%.+}}, [[TAGUP]] : i12
+# The instances are tied to this value's constants (which the fold replaces).
+# SIZED: hw.instance "g_0.u" @Table({{.*}}ENTRIES_k0: %c-4_i3: i3, ENTRIES_k1: %c-1_i4: i4, ENTRIES_k2: %c-1_i16: i16)
+# REPORT: "name": "ENTRIES_k0",
+# REPORT-NEXT: "role": "shift",
+# REPORT: "memory": "tags"
+# REPORT: "register": "valid"
+# REPORT: "shifts": 3,
+#
+# The check of each value (translation validation): the generalized model
+# with that value's constants bound (foldsim-bind-sizes) and the model the
+# design elaborates at that value, both brought to the bits their values
+# need (foldsim-narrow-widths) and canonicalized, are the same circuit
+# (foldsim-same-model).
+# RUN: foldsim-opt %t/16/models.mlir --pass-pipeline='builtin.module(foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse)' -o %t/ref16.mlir
+# RUN: foldsim-opt %t/sized.mlir --pass-pipeline='builtin.module(foldsim-bind-sizes{model=Table value=16},canonicalize,foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse,foldsim-same-model{model=Table with=%t/ref16.mlir})' -o %t/at16.mlir
+# RUN: foldsim-opt %t/8/models.mlir --pass-pipeline='builtin.module(foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse)' -o %t/ref8.mlir
+# RUN: foldsim-opt %t/sized.mlir --pass-pipeline='builtin.module(foldsim-bind-sizes{model=Table value=8},canonicalize,foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse,foldsim-same-model{model=Table with=%t/ref8.mlir})' -o %t/at8.mlir
+# RUN: foldsim-opt %t/4/models.mlir --pass-pipeline='builtin.module(foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse)' -o %t/ref4.mlir
+# RUN: foldsim-opt %t/sized.mlir --pass-pipeline='builtin.module(foldsim-bind-sizes{model=Table value=4},canonicalize,foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse,foldsim-same-model{model=Table with=%t/ref4.mlir})' -o %t/at4.mlir
+# RUN: foldsim-opt %t/2/models.mlir --pass-pipeline='builtin.module(foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse)' -o %t/ref2.mlir
+# RUN: foldsim-opt %t/sized.mlir --pass-pipeline='builtin.module(foldsim-bind-sizes{model=Table value=2},canonicalize,foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse,foldsim-same-model{model=Table with=%t/ref2.mlir})' -o %t/at2.mlir
+# RUN: FileCheck %s --check-prefix=AT4 < %t/at4.mlir
+# At 4 entries the bound model is the design's: 4 valid bits, tags of 10 bits
+# taken from bit 2, the tag and the index side by side in a concat, no shift
+# and no mask left.
+# AT4: hw.module @Table(in %clk : !seq.clock, in %rst : i1, in %wen : i1, in %waddr : i12, in %wdata : i8, in %raddr : i12, out hit : i1, out rdata : i8, out evict : i12) {
+# AT4-NOT: comb.shru %waddr
+# AT4-NOT: comb.shl
+# AT4-DAG: comb.concat {{%.+}}, {{%.+}} : i10, i2
+# AT4-DAG: comb.extract %waddr from 2 : (i12) -> i10
+# AT4-DAG: %tags = seq.firmem 0, 1, undefined, undefined {{({foldsim.cleared_bits = 10 : i64} )?}}: <4 x 10, mask 1>
+# AT4-DAG: %valid = seq.firreg {{%.+}} clock %clk : i4
+# And it is not the design's at another value.
+# RUN: not foldsim-opt %t/sized.mlir --mlir-print-op-on-diagnostic=false --pass-pipeline='builtin.module(foldsim-bind-sizes{model=Table value=8},canonicalize,foldsim-narrow-widths{model=Table},canonicalize,foldsim-sort,cse,foldsim-same-model{model=Table with=%t/ref4.mlir})' -o /dev/null 2> %t/other.log
+# RUN: FileCheck %s --check-prefix=OTHER < %t/other.log
+# OTHER: foldsim-same-model: 'Table' is not the model of
+# Two generalized models are the same only with the same values listed for
+# their run-time inputs (what the simulator's input then selects), which no
+# operation shows: one with a value changed is refused.
+# RUN: foldsim-opt %t/sized.mlir --pass-pipeline='builtin.module(foldsim-same-model{model=Table with=%t/sized.mlir})' -o /dev/null
+# RUN: sed -e 's|ENTRIES_k0=param_ENTRIES@16=4/8=3|ENTRIES_k0=param_ENTRIES@16=4/8=2|' %t/sized.mlir > %t/tampered.mlir
+# RUN: not foldsim-opt %t/sized.mlir --mlir-print-op-on-diagnostic=false --pass-pipeline='builtin.module(foldsim-same-model{model=Table with=%t/tampered.mlir})' -o /dev/null 2> %t/tampered.log
+# RUN: FileCheck %s --check-prefix=TAMPERED < %t/tampered.log
+# TAMPERED: foldsim-same-model: 'Table' is not the model of
+# TAMPERED: note: the run-time inputs' values differ: ["ENTRIES_k0=param_ENTRIES@16=4/8=3/4=2/2=1"{{.*}} against ["ENTRIES_k0=param_ENTRIES@16=4/8=2/4=2/2=1"
+#
+# The check rests on nothing the generalization claims. A model as a
+# generalization that forgot a wrap would leave it (a counter of 4 bits for
+# one of 2, its mask not applied) is refused; the one with the mask passes.
+# RUN: foldsim-opt %S/Inputs/sizes_counter.mlir --pass-pipeline='builtin.module(foldsim-bind-sizes{model=Wraps value=2},canonicalize,foldsim-narrow-widths{model=Wraps},canonicalize,foldsim-sort,cse,foldsim-same-model{model=Wraps with=%S/Inputs/sizes_counter_2.mlir})' | FileCheck %s --check-prefix=WRAPS
+# RUN: not foldsim-opt %S/Inputs/sizes_counter.mlir --mlir-print-op-on-diagnostic=false --pass-pipeline='builtin.module(foldsim-bind-sizes{model=Forgets value=2},canonicalize,foldsim-narrow-widths{model=Forgets},canonicalize,foldsim-sort,cse,foldsim-same-model{model=Forgets with=%S/Inputs/sizes_counter_2.mlir})' -o /dev/null 2> %t/forgets.log
+# RUN: FileCheck %s --check-prefix=FORGETS < %t/forgets.log
+# WRAPS: hw.module @Wraps(in %clk : !seq.clock, out q : i4) {
+# WRAPS: %c = seq.firreg {{%.+}} clock %clk : i2
+# FORGETS: foldsim-same-model: 'Forgets' is not the model of
+# FORGETS: note: `%c = seq.firreg %0 clock %clk : i4` against
+#
+# A value at which the model is not the same logic is refused by name: at a
+# depth of 2 the import folds a FIFO's one-bit pointer reset its own way (an
+# AND where the others have a select), and its almost-full compare against 0
+# into another compare.
+# RUN: cd %S/../Driver/Inputs/size_fifo
+# RUN: foldsim --srcs top.f --top Top --out %t/f8 --static --models-only --define DEPTH=8 Fifo > %t/f8.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/f2 --static --models-only --define DEPTH=2 Fifo > %t/f2.log 2>&1
+# RUN: not foldsim-opt %t/f8/models.mlir --mlir-print-op-on-diagnostic=false --pass-pipeline='builtin.module(foldsim-generalize-sizes{model=Fifo param=DEPTH value=8 variants=2=%t/f2/models.mlir})' -o /dev/null 2> %t/fifo2.log
+# RUN: FileCheck %s --check-prefix=FIFO2 < %t/fifo2.log
+# FIFO2: foldsim-generalize-sizes: 'Fifo' is not the same logic at every DEPTH: DEPTH=2: `{{.*}} = comb.{{.*}} : i{{[12]}}` where DEPTH=8 has `{{.*}}` (from {{.*}})

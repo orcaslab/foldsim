@@ -2839,6 +2839,137 @@ def ShareAlternatives : Pass<"foldsim-share-alternatives", "::mlir::ModuleOp"> {
   let dependentDialects = ["circt::hw::HWDialect", "circt::comb::CombDialect"];
 }
 
+def NarrowWidths : Pass<"foldsim-narrow-widths", "::mlir::ModuleOp"> {
+  let summary = "A model with every value at the bits it needs";
+  let description = [{
+    FoldScout's check of a size parameter, second step (ValidateSizes.cpp).
+    Rewrites model `model` with each value of bits at the fewest that hold
+    it and are read: no more than its numbers can take (a forward bound, a
+    register's by induction from the state the simulator starts in: 0 or
+    its preset) and no more than its readers use (a backward demand from
+    the outputs). Registers and memories narrow with them; a memory keeps
+    only the rows its addresses reach. The outputs are the same in every
+    cycle. With the canonicalizer after it, a generalized model with a
+    value's constants bound and the model elaborated at that value come to
+    the same circuit, which foldsim-same-model then checks.
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect", "circt::sv::SVDialect"];
+}
+
+def Equiv : Pass<"foldsim-equiv", "::mlir::ModuleOp"> {
+  let summary = "Check that two flat modules compute the same";
+  let description = [{
+    FoldScout's check of a design that is not the largest one with instances
+    left out by its text (Equiv.cpp): one lane of a lane-scanned parent
+    against the design with one instance. `step=build` puts the bodies of
+    flat modules `a` and `b` in one module, @foldsim_equiv, over shared
+    inputs (the ports by name, each register's state by its name less a
+    prefix of `drop`), its outputs each one's outputs and registers' next
+    values; after canonicalize and cse, `step=check` passes where each pair
+    is one value, or the same value at every assignment of the inputs it
+    reads: decided a bit at a time by a solver on the two as and-inverter
+    graphs (an assignment at which they differ is computed on both and
+    reported), else by cuts or by enumeration (up to `bits` bits); a
+    register of one module alone that keeps a constant reset value is that
+    constant.
+  }];
+  let options = [
+    Option<"step", "step", "std::string", "\"build\"", "build or check">,
+    Option<"a", "a", "std::string", "\"\"", "The first module">,
+    Option<"b", "b", "std::string", "\"\"", "The second module">,
+    ListOption<"drop", "drop", "std::string",
+               "Register name prefixes left out (an inlined instance's)">,
+    ListOption<"inside", "inside", "std::string",
+               "Instance names left out of a register's name wherever they "
+               "are on the way to it (a module's model inlined in the "
+               "module: the registers are the module's by name either way)">,
+    Option<"ordered", "ordered", "bool", "false",
+           "States of one name paired in the order the two write them "
+           "(no search for the pairing: for two designs a step apart that "
+           "keeps the order)">,
+    Option<"zeros", "zeros", "bool", "false",
+           "With step=check: a register of one module alone that starts at "
+           "zero and keeps zero (by induction from the state the simulator "
+           "starts in, with the others so) is zero">,
+    Option<"bits", "bits", "unsigned", "20", "Most input bits enumerated">,
+    ListOption<"swap", "swap", "std::string",
+               "States of one name whose pairing by the order written is "
+               "taken the other way round (b's in reverse order)">,
+    Option<"list", "list", "bool", "false",
+           "Print every difference, a line each (`foldsim-equiv: differ: ...`)">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect"
+  ];
+}
+
+def SameModel : Pass<"foldsim-same-model", "::mlir::ModuleOp"> {
+  let summary = "Check that a model is the one of the same name in a file";
+  let description = [{
+    FoldScout's check of a size parameter, last step (ValidateSizes.cpp).
+    Fails, with the first differences, unless model `model` of this module
+    and of the file `with` are the same circuit: the same ports, and from
+    the outputs the same operations with the same attributes and types on
+    the same operands, the same registers and memories (by name) with the
+    same next values and writes. The order operations were built in does
+    not matter, nor does a commutative operation's order of operands;
+    memories are compared with their depth rounded up to a power of two.
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+    Option<"with", "with", "std::string", "", "The file with the other">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
+def FitPorts : Pass<"foldsim-fit-ports", "::mlir::ModuleOp"> {
+  let summary = "A model at the ports the design gives it at one value";
+  let description = [{
+    FoldScout's check of a count whose models have ports that follow it
+    (ValidateSizes.cpp). Model `model`, whose ports are the largest value's
+    (foldsim-generalize-sizes, a value's constants bound), is brought to the
+    ports of the model of the same name in `with`, the design's at that
+    value. Without `outputs`: each input becomes the other's of the same name
+    (or as `ports` names it), of the same type or of fewer bits and read with
+    zeros above; two may become one. With `outputs`: the model is narrowed
+    (as foldsim-narrow-widths) and each output of more bits than the other's
+    must be bounded by them in every cycle, from the state the simulator
+    starts in and its inputs' bits above the design's zero; it is then cut to
+    them, and refused by name where the bound is not found. So an input's
+    zeros are what its producer's outputs were shown to be. An output in
+    `left` goes to an instance that the count leaves out at this value (the
+    other model has no such port, and nothing reads it there): dropped, not
+    compared. The netlists are
+    dropped: the result is for foldsim-same-model.
+  }];
+  let options = [
+    Option<"modelName", "model", "std::string", "", "The model">,
+    Option<"with", "with", "std::string", "", "The file with the other">,
+    ListOption<"ports", "ports", "std::string",
+               "Ports with another name in the other model, as "
+               "<port>=<its name there>">,
+    Option<"outputs", "outputs", "bool", "false",
+           "The outputs (after the inputs and the canonicalizer)">,
+    ListOption<"left", "left", "std::string",
+               "Outputs to instances that a count leaves out at this value: "
+               "no ports of the other model, and dropped; and inputs that "
+               "the other model does not have (generalize-sizes' `absent`): "
+               "dropped where nothing reads them, refused where something "
+               "does">,
+  ];
+  let dependentDialects = [
+    "circt::hw::HWDialect", "circt::comb::CombDialect", "circt::seq::SeqDialect",
+    "circt::sv::SVDialect"
+  ];
+}
+
 def CollapsePipelines : Pass<"foldsim-collapse-pipelines", "::mlir::ModuleOp"> {
   let summary = "Take the latency out of each model's fixed-latency pipelines";
   let description = [{
