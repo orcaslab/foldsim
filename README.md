@@ -135,6 +135,11 @@ or `-DFOLDSIM_VERILATOR=<path>` at configure time; without it they are
 reported unsupported. To install instead of running from the build tree,
 use `cmake --install build --prefix <prefix>`.
 
+Out-of-band profiling of the target (`foldsim --profile`: event counters,
+traces, triggers, asserts and prints, state snapshots, the simulator's own
+host cycles) is built with `-DFOLDSIM_PROFILE=ON`; without it the build and
+every simulator are as before. See [docs/profiling.md](docs/profiling.md).
+
 **6. Run the demo:**
 [`examples/picorv32-array`](examples/picorv32-array). The design is four
 [PicoRV32](https://github.com/YosysHQ/picorv32) cores, each with a private

@@ -1,0 +1,33 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE: observers declared in generate blocks (prof_gen). The import
+# joins a generate scope to a name declared in it by `.`
+# (g_on.foldsim_obs_acc__ev; g_e_1.foldsim_obs_max__v, the RTL's g_e[1]): the last component
+# after the last `/` or `.` is the observer's, so they are observers (kept,
+# sampled, exact against the unfolded target's registers of that name), not
+# dead state removed unnoticed. A register named like an observer but not by
+# the rule (-DMISNAMED: foldsim_obs_bad) is refused by name with --profile;
+# without it, it is dead state as any.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_gen
+# RUN: foldsim --srcs top.f --top Top --out %t/plain --static Leaf > %t/plain.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
+# RUN: FileCheck %s --check-prefix=SAME < %t/one.log
+# RUN: grep -o 'II = [0-9]*' %t/plain/schedule.txt | head -1 > %t/plain.ii
+# RUN: grep -o 'II = [0-9]*' %t/one/schedule.txt | head -1 | cmp - %t/plain.ii
+# RUN: FileCheck %s --check-prefix=JSON < %t/one/foldsim_sim.json
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --rename 'g_e_(\d+)=g_e[\1]' --target target -o %t/one/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_late.sv top.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +mask=7 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: grep -c 'g_on,ev,acc' %t/one/sim.csv
+# RUN: grep -c 'g_e_1,v,max' %t/one/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/badplain --static --define MISNAMED Leaf > %t/badplain.log 2>&1
+# RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --profile --define MISNAMED Leaf > %t/bad.log 2>&1
+# RUN: FileCheck %s --check-prefix=BAD < %t/bad.log
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# SAME: foldsim: profile check: observers removed, the models are the build's without --profile
+# JSON-DAG: "name": "g_on.foldsim_obs_acc__ev"
+# JSON-DAG: "name": "g_e_0.foldsim_obs_max__v"
+# JSON-DAG: "name": "g_e_1.foldsim_obs_max__v"
+# BAD: 'foldsim_obs_bad' is named like an observer but not by the rule

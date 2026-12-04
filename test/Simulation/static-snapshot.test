@@ -1,0 +1,141 @@
+# REQUIRES: verilator, profile
+# State snapshot and replay (C10). The simulator is held after F target cycles
+# (no input token of cycle F offered; stalls and bubbles at random before) and
+# every register and memory of the design is read out of its stores by the
+# fold's map (`--snapshot`: snapshot_map.json); foldsim_snapshot.py check, for
+# several F: that state is the unfolded design's own at F (STATE-MATCH); the
+# unfolded design in Verilator, started from random contents, loaded with it
+# and run a window gives the simulator's outputs of those cycles
+# (REPLAY-MATCH) and the design's own state after them (END-MATCH on STATE).
+# The design: a class with inner hierarchy, a generate array, a RAM, a packed
+# struct, registers with and without a reset, memories read through a register
+# (one that holds the data, one that holds the address: the design's register
+# is found as the state beside the memory that the model has not), and state
+# of the top. Shapes:
+# instance counts 1, 2, 3, 5 (a store of rows not a power of two), 7; zero-
+# latency links; a short lead; copies (rings of registers at two instances;
+# interleaved); two classes, one inside the other, flat and nested; modulo.
+# The map is a report: the simulator is the same without it.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_mix
+# RUN: foldsim --srcs top.f --top Top --out %t/n4 --static --bubbles --snapshot Cell > /dev/null 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/n4plain --static --bubbles Cell > /dev/null 2>&1
+# RUN: cmp %t/n4/foldsim_sim.mlir %t/n4plain/foldsim_sim.mlir
+# RUN: FileCheck %s --check-prefix=MAP < %t/n4/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n4 --work %t/n4/w --verilator %verilator --at 1,6,137,333 --window 50 --cycles 400 --seed 3 --stall 20 --bubble 20 --reset rst:5 top.sv | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/n1 --static --bubbles --snapshot --define N=1 Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n1 --work %t/n1/w --verilator %verilator --define N=1 --at 3,77 --window 40 --cycles 200 --seed 4 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n2 --static --bubbles --snapshot --define N=2 Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n2 --work %t/n2/w --verilator %verilator --define N=2 --at 3,77 --window 40 --cycles 200 --seed 5 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n3 --static --bubbles --snapshot --define N=3 Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n3 --work %t/n3/w --verilator %verilator --define N=3 --at 3,77 --window 40 --cycles 200 --seed 6 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n5 --static --bubbles --snapshot --short-lead --define N=5 Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n5 --work %t/n5/w --verilator %verilator --define N=5 --at 3,77 --window 40 --cycles 200 --seed 7 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n7c3 --static --bubbles --snapshot --define N=7 --copies Cell:3 --zero-latency-links --zero-latency-chains Cell > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=RING < %t/n7c3/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n7c3 --work %t/n7c3/w --verilator %verilator --define N=7 --at 3,77 --window 40 --cycles 200 --seed 8 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n9c4 --static --bubbles --snapshot --define N=9 --copies Cell:4 --interleave-copies Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n9c4 --work %t/n9c4/w --verilator %verilator --define N=9 --at 3,77 --window 40 --cycles 200 --seed 9 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n5acc --static --bubbles --snapshot --define N=5 Cell Acc > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n5acc --work %t/n5acc/w --verilator %verilator --define N=5 --at 3,77 --window 40 --cycles 200 --seed 10 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n6nc --static --bubbles --snapshot --define N=6 --nest --modulo --copies Acc:3 Cell Acc > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=NEST < %t/n6nc/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n6nc --work %t/n6nc/w --verilator %verilator --define N=6 --at 3,77 --window 40 --cycles 200 --seed 11 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# Folded pipelines (snapshot_pipe: one stalled by a signal that is no register,
+# one gated by a chain of valids): their last layer's bits are in the snapshot
+# and their results on the way are given to the replay at the enabled edges
+# (the layers before are unknown until the pipeline has run through). Depths
+# 4, 6, 9, 17; instance counts 2, 3, 5, 7; copies.
+# RUN: cd %S/../Driver/Inputs/snapshot_pipe
+# RUN: foldsim --srcs top.f --top Top --out %t/p4 --static --bubbles --snapshot Stage > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=PIPE < %t/p4/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/p4 --work %t/p4/w --verilator %verilator --at 60,131,250 --window 45 --cycles 300 --seed 5 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=THREE
+# RUN: grep -c "^Q .* probe " %t/p4/w/snap_131.txt | FileCheck %s --check-prefix=FOUR
+# RUN: grep -c "^Q .* terms " %t/p4/w/snap_131.txt | FileCheck %s --check-prefix=FOUR
+# RUN: foldsim --srcs top.f --top Top --out %t/p2 --static --bubbles --snapshot --define N=2 --define S=4 Stage > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/p2 --work %t/p2/w --verilator %verilator --define N=2 --define S=4 --at 60,131,250 --window 45 --cycles 300 --seed 6 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=THREE
+# RUN: foldsim --srcs top.f --top Top --out %t/p3 --static --bubbles --snapshot --define N=3 --define S=9 Stage > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/p3 --work %t/p3/w --verilator %verilator --define N=3 --define S=9 --at 60,131,250 --window 45 --cycles 300 --seed 7 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=THREE
+# RUN: foldsim --srcs top.f --top Top --out %t/p7 --static --bubbles --snapshot --define N=7 --define S=17 Stage > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/p7 --work %t/p7/w --verilator %verilator --define N=7 --define S=17 --at 60,131,250 --window 45 --cycles 300 --seed 8 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=THREE
+# RUN: foldsim --srcs top.f --top Top --out %t/p5c --static --bubbles --snapshot --define N=5 --define S=6 --copies Stage:2 Stage > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/p5c --work %t/p5c/w --verilator %verilator --define N=5 --define S=6 --at 60,131,250 --window 45 --cycles 300 --seed 9 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=THREE
+# PIPE-DAG: "gated": true
+# PIPE-DAG: "gated": false
+# PIPE-DAG: "form": "fold-store"
+# FOUR: 4
+# THREE: at 60: STATE-MATCH
+# THREE-NEXT: at 60: REPLAY-MATCH 45 cycles
+# THREE-NEXT: at 60: end: STATE-MATCH
+# THREE-NEXT: at 131: STATE-MATCH
+# THREE-NEXT: at 131: REPLAY-MATCH 45 cycles
+# THREE-NEXT: at 131: end: STATE-MATCH
+# THREE-NEXT: at 250: STATE-MATCH
+# THREE-NEXT: at 250: REPLAY-MATCH 45 cycles
+# THREE-NEXT: at 250: end: STATE-MATCH
+# THREE-NOT: MISMATCH
+# The simulator's own readout (--snapshot-port: foldsim-snapshot-port, a sweep
+# engine that streams every store of target state as 64-bit words while the
+# simulator is held): the words are what the back door shows (READOUT-MATCH),
+# the snapshot is made from them alone, and the simulator runs on unharmed
+# (its whole trace is the design's). Rings, copies, two classes, pipelines.
+# RUN: cd %S/../Driver/Inputs/snapshot_mix
+# RUN: foldsim --srcs top.f --top Top --out %t/q7 --static --bubbles --snapshot-port --define N=7 --copies Cell:3 --zero-latency-links --zero-latency-chains Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/q7 --work %t/q7/w --verilator %verilator --define N=7 --at 3,77 --window 40 --cycles 200 --seed 12 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=PORT
+# RUN: foldsim --srcs top.f --top Top --out %t/q5 --static --bubbles --snapshot-port --define N=5 Cell Acc > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/q5 --work %t/q5/w --verilator %verilator --define N=5 --at 3,77 --window 40 --cycles 200 --seed 13 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=PORT
+# RUN: cd %S/../Driver/Inputs/snapshot_pipe
+# RUN: foldsim --srcs top.f --top Top --out %t/q5p --static --bubbles --snapshot-port --define N=5 --define S=6 --copies Stage:2 Stage > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/q5p --work %t/q5p/w --verilator %verilator --define N=5 --define S=6 --at 60,131 --window 40 --cycles 200 --seed 14 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=PORT
+# A memory the simulator keeps in banks of its depth (snapshot_bank).
+# RUN: cd %S/../Driver/Inputs/snapshot_bank
+# RUN: foldsim --srcs top.f --top Top --out %t/b16 --static --bubbles --snapshot-port Leaf > /dev/null 2>&1
+# RUN: grep -c "_b3 = seq.firmem" %t/b16/foldsim_sim.mlir
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/b16 --work %t/b16/w --verilator %verilator --at 40,150 --window 40 --cycles 200 --seed 15 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=PORT
+# --snapshot-own-ports (C10-E): each memory read through a read port of its own (no select on the simulator's own
+# read addresses): the same checks, two classes and banks; without --snapshot-port it is refused by name.
+# RUN: cd %S/../Driver/Inputs/snapshot_mix
+# RUN: foldsim --srcs top.f --top Top --out %t/q5o --static --bubbles --snapshot-port --snapshot-own-ports --define N=5 Cell Acc > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/q5o --work %t/q5o/w --verilator %verilator --define N=5 --at 3,77 --window 40 --cycles 200 --seed 13 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=PORT
+# RUN: not foldsim --srcs top.f --top Top --out %t/q5x --static --bubbles --snapshot-own-ports --define N=5 Cell Acc 2>&1 | FileCheck %s --check-prefix=OWNREF
+# RUN: cd %S/../Driver/Inputs/snapshot_bank
+# RUN: foldsim --srcs top.f --top Top --out %t/b16o --static --bubbles --snapshot-port --snapshot-own-ports Leaf > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/b16o --work %t/b16o/w --verilator %verilator --at 40,150 --window 40 --cycles 200 --seed 15 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=PORT
+# RUN: %python -c "import sys; a, b = (open(f).read().count('seq.firmem.read_port') for f in sys.argv[1:]); print('own ports', b > a)" %t/b16/foldsim_sim.mlir %t/b16o/foldsim_sim.mlir | FileCheck %s --check-prefix=OWN
+# OWN: own ports True
+# OWNREF: --snapshot-own-ports needs --snapshot-port
+# PORT: READOUT-MATCH
+# PORT-NEXT: STATE-MATCH
+# PORT-NEXT: REPLAY-MATCH 40 cycles
+# PORT-NEXT: end: STATE-MATCH
+# PORT-NEXT: READOUT-MATCH
+# PORT-NEXT: STATE-MATCH
+# PORT-NEXT: REPLAY-MATCH 40 cycles
+# PORT-NEXT: end: STATE-MATCH
+# PORT-NOT: MISMATCH
+# MAP-DAG: "class": "Cell"
+# MAP-DAG: "g_cell_2.u"
+# MAP-DAG: "form": "memory"
+# MAP-DAG: "form": "register"
+# RING: "form": "ring"
+# NEST-DAG: "g_acc_1.u"
+# NEST-DAG: "class": "Acc_copy2"
+# CHECK: at 1: STATE-MATCH 33 registers, 80 memory words
+# CHECK-NEXT: at 1: REPLAY-MATCH 50 cycles
+# CHECK-NEXT: at 1: end: STATE-MATCH 33 registers, 80 memory words
+# CHECK-NEXT: at 6: STATE-MATCH
+# CHECK-NEXT: at 6: REPLAY-MATCH 50 cycles
+# CHECK-NEXT: at 6: end: STATE-MATCH
+# CHECK-NEXT: at 137: STATE-MATCH
+# CHECK-NEXT: at 137: REPLAY-MATCH 50 cycles
+# CHECK-NEXT: at 137: end: STATE-MATCH
+# CHECK-NEXT: at 333: STATE-MATCH
+# CHECK-NEXT: at 333: REPLAY-MATCH 50 cycles
+# CHECK-NEXT: at 333: end: STATE-MATCH
+# CHECK-NOT: MISMATCH
+# TWO: at 3: STATE-MATCH
+# TWO-NEXT: at 3: REPLAY-MATCH 40 cycles
+# TWO-NEXT: at 3: end: STATE-MATCH
+# TWO-NEXT: at 77: STATE-MATCH
+# TWO-NEXT: at 77: REPLAY-MATCH 40 cycles
+# TWO-NEXT: at 77: end: STATE-MATCH
+# TWO-NOT: MISMATCH

@@ -1,0 +1,35 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE registers that share a name beside observers (Driver/Inputs/prof_array: the elements of an unpacked
+# array keep the array's name, in the leaves, kept in a store, and in the top, one instance, kept in flops). Only a
+# sampled register's value is held by its name (a row's fields are found by name): before, every register's was, and
+# a second register of a name left the first's hold behind (an invalid op: design D, E12, at pw24's flags). The
+# decoded stream is the unfolded RTL's: the default form, --profile-row-read and --profile-row-store; and the build
+# with --lift-counters watch and --profile-self (D's flags) passes.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_array
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --profile Leaf > %t/p.log 2>&1
+# RUN: grep -c 'firreg.*name = "m"' %t/p/models.mlir > %t/m.count
+# RUN: not grep -qx '[01]' %t/m.count
+# RUN: not grep -q unrealized_conversion_cast %t/p/foldsim_sim.mlir
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/p/foldsim_sim.json --target target -o %t/p/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/p -Mdir %t/p/obj %S/Inputs/tb_prof_late.sv top.sv %t/p/foldsim_sim.sv > %t/p/build.log 2>&1
+# RUN: %t/p/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=20 +mask=1 +dir=%t/p | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/p/foldsim_sim.json %t/p/profile.hex -o %t/p/sim.csv
+# RUN: env LC_ALL=C sort %t/p/ref.csv | cmp - %t/p/sim.csv
+# RUN: test -s %t/p/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --profile --profile-row-read --bubbles Leaf > %t/r.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/r/foldsim_sim.json --target target -o %t/r/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DPROF_HOLD -I%t/r -Mdir %t/r/obj %S/Inputs/tb_prof_late.sv top.sv %t/r/foldsim_sim.sv > %t/r/build.log 2>&1
+# RUN: %t/r/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +bubble=40 +stall=20 +mask=1 +dir=%t/r | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/r/foldsim_sim.json %t/r/profile.hex -o %t/r/sim.csv
+# RUN: env LC_ALL=C sort %t/r/ref.csv | cmp - %t/r/sim.csv
+# RUN: test -s %t/r/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/s --static --profile --profile-row-store Leaf --bubbles Leaf > %t/s.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s/foldsim_sim.json --target target -o %t/s/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/s -Mdir %t/s/obj %S/Inputs/tb_prof_late.sv top.sv %t/s/foldsim_sim.sv > %t/s/build.log 2>&1
+# RUN: %t/s/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +bubble=40 +stall=20 +mask=1 +dir=%t/s | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s/foldsim_sim.json %t/s/profile.hex -o %t/s/sim.csv
+# RUN: env LC_ALL=C sort %t/s/ref.csv | cmp - %t/s/sim.csv
+# RUN: test -s %t/s/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/w --static --profile --lift-counters watch --profile-self --profile-stall --bubbles Leaf > %t/w.log 2>&1
+# RUN: not grep -q unrealized_conversion_cast %t/w/foldsim_sim.mlir
+# CHECK: {{^}}MATCH {{[0-9]+}} cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0

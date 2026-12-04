@@ -1,0 +1,55 @@
+# REQUIRES: profile, verilator
+# FOLDSIM_PROFILE, C1: events of the RTL (nets and registers with the SV attribute foldsim_event, a generate scope's,
+# a `cover property` with `disable iff`, a labelled immediate cover inside an always_ff that also assigns a register)
+# and of a tap file (an accumulate and a histogram over $countones) become observers of the class they are in
+# (Leaf, 4 instances), named by path and label (cover labels read from the source) and listed in
+# profile_events.json.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/Inputs/events/top.sv --top Top --out %t/ev --static --events %S/Inputs/events/events.toml --schedule-only Leaf > %t/ev.log 2>&1
+# RUN: FileCheck %s --check-prefix=JSON < %t/ev/profile_events.json
+# RUN: FileCheck %s --check-prefix=MODEL < %t/ev/models.mlir
+# JSON-DAG: "name": "foldsim_obs_acc__hit_zero"
+# JSON-DAG: "name": "foldsim_obs_acc__stall"
+# JSON-DAG: "name": "g_0/foldsim_obs_acc__bit"
+# JSON-DAG: "name": "g_1/foldsim_obs_acc__bit"
+# JSON-DAG: "name": "foldsim_obs_acc__wait"
+# JSON-DAG: "desc": "valid without ready"
+# JSON-DAG: "name": "foldsim_obs_hist3__ones"
+# JSON-DAG: "bounds": [
+# JSON-DAG: "name": "foldsim_obs_max__occ"
+# JSON-DAG: "source": "tapfile"
+# JSON-DAG: "source": "cover"
+# JSON-DAG: "source": "attribute"
+# MODEL-LABEL: hw.module @Leaf
+# MODEL-DAG: %foldsim_obs_acc__hit_zero = seq.firreg
+# MODEL-DAG: %foldsim_obs_acc__stall = seq.firreg
+# MODEL-DAG: %foldsim_obs_max__occ = seq.firreg
+# MODEL-DAG: %foldsim_obs_hist0__ones = seq.firreg
+#
+# Exact at the RTL (the observers of the unfolded design against the events' definitions, all 4 instances).
+# RUN: circt-opt %t/ev/design.mlir --symbol-dce --hw-flatten-modules --symbol-dce --canonicalize --cse -o %t/flat.mlir
+# RUN: foldsim-opt %t/flat.mlir --foldsim-profile-events -o %t/obs.mlir
+# RUN: firtool --format=mlir %t/obs.mlir --preserve-values=named -o %t/obs.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/obj %S/Inputs/events/tb_events.sv %t/obs.sv > %t/build.log 2>&1
+# RUN: %t/obj/Vtb +seed=1 +cycles=20000 | FileCheck %s --check-prefix=EXACT
+# RUN: %t/obj/Vtb +seed=2 +cycles=5000 | FileCheck %s --check-prefix=EXACT
+# EXACT-NOT: MISMATCH
+# EXACT: EXACT {{[0-9]+}} cycles, 4 instances, 10 observers each
+#
+# Nothing to observe: with --events and an empty tap file the import (in two steps, the covers' pass between) and
+# the models are those of the run without it.
+# RUN: foldsim --src %S/Inputs/events/plain.sv --top Top --out %t/off --static --schedule-only Leaf > %t/off.log 2>&1
+# RUN: foldsim --src %S/Inputs/events/plain.sv --top Top --out %t/on --static --events %S/Inputs/events/empty.toml --schedule-only Leaf > %t/on.log 2>&1
+# RUN: diff %t/off/design.mlir %t/on/design.mlir
+# RUN: diff %t/off/models.mlir %t/on/models.mlir
+#
+# Refused by name: a sequence, a negedge, a cover in a process with an asynchronous reset, a tap file's module the
+# sources do not define.
+# RUN: not foldsim --src %S/Inputs/events/refuse.sv --define SEQ --top Top --out %t/seq --static --events %S/Inputs/events/empty.toml --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=SEQ
+# SEQ: cover 'seq': a sequence or property over several cycles is not one event a target cycle
+# RUN: not foldsim --src %S/Inputs/events/refuse.sv --define NEG --top Top --out %t/neg --static --events %S/Inputs/events/empty.toml --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=NEG
+# NEG: cover 'neg': counted on a posedge only
+# RUN: not foldsim --src %S/Inputs/events/refuse.sv --define ASYNC --top Top --out %t/async --static --events %S/Inputs/events/empty.toml --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=ASYNC
+# ASYNC: cover 'arst': counted in a procedure clocked on one posedge only
+# RUN: not foldsim --src %S/Inputs/events/plain.sv --top Top --out %t/nom --static --events %S/Inputs/events/nomodule.toml --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=NOMOD
+# NOMOD: foldsim: --events: module Nope: defined 0 times in the sources

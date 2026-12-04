@@ -1,0 +1,90 @@
+# REQUIRES: verilator, profile
+# State snapshot (C10): the register bits the compiler moves or removes, followed
+# from the design to the simulator (snapshot_bits.json, snapshot_parts.json).
+# Design snapshot_bits, one mechanism each:
+# (1) a vector written by an always block per bit, an unpacked array by one per
+#     element: the import makes a register of each part; with --snapshot it is
+#     named after its part (`inv__part2`) and loaded at its bits of the vector
+#     (the first block of `w [0:2]` holds bits 16..23: not the order of the IR);
+# (2) bits of a pipeline without a reset that seq-reg-const-prop finds constant
+#     stage after stage: the model's constants, read from the pass's own result
+#     (the passes are run again with each register followed, and that run must
+#     give the models the simulator is built from);
+# (3) a register the import's canonicalizer removes as a constant (`k`, written
+#     its reset value under an enable): its constant loaded at every instance;
+# (4) bits without a reset only ever written 1 (`t`): the compiler has them as 1
+#     from the start, so the design's own run starts with the compiler's
+#     constants in the bits it removed (an initial value is x; check's init.txt);
+# (5) a register of a module flattened into Lane that only holds a constant
+#     once its input is tied (`u_h.h`): removed as the design is made flat (the
+#     run followed starts before that), its constant loaded at every instance.
+# The replay starts from random contents: a removed bit not loaded would show.
+# With --snapshot a part's register has a name of its own, so the simulator's
+# stores may be named and ordered otherwise than without it; check verifies the
+# simulator's whole run against the design's, from cycle 0.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_bits
+# RUN: foldsim --srcs top.f --top Top --out %t/n3 --static --bubbles --snapshot Lane > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=PARTS < %t/n3/snapshot_parts.json
+# RUN: FileCheck %s --check-prefix=BITS < %t/n3/snapshot_bits.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n3 --work %t/n3/w --verilator %verilator --at 5,77,151 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 --reset rst:5 top.sv | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/n1 --static --bubbles --snapshot --define N=1 Lane > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n1 --work %t/n1/w --verilator %verilator --define N=1 --at 9,120 --window 50 --cycles 200 --seed 4 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n5c --static --bubbles --snapshot --define N=5 --copies Lane:2 Lane > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n5c --work %t/n5c/w --verilator %verilator --define N=5 --at 9,120 --window 50 --cycles 200 --seed 5 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# With the readout and restore engines (--snapshot-port --snapshot-restore; the
+# hold pass foldsim-restore-prime among the passes followed): the snapshot and
+# the design's own state restored into a fresh simulator (the bits the compiler
+# holds as constants: no store, and the state must have their values), and
+# the restored run held again 30 cycles on (--rehold): every run of the design
+# a snapshot is compared with starts from the compiler's constants (`t`: 1 in
+# the compiler from the start, 0 in a design run from zeros until first written).
+# RUN: cd %S/../Driver/Inputs/snapshot_bits
+# RUN: foldsim --srcs top.f --top Top --out %t/r3 --static --bubbles --snapshot-port --snapshot-restore Lane > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=RBITS < %t/r3/snapshot_bits.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --rehold 30 --gen %t/r3 --work %t/r3/w --verilator %verilator --at 5,151 --window 40 --cycles 200 --seed 3 --stall 20 --bubble 20 --reset rst:5 top.sv | FileCheck %s --check-prefix=RESTORE
+# RBITS: "t": {"bits": 4, "reset": "xxxx", "kept": [0], "consts": {{\[\[}}1, "1"], [2, "0"], [3, "1"]]}
+# RESTORE: at 5: restore from the snapshot: RESTORE-MATCH 195 cycles
+# RESTORE-NEXT: at 5: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# RESTORE-NEXT: at 5: rehold at 35 (restored): READOUT-MATCH
+# RESTORE-NEXT: at 5: rehold at 35 (unbroken): READOUT-MATCH
+# RESTORE-NEXT: at 5: rehold at 35: SAME-STATE, STATE-MATCH
+# RESTORE-NEXT: at 5: rehold at 35: REPLAY-MATCH 40 cycles
+# RESTORE-NEXT: at 5: rehold at 35: end: STATE-MATCH
+# RESTORE-NEXT: at 5: restore from the design: RESTORE-MATCH 195 cycles
+# RESTORE-NEXT: at 5: restore from the design: end: SAME-STATE, STATE-MATCH
+# RESTORE: at 151: restore from the snapshot: RESTORE-MATCH 49 cycles
+# RESTORE-NEXT: at 151: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# RESTORE-NEXT: at 151: rehold at 181 (restored): READOUT-MATCH
+# RESTORE-NEXT: at 151: rehold at 181 (unbroken): READOUT-MATCH
+# RESTORE-NEXT: at 151: rehold at 181: SAME-STATE, STATE-MATCH
+# RESTORE-NEXT: at 151: rehold at 181: REPLAY-MATCH 19 cycles
+# RESTORE-NEXT: at 151: rehold at 181: end: STATE-MATCH
+# RESTORE-NEXT: at 151: restore from the design: RESTORE-MATCH 49 cycles
+# RESTORE-NEXT: at 151: restore from the design: end: SAME-STATE, STATE-MATCH
+# RESTORE-NOT: MISMATCH
+# PARTS-DAG: "inv__part3":{"bits":1,"lsb":3,"part":true,"signal":"inv","signal_bits":4}
+# PARTS-DAG: "w__part16":{"bits":8,"lsb":16,"part":true,"signal":"w","signal_bits":24}
+# PARTS-DAG: "#removed":{"Lane":{"k":{"bits":6,"lsb":0,"part":false,"signal":"k","signal_bits":6,"value":"100101"}}}
+# BITS-DAG: "s1": {"bits": 8, "reset": "xxxxxxxx", "kept": [0, 1, 2, 3, 4, 5, 6], "consts": {{\[\[}}7, "0"]]}
+# BITS-DAG: "s2": {"bits": 9, "reset": "xxxxxxxxx", "kept": [0, 1, 2, 3, 4, 5, 6, 7], "consts": {{\[\[}}8, "0"]]}
+# BITS-DAG: "#gone": {"Lane": {"u_h/h": {"bits": 4, "reset": "xxxx", "kept": [], "consts": {{\[\[}}0, "1"], [1, "0"], [2, "0"], [3, "1"]]}}
+# BITS-DAG: "t": {"bits": 4, "reset": "xxxx", "kept": [0], "consts": {{\[\[}}1, "1"], [2, "0"], [3, "1"]]}
+# BITS-DAG: "inv__part2": {"bits": 1, "reset": "x", "kept": [0], "consts": [], "design": {"name": "inv", "lsb": 2}}
+# CHECK: at 5: STATE-MATCH
+# CHECK-NEXT: at 5: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 5: end: STATE-MATCH
+# CHECK-NEXT: at 77: STATE-MATCH
+# CHECK-NEXT: at 77: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 77: end: STATE-MATCH
+# CHECK-NEXT: at 151: STATE-MATCH
+# CHECK-NEXT: at 151: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 151: end: STATE-MATCH
+# CHECK-NOT: MISMATCH
+# TWO: at 9: STATE-MATCH
+# TWO-NEXT: at 9: REPLAY-MATCH 50 cycles
+# TWO-NEXT: at 9: end: STATE-MATCH
+# TWO-NEXT: at 120: STATE-MATCH
+# TWO-NEXT: at 120: REPLAY-MATCH 50 cycles
+# TWO-NEXT: at 120: end: STATE-MATCH
+# TWO-NOT: MISMATCH
+

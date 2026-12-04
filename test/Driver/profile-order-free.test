@@ -1,0 +1,21 @@
+# REQUIRES: profile
+# FOLDSIM_PROFILE: the profile check's order-free comparison (foldsim.order_free) tells what defines an operand
+# apart by its identity: registers whose name the printer elides (their SSA name), two memories' read ports, an
+# instance's results. A value read twice in one cone is shared, not a loop, in either order; a loop only an
+# instance, or a memory's read port that reads a cycle late, cuts compares as any circuit; two read ports of one
+# memory at one address are one value. Registers of one name are told apart by what they take next. A
+# combinational loop (through a read port that reads at once too), or registers of one name not told apart, is
+# flagged and its module checked by what it computes (profile_same), never taken as the same unchecked.
+# RUN: %python %S/Inputs/profile/order_free_ids.py %foldsim_tools | FileCheck %s
+# CHECK-NOT: WRONG
+# CHECK: registers by name: told apart
+# CHECK: read ports: told apart
+# CHECK: instance loop: the same, no loop left False
+# CHECK: shared operand: no loop, the same in either order False
+# CHECK: shared operand, an operand swapped: differs
+# CHECK: registers of one name: told apart the same in another order
+# CHECK: registers of one name, alike: flagged
+# CHECK: read port, read late: no loop one value
+# CHECK: read port, read at once: flagged
+# CHECK: combinational loop: flagged
+# CHECK: combinational loop, the same text: {{checked by what it computes|refused: .*}}

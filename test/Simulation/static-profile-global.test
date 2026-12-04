@@ -1,0 +1,62 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C7 v2b end to end: a global trigger (Driver/Inputs/trigger with GLOBAL: its start and stop ORed
+# over every instance, a(T+1) = (a(T) | OR start(T)) & !OR stop(T), cycle T counts iff a(T - L + 1)). Each instance's
+# start/stop leave on the copy's obs_live; the simulator closes each cycle when all instances have given it and gives
+# the copies the ring (gin). The decoded stream equals, at every sample and instance, the unfolded models' observers
+# with the ring the bench computes from the target's own trg wires (the definition), and every instance's gw_late
+# is 0 (no read before its entry was final). One copy (L = 2, the default) with stalls and a held stream; two copies
+# with bubbles (L = 1). Staged (--stage-levels 1 and 2) and state-in-ram-pp copies. The frame is the plain build's
+# (II 10 one copy, 9 two copies; checked by hand).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --define GLOBAL --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/one/ref.svh > %t/one/ref_dump.svh
+# RUN: firtool --format=mlir %t/one/models.mlir --preserve-values=named -o %t/one/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_events.sv %t/one/target.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=7 +stall=20 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+2 +mask=7 +pstall=40 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: grep gw_late %t/one/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --define GLOBAL --top Top --out %t/two --static --bubbles --copies Leaf:2 --profile --profile-trigger-latency 1 Leaf > %t/two.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/two/foldsim_sim.json --target target -o %t/two/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/two/ref.svh > %t/two/ref_dump.svh
+# RUN: firtool --format=mlir %t/two/models.mlir --preserve-values=named -o %t/two/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DBUBBLES -I%t/two -Mdir %t/two/obj %S/Inputs/tb_prof_events.sv %t/two/target.sv %t/two/foldsim_sim.sv > %t/two/build.log 2>&1
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=3 +bubble=60 +stall=20 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# RUN: grep gw_late %t/two/sim.csv | FileCheck %s --check-prefix=LATE0
+# Staged copies (--stage-levels 1, 2) and state-in-ram-pp: the instances' start/stop are their state pass's
+# (the copy's live tap is staged as its outputs are), not the logic's at that host cycle (another instance's).
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --define GLOBAL --top Top --out %t/s1 --static --profile --stage-levels 1 --profile-trigger-latency 1 Leaf > %t/s1.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s1/foldsim_sim.json --target target -o %t/s1/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/s1/ref.svh > %t/s1/ref_dump.svh
+# RUN: firtool --format=mlir %t/s1/models.mlir --preserve-values=named -o %t/s1/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -I%t/s1 -Mdir %t/s1/obj %S/Inputs/tb_prof_events.sv %t/s1/target.sv %t/s1/foldsim_sim.sv > %t/s1/build.log 2>&1
+# RUN: %t/s1/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=7 +stall=20 +dir=%t/s1 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s1/foldsim_sim.json %t/s1/profile.hex -o %t/s1/sim.csv
+# RUN: env LC_ALL=C sort %t/s1/ref.csv | cmp - %t/s1/sim.csv
+# RUN: grep gw_late %t/s1/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --define GLOBAL --top Top --out %t/s2 --static --profile --stage-levels 2 --bubbles Leaf > %t/s2.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/s2/foldsim_sim.json --target target -o %t/s2/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/s2/ref.svh > %t/s2/ref_dump.svh
+# RUN: firtool --format=mlir %t/s2/models.mlir --preserve-values=named -o %t/s2/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DBUBBLES -I%t/s2 -Mdir %t/s2/obj %S/Inputs/tb_prof_events.sv %t/s2/target.sv %t/s2/foldsim_sim.sv > %t/s2/build.log 2>&1
+# RUN: %t/s2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +mask=3 +bubble=50 +stall=20 +dir=%t/s2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/s2/foldsim_sim.json %t/s2/profile.hex -o %t/s2/sim.csv
+# RUN: env LC_ALL=C sort %t/s2/ref.csv | cmp - %t/s2/sim.csv
+# RUN: grep gw_late %t/s2/sim.csv | FileCheck %s --check-prefix=LATE0
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --define GLOBAL --top Top --out %t/pp --static --profile --state-in-ram Leaf::2 --state-in-ram-pp --bubbles Leaf > %t/pp.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/pp/foldsim_sim.json --target target -o %t/pp/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/pp/ref.svh > %t/pp/ref_dump.svh
+# RUN: firtool --format=mlir %t/pp/models.mlir --preserve-values=named -o %t/pp/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DGLOBAL -DBUBBLES -I%t/pp -Mdir %t/pp/obj %S/Inputs/tb_prof_events.sv %t/pp/target.sv %t/pp/foldsim_sim.sv > %t/pp/build.log 2>&1
+# RUN: %t/pp/obj/Vtb +verilator+rand+reset+0 +verilator+seed+6 +mask=7 +bubble=40 +stall=20 +dir=%t/pp | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pp/foldsim_sim.json %t/pp/profile.hex -o %t/pp/sim.csv
+# RUN: env LC_ALL=C sort %t/pp/ref.csv | cmp - %t/pp/sim.csv
+# RUN: grep gw_late %t/pp/sim.csv | FileCheck %s --check-prefix=LATE0
+# CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# LATE0-NOT: gw_late,acc,{{[1-9]}}

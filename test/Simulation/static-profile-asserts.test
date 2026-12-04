@@ -1,0 +1,48 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C9 end to end: the asserts and assumes of Driver/Inputs/assert (every form: immediate in an
+# always_ff, bare and with an $error action, an assume under a condition, concurrent with and without disable iff,
+# always_comb, an unlabelled $error) become observers folded with their class. Two references: (1) the decoded
+# stream equals, at every sample and instance, the unfolded models' observers (as every observer kind's test);
+# (2) each instance's failures and first failing target cycle (foldsim_profile.py asserts, at its last sample)
+# equal Verilator's report of the RTL with its asserts (verilator --assert, Driver/Inputs/assert/tb_ref.sv on the
+# same stimulus; vl_asserts.py). One copy with stalls and a held stream; two copies with bubbles, with an assert
+# of the top over two instances' outputs (TOPASSERT).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --top-module tb -Mdir %t/rtl %S/../Driver/Inputs/assert/top.sv %S/../Driver/Inputs/assert/tb_ref.sv > %t/rtl.log 2>&1
+# RUN: %t/rtl/Vtb +verilator+error+limit+1000000 > %t/rtl.txt 2>&1
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --top-module tb -DTOPASSERT -Mdir %t/rtltop %S/../Driver/Inputs/assert/top.sv %S/../Driver/Inputs/assert/tb_ref.sv > %t/rtltop.log 2>&1
+# RUN: %t/rtltop/Vtb +verilator+error+limit+1000000 > %t/rtltop.txt 2>&1
+#
+# RUN: foldsim --src %S/../Driver/Inputs/assert/top.sv --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/one/ref.svh > %t/one/ref_dump.svh
+# RUN: firtool --format=mlir %t/one/models.mlir --preserve-values=named -o %t/one/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_events.sv %t/one/target.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=7 +stall=20 +pstall=30 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py asserts --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/rtl.txt --like %t/one/asserts.csv | diff - %t/one/asserts.csv
+# RUN: FileCheck %s --check-prefix=ROWS < %t/one/asserts.csv
+#
+# RUN: foldsim --src %S/../Driver/Inputs/assert/top.sv --define TOPASSERT --top Top --out %t/two --static --bubbles --copies Leaf:2 --profile Leaf > %t/two.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/two/foldsim_sim.json --target target -o %t/two/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/two/ref.svh > %t/two/ref_dump.svh
+# RUN: firtool --format=mlir %t/two/models.mlir --preserve-values=named -o %t/two/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/two -Mdir %t/two/obj %S/Inputs/tb_prof_events.sv %t/two/target.sv %t/two/foldsim_sim.sv > %t/two/build.log 2>&1
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=3 +bubble=50 +stall=20 +pstall=30 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py asserts --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/rtltop.txt --like %t/two/asserts.csv | diff - %t/two/asserts.csv
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +mask=1 +bubble=80 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# RUN: %foldsim_tools/foldsim_profile.py asserts --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/rtltop.txt --like %t/two/asserts.csv | diff - %t/two/asserts.csv
+# RUN: FileCheck %s --check-prefix=TOP < %t/two/asserts.csv
+# CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# ROWS: instance,path,label,kind,failures,first
+# ROWS: u_0.l,,a_act,assert,{{[1-9][0-9]*}},{{[0-9]+}}
+# ROWS: u_3.l,,m_d,assume,{{[1-9][0-9]*}},{{[0-9]+}}
+# TOP: logic,,t_two,assert,{{[1-9][0-9]*}},{{[0-9]+}}

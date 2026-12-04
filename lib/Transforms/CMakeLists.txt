@@ -1,5 +1,7 @@
 add_mlir_library(FoldsimTransforms
   BlackBoxes.cpp
+  ProfileEvents.cpp
+  ProfileStructural.cpp
   Compose.cpp
   LocalizeReadAddresses.cpp
   ExtractModels.cpp
@@ -8,6 +10,8 @@ add_mlir_library(FoldsimTransforms
   MemoriesToRegisters.cpp
   MergeMemories.cpp
   FuseModels.cpp
+  Observers.cpp
+  LiftCounters.cpp
   LaneScan.cpp
   LowerWideNegation.cpp
   NarrowShiftAmounts.cpp
@@ -23,6 +27,10 @@ add_mlir_library(FoldsimTransforms
   RemoveDeadState.cpp
   SplitArrayRegisters.cpp
   ReplicateControls.cpp
+  RestorePrime.cpp
+  SnapshotPort.cpp
+  SplitRegisterBits.cpp
+  TrackRegisterBits.cpp
   TableRoms.cpp
   SlrSplit.cpp
   Sort.cpp
@@ -49,3 +57,15 @@ add_mlir_library(FoldsimTransforms
   MLIRPass
   MLIRTransforms
 )
+
+# FOLDSIM_PROFILE (foldsim-profile-events-import): what circt-verilog makes of
+# covers, asserts and prints.
+if(FOLDSIM_PROFILE)
+  target_link_libraries(FoldsimTransforms PUBLIC
+    CIRCTLLHD CIRCTLTL CIRCTSim CIRCTVerif MLIRControlFlowDialect
+    # (foldsim-profile-covers, foldsim-moore-to-hw: circt-verilog's lowering.)
+    CIRCTImportVerilog CIRCTMoore CIRCTMooreToCore CIRCTMooreTransforms
+    CIRCTLLHDTransforms CIRCTDebug CIRCTTransforms MLIRArithDialect
+    MLIRFuncDialect MLIRFuncInlinerExtension MLIRLLVMDialect
+    MLIRLLVMIRTransforms MLIRSCFDialect MLIRUBDialect)
+endif()

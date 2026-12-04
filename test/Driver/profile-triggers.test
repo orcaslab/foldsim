@@ -1,0 +1,77 @@
+# REQUIRES: profile, verilator
+# FOLDSIM_PROFILE, C7 v1: per-instance triggers. A trigger of a module (nets with foldsim_trigger + foldsim_role
+# start/stop, or cycles A:B; or a tap file's [[trigger]]) gates the observers of the events naming it, in each
+# instance: an accumulator adds only while it is open, a value holds, an extreme and a histogram see only its
+# cycles. The gate is the model's own logic (an `aux` register keeps it open); a generate scope's trigger is the
+# scope's.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/Inputs/trigger/top.sv --top Top --out %t/rtl --static --profile --schedule-only Leaf > %t/rtl.log 2>&1
+# RUN: FileCheck %s --check-prefix=JSON < %t/rtl/profile_events.json
+# RUN: FileCheck %s --check-prefix=MODEL < %t/rtl/models.mlir
+# JSON-DAG: "name": "foldsim_obs_acc__fire_w"
+# JSON-DAG: "name": "foldsim_obs_val__d_val"
+# JSON-DAG: "name": "g_0/foldsim_obs_acc__vv"
+# JSON-DAG: "trigger": "win"
+# JSON-DAG: "trigger_def": "start/stop"
+# JSON-DAG: "trigger_def": "cycles 3:40"
+# JSON-NOT: foldsim_obs_trg
+# MODEL-LABEL: hw.module @Leaf
+# MODEL-DAG: %foldsim_obs_aux__armed_win = seq.firreg
+# MODEL-DAG: %g_02Ffoldsim_obs_aux__cyc_early = seq.firreg
+# MODEL-DAG: %foldsim_obs_hist2__d_hist = seq.firreg
+#
+# Exact at the RTL (the observers of the unfolded design against the trigger's definition, all 4 instances); the
+# same from the tap file.
+# RUN: circt-opt %t/rtl/design.mlir --symbol-dce --hw-flatten-modules --symbol-dce --canonicalize --cse -o %t/flat.mlir
+# RUN: foldsim-opt %t/flat.mlir --foldsim-profile-events -o %t/obs.mlir
+# RUN: firtool --format=mlir %t/obs.mlir --preserve-values=named -o %t/obs.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/obj %S/Inputs/trigger/tb_trigger.sv %t/obs.sv > %t/build.log 2>&1
+# RUN: %t/obj/Vtb +seed=1 +cycles=20000 | FileCheck %s --check-prefix=EXACT
+# RUN: %t/obj/Vtb +seed=2 +cycles=3000 | FileCheck %s --check-prefix=EXACT
+# RUN: foldsim --src %S/Inputs/trigger/top.sv --define TAP --top Top --out %t/tap --static --events %S/Inputs/trigger/trigger.toml --schedule-only Leaf > %t/tap.log 2>&1
+# RUN: circt-opt %t/tap/design.mlir --symbol-dce --hw-flatten-modules --symbol-dce --canonicalize --cse -o %t/tflat.mlir
+# RUN: foldsim-opt %t/tflat.mlir --foldsim-profile-events -o %t/tobs.mlir
+# RUN: firtool --format=mlir %t/tobs.mlir --preserve-values=named -o %t/tobs.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -DTAP -Mdir %t/tobj %S/Inputs/trigger/tb_trigger.sv %t/tobs.sv > %t/tbuild.log 2>&1
+# RUN: %t/tobj/Vtb +seed=3 +cycles=20000 | FileCheck %s --check-prefix=EXACT
+# EXACT-NOT: MISMATCH
+# EXACT: EXACT {{[0-9]+}} cycles, 4 instances, 8 observers each
+#
+# Refused by name.
+# RUN: not foldsim --src %S/Inputs/trigger/top.sv --define MISSING --top Top --out %t/m --static --profile --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=MISSING
+# MISSING: event 'lost' counts under trigger 'nope', which the module does not define
+# RUN: not foldsim --src %S/Inputs/trigger/top.sv --define BOTH --top Top --out %t/b --static --profile --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=BOTH
+# BOTH: trigger 't': cycles, or start and stop, not both
+# BOTH-NOT: does not define
+# RUN: not foldsim --src %S/Inputs/trigger/top.sv --define CYC --top Top --out %t/c --static --profile --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=CYC
+# CYC: trigger 't': foldsim_cycles "4:4" is not A:B with A < B
+# RUN: not foldsim --src %S/Inputs/trigger/top.sv --define STOP --top Top --out %t/s --static --profile --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=STOP
+# STOP: trigger 't' has a stop but no start: it would never open
+# RUN: not foldsim --src %S/Inputs/trigger/top.sv --define ROLE --top Top --out %t/r --static --profile --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=ROLE
+# ROLE: foldsim_role "pause": start, stop or cycles
+# RUN: printf '[[trigger]]\nmodule = "Leaf"\nname = "w"\nstart = "v"\ncycles = "1:2"\n' > %t/both.toml
+# RUN: not foldsim --src %S/Inputs/trigger/top.sv --define TAP --top Top --out %t/tb --static --events %t/both.toml --schedule-only Leaf 2>&1 | FileCheck %s --check-prefix=TBOTH
+# TBOTH: foldsim: --events: {{.*}}both.toml: trigger 1: cycles, or start and stop, not both
+#
+# C7 v2b, the model side of a global trigger (foldsim_scope = "global"): its start/stop exported as trg wires, the
+# gate read from the simulator's gin (8 entries {tag, armed} by cycle mod 8; in cycle T the armed value of cycle
+# T - L + 1, --profile-trigger-latency L), the reads of an entry not yet final counted (gw_late). Exact at the RTL with
+# gin forced as the simulator gives it, on time (L = 2, 1) and late.
+# RUN: foldsim --src %S/Inputs/trigger/top.sv --define GLOBAL --top Top --out %t/glob --static --profile --schedule-only Leaf > %t/glob.log 2>&1
+# RUN: FileCheck %s --check-prefix=GJSON < %t/glob/profile_events.json
+# GJSON-DAG: "name": "foldsim_obs_acc__gw_late"
+# GJSON-DAG: "trigger_def": "global start/stop"
+# RUN: circt-opt %t/glob/design.mlir --symbol-dce --hw-flatten-modules --symbol-dce --canonicalize --cse -o %t/gflat.mlir
+# RUN: foldsim-opt %t/gflat.mlir --foldsim-profile-events -o %t/gobs.mlir
+# RUN: firtool --format=mlir %t/gobs.mlir --preserve-values=named -o %t/gobs.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/gobj %S/Inputs/trigger/tb_global.sv %t/gobs.sv > %t/gbuild.log 2>&1
+# RUN: %t/gobj/Vtb +seed=1 +cycles=20000 | FileCheck %s --check-prefix=GEXACT
+# RUN: foldsim-opt %t/gflat.mlir --foldsim-profile-events=trigger-latency=1 -o %t/gobs1.mlir
+# RUN: firtool --format=mlir %t/gobs1.mlir --preserve-values=named -o %t/gobs1.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/gobj1 %S/Inputs/trigger/tb_global.sv %t/gobs1.sv > %t/gbuild1.log 2>&1
+# RUN: %t/gobj1/Vtb +seed=3 +cycles=20000 +lat=1 | FileCheck %s --check-prefix=GEXACT
+# RUN: %t/gobj/Vtb +seed=2 +cycles=5000 +late=1 | FileCheck %s --check-prefix=GLATE
+# GEXACT-NOT: MISMATCH
+# GEXACT: EXACT 20000 cycles, 4 instances, open {{[0-9]+}}, late 0
+# GLATE-NOT: MISMATCH
+# GLATE: EXACT 5000 cycles, 4 instances, open {{[0-9]+}}, late 2500

@@ -1,0 +1,9 @@
+# C6 / C9: the profile ring's master m_axi_mem_<p+m> after every other has drain bit p+m
+# of RST_GATES / RST_BUSY; direct HBM ports have bits 24 and up. With direct ports a ring at 24 or later is refused by
+# name (vmem_ports.py); without them, or before 24, it is bound.
+# RUN: python3 %foldsim_tools/flow/v80/vmem_ports.py --sim-vh %S/Inputs/prof-ring-bit/foldsim_sim.vh --mem-ports 23 --direct-vports | FileCheck %s --check-prefix=AT23
+# AT23: `define FOLDSIM_PROF_RING_PORT(f) `f(23)
+# RUN: python3 %foldsim_tools/flow/v80/vmem_ports.py --sim-vh %S/Inputs/prof-ring-bit/foldsim_sim.vh --mem-ports 22 | FileCheck %s --check-prefix=ONMASTERS
+# ONMASTERS: `define FOLDSIM_PROF_RING_PORT(f) `f(24)
+# RUN: not python3 %foldsim_tools/flow/v80/vmem_ports.py --sim-vh %S/Inputs/prof-ring-bit/foldsim_sim.vh --mem-ports 24 --direct-vports 2>&1 | FileCheck %s --check-prefix=REFUSE
+# REFUSE: the profile ring's master m_axi_mem_24 beside direct HBM ports: its drain bit 24 is a direct port's

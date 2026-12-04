@@ -12,7 +12,9 @@
 // simulator overflows the queue (it issued more than the room its `free`
 // showed: VMEM_INTERFACE.md guarantee 2) or reads an instance whose read is
 // outstanding. With BUBBLES, `advance` is low on +bubble=<percent> of the
-// host cycles.
+// host cycles. With PROFILE (a simulator built with --profile-self), the
+// profile stream goes to <+dir>/profile.hex, and with SELF_REF the self
+// records' reference too (prof_self_ref.py).
 module vmem_queue_model #(parameter IW = 3, ROWS = 16, QUEUE = 16) (
     input logic clk, rst,
     input int cyc, lo, hi, full,
@@ -128,7 +130,25 @@ module tb;
     .vm0_rd_valid(rd_valid), .vm0_rd_inst(rd_inst), .vm0_rd_row(rd_row),
     .vm0_wr_valid(wr_valid), .vm0_wr_inst(wr_inst), .vm0_wr_row(wr_row),
     .vm0_wr_data(wr_data), .vm0_wr_mask(wr_mask),
+`ifdef PROFILE
+    // (C15, --profile-self: the stream to <dir>/profile.hex, every frame sampled.)
+    .prof_enable(1'b1), .prof_mask(16'(0)), .prof_phase(16'(0)),
+    .prof_ready(1'b1), .prof_valid(pv), .prof_bits(pb), .prof_lost(), .prof_lost_count(),
+`endif
     .profile_finish());
+`ifdef PROFILE
+  wire pv;
+  wire [63:0] pb;
+  string dir = ".";
+  initial if (!$value$plusargs("dir=%s", dir)) dir = ".";
+  int pfd;
+  initial #0 pfd = $fopen({dir, "/profile.hex"}, "w");
+  always @(posedge clk) if (!rst && pv) $fdisplay(pfd, "%016x", pb);
+  final $fclose(pfd);
+`ifdef SELF_REF
+`include "self_ref.svh"
+`endif
+`endif
   vmem_queue_model #(.IW(IW)) model(.clk, .rst, .cyc, .lo, .hi, .full,
     .rsp_valid, .rsp_inst, .rsp_data, .free, .rd_valid, .rd_inst, .rd_row,
     .wr_valid, .wr_inst, .wr_row, .wr_data, .wr_mask, .ok(model_ok), .peak);

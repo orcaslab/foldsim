@@ -269,7 +269,12 @@ The SLASH linker builds the image. foldsim attaches its hooks through
 `--pre-synth-tcls` (`tools/foldsim/flow/v80/pre_synth_hook.tcl`):
 
 - It sources the native pre-synthesis hook (`flow/v80/aved/pre_synth_hook.tcl`),
-  which enables post-route `phys_opt_design -directive AggressiveExplore`.
+  which enables post-route `phys_opt_design -directive AggressiveExplore`
+  and, after it, `route_design -finalize` (`flow/v80/aved/post_route_finalize.tcl`).
+  Routing and that optimisation can leave LUT-RAM address pins with an implicit
+  hold-fix annotation that bitgen's DRC refuses (IMUX-1). The finalize step
+  sets it, and changes nothing otherwise. Timing and run-time comparisons with
+  images built before it should note the change.
 - It turns on global retiming for the kernel's synthesis runs.
 - With `FOLDSIM_FLOORPLAN` set, it attaches `flow/v80/pre_opt_hook.tcl` to
   `impl_1` before `opt_design`. That hook sources `flow/v80/floorplan.tcl`

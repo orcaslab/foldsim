@@ -1,0 +1,31 @@
+# REQUIRES: verilator, profile
+# C9 through the kernel and its ring: shell-trace.test's kernel and host with prints instead of trace records
+# (prof_chain.sv PRINT: a $display in each leaf, with %m, a zero-padded %05d and a space-padded %4d, and one in the
+# top, built with --profile-prints). The host sets PROF_CTRL's trace bit while the target is stopped
+# (foldsim_prof_host --trace) and reads the stream from a ring of 2^9 words in device memory (--profile-ring,
+# --ring 9), which wraps many times; with --profile-stall nothing is lost, and the text foldsim_trace.py prints makes
+# of it (%m: --scope of the bench's instance, generate scopes renamed) equals Verilator's for the RTL (Kern around the
+# design, tb_prof_kern.sv PRINT) per cycle and instance between the cycle tracing was set in and the one the target
+# stopped in (shell-print.test.py).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/st --static --profile --profile-stall --bubbles --profile-ring --profile-prints --define PRINT --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/st.log 2>&1
+# RUN: FileCheck %s --check-prefix=VH < %t/st/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/st -o %t/st/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/st/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_PROF_RING_MASTERS=1" --Mdir %t/st/obj -o ../host > %t/st/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/st/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/st/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DPRINT -I%t/st -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/st/ref > %t/st/ref.log 2>&1
+# RUN: mkdir -p %t/st/run
+# RUN: %t/st/host %t/st/run --mask 0 --trace --ring 9 2>&1 | FileCheck %s --check-prefixes=CHECK,RING
+# RUN: %t/st/ref/Vtb +run=%t/st/run/run1.txt +out=%t/st/run/ref1 > %t/st/run/ref1.txt
+# RUN: %foldsim_tools/foldsim_trace.py prints --start-run %t/st/run/run1.txt --scope tb.target --rename 'g_(\d+)=g[\1]' --json %t/st/foldsim_sim.json %t/st/run/profile1.bin -o %t/st/run/prints1.csv
+# RUN: python3 %s.py %t/st/run/ref1.txt %t/st/run/prints1.csv %t/st/run/run1.txt | FileCheck %s --check-prefix=SAME
+# RUN: FileCheck %s --check-prefix=TEXT < %t/st/run/prints1.csv
+# VH: `define FOLDSIM_PROF_TRACE
+# VH: `define FOLDSIM_PROF_RING
+# RING: run 1: ring of 2^9 words: {{[0-9]+}} words read, {{[1-9][0-9]*}} wraps
+# CHECK: run 1: {{.*}} lost 0;
+# SAME: PRINTS SAME {{[1-9][0-9][0-9]+}} lines
+# TEXT-DAG: 'tb.target.core.g[{{[0-9]}}].l: big q={{[0-9a-f]+}} r={{[0-9][0-9][0-9][0-9][0-9]}} d={{ *[0-9]+}}\n'
+# TEXT-DAG: 'tb.target.core: odd y={{ *[0-9]+}}\n'

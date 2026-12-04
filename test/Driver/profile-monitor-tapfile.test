@@ -1,0 +1,18 @@
+# REQUIRES: profile
+# FOLDSIM_PROFILE C9 (b): a tap file's [[monitor]] is checked by name before the build: a module monitoring itself,
+# an unknown field, no ports, a src that is not there, a label twice in a module.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: not foldsim --src %S/Inputs/monitor/top.sv --top Top --out %t/a --static --events %S/Inputs/monitor/bad.toml Leaf 2>&1 | FileCheck %s --check-prefix=SELF
+# SELF: monitor 1: a module does not monitor itself
+# RUN: printf '[[monitor]]\nmodule = "Leaf"\nmonitor = "HsMon"\nlabel = "x"\nports = { clk = "clk" }\nwhen = "1"\n' > %t/field.toml
+# RUN: not foldsim --src %S/Inputs/monitor/top.sv --top Top --out %t/b --static --events %t/field.toml Leaf 2>&1 | FileCheck %s --check-prefix=FIELD
+# FIELD: monitor 1: unknown field(s) when
+# RUN: printf '[[monitor]]\nmodule = "Leaf"\nmonitor = "HsMon"\nlabel = "x"\n' > %t/ports.toml
+# RUN: not foldsim --src %S/Inputs/monitor/top.sv --top Top --out %t/c --static --events %t/ports.toml Leaf 2>&1 | FileCheck %s --check-prefix=PORTS
+# PORTS: monitor 1: `ports` is required: a table of input = "SV expression"
+# RUN: printf '[[monitor]]\nmodule = "Leaf"\nmonitor = "HsMon"\nlabel = "x"\nsrc = "nope.sv"\nports = { clk = "clk" }\n' > %t/src.toml
+# RUN: not foldsim --src %S/Inputs/monitor/top.sv --top Top --out %t/d --static --events %t/src.toml Leaf 2>&1 | FileCheck %s --check-prefix=SRC
+# SRC: monitor 1: src 'nope.sv': no such file
+# RUN: printf '[[monitor]]\nmodule = "Leaf"\nmonitor = "HsMon"\nlabel = "x"\nports = { clk = "clk" }\n[[monitor]]\nmodule = "Leaf"\nmonitor = "HsMon"\nlabel = "x"\nports = { clk = "clk" }\n' > %t/twice.toml
+# RUN: not foldsim --src %S/Inputs/monitor/top.sv --top Top --out %t/e --static --events %t/twice.toml Leaf 2>&1 | FileCheck %s --check-prefix=TWICE
+# TWICE: monitor 2: monitor 'x' twice in module Leaf

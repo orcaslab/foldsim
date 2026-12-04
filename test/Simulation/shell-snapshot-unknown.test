@@ -1,0 +1,84 @@
+# REQUIRES: verilator, profile
+# C10 when the run's state at cycle 0 is not known: the kernel was reset (ap_rst_n) after the target had already run,
+# as a card's shell resets the kernel whenever it reprograms the kernel clock (image V's card run, C10v). The kernel's
+# reset starts the frames and the target's reset again, but a register the design does not reset keeps what the
+# earlier frames left, so the design run from its reset on the run's stimulus (the RTL reference) need not hold the
+# same value at F: Inputs/prof_kernel/snap_unknown.sv's Cell.free (no reset, counts every cycle) differs, Cell.last
+# (no reset, written every cycle from the run) and Cell.acc (a reset) do not. The snapshot itself is exact (REPLAY,
+# end and SIM-STATE match).
+# - Without --state-unknown: STATE-MISMATCH in free alone (the failure the card's check showed).
+# - With --state-unknown (snap_replay.py passes it to each replay): the witnesses, the design on the same stimulus from
+#   other states at cycle 0 (every register and memory at random), hold another free: free is refused by name
+#   (NOT-DEFINED, at F and at F + K), every other element is compared and matches; the off-by-one control still tells
+#   F - 1 and F + 1 apart without free.
+# - A real difference is not hidden: the run's stimulus with the go a cycle late gives STATE-MISMATCH in elements the
+#   record defines (acc), with the option as without.
+# - A wrong snapshot value is not hidden (snap_corrupt.py: the snapshot at F with values changed, compared with what
+#   is not defined left out): free changed is refused (STATE-MATCH, it is not defined); acc (a reset) changed, or last
+#   (no reset, but written every cycle from the run) changed, gives STATE-MISMATCH naming it, not a refusal.
+# - Without a kernel reset the witness still proves free not defined by the record (refused, though equal here).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs snap_unknown.f --top Kern --out %t/st --static --profile --profile-stall --bubbles --profile-ring --hold-at --snapshot-port --env-sinks host_rsp_valid,host_rsp_data,running Cell > %t/st.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/st -o %t/st/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/st/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_snap/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_PROF_RING_MASTERS=1" --Mdir %t/st/obj -o ../host > %t/st/build.log 2>&1
+#
+# The kernel reset after 1000 frames, then the run with holds.
+# RUN: mkdir -p %t/st/k
+# RUN: %t/st/host %t/st/k --at +40,+77 --kreset 1000 2>&1 | FileCheck %s --check-prefix=HOST
+# RUN: not %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/st --work %t/st/k/plain --run %t/st/k/run.txt --stream %t/st/k/profile.bin -f snap_unknown.f > %t/st/k/plain.log
+# RUN: FileCheck %s --check-prefix=PLAIN < %t/st/k/plain.log
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/st --work %t/st/k/unk --run %t/st/k/run.txt --stream %t/st/k/profile.bin -f snap_unknown.f --state-unknown | FileCheck %s --check-prefix=UNK
+#
+# Changed snapshot values: refused only where not defined.
+# RUN: %python %S/Inputs/prof_kernel/snap_corrupt.py --tools %foldsim_tools --work %t/st/k/unk/r0 --run %t/st/k/run.txt --set 'core.g[0].l.free=1234' --set 'core.g[1].l.free=0' --not-defined | FileCheck %s --check-prefix=CFREE
+# RUN: not %python %S/Inputs/prof_kernel/snap_corrupt.py --tools %foldsim_tools --work %t/st/k/unk/r0 --run %t/st/k/run.txt --set 'core.g[0].l.acc=0' --not-defined | FileCheck %s --check-prefix=CACC
+# RUN: not %python %S/Inputs/prof_kernel/snap_corrupt.py --tools %foldsim_tools --work %t/st/k/unk/r0 --run %t/st/k/run.txt --set 'core.g[1].l.last=0' --set 'core.g[1].l.free=0' --not-defined | FileCheck %s --check-prefix=CLAST
+#
+# A wrong stimulus (the go a cycle late) is still caught.
+# RUN: %python -c "import sys; g, *r = open(sys.argv[1]).read().split(); print(int(g) + 1, *r)" %t/st/k/run.txt > %t/st/k/late.txt
+# RUN: not %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/st --work %t/st/k/late --run %t/st/k/late.txt --stream %t/st/k/profile.bin -f snap_unknown.f --state-unknown > %t/st/k/late.log
+# RUN: FileCheck %s --check-prefix=LATE < %t/st/k/late.log
+#
+# No kernel reset: free equal, still refused (the record does not define it).
+# RUN: mkdir -p %t/st/n
+# RUN: %t/st/host %t/st/n --at +40,+77 2>&1 | FileCheck %s --check-prefix=HOSTN
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/st --work %t/st/n/plain --run %t/st/n/run.txt --stream %t/st/n/profile.bin -f snap_unknown.f | FileCheck %s --check-prefix=PLAINN
+# RUN: %python %S/Inputs/prof_kernel/snap_replay.py --tools %foldsim_tools --verilator %verilator --gen %t/st --work %t/st/n/unk --run %t/st/n/run.txt --stream %t/st/n/profile.bin -f snap_unknown.f --state-unknown | FileCheck %s --check-prefix=UNK
+#
+# HOST: kernel reset after {{[0-9]+}} frames, now {{[0-9]+}}
+# HOST: at [[F1:[0-9]+]]: held, frames [[F1]] then [[F1]] (exact)
+# HOST: PASSED
+# PLAIN: at [[F1:[0-9]+]]: DIFFERS {{.*}}free: snapshot
+# PLAIN-NOT: DIFFERS {{.*}}.acc
+# PLAIN-NOT: DIFFERS {{.*}}.last
+# PLAIN: STATE-MISMATCH {{.*}} differ
+# PLAIN: at [[F1]]: REPLAY-MATCH
+# PLAIN: at [[F1]]: end: SIM-STATE-MATCH
+# PLAIN: FAILED
+# UNK: at [[F1:[0-9]+]]: at [[F1]]: NOT-DEFINED 2 elements:
+# UNK-NEXT: NOT-DEFINED {{.*}}free: design from its reset
+# UNK-NEXT: NOT-DEFINED {{.*}}free: design from its reset
+# UNK-NEXT: at [[F1]]: at [[E1:[0-9]+]]: NOT-DEFINED 2 elements:
+# UNK-NEXT: NOT-DEFINED {{.*}}free: design from its reset
+# UNK-NEXT: NOT-DEFINED {{.*}}free: design from its reset
+# UNK-NEXT: at [[F1]]: STATE-MATCH {{.*}}; 2 not defined by the record, refused by name (NOT-DEFINED)
+# UNK-NEXT: at [[F1]]: REPLAY-MATCH
+# UNK-NEXT: at [[F1]]: end: STATE-MATCH {{.*}}; 2 not defined by the record, refused by name (NOT-DEFINED)
+# UNK: at [[F1]]: end: SIM-STATE-MATCH
+# UNK-NEXT: at [[F1]]: against the RTL at {{[0-9]+}}: OFF-BY-ONE-MISMATCH
+# UNK-NEXT: at [[F1]]: against the RTL at {{[0-9]+}}: OFF-BY-ONE-MISMATCH
+# UNK-NOT: {{^(at [0-9]+: (end: )?(SIM-)?)?STATE-MISMATCH|REPLAY-MISMATCH|OUTPUTS-MISMATCH|DIFFERS|NOT TOLD|FAILED}}
+# UNK: PASSED
+# CFREE: STATE-MATCH 16 registers, 0 memory words; 2 not defined by the record, refused by name (NOT-DEFINED)
+# CACC: DIFFERS core.g[0].l.acc: snapshot 0, design
+# CACC-NEXT: STATE-MISMATCH 16 registers, 0 memory words, 1 differ; 2 not defined by the record
+# CLAST: DIFFERS core.g[1].l.last: snapshot 0, design
+# CLAST-NEXT: STATE-MISMATCH 16 registers, 0 memory words, 1 differ; 2 not defined by the record
+# LATE: STATE-MISMATCH {{.*}} differ; 2 not defined by the record
+# LATE: FAILED
+# HOSTN-NOT: kernel reset
+# HOSTN: PASSED
+# PLAINN-NOT: {{^(at [0-9]+: (end: )?(SIM-)?)?STATE-MISMATCH|REPLAY-MISMATCH|OUTPUTS-MISMATCH|DIFFERS|NOT TOLD|FAILED}}
+# PLAINN: PASSED

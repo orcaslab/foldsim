@@ -32,7 +32,10 @@
                the simulator, the generated top (with fixed engines,
                foldsim_vmem_engine); for folded memory ports the
                folded endpoint and the threaded one (--threaded: a
-               flow/v80/portfold_gen.sh snapshot).
+               flow/v80/portfold_gen.sh snapshot); for a simulator built
+               with --profile, the profile stream's registers
+               (foldsim_prof.sv) and the control port's split
+               (foldsim_axil_split.sv).
   cfg          the V80 linker config (flow/platform/gen_platform.py): one
                device-memory master per kernel master, the kernel clock; the
                direct static ports m_axi_hbm_<p> on their HBM channels with
@@ -326,6 +329,14 @@ def kernel_srcs(a):
         files.append(os.path.join(d, 'foldsim_vport.sv'))
     if ctl:
         files.append(os.path.join(d, 'foldsim_vport_ctl.sv'))
+    # The profile stream's registers and the control port's split before them (foldsim_axil_split), where the
+    # simulator was built with --profile (FOLDSIM_PROF_TICK_BITS).
+    if re.search(r'^`define FOLDSIM_PROF_TICK_BITS ', text, re.M):
+        files.append(os.path.join(d, 'foldsim_axil_split.sv'))
+        files.append(os.path.join(d, 'foldsim_prof.sv'))
+        # (C6, --profile-ring: the ring in device memory, on a master of its own.)
+        if re.search(r'^`define FOLDSIM_PROF_RING\s*$', text, re.M):
+            files.append(os.path.join(d, 'foldsim_prof_ring.sv'))
     # Fixed engines (FOLDSIM_VENGINES): a foldsim_vmem_engine each.
     if re.search(r'^`define FOLDSIM_VENGINES ', text, re.M):
         files.append(os.path.join(d, 'foldsim_vmem_engine.sv'))

@@ -138,6 +138,11 @@ module foldsim_afu #(
 `undef FOLDSIM_AXI_VMEM
 `endif
 `endif
+`ifdef FOLDSIM_PROF_RING
+    // C6: the profile stream's ring in device memory, on a master of its own
+    // after every other (foldsim_kernel.vh FOLDSIM_PROF_RING_PORT).
+    `FOLDSIM_PROF_RING_PORT(FOLDSIM_AXI_MEM),
+`endif
 `ifdef FOLDSIM_VPORT_DIRECT
     // The direct static ports' clock and masters (256 bits, one AXI id).
     input  wire                                    hbm_clk,
@@ -426,11 +431,27 @@ module foldsim_afu #(
     wire [31:0] drn_bm_hbm = 32'd0;
     localparam  DRN_HBM    = 0;
 `endif
-    wire        drn_at    = drn_at_mem & drn_at_vm & drn_at_hbm;
-    wire        drn_ack   = drn_ack_mem & drn_ack_vm & drn_ack_hbm;
-    wire        drn_dirty = drn_dirty_mem | drn_dirty_vm | drn_dirty_hbm;
-    wire [31:0] drn_busy  = drn_bm_mem | drn_bm_vm | drn_bm_hbm;
-    localparam  DRN_GATES = DRN_MEM + DRN_VM + DRN_HBM;
+`ifdef FOLDSIM_PROF_RING
+    // The profile stream's ring master (C6, m_axi_mem_<i> after every other),
+    // gated like the rest: a sequence drains its writes too.
+    /* verilator lint_off UNUSEDSIGNAL */
+    `FOLDSIM_PROF_RING_PORT(FOLDSIM_DRAIN_MEM);
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire        drn_at_pr    = 1'b1  `FOLDSIM_PROF_RING_PORT(FOLDSIM_DRAIN_AT);
+    wire        drn_ack_pr   = 1'b1  `FOLDSIM_PROF_RING_PORT(FOLDSIM_DRAIN_ACK);
+    wire        drn_dirty_pr = 1'b0  `FOLDSIM_PROF_RING_PORT(FOLDSIM_DRAIN_DIRTY);
+    wire [31:0] drn_bm_pr    = 32'd0 `FOLDSIM_PROF_RING_PORT(FOLDSIM_DRAIN_BM);
+    localparam  DRN_PR       = 1;
+`else
+    wire        drn_at_pr = 1'b1, drn_ack_pr = 1'b1, drn_dirty_pr = 1'b0;
+    wire [31:0] drn_bm_pr = 32'd0;
+    localparam  DRN_PR    = 0;
+`endif
+    wire        drn_at    = drn_at_mem & drn_at_vm & drn_at_hbm & drn_at_pr;
+    wire        drn_ack   = drn_ack_mem & drn_ack_vm & drn_ack_hbm & drn_ack_pr;
+    wire        drn_dirty = drn_dirty_mem | drn_dirty_vm | drn_dirty_hbm | drn_dirty_pr;
+    wire [31:0] drn_busy  = drn_bm_mem | drn_bm_vm | drn_bm_hbm | drn_bm_pr;
+    localparam  DRN_GATES = DRN_MEM + DRN_VM + DRN_HBM + DRN_PR;
 `undef FOLDSIM_DRAIN_VMEM_LIST
 `undef FOLDSIM_NONE_LIST
 `undef FOLDSIM_DRAIN_GATE
@@ -446,6 +467,47 @@ module foldsim_afu #(
 `undef FOLDSIM_DRAIN_BM2
 `undef FOLDSIM_DRAIN_DIRTY2
 `undef FOLDSIM_DRAIN_ONE2
+
+`ifdef FOLDSIM_PROF_TICK_BITS
+    // ---- The profile stream (foldsim_prof, FOLDSIM_PROFILE) ----
+    // A simulator built with --profile samples its observers at the target
+    // cycles prof_mask and prof_phase select, while prof_enable, and sends
+    // the rows out as a stream of 64-bit words (prof_valid / prof_ready /
+    // prof_bits), which never holds the target back (a row with no room is
+    // dropped and counted: prof_lost, prof_lost_count). foldsim_prof keeps
+    // the settings and a FIFO of the words, registers from
+    // FOLDSIM_REG_PROF_BASE of the control port; its FIFO is emptied with
+    // the simulator's reset.
+    wire                               prof_enable, prof_valid, prof_ready, prof_lost;
+    wire [`FOLDSIM_PROF_TICK_BITS-1:0] prof_mask, prof_phase;
+`ifdef FOLDSIM_PROF_HOLD
+    wire prof_hold;
+`endif
+    wire [63:0]                        prof_bits;
+    wire [31:0]                        prof_lost_count;
+    wire                               trace_enable;
+    // C10: the simulator holds itself at a target cycle (--hold-at), and reads
+    // its state out onto the stream while held (--snapshot-port, kind 6).
+    wire                               hold_at_enable, hold_at_held, snap_start, snap_done;
+    wire [63:0]                        hold_at_cycle, hold_at_frames;
+`ifndef FOLDSIM_PROF_HOLD_AT
+    assign {hold_at_held, hold_at_frames} = '0;
+`endif
+`ifndef FOLDSIM_PROF_SNAP
+    assign snap_done = 1'b0;
+`endif
+    // C7: the host values the simulator's host windows read (prof_hin, the
+    // block's PROF_HIN_* registers) and its prof_hin_late; C9: its sticky
+    // prof_assert (--profile-assert-stop). Without them the block is
+    // instantiated as before (its ports left out read as absent).
+`ifdef FOLDSIM_PROF_HIN_BITS
+    wire [`FOLDSIM_PROF_HIN_BITS-1:0]  prof_hin;
+    wire                               prof_hin_late;
+`endif
+`ifdef FOLDSIM_PROF_ASSERT
+    wire                               prof_assert;
+`endif
+`endif
 
     // ---- The simulator's channels, named after the target's ports ----
 `define FOLDSIM_CH(name, w) \
@@ -1974,7 +2036,12 @@ module foldsim_afu #(
         .hostClock (ap_clk),
         .hostReset (reset),
         .profile_finish (profile_finish),
-`ifdef FOLDSIM_ADVANCE
+`ifdef FOLDSIM_PROF_HOLD
+        // (--profile-stall: the simulator's own bubbles, while a sample queue
+        // of its profile is nearly full.)
+        .advance (advance & ~prof_hold),
+        .prof_hold (prof_hold),
+`elsif FOLDSIM_ADVANCE
         .advance (advance),
 `endif
 `ifdef FOLDSIM_VMEM_COUNT
@@ -2094,6 +2161,27 @@ module foldsim_afu #(
         `FOLDSIM_MEM_REPEAT1(FOLDSIM_SIM_MEM, FOLDSIM_COMMA)
         `FOLDSIM_MEM_REPEAT2(FOLDSIM_SIM_MEM, FOLDSIM_COMMA)
         `FOLDSIM_MEM_REPEAT3(FOLDSIM_SIM_MEM, FOLDSIM_COMMA),
+`endif
+`ifdef FOLDSIM_PROF_TICK_BITS
+        .prof_enable (prof_enable), .prof_mask (prof_mask), .prof_phase (prof_phase),
+        .prof_valid (prof_valid), .prof_ready (prof_ready), .prof_bits (prof_bits),
+        .prof_lost (prof_lost), .prof_lost_count (prof_lost_count),
+`ifdef FOLDSIM_PROF_TRACE
+        .trace_enable (trace_enable),
+`endif
+`ifdef FOLDSIM_PROF_HOLD_AT
+        .hold_at_enable (hold_at_enable), .hold_at_cycle (hold_at_cycle),
+        .hold_at_held (hold_at_held), .hold_at_frames (hold_at_frames),
+`endif
+`ifdef FOLDSIM_PROF_SNAP
+        .snap_start (snap_start), .snap_done (snap_done),
+`endif
+`ifdef FOLDSIM_PROF_HIN_BITS
+        .prof_hin (prof_hin), .prof_hin_late (prof_hin_late),
+`endif
+`ifdef FOLDSIM_PROF_ASSERT
+        .prof_assert (prof_assert),
+`endif
 `endif
 @CONTROL_SIM@
     );
@@ -2348,11 +2436,19 @@ module foldsim_afu #(
     // control endpoint's through it (foldsim_afu_reset) ----
     wire        c_awvalid, c_awready, c_wvalid, c_wready, c_bvalid, c_bready;
     wire        c_arvalid, c_arready, c_rvalid, c_rready;
-    wire [11:0] c_awaddr, c_araddr;
+`ifdef FOLDSIM_PROF_TICK_BITS
+    // (The profile stream's registers behind it, foldsim_axil_split below:
+    // the port's address bits passed on.)
+    localparam C_ADDR_W = C_S_AXI_CONTROL_ADDR_WIDTH;
+`else
+    localparam C_ADDR_W = 12;
+`endif
+    wire [C_ADDR_W-1:0] c_awaddr, c_araddr;
     wire [31:0] c_wdata, c_rdata;
     foldsim_afu_reset #(
-        .ADDR_W (C_S_AXI_CONTROL_ADDR_WIDTH),
-        .GATES  (DRN_GATES)
+        .ADDR_W   (C_S_AXI_CONTROL_ADDR_WIDTH),
+        .C_ADDR_W (C_ADDR_W),
+        .GATES    (DRN_GATES)
     ) afu_reset (
         .clk           (ap_clk),
         .s_awvalid     (s_axi_control_awvalid),
@@ -2414,6 +2510,112 @@ module foldsim_afu #(
     /* verilator lint_on UNUSEDSIGNAL */
 `endif
 
+`ifdef FOLDSIM_PROF_TICK_BITS
+    wire        ctl_awvalid, ctl_awready, ctl_wvalid, ctl_wready, ctl_bvalid, ctl_bready;
+    wire        ctl_arvalid, ctl_arready, ctl_rvalid, ctl_rready;
+    wire [11:0] ctl_awaddr, ctl_araddr;
+    wire [31:0] ctl_wdata, ctl_rdata;
+    wire [11:0] prof_wa, prof_ra;
+    wire [31:0] prof_wdata, prof_rdata;
+    wire        prof_wr, prof_rd;
+    // The host's accesses past the drain-then-reset block (foldsim_afu_reset,
+    // above), divided between the profile stream's registers and the
+    // endpoint.
+    foldsim_axil_split #(.ADDR_W (C_ADDR_W)) ctl_split (
+        .clk       (ap_clk),
+        .reset     (reset),
+        .s_awvalid (c_awvalid), .s_awready (c_awready), .s_awaddr (c_awaddr),
+        .s_wvalid  (c_wvalid),  .s_wready  (c_wready),  .s_wdata  (c_wdata),
+        .s_bvalid  (c_bvalid),  .s_bready  (c_bready),
+        .s_arvalid (c_arvalid), .s_arready (c_arready), .s_araddr (c_araddr),
+        .s_rvalid  (c_rvalid),  .s_rready  (c_rready),  .s_rdata  (c_rdata),
+        .m_awvalid (ctl_awvalid), .m_awready (ctl_awready), .m_awaddr (ctl_awaddr),
+        .m_wvalid  (ctl_wvalid),  .m_wready  (ctl_wready),  .m_wdata  (ctl_wdata),
+        .m_bvalid  (ctl_bvalid),  .m_bready  (ctl_bready),
+        .m_arvalid (ctl_arvalid), .m_arready (ctl_arready), .m_araddr (ctl_araddr),
+        .m_rvalid  (ctl_rvalid),  .m_rready  (ctl_rready),  .m_rdata  (ctl_rdata),
+        .p_wr (prof_wr), .p_wa (prof_wa), .p_wdata (prof_wdata),
+        .p_rd (prof_rd), .p_ra (prof_ra), .p_rdata (prof_rdata)
+    );
+`ifdef FOLDSIM_PROF_RING
+    // (Its master, behind its drain gate (fs_axi_*), writes only: the read
+    // channels idle.)
+`define FOLDSIM_PROF_RING_TIE(i) \
+    assign fs_axi_mem_``i``_arvalid = 1'b0; \
+    assign fs_axi_mem_``i``_araddr  = '0; \
+    assign fs_axi_mem_``i``_arid    = '0; \
+    assign fs_axi_mem_``i``_arlen   = '0; \
+    assign fs_axi_mem_``i``_rready  = 1'b1;
+    `FOLDSIM_PROF_RING_PORT(FOLDSIM_PROF_RING_TIE)
+`undef FOLDSIM_PROF_RING_TIE
+`define FOLDSIM_PROF_RING_M(i) \
+        .m_awvalid (fs_axi_mem_``i``_awvalid), .m_awready (fs_axi_mem_``i``_awready), \
+        .m_awaddr (fs_axi_mem_``i``_awaddr), .m_awid (fs_axi_mem_``i``_awid), .m_awlen (fs_axi_mem_``i``_awlen), \
+        .m_wvalid (fs_axi_mem_``i``_wvalid), .m_wready (fs_axi_mem_``i``_wready), \
+        .m_wdata (fs_axi_mem_``i``_wdata), .m_wstrb (fs_axi_mem_``i``_wstrb), .m_wlast (fs_axi_mem_``i``_wlast), \
+        .m_bvalid (fs_axi_mem_``i``_bvalid), .m_bready (fs_axi_mem_``i``_bready),
+`endif
+    foldsim_prof #(.TICK_BITS (`FOLDSIM_PROF_TICK_BITS)
+`ifdef FOLDSIM_PROF_HOLD_AT
+        , .HOLD_AT (1)
+`endif
+`ifdef FOLDSIM_PROF_SNAP
+        , .SNAP (1)
+`endif
+`ifdef FOLDSIM_PROF_HIN_BITS
+        , .HIN_BITS (`FOLDSIM_PROF_HIN_BITS)
+`endif
+`ifdef FOLDSIM_PROF_ASSERT
+        , .ASSERT (1)
+`endif
+`ifdef FOLDSIM_PROF_RING
+        , .RING (1), .DATA_W (C_M_AXI_MEM_DATA_WIDTH), .ADDR_W (C_M_AXI_MEM_ADDR_WIDTH),
+        .ID_W (C_M_AXI_MEM_ID_WIDTH)
+`endif
+    ) prof (
+`ifdef FOLDSIM_PROF_RING
+        `FOLDSIM_PROF_RING_PORT(FOLDSIM_PROF_RING_M)
+`undef FOLDSIM_PROF_RING_M
+`else
+        .m_awvalid (), .m_awready (1'b0), .m_awaddr (), .m_awid (), .m_awlen (), .m_wvalid (), .m_wready (1'b0),
+        .m_wdata (), .m_wstrb (), .m_wlast (), .m_bvalid (1'b0), .m_bready (),
+`endif
+        .clk             (ap_clk),
+        .reset           (reset),
+        .sim_reset       (reset),
+        .wr              (prof_wr),
+        .wa              (prof_wa),
+        .wdata           (prof_wdata),
+        .rd              (prof_rd),
+        .ra              (prof_ra),
+        .rdata           (prof_rdata),
+        .prof_enable     (prof_enable),
+        .trace_enable    (trace_enable),
+        .prof_mask       (prof_mask),
+        .prof_phase      (prof_phase),
+        .prof_valid      (prof_valid),
+        .prof_ready      (prof_ready),
+        .prof_bits       (prof_bits),
+        .prof_lost       (prof_lost),
+        .prof_lost_count (prof_lost_count),
+        .hold_at_enable  (hold_at_enable),
+        .hold_at_cycle   (hold_at_cycle),
+        .hold_at_held    (hold_at_held),
+        .hold_at_frames  (hold_at_frames),
+        .snap_start      (snap_start),
+        .snap_done       (snap_done)
+`ifdef FOLDSIM_PROF_HIN_BITS
+        , .prof_hin      (prof_hin),
+        .prof_hin_late   (prof_hin_late)
+`endif
+`ifdef FOLDSIM_PROF_ASSERT
+        , .prof_assert   (prof_assert)
+`endif
+    );
+`define FOLDSIM_CTL(s) ctl_``s
+`else
+`define FOLDSIM_CTL(s) c_``s
+`endif
     foldsim_ctrl #(
         .DCR_ADDR_W  (DCR_ADDR_W),
         .DCR_DATA_W  (DCR_DATA_W),
@@ -2437,20 +2639,20 @@ module foldsim_afu #(
         .clk               (ap_clk),
         .reset             (reset),
         .soon              (ctl_soon),
-        .s_awvalid         (c_awvalid),
-        .s_awready         (c_awready),
-        .s_awaddr          (c_awaddr),
-        .s_wvalid          (c_wvalid),
-        .s_wready          (c_wready),
-        .s_wdata           (c_wdata),
-        .s_bvalid          (c_bvalid),
-        .s_bready          (c_bready),
-        .s_arvalid         (c_arvalid),
-        .s_arready         (c_arready),
-        .s_araddr          (c_araddr),
-        .s_rvalid          (c_rvalid),
-        .s_rready          (c_rready),
-        .s_rdata           (c_rdata),
+        .s_awvalid         (`FOLDSIM_CTL(awvalid)),
+        .s_awready         (`FOLDSIM_CTL(awready)),
+        .s_awaddr          (`FOLDSIM_CTL(awaddr)),
+        .s_wvalid          (`FOLDSIM_CTL(wvalid)),
+        .s_wready          (`FOLDSIM_CTL(wready)),
+        .s_wdata           (`FOLDSIM_CTL(wdata)),
+        .s_bvalid          (`FOLDSIM_CTL(bvalid)),
+        .s_bready          (`FOLDSIM_CTL(bready)),
+        .s_arvalid         (`FOLDSIM_CTL(arvalid)),
+        .s_arready         (`FOLDSIM_CTL(arready)),
+        .s_araddr          (`FOLDSIM_CTL(araddr)),
+        .s_rvalid          (`FOLDSIM_CTL(rvalid)),
+        .s_rready          (`FOLDSIM_CTL(rready)),
+        .s_rdata           (`FOLDSIM_CTL(rdata)),
         .mem_base          (mem_base),
         .mem_clock         (mem_clock),
         .mem_latency       (mem_latency),
@@ -2513,6 +2715,7 @@ module foldsim_afu #(
 
 `undef FOLDSIM_IN
 
+`undef FOLDSIM_CTL
 endmodule
 
 `undef FOLDSIM_COMMA

@@ -1,0 +1,13 @@
+# REQUIRES: profile
+# FOLDSIM_PROFILE: the build's check compares the profile build's models, observers stripped, with the plain
+# build's; built along other ways (the plain side with no profiling pass) the same circuits may come out with
+# their operations in another order. Then each module's operations are compared as a multiset of digests,
+# each operand by what defines it (state by name): another order is the same; an operand swapped, a constant
+# changed, a register renamed or an operation more is not.
+# RUN: %python %S/Inputs/profile/order_free.py %foldsim_tools | FileCheck %s
+# CHECK-NOT: WRONG
+# CHECK: reordered: same (ok)
+# CHECK: swapped: differs (ok)
+# CHECK: constant: differs (ok)
+# CHECK: renamed: differs (ok)
+# CHECK: more: differs (ok)

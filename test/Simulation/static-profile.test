@@ -1,0 +1,94 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE (--profile): observers -- registers named
+# foldsim_obs_<kind>__<label> that the target cannot read, here two in each
+# leaf (an accumulator of an event, a high-water mark) and one in the top --
+# are folded with their class and sampled out of band. The simulator's profile
+# stream, decoded (foldsim_profile.py), holds at every sampled target cycle
+# (+mask, +phase: every 2^p cycles from a phase, or one cycle in 2^16) the
+# values the unfolded target's same registers have there, for every instance:
+# with one copy, with the stream held back (+pstall), with stalled channels,
+# with three copies chained in a host cycle, a short lead, nested sequencers
+# over chained copies (modulo), two copies, SLR groups, and bubbles at up to
+# 90 %. The target's tokens are the target's (MATCH), no row is lost, and the
+# frame is the frame without observers.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_late
+# RUN: foldsim --srcs top.f --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb  -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_late.sv top.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=30 +pstall=50 +mask=3 +phase=1 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: test -s %t/one/sim.csv
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +mask=15 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: test -s %t/one/sim.csv
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=65535 +phase=137 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: test -s %t/one/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/chain --static --profile --bubbles --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/chain.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/chain/foldsim_sim.json --target target -o %t/chain/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/chain -Mdir %t/chain/obj %S/Inputs/tb_prof_late.sv top.sv %t/chain/foldsim_sim.sv > %t/chain/build.log 2>&1
+# RUN: %t/chain/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +bubble=90 +stall=20 +mask=7 +dir=%t/chain | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/chain/foldsim_sim.json %t/chain/profile.hex -o %t/chain/sim.csv
+# RUN: env LC_ALL=C sort %t/chain/ref.csv | cmp - %t/chain/sim.csv
+# RUN: test -s %t/chain/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/short --static --profile --bubbles --short-lead Leaf > %t/short.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/short/foldsim_sim.json --target target -o %t/short/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/short -Mdir %t/short/obj %S/Inputs/tb_prof_late.sv top.sv %t/short/foldsim_sim.sv > %t/short/build.log 2>&1
+# RUN: %t/short/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +bubble=10 +stall=10 +mask=1 +dir=%t/short | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/short/foldsim_sim.json %t/short/profile.hex -o %t/short/sim.csv
+# RUN: env LC_ALL=C sort %t/short/ref.csv | cmp - %t/short/sim.csv
+# RUN: test -s %t/short/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/nestc --static --profile --bubbles --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/nestc.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/nestc/foldsim_sim.json --target target -o %t/nestc/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/nestc -Mdir %t/nestc/obj %S/Inputs/tb_prof_late.sv top.sv %t/nestc/foldsim_sim.sv > %t/nestc/build.log 2>&1
+# RUN: %t/nestc/obj/Vtb +verilator+rand+reset+2 +verilator+seed+10 +bubble=60 +burst=8 +stall=20 +dir=%t/nestc | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nestc/foldsim_sim.json %t/nestc/profile.hex -o %t/nestc/sim.csv
+# RUN: env LC_ALL=C sort %t/nestc/ref.csv | cmp - %t/nestc/sim.csv
+# RUN: test -s %t/nestc/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/c2 --static --profile --copies Leaf:2 Leaf > %t/c2.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/c2/foldsim_sim.json --target target -o %t/c2/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb  -I%t/c2 -Mdir %t/c2/obj %S/Inputs/tb_prof_late.sv top.sv %t/c2/foldsim_sim.sv > %t/c2/build.log 2>&1
+# RUN: %t/c2/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +mask=31 +phase=5 +dir=%t/c2 | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/c2/foldsim_sim.json %t/c2/profile.hex -o %t/c2/sim.csv
+# RUN: env LC_ALL=C sort %t/c2/ref.csv | cmp - %t/c2/sim.csv
+# RUN: test -s %t/c2/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/slr --static --profile --bubbles --copies Leaf:3 --two-cycle-links --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Leaf_copy2:0,Top_model:1 Leaf > %t/slr.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/slr/foldsim_sim.json --target target -o %t/slr/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/slr -Mdir %t/slr/obj %S/Inputs/tb_prof_late.sv top.sv %t/slr/foldsim_sim.sv > %t/slr/build.log 2>&1
+# RUN: %t/slr/obj/Vtb +verilator+rand+reset+2 +verilator+seed+6 +bubble=50 +stall=20 +dir=%t/slr | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/slr/foldsim_sim.json %t/slr/profile.hex -o %t/slr/sim.csv
+# RUN: env LC_ALL=C sort %t/slr/ref.csv | cmp - %t/slr/sim.csv
+# RUN: test -s %t/slr/sim.csv
+# Sampled at every target cycle with the stream ready half the time, a copy's
+# queue (a row an instance) overflows: the rows dropped are counted, the target
+# is not held back, and every row that left is the target's.
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+9 +mask=0 +pstall=50 +dir=%t/one | FileCheck %s --check-prefix=LOST
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv > %t/one/ref.sorted
+# RUN: env LC_ALL=C comm -23 %t/one/sim.csv %t/one/ref.sorted | count 0
+# The unwrapped totals: target cycles and accumulators grow past their bits.
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +mask=15 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/one/foldsim_sim.json %t/one/profile.hex | FileCheck %s --check-prefix=CSV
+# The frame is the frame of the design without its observers (dead state
+# without --profile: the simulator has none of them, and no profile port).
+# RUN: foldsim --srcs top.f --top Top --out %t/plain --static Leaf > %t/plain.log 2>&1
+# RUN: grep "II = " %t/plain/schedule.txt > %t/plain.ii
+# RUN: grep "II = " %t/one/schedule.txt | cmp - %t/plain.ii
+# RUN: FileCheck %s --check-prefix=PLAIN < %t/plain/foldsim_sim.sv
+# RUN: FileCheck %s --check-prefix=PLAIN < %t/plain/foldsim_sim.json
+# RUN: FileCheck %s --check-prefix=JSON < %t/one/foldsim_sim.json
+# RUN: FileCheck %s --check-prefix=LOG < %t/one.log
+# CHECK: {{^}}MATCH 396 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# LOST: {{^}}MATCH 396 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost {{[1-9][0-9]*}}
+# CSV: config,target_cycle,class,copy,instance,path,label,kind,value
+# CSV: -,16,Leaf,Leaf,l0,,big,acc,
+# CSV: -,400,Top_model,Top_model,logic,,odd,acc,
+# PLAIN-NOT: {{foldsim_obs|prof_|"profile"}}
+# JSON: "profile": {
+# JSON: "tick_bits": 16
+# JSON: "label": "big"
+# JSON: "max_period_log2": 15
+# LOG: foldsim-fold-static: profile: 2 copies with observers

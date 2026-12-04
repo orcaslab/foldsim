@@ -1,0 +1,13 @@
+# REQUIRES: profile
+# C10: upstream's fixed-engine forms with --snapshot. A simulator folded with vmem-fixed
+# (the fixed shell's page and link engines) or vmem-link-engine (late links on fixed link engines) has device-memory
+# traffic in flight where the snapshot holds it, which the snapshot neither drains nor reads, and the snapshot's
+# harness binds no engine: refused by name (as vmem-sir-engine's packed stores are, StaticFold). Their observer taps
+# are proved exact instead (Simulation/static-profile-vmem-forms.test).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: cd %S/Inputs/linkengine && not foldsim --srcs top.f --top Top --out %t/fx --static --nest --modulo --compact-links --csf-mailbox-hbm --bubbles --page-engines 8 --link-engines --vmem-fixed --vmem-min-frame 192 --snapshot Unit Vnit Reader > %t/fx.log 2>&1
+# RUN: FileCheck %s --check-prefix=FIXED < %t/fx.log
+# FIXED: snapshot-map: a simulator folded with vmem-fixed (state beside device-memory engines, not proved exact): not supported yet
+# RUN: cd %S/Inputs/linkeng && not foldsim --srcs top.f --top Top --out %t/le --static --nest --modulo --zero-latency-links --zero-latency-chains --bubbles --state-in-ram node::8 --csf-ready-copies node:2 --csf-ready-cones --vmem-link-engine --snapshot node lvl1 lvl2 > %t/le.log 2>&1
+# RUN: FileCheck %s --check-prefix=LINK < %t/le.log
+# LINK: snapshot-map: a simulator folded with vmem-link-engine (state beside device-memory engines, not proved exact): not supported yet

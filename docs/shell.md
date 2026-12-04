@@ -231,8 +231,19 @@ The window `0x040`–`0x0BF` is empty on purpose. On the V80, the PCIe block's
 MSI-X table sits at that offset of the BAR that the first kernel is mapped at,
 and it answers those accesses itself (`shell/include/foldsim_regs.h`).
 
-The control endpoint decodes 12 address bits (4 KiB). The drain-then-reset's
-block at `0x1000` lies past that window and is answered by `foldsim_afu_reset`.
+The control endpoint decodes 12 address bits (4 KiB). The blocks past that
+window are answered beside it:
+
+| Block | Offsets | Answered by | In a kernel |
+|---|---|---|---|
+| RST | `0x1000`–`0x101F` | `foldsim_afu_reset` (drain-then-reset) | always |
+| PROF | `0x2000`–`0x205F` | `foldsim_prof` (profile stream; `foldsim_prof_ring` for the ring) | whose simulator was built with `--profile` (`FOLDSIM_PROF_TICK_BITS`) |
+
+`foldsim_afu_reset` answers RST and forwards the rest; `foldsim_axil_split`
+then divides PROF from the control endpoint. A kernel without a block
+aliases its offsets onto the first 4 KiB, so a host checks each block's ID or
+magic word first (`RST_ID`, `PROF_INFO` bits 31:24). The map is
+in `shell/rtl/foldsim_regs.vh` and `shell/include/foldsim_regs.h`.
 
 ### Control and counters
 
@@ -352,6 +363,189 @@ no RST block. Its control endpoint decodes only 12 address bits, so offsets
 registers there: `RST_CTRL` on `VERSION`, `RST_WDOG` on `STATUS`. A host
 therefore reads `RST_ID` first and uses the block only if it reads
 `0x46525354`.
+
+### The PROF block (profile stream)
+
+The words at `0x2000` belong to `foldsim_prof`, in a kernel whose simulator was
+built with `--profile`. The stream is the simulator's 64-bit `prof_*` words: a
+record is a header word and its payload words (`tools/foldsim/foldsim_profile.py`
+decodes them). The words wait in a FIFO that the host pops, or, in a kernel
+built with `--profile-ring`, go on to a ring in device memory. With no room,
+rows are dropped and counted (`LOST`); a simulator built with `--profile-stall`
+holds the target instead.
+
+No read of these registers has a side effect: a card's control path may read
+more than the register asked for (T2's did: a read of `PROF_STATUS` read the
+rest of its 16-byte window, `PROF_WORD_HI` too). The host reads the head word
+(`PROF_WORD_LO`, `PROF_WORD_HI`) and pops it by writing `PROF_WORDS` with the
+pops so far plus one; `foldsim_prof_drain(read, write, words, max)` in
+`shell/include/foldsim_prof.h` does so.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2000` | `PROF_INFO` | R | Bits 7:0: the simulator's tick bits (Wt). 15:8: the block's version (2: the pop by a write; version 1's read of `PROF_WORD_HI` popped, and `foldsim_prof_drain` refuses it by name). 23:16: log2 of the FIFO's words. 31:24: `0x50` (`FOLDSIM_PROF_MAGIC`). |
+| `0x2004` | `PROF_CTRL` | R/W | Bit 0: enable, the simulator samples rows. Bit 1: trace, the simulator sends its trace records (a simulator with records: `FOLDSIM_PROF_TRACE`). Reset 0. |
+| `0x2008` | `PROF_MASK` | R/W | The low Wt bits: a row is sampled at target cycle T when `((T ^ PHASE) & MASK) == 0`. Reset all ones. |
+| `0x200C` | `PROF_PHASE` | R/W | The low Wt bits. Reset 0. |
+| `0x2010` | `PROF_STATUS` | R | Bit 0: a word is in the FIFO. Bit 1: `LOST`, a row was dropped since the simulator's reset. Bits 31:8: the words in the FIFO. |
+| `0x2014` | `PROF_LOST` | R | The rows dropped since the simulator's reset. |
+| `0x2018` | `PROF_WORD_LO` | R | The FIFO's head word, low half. |
+| `0x201C` | `PROF_WORD_HI` | R | Its high half (0 while the FIFO is empty). |
+| `0x2020` | `PROF_WORDS` | R/W | Read: the words popped since the kernel's reset. Write: that count plus one pops the head word; any other value (a repeated write) pops nothing, nor does a write while the FIFO is empty. |
+| `0x2030` | `PROF_RING_CTRL` | R/W | Bit 0: on (zeroes `RING_WP` and `RING_RP`). Read bit 1: the kernel has a ring. |
+| `0x2034` | `PROF_RING_BASE_LO` | R/W | The ring's device address, low word (4 KiB aligned). |
+| `0x2038` | `PROF_RING_BASE_HI` | R/W | Its high word. |
+| `0x203C` | `PROF_RING_LOG2` | R/W | log2 of the ring's 64-bit words, 9 to 30. |
+| `0x2040` | `PROF_RING_WP` | R | Words written and acknowledged since the ring was turned on (mod 2^32). |
+| `0x2044` | `PROF_RING_RP` | R/W | Words the host has read (mod 2^32). The writer never overwrites a word not read: a full ring backs up into the FIFO. |
+| `0x2048` | `PROF_HOLD_CTRL` | R/W | Bit 0: enable, the simulator holds itself once it has started `PROF_HOLD_AT` frames (target cycles since its reset), at that frame boundary (`--hold-at`). Read bit 1: held now. Read bit 2: the kernel has the hold (`FOLDSIM_PROF_HOLD_AT`). Reset 0. |
+| `0x204C` | `PROF_HOLD_AT_LO` | R/W | The frames to hold after, low word. At or below `PROF_FRAMES` (already started): held at the next boundary. Reset 0. |
+| `0x2050` | `PROF_HOLD_AT_HI` | R/W | Its high word. |
+| `0x2054` | `PROF_FRAMES_LO` | R | The frames the simulator has started since its reset, low word (read `LO` then `HI` while it is held). |
+| `0x2058` | `PROF_FRAMES_HI` | R | Their high word. |
+| `0x205C` | `PROF_SNAP_CTRL` | R/W | Write bit 0: the readout of the simulator's state starts (`--snapshot-port`; only while held). Read bit 0: the last readout is done. Read bit 2: the kernel has the readout (`FOLDSIM_PROF_SNAP`). |
+| `0x2060` | `PROF_HIN_INFO` | R | Bits 15:0: the bits of the simulator's host values (`prof_hin`, C7; 0: none). Bit 16: LATE, sticky from the simulator's reset (`prof_hin_late`): a change moved a cycle some instance had already reached into or out of a host window. |
+| `0x2064` | `PROF_HIN_CTRL` | R/W | Write bit 0: APPLY, the staged words become the simulator's `prof_hin` at once (all bits in one host cycle). Writing it again applies the same value. Read bit 0: the staged value is the applied one. Reset 0 (both values 0). |
+| `0x2068` | `PROF_ASSERT` | R | Bit 0: an assert of the design failed (C9, `--profile-assert-stop`; the simulator's sticky `prof_assert`, from its reset). Bit 1: the kernel has it (`FOLDSIM_PROF_ASSERT`). |
+| `0x2080` + 4i | `PROF_HIN_WORD(i)` | R/W | Word i (bits 32i up) of the staged value, i < 32 (`prof_hin` is at most 1024 bits). Reads back the staged word. |
+
+Change `PROF_CTRL`, `PROF_MASK`, `PROF_PHASE` and turn the ring on only while
+the target takes no step (stopped), and the ring only with the FIFO empty.
+The kernel's reset resets the block. The ring's master is `m_axi_mem_<i>` after every other master, gated
+by the drain-then-reset like them (its bit `i` of `RST_GATES`/`RST_BUSY`; with
+direct `m_axi_hbm_<p>` ports, which have bits 24 and up, the build refuses a
+ring at `i` ≥ 24).
+
+A state snapshot (C10) is taken through this block. A simulator built with
+`--hold-at` holds itself (its `prof_hold`, which the kernel ANDs into
+`advance`) once it has started `PROF_HOLD_AT` frames: the hold is raised only
+when the frame decision stands at a frame's boundary, so the last frame has
+taken every position and the next has not started (a bubble raised mid-frame
+would stop it half way), and `PROF_FRAMES` then reads exactly `PROF_HOLD_AT`.
+Clearing the enable, or moving `PROF_HOLD_AT` on, lets it go on. A simulator
+also built with `--snapshot-port` reads its stores out while held, from a
+write of `PROF_SNAP_CTRL`, onto its own profile stream as records of kind 6
+(between the other records, never inside one; through the FIFO or the ring):
+a header {6, the source the JSON lists with `"kind": 6`, the record's number
+in the sweep, its words (at most 64), the frames started (low 20 bits)} and
+the words in `snapshot_port.json`'s order. `foldsim_profile.py snapshot`
+takes a sweep from the stream, `foldsim_snapshot.py replay` turns it into the
+design's state and replays it (`shell/include/foldsim_prof.h`:
+`foldsim_prof_hold_at`, `foldsim_prof_snap_start`; `shell/test/foldsim_snap`).
+Without the switches the simulator is unchanged and these registers read 0.
+
+Host values (C7) and the assert state (C9) are read and set through this
+block, too. A host window (`foldsim_cycles = "host"`) counts the target
+cycles in [lo, hi), where the bounds are the simulator's input `prof_hin`.
+Its layout is `foldsim_sim.json` `profile.host_inputs`: each window's `_lo`
+and `_hi` field, each a target cycle's tick bits. The host writes the value
+into `PROF_HIN_WORD`s, which only stage it, and then writes APPLY. Every bit
+reaches the simulator in the same host cycle, so a window is never half
+changed. A value applied while the target takes no step is exact. A value
+applied while it runs is exact as long as no instance had reached a cycle
+the change moves into or out of a window (the bounds of an empty window move
+no cycle). Otherwise the simulator raises LATE, and the counts of that run
+are not the design's. With `--profile-assert-stop` (needs `--bubbles`), the
+first failing assert sets `PROF_ASSERT` bit 0 (sticky until the
+simulator's reset) and holds the simulator (its `prof_hold`) from the next
+host cycle; passes already started finish, so TCYCLES may stop a few cycles
+after the failing one. The exact instance and target cycle of the first
+failure are on the stream (`foldsim_profile.py asserts --cycles`; sample
+every cycle, `PROF_MASK` 0, to have a row at it). No read of these registers has a side effect. A kernel
+whose block predates them (version 2 without them) reads 0 at their
+addresses: no host values, no assert. The host side is
+`shell/include/foldsim_prof.h`: `foldsim_prof_hin_bits`,
+`foldsim_prof_hin_put`, `foldsim_prof_hin_set`, `foldsim_prof_hin_late`
+and `foldsim_prof_assert`; the test is `shell/test/foldsim_hin` (lit
+`test/Simulation/shell-profile-host.test`).
+
+A hold is exact when the environment speculates, too (`--axi-spec=D`, spec
+groups; design D's recipe, also with `--announced-env` and `--lane-scan`).
+There an AXI port's R/AR/AW/W inputs for target cycle t are offered before
+the fires of the D cycles before are known: each token holds a value for
+every combination of those fires (2^D lanes), and the simulator loads the lane
+its own committed fires select. So at a hold of F frames the tokens of frames
+after F may already sit in its input queues (`<input>_held`, at II 2 two
+frames' worth), carrying values of fires that never happen beside the one
+that will. None of that is target state:
+- the queues belong to the sequencer, not to the target, and the snapshot
+  map does not name them;
+- a frame's value is loaded only when the frame starts, and the hold starts
+  no frame after F;
+- the lane a frame loads is chosen by that frame's own committed fires.
+So the state at F is the design's, and the run after the hold continues as if
+there had been none. `test/Simulation/static-snapshot-spec.test` checks this
+end to end, under stalls, bubbles, late answers and missing announcements, at
+several F. The harness's environment speculates as the kernel's endpoints do
+(`foldsim_replay.cpp` `+spec`, from `<out>/snapshot_spec.json`, written with
+the snapshot switches). One combination is refused: `--snapshot-restore`
+with spec groups ([limitations.md](limitations.md) section 10).
+
+#### Trace records on the stream (C6) and their compact form (C6c)
+
+A design that marks trace records (`foldsim_kind = "trace"` / `"field:<record>"`,
+or a tap file's `[[trace]]`) has a source a record a copy
+(`foldsim_sim.json` `profile.traces`). While `PROF_CTRL` bit 1 is set, each
+instance's state pass in which the record's valid holds queues the record
+(`--trace-depth` entries a source), and a wrap mark when the instance's
+target cycle wraps (T = 0), so the host counts the wraps.
+
+**Full form (kind 2, v1).** A header {kind 2 [63:60], source [59:48],
+instance [47:28], bit 27: entries of this source were dropped before this
+one, payload words [26:20], T [19:0] = the record's target cycle + 1 modulo
+2^Wt} and the payload words (the fields from bit 0, least significant word
+first); a mark is the header alone at T = 0.
+
+**Compact form (kind 7, `foldsim --trace-compact`).** A user switch; without
+it the simulator and the stream are v1's, byte for byte. A source's records
+leave in batches: a batch is a bit string, most significant bit first, over
+whole 64-bit words:
+
+    header  kind 7 (4 bits), source (12), lost (1), key (K)
+    slot    1, record (1: a record, 0: a wrap mark), difference (D, signed), payload (P)   -- a record each
+    end     0, then zeros to the word's end
+
+The key is {T, instance} (T << (K - Wt) | instance, K = Wt + the bits of the
+copy's instance index). The header holds the first record's key (its slot's
+difference is 0); each later slot's key is the one before plus its
+difference, modulo 2^K: the target cycle and the instance are implied by the
+order of the fold's state passes (consecutive instances, then the next
+cycle, are a difference of 1). The JSON gives each compact source's
+`compact` {`key_bits` K, `delta_bits` D, `slot_bits` 2 + D + P} and
+`profile.trace_batch`. D is `--trace-delta-bits` (default 8), at most K and
+at most 62 - P; a source whose record has more than 61 payload bits keeps
+the full form (named in the build's log). The drain reads one entry a host
+cycle into a shared packer and puts out at most one word a host cycle, so a
+batch's records cost (2 + D + P) / 64 words each instead of
+1 + ceil(P / 64).
+
+A batch ends, and the next entry starts a new one with its key in full, when
+the entry was preceded by a loss (its header's lost bit: the loss is placed
+exactly), when its difference does not fit D bits, when the source's queue
+is momentarily empty, or after `--trace-batch` records (default 16; the
+other sources wait at most that long for the stream). Every batch is
+self-contained: no decoding state crosses a batch, so the resynchronisation
+is at every batch. Words are never lost after the drain (the FIFO and the
+ring hold the simulator back by `prof_ready`), so a lost entry (a full
+queue without `--profile-stall`) costs only its own record; as in v1, the
+records after it are dated modulo 2^Wt only (a dropped wrap mark would make
+the epoch unknowable), which `foldsim_trace.py decode` refuses by name
+unless `--lossy`.
+
+`foldsim_trace.py decode` and `prints`, and `foldsim_profile.py` (its
+records walk a batch as one record by the JSON's layout), read both forms;
+decoding the compact stream gives exactly the rows of the full one.
+
+What it costs and saves (development measurements, Verilator and Beacon versal
+unrouted): on a chain of N leaves with a 48-bit record every cycle a leaf and a
+sparse 32-bit one, the stream's words a target cycle fall from 9.0 / 18.0 / 36.0
+to 5.9 / 9.5 / 18.2 at N = 4 / 8 / 16 (at N = 1 the records leave one a batch,
+2 words each, as in v1); II and block RAM are unchanged, the packer costs about
+300 to 430 LUTs and 160 flip-flops, and about 20 LUTs more a compact source.
+The drain still reads one record a host cycle, so a target cycle costs at
+least as many host cycles as it has records. Not done: holding a batch open
+for records yet to come (batches of one when the stream is not the bound),
+and records over 61 payload bits in batches (they keep the full form).
 
 ## The memory endpoint
 

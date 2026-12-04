@@ -1,0 +1,103 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE's stream out of the kernel: the simulator's profile ports
+# (foldsim --profile; foldsim_sim.vh FOLDSIM_PROF_TICK_BITS) on the kernel's
+# profile registers (shell/rtl/foldsim_prof.sv, FOLDSIM_REG_PROF_*: the
+# settings and a FIFO of the stream's words, from 0x2000 of the control
+# port), end to end in the emulated kernel (shell/emul: the kernel's top, the
+# shell and the simulator in Verilator; a host program on its control port,
+# shell/test/foldsim_prof, through shell/include/foldsim_prof.h). Plain
+# FoldSim.
+#
+# The target is prof_kernel/kern.sv around Inputs/prof_kernel/prof_chain.sv, a
+# chain of four leaves with observers written by hand (an accumulator and a
+# high-water mark in each leaf, an accumulator in the top). Two runs, each
+# from the simulator's reset (the kernel's; the second after the kernel's
+# reset again, with words left in the FIFO): the target finishes its reset
+# (the control endpoint's 64 cycles), is stopped at its target cycle c0, the
+# sampling set (mask 15: a period of 16 target cycles, phase 0, enable), the
+# start command queued and the target let run, the words drained while it
+# runs; after the run it is stopped at c1 and the rest drained into
+# profile<r>.bin. The reference (tb_prof_kern.sv) runs the RTL for the same
+# target cycles -- T counts the simulator's target cycles from its reset, the
+# endpoint's reset cycles included, and TCYCLES, as the target stops, gives
+# them: 64 reset cycles, idle cycles to c0, the start at c0 + 1 (the endpoint
+# gives cycle c0 with no command and pops the start as it finishes it), the
+# run, idle cycles to c1 -- and prints the observers at each sampled T as
+# `foldsim_profile.py decode --raw` prints the stream. The stream's rows equal
+# the reference's, but for the cuts of the two cycles the simulator was
+# stopped in while a setting changed or the stream ended (T = c0 + 1, c1 + 1:
+# it may have taken some instances' state passes of them, those before it
+# waits for the endpoint's tokens): there its rows are some of the
+# reference's. And:
+# PROF_INFO's fields, the settings' reset values, no row lost, PROF_WORDS
+# the words read, a pop of the empty FIFO 0 and not counted, the FIFO empty
+# after the kernel's reset.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/pk --static --profile --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/pk.log 2>&1
+# RUN: FileCheck %s --check-prefix=VH < %t/pk/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/pk -o %t/pk/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/pk -o %t/pk/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/pk -o %t/pk/kernel_srcs.f
+# RUN: FileCheck %s --check-prefix=SRCS < %t/pk/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/pk/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1" --Mdir %t/pk/obj -o ../host > %t/pk/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/pk/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/pk/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -I%t/pk -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/pk/ref > %t/pk/ref.log 2>&1
+# RUN: %t/pk/host %t/pk 2>&1 | FileCheck %s
+# RUN: %t/pk/ref/Vtb +run=%t/pk/run1.txt +out=%t/pk/ref1 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pk/foldsim_sim.json %t/pk/profile1.bin -o %t/pk/sim1.csv
+# RUN: env LC_ALL=C sort %t/pk/ref1.csv > %t/pk/ref1.s
+# RUN: env LC_ALL=C sort %t/pk/ref1_edge.csv > %t/pk/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/pk/sim1.csv %t/pk/edge1.s | cmp %t/pk/ref1.s -
+# RUN: env LC_ALL=C sort %t/pk/ref1.csv %t/pk/ref1_edge.csv | env LC_ALL=C comm -23 %t/pk/sim1.csv - | count 0
+# RUN: test -s %t/pk/ref1.s
+# RUN: %t/pk/ref/Vtb +run=%t/pk/run2.txt +out=%t/pk/ref2 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pk/foldsim_sim.json %t/pk/profile2.bin -o %t/pk/sim2.csv
+# RUN: env LC_ALL=C sort %t/pk/ref2.csv > %t/pk/ref2.s
+# RUN: env LC_ALL=C sort %t/pk/ref2_edge.csv > %t/pk/edge2.s
+# RUN: env LC_ALL=C comm -23 %t/pk/sim2.csv %t/pk/edge2.s | cmp %t/pk/ref2.s -
+# RUN: env LC_ALL=C sort %t/pk/ref2.csv %t/pk/ref2_edge.csv | env LC_ALL=C comm -23 %t/pk/sim2.csv - | count 0
+# RUN: test -s %t/pk/ref2.s
+# The unwrapped totals decode from the kernel's stream.
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/pk/foldsim_sim.json %t/pk/profile1.bin | FileCheck %s --check-prefix=CSV
+#
+# A cut at the cycle the sampling was set in (--edge: the phase c0 + 1).
+# RUN: mkdir -p %t/ph
+# RUN: %t/pk/host %t/ph --edge 2>&1 | FileCheck %s --check-prefix=PHASE
+# RUN: %t/pk/ref/Vtb +run=%t/ph/run1.txt +out=%t/ph/ref1 | FileCheck %s --check-prefix=RTL
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/pk/foldsim_sim.json %t/ph/profile1.bin -o %t/ph/sim1.csv
+# RUN: env LC_ALL=C sort %t/ph/ref1.csv > %t/ph/ref1.s
+# RUN: env LC_ALL=C sort %t/ph/ref1_edge.csv > %t/ph/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/ph/sim1.csv %t/ph/edge1.s | cmp %t/ph/ref1.s -
+# RUN: env LC_ALL=C sort %t/ph/ref1.csv %t/ph/ref1_edge.csv | env LC_ALL=C comm -23 %t/ph/sim1.csv - | count 0
+# RUN: test -s %t/ph/edge1.s
+#
+# Without --profile nothing of it: no FOLDSIM_PROF_* in the header, no
+# `profile` in the JSON, neither the profile registers nor the control port's
+# split in the kernel's sources or its top.
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/plain --static --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/plain.log 2>&1
+# RUN: FileCheck %s --check-prefix=PLAIN < %t/plain/foldsim_sim.vh
+# RUN: not grep -q '"profile"' %t/plain/foldsim_sim.json
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/plain -o %t/plain/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/plain -o %t/plain/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/plain -o %t/plain/kernel_srcs.f
+# RUN: not grep -q 'foldsim_prof\|foldsim_axil_split' %t/plain/kernel_srcs.f
+# RUN: %verilator -E -P -DSIMULATION -f %t/plain/kernel_srcs.f --top-module foldsim_afu > %t/plain/top.E
+# RUN: not grep -q 'prof_\|foldsim_axil_split\|ctl_awvalid' %t/plain/top.E
+#
+# VH: `define FOLDSIM_PROF_TICK_BITS 16
+# SRCS: foldsim_axil_split.sv
+# SRCS-NEXT: foldsim_prof.sv
+# CHECK: profile: tick bits 16, version 2, FIFO 2^10 words, CTRL 0, MASK 0xffff, PHASE 0
+# CHECK-NEXT: after the kernel's reset: words in the FIFO 0, status 0x00000000, PROF_WORDS 0, CTRL 0, MASK 0xffff, PHASE 0
+# CHECK-NEXT: run 1: target cycles {{[0-9]+}} to {{[0-9]+}}, go at {{[0-9]+}}; [[W1:[0-9]+]] words ({{[1-9][0-9]*}} drained while running), PROF_WORDS [[W1]], popped [[W1]], lost 0; empty WORD_HI 0x0
+# CHECK-NEXT: before the reset: words in the FIFO some
+# CHECK-NEXT: after the kernel's reset: words in the FIFO 0, status 0x00000000, PROF_WORDS 0, CTRL 0, MASK 0xffff, PHASE 0
+# CHECK-NEXT: run 2: target cycles {{[0-9]+}} to {{[0-9]+}}, go at {{[0-9]+}}; [[W2:[0-9]+]] words ({{[1-9][0-9]*}} drained while running), PROF_WORDS [[W2]], popped [[W2]], lost 0; empty WORD_HI 0x0
+# CHECK-NEXT: PASSED
+# RTL: RTL: {{[0-9]+}} target cycles, go at {{[0-9]+}}, sum {{[0-9a-f]+}}
+# PHASE: run 1: target cycles {{[0-9]+}} to {{[0-9]+}}, go at {{[0-9]+}}; {{[0-9]+}} words
+# PHASE: PASSED
+# CSV: config,target_cycle,class,copy,instance,path,label,kind,value
+# CSV-DAG: -,{{[0-9]+}},Kern_model,Kern_model,logic,core,odd,acc,{{[0-9]+}}
+# CSV-DAG: -,{{[0-9]+}},Leaf,Leaf,core/g_0.l,,big,acc,{{[0-9]+}}
+# PLAIN-NOT: FOLDSIM_PROF

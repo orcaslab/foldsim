@@ -1,0 +1,100 @@
+# REQUIRES: verilator, profile
+# The fold's `shared` store form (C10-D): a register of a class folded in rings (copies at two instances) that no
+# instance writes, one register for every instance. No design reaches it through the front end (a register never
+# written is made a constant there), so the models are cut from snapshot_shared/top.sv (--models-only) and edited
+# at the MLIR level: Leaf's k, k <= en ? d : k with en tied to 0 at every instance, made k <= k (what it is at
+# en = 0, so the edited models are the design's); the fold then takes them (--models).
+# - snapshot_map.json: k is `shared` in both copies (r a ring).
+# - The simulator's canonicalization makes the one register a constant (0, as it has no preset), so no store
+#   holds it: the readout port reads none (READOUT-MATCH of the rest), and the snapshot gives each instance's k
+#   as the constant the map says ("value"; its bits, "runs of bits").
+# - foldsim_snapshot.py check against the design itself (Verilator, its state from 0 as the check's runs are):
+#   held at 2 F under stalls and bubbles, STATE-MATCH, REPLAY-MATCH, end STATE-MATCH; the readout port's and the
+#   back door's (--snapshot) alike.
+# - A control that k is compared: the design's state at F with one instance's k changed differs (DIFFERS ... k).
+# - --models needs --static, and no choice made of the cut models (--copies auto).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_shared
+# RUN: foldsim --srcs top.f --top Top --out %t/cut --static --bubbles --copies Leaf:2 --models-only Leaf > %t/cut.log 2>&1
+# RUN: FileCheck %s --check-prefix=CUT < %t/cut/models.mlir
+# RUN: sed -E 's/%%k = seq\.firreg %%[0-9]+ clock/%%k = seq.firreg %%k clock/' %t/cut/models.mlir > %t/held.mlir
+# RUN: FileCheck %s --check-prefix=HELD < %t/held.mlir
+#
+# The readout port.
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --bubbles --copies Leaf:2 --snapshot-port --models %t/held.mlir Leaf > %t/p.log 2>&1
+# RUN: FileCheck %s --check-prefix=MAP < %t/p/snapshot_map.json
+# RUN: FileCheck %s --check-prefix=LAYOUT < %t/p/snapshot_port.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/p --work %t/p/w --verilator %verilator --at 40,150 --window 40 --cycles 200 --seed 9 --stall 25 --bubble 25 top.sv | FileCheck %s --check-prefixes=CHECK,PORT
+# RUN: sed 's/^R g\[2\]\.l\.k 00$/R g[2].l.k 5a/' %t/p/w/ref_40.txt > %t/ref_40_k.txt
+# RUN: not python3 %foldsim_tools/foldsim_snapshot.py compare %t/p/w/snap_40.txt %t/ref_40_k.txt | FileCheck %s --check-prefix=CONTROL
+#
+# The back door.
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --bubbles --copies Leaf:2 --snapshot --models %t/held.mlir Leaf > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=MAP < %t/b/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/b --work %t/b/w --verilator %verilator --at 40,150 --window 40 --cycles 200 --seed 10 --stall 25 --bubble 25 top.sv | FileCheck %s
+#
+# A preset (PRESET: k = 8'h5a, the models' `preset 90`): the fold makes k that constant at every instance (no
+# store: one would start at 0), the map gives it ("value"), and the snapshot's k is it. The design's own run,
+# its initial value honoured and nothing loaded, is the check's (cmp own.trace ref.trace) and the simulator's;
+# the design without it (0) is not (the control: before the fold kept the preset, the simulator's k was 0).
+# RUN: foldsim --srcs top.f --top Top --out %t/pcut --static --bubbles --copies Leaf:2 --define PRESET --models-only Leaf > %t/pcut.log 2>&1
+# RUN: FileCheck %s --check-prefix=PCUT < %t/pcut/models.mlir
+# RUN: sed -E 's/%%k = seq\.firreg %%[0-9]+ clock %%clk preset 90/%%k = seq.firreg %%k clock %%clk preset 90/' %t/pcut/models.mlir > %t/pheld.mlir
+# RUN: FileCheck %s --check-prefix=PHELD < %t/pheld.mlir
+# RUN: foldsim --srcs top.f --top Top --out %t/q --static --bubbles --copies Leaf:2 --snapshot-port --define PRESET --models %t/pheld.mlir Leaf > %t/q.log 2>&1
+# RUN: FileCheck %s --check-prefix=PMAP < %t/q/snapshot_map.json
+# RUN: FileCheck %s --check-prefix=PSIM < %t/q/foldsim_sim.mlir
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/q --work %t/q/w --verilator %verilator --define PRESET --at 40,150 --window 40 --cycles 200 --seed 11 --stall 25 --bubble 25 top.sv | FileCheck %s --check-prefixes=CHECK,PORT
+# RUN: grep -c '^R g\[.\]\.l\.k 5a$' %t/q/w/ref_40.txt | FileCheck %s --check-prefix=FOUR
+# RUN: %t/q/w/ref/replay +top=Top +ins=x:8 +outs=y:8 +clock=clk +stim=%t/q/w/stim.hex +verilator+rand+reset+0 +from=0 +cycles=200 +trace=%t/q/own.trace > /dev/null
+# RUN: cmp %t/q/own.trace %t/q/w/ref.trace
+# RUN: cmp %t/q/w/sim.trace %t/q/w/ref.trace
+# RUN: %t/p/w/ref/replay +top=Top +ins=x:8 +outs=y:8 +clock=clk +stim=%t/q/w/stim.hex +verilator+rand+reset+0 +from=0 +cycles=200 +trace=%t/q/zero.trace > /dev/null
+# RUN: not cmp -s %t/q/zero.trace %t/q/w/sim.trace
+#
+# RUN: not foldsim --srcs top.f --top Top --out %t/x --models %t/held.mlir Leaf 2>&1 | FileCheck %s --check-prefix=STATIC
+# RUN: not foldsim --srcs top.f --top Top --out %t/y --static --copies auto --models %t/held.mlir Leaf 2>&1 | FileCheck %s --check-prefix=AUTO
+#
+# PCUT: %k = seq.firreg %{{[0-9]+}} clock %clk preset 90 : i8
+# PHELD: %k = seq.firreg %k clock %clk preset 90 : i8
+# PMAP: "form": "shared"
+# PMAP-NEXT: "kind": "register"
+# PMAP-NEXT: "name": "k"
+# PMAP-NEXT: "value": "5A"
+# PMAP: "form": "shared"
+# PMAP-NEXT: "kind": "register"
+# PMAP-NEXT: "name": "k"
+# PMAP-NEXT: "value": "5A"
+# PSIM-LABEL: hw.module @Leaf_static(
+# PSIM: hw.constant 90 : i8
+# PSIM-NOT: %k = seq.firreg
+# PSIM-LABEL: hw.module @Leaf_copy1_static(
+# PSIM: hw.constant 90 : i8
+# FOUR: 4
+# CUT: %k = seq.firreg %{{[0-9]+}} clock %clk : i8
+# HELD: %k = seq.firreg %k clock %clk : i8
+# MAP: "class": "Leaf"
+# MAP-NEXT: "copy_of": "Leaf"
+# MAP: "form": "shared"
+# MAP-NEXT: "kind": "register"
+# MAP-NEXT: "name": "k"
+# MAP-NEXT: "value": "0"
+# MAP: "form": "ring"
+# MAP: "class": "Leaf_copy1"
+# MAP: "form": "shared"
+# MAP-NEXT: "kind": "register"
+# MAP-NEXT: "name": "k"
+# MAP-NEXT: "value": "0"
+# LAYOUT-NOT: "name": "k"
+# PORT: at 40: READOUT-MATCH 4 values
+# CHECK: at 40: STATE-MATCH 4 registers, 0 memory words, 32 runs of bits
+# CHECK-NEXT: at 40: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 40: end: STATE-MATCH 4 registers, 0 memory words, 32 runs of bits
+# PORT: at 150: READOUT-MATCH 4 values
+# CHECK: at 150: STATE-MATCH 4 registers, 0 memory words, 32 runs of bits
+# CHECK-NEXT: at 150: REPLAY-MATCH 40 cycles
+# CHECK-NEXT: at 150: end: STATE-MATCH 4 registers, 0 memory words, 32 runs of bits
+# CHECK-NOT: {{MISMATCH|REFUSED}}
+# CONTROL: DIFFERS g[2].l.k
+# CONTROL: STATE-MISMATCH
+# STATIC: --models needs --static
+# AUTO: --models with a choice made of the cut models

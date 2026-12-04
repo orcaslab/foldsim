@@ -1,0 +1,122 @@
+# REQUIRES: verilator, profile
+# State restore (C10, the write path): `--snapshot-restore`. The simulator
+# gains a write engine (foldsim-snapshot-restore: every store of target state
+# the fold's map names, the readout's order, written from 64-bit words while
+# it is held) and the design a hold input (foldsim-restore-prime: a target
+# cycle with restore_prime at 1 keeps every register and memory). For each F,
+# foldsim_snapshot.py check --restore: run A (unbroken, stalls and bubbles at
+# random) is held after F cycles and read out (--snapshot-port: the words are
+# the back door's, READOUT-MATCH; the state is the design's own, STATE-MATCH);
+# that state (the design's names) is turned back into the engine's words
+# (foldsim_snapshot.py restore: the words are the readout's where the state
+# gives them); run B, a fresh simulator held after its reset, takes them,
+# runs the hold cycle (its outputs discarded: in it the simulator computes
+# what it keeps between frames -- early links, early output tokens -- from
+# the restored state) and is released at F: its outputs of F..T-1 are A's
+# (RESTORE-MATCH) and its state after T cycles is A's and the design's own
+# (end: SAME-STATE, STATE-MATCH). The same from the design's own dump at F
+# (the unfolded design in Verilator, projected onto the snapshot's elements),
+# but where a folded pipeline holds results on the way (refused by name: they
+# are its layers before the last through their logic, not values of the
+# dump). Shapes: one class; rings (copies at two instances, zero-latency
+# links and chains); interleaved copies; two classes, one inside the other,
+# flat and nested with modulo; folded pipelines (one stalled by a signal
+# that is no register, one gated by a chain of valids); a memory in banks.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_mix
+# RUN: foldsim --srcs top.f --top Top --out %t/n4 --static --bubbles --snapshot-port --snapshot-restore Cell > %t/n4.log 2>&1
+# RUN: FileCheck %s --check-prefix=LAYOUT < %t/n4/snapshot_restore.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --gen %t/n4 --work %t/n4/w --verilator %verilator --at 1,137,333 --window 50 --cycles 400 --seed 3 --stall 20 --bubble 20 --reset rst:5 top.sv | FileCheck %s --check-prefix=MIX
+# RUN: foldsim --srcs top.f --top Top --out %t/n7c3 --static --bubbles --snapshot-port --snapshot-restore --define N=7 --copies Cell:3 --zero-latency-links --zero-latency-chains Cell > %t/n7c3.log 2>&1
+# RUN: FileCheck %s --check-prefix=RING < %t/n7c3/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --gen %t/n7c3 --work %t/n7c3/w --verilator %verilator --define N=7 --at 3,77 --window 40 --cycles 200 --seed 8 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n9c4 --static --bubbles --snapshot-port --snapshot-restore --define N=9 --copies Cell:4 --interleave-copies Cell > %t/n9c4.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --gen %t/n9c4 --work %t/n9c4/w --verilator %verilator --define N=9 --at 3,77 --window 40 --cycles 200 --seed 9 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n5acc --static --bubbles --snapshot-port --snapshot-restore --define N=5 Cell Acc > %t/n5acc.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --gen %t/n5acc --work %t/n5acc/w --verilator %verilator --define N=5 --at 3,77 --window 40 --cycles 200 --seed 10 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n6nc --static --bubbles --snapshot-port --snapshot-restore --define N=6 --nest --modulo --copies Acc:3 Cell Acc > %t/n6nc.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --gen %t/n6nc --work %t/n6nc/w --verilator %verilator --define N=6 --at 3,77 --window 40 --cycles 200 --seed 11 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# Folded pipelines: their stores and slots are written (the results on the
+# way from the snapshot's F lines, the slot at 0); the hold cycle does not
+# move them (the hold is in their enables: the map drops it from the terms).
+# Their words are not the readout's (written at slot 0, the readout's at the
+# slot it had: the same results in other rows): `restore words` compares the
+# others; the run (RESTORE-MATCH, SAME-STATE) checks them.
+# RUN: cd %S/../Driver/Inputs/snapshot_pipe
+# RUN: foldsim --srcs top.f --top Top --out %t/p4 --static --bubbles --snapshot-port --snapshot-restore Stage > %t/p4.log 2>&1
+# RUN: FileCheck %s --check-prefix=PIPE < %t/p4/snapshot_map.json
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --gen %t/p4 --work %t/p4/w --verilator %verilator --at 60,131,250 --window 45 --cycles 300 --seed 5 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=PIPES
+# RUN: foldsim --srcs top.f --top Top --out %t/p5c --static --bubbles --snapshot-port --snapshot-restore --define N=5 --define S=6 --copies Stage:2 Stage > %t/p5c.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --gen %t/p5c --work %t/p5c/w --verilator %verilator --define N=5 --define S=6 --at 60,131 --window 45 --cycles 300 --seed 9 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=PIPES
+# RUN: cd %S/../Driver/Inputs/snapshot_bank
+# RUN: foldsim --srcs top.f --top Top --out %t/b16 --static --bubbles --snapshot-port --snapshot-restore Leaf > %t/b16.log 2>&1
+# RUN: grep -c "_b3 = seq.firmem" %t/b16/foldsim_sim.mlir
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --restore --gen %t/b16 --work %t/b16/w --verilator %verilator --at 40,150 --window 40 --cycles 200 --seed 15 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=BANK
+# LAYOUT: "elements"
+# RING: "form": "ring"
+# PIPE-DAG: "gated": true
+# PIPE-DAG: "gated": false
+# PIPE-DAG: "form": "fold-store"
+# MIX: at 1: READOUT-MATCH
+# MIX-NEXT: at 1: STATE-MATCH 33 registers, 80 memory words
+# MIX-NEXT: at 1: REPLAY-MATCH 50 cycles
+# MIX-NEXT: at 1: end: STATE-MATCH
+# MIX-NEXT: at 1: restore words: MATCH
+# MIX-NEXT: at 1: restore from the snapshot: RESTORE-MATCH 399 cycles
+# MIX-NEXT: at 1: restore from the snapshot: end: SAME-STATE, STATE-MATCH 33 registers, 80 memory words
+# MIX-NEXT: at 1: restore from the design: RESTORE-MATCH 399 cycles
+# MIX-NEXT: at 1: restore from the design: end: SAME-STATE, STATE-MATCH
+# MIX: at 137: restore from the snapshot: RESTORE-MATCH 263 cycles
+# MIX-NEXT: at 137: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# MIX-NEXT: at 137: restore from the design: RESTORE-MATCH 263 cycles
+# MIX-NEXT: at 137: restore from the design: end: SAME-STATE, STATE-MATCH
+# MIX: at 333: restore from the snapshot: RESTORE-MATCH 67 cycles
+# MIX-NEXT: at 333: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# MIX-NEXT: at 333: restore from the design: RESTORE-MATCH 67 cycles
+# MIX-NEXT: at 333: restore from the design: end: SAME-STATE, STATE-MATCH
+# MIX-NOT: MISMATCH
+# MIX-NOT: DIFFER
+# MIX-NOT: REFUSED
+# TWO: at 3: READOUT-MATCH
+# TWO-NEXT: at 3: STATE-MATCH
+# TWO-NEXT: at 3: REPLAY-MATCH 40 cycles
+# TWO-NEXT: at 3: end: STATE-MATCH
+# TWO-NEXT: at 3: restore words: MATCH
+# TWO-NEXT: at 3: restore from the snapshot: RESTORE-MATCH
+# TWO-NEXT: at 3: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# TWO-NEXT: at 3: restore from the design: RESTORE-MATCH
+# TWO-NEXT: at 3: restore from the design: end: SAME-STATE, STATE-MATCH
+# TWO: at 77: restore from the snapshot: RESTORE-MATCH
+# TWO-NEXT: at 77: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# TWO-NEXT: at 77: restore from the design: RESTORE-MATCH
+# TWO-NEXT: at 77: restore from the design: end: SAME-STATE, STATE-MATCH
+# TWO-NOT: MISMATCH
+# TWO-NOT: DIFFER
+# TWO-NOT: REFUSED
+# BANK: at 40: READOUT-MATCH 288 values
+# BANK-NEXT: at 40: STATE-MATCH 32 registers, 256 memory words
+# BANK-NEXT: at 40: REPLAY-MATCH 40 cycles
+# BANK-NEXT: at 40: end: STATE-MATCH
+# BANK-NEXT: at 40: restore words: MATCH 288 of 288
+# BANK-NEXT: at 40: restore from the snapshot: RESTORE-MATCH 160 cycles
+# BANK-NEXT: at 40: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# BANK-NEXT: at 40: restore from the design: RESTORE-MATCH 160 cycles
+# BANK-NEXT: at 40: restore from the design: end: SAME-STATE, STATE-MATCH
+# BANK: at 150: restore from the snapshot: RESTORE-MATCH 50 cycles
+# BANK-NEXT: at 150: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# BANK-NEXT: at 150: restore from the design: RESTORE-MATCH 50 cycles
+# BANK-NEXT: at 150: restore from the design: end: SAME-STATE, STATE-MATCH
+# BANK-NOT: MISMATCH
+# BANK-NOT: DIFFER
+# BANK-NOT: REFUSED
+# PIPES: at 60: READOUT-MATCH
+# PIPES-NEXT: at 60: STATE-MATCH
+# PIPES-NEXT: at 60: REPLAY-MATCH 45 cycles
+# PIPES-NEXT: at 60: end: STATE-MATCH
+# PIPES-NEXT: at 60: restore from the design: REFUSED: a folded pipeline's results on the way
+# PIPES-NEXT: at 60: restore words: MATCH
+# PIPES-NEXT: at 60: restore from the snapshot: RESTORE-MATCH 240 cycles
+# PIPES-NEXT: at 60: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# PIPES: at 131: restore from the snapshot: RESTORE-MATCH 169 cycles
+# PIPES-NEXT: at 131: restore from the snapshot: end: SAME-STATE, STATE-MATCH
+# PIPES-NOT: MISMATCH
+# PIPES-NOT: DIFFER

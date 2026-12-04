@@ -1,0 +1,33 @@
+# REQUIRES: profile
+# FOLDSIM_PROFILE C9 (c): --profile-prints makes each print a record (foldsim-profile-covers{prints}: the message
+# to <out>/profile_prints.json, joined to the trace sources in foldsim_sim.json); refused by name: a real or a
+# string format, an argument of $time (%m is the host's: shell-print.test). Without the switch prints are dropped: no trace record, no
+# profile_prints.json (an earlier build's removed).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/Inputs/print/top.sv --top Top --out %t/on --static --profile --profile-prints Leaf > %t/on.log 2>&1
+# RUN: FileCheck %s < %t/on/profile_prints.json
+# CHECK-DAG: "module": "Leaf"
+# CHECK-DAG: "record": "prt0"
+# CHECK-DAG: "task": "display"
+# CHECK-DAG: "fmt": "d"
+# CHECK-DAG: "task": "fwrite"
+# CHECK-DAG: "fd"
+# CHECK-DAG: "module": "Top"
+# RUN: python3 -c "import json,sys; p=json.load(open(sys.argv[1]))['profile']; print(sorted((t['class'], t['record'], 'print' in t) for t in p['traces']))" %t/on/foldsim_sim.json | FileCheck %s --check-prefix=JOIN
+# JOIN: [('Leaf', 'prt0', True), ('Leaf', 'prt1', True), ('Leaf', 'prt2', True), ('Leaf', 'prt3', True), ('Leaf', 'prt4', True), ('Top_model', 'prt5', True)]
+# (The switch off: Driver/Inputs/assert, whose asserts are observers and whose leaf has a $display.)
+# RUN: foldsim --src %S/Inputs/assert/top.sv --top Top --out %t/as --static --profile --profile-prints Leaf > %t/as.log 2>&1
+# RUN: test -s %t/as/profile_prints.json
+# RUN: foldsim --src %S/Inputs/assert/top.sv --top Top --out %t/as --static --profile Leaf > %t/off.log 2>&1
+# RUN: not test -e %t/as/profile_prints.json
+# RUN: python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['profile'].get('traces', [])))" %t/as/foldsim_sim.json | FileCheck %s --check-prefix=NONE
+# NONE: 0
+# RUN: not foldsim --src %S/Inputs/print/top.sv --define REFUSE --top Top --out %t/ref --static --profile --profile-prints Leaf > %t/ref.log 2>&1
+# RUN: FileCheck %s --check-prefix=REFUSE < %t/ref.log
+# REFUSE: a format of 'moore.fmt.real' (a real or a string: not in a print record)
+# RUN: not foldsim --src %S/Inputs/print/top.sv --define REFUSE_WIDTH --top Top --out %t/refw --static --profile --profile-prints Leaf > %t/refw.log 2>&1
+# RUN: FileCheck %s --check-prefix=REFUSEW < %t/refw.log
+# REFUSEW: a decimal with a width (%5d) whose specifier is not in one string literal
+# RUN: not foldsim --src %S/Inputs/print/top.sv --define REFUSE_LEFT --top Top --out %t/refl --static --profile --profile-prints Leaf > %t/refl.log 2>&1
+# RUN: FileCheck %s --check-prefix=REFUSEL < %t/refl.log
+# REFUSEL: a left-aligned field (%-) with another print after it in the procedure

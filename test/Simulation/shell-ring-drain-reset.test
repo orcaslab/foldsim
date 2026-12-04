@@ -1,0 +1,47 @@
+# REQUIRES: verilator, profile
+# The kernel's drain-then-reset (foldsim_afu_reset) with the profile ring's writes in flight (C6 --profile-ring: the
+# ring master, m_axi_mem_<i> after every other, behind a foldsim_axi_drain gate like the rest). shell-print.test's
+# kernel and host; the host runs the target once (the stream through a ring of 2^9 words, run 1), then lets it run
+# again with the stream and the ring on and nothing drained, and writes RST_CTRL GO after 0 or 1 status reads
+# (foldsim_prof_host --drain-reset K), while the ring master is still writing (its write pointer at the go is past
+# run 1's end and short of a full ring: writes moving, not stalled on a full ring). The sequence must end DONE, not
+# REFUSED and not DIRTY, and the run after it (run 2, from the kernel's reset) must be exact: lost 0, and its prints
+# equal Verilator's for the RTL per cycle and instance, as run 1's (shell-print.test.py).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/st --static --profile --profile-stall --bubbles --profile-ring --profile-prints --define PRINT --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/st.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/st -o %t/st/kernel_srcs.f
+# The ring master is gated: its drain gate is in the AFU, and the drain gate's files are in the kernel's sources.
+# RUN: FileCheck %s --check-prefix=AFU < %t/st/foldsim_afu.sv
+# RUN: FileCheck %s --check-prefix=SRCS < %t/st/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/st/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_PROF_RING_MASTERS=1" --Mdir %t/st/obj -o ../host > %t/st/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/st/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/st/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DPRINT -I%t/st -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/st/ref > %t/st/ref.log 2>&1
+# RUN: mkdir -p %t/k0 %t/k1
+# RUN: %t/st/host %t/k0 --mask 0 --trace --ring 9 --drain-reset 0 > %t/k0.txt 2>&1
+# RUN: %t/st/host %t/k1 --mask 0 --trace --ring 9 --drain-reset 1 > %t/k1.txt 2>&1
+# RUN: FileCheck %s < %t/k0.txt
+# RUN: FileCheck %s < %t/k1.txt
+# RUN: python3 -c "import re,sys; t=open(sys.argv[1]).read()+open(sys.argv[2]).read(); e=[int(x) for x in re.findall(r'run 1: ring .* WP (\d+)', t)]; g=[int(x) for x in re.findall(r'WP (\d+) at the go', t)]; print('IN FLIGHT' if len(g) == 2 and all(a < b < a + 512 for a, b in zip(e, g)) else f'NOT IN FLIGHT {e} {g}')" %t/k0.txt %t/k1.txt | FileCheck %s --check-prefix=FLIGHT
+# RUN: %t/st/ref/Vtb +run=%t/k0/run2.txt +out=%t/k0/ref2 > %t/k0/ref2.txt
+# RUN: %foldsim_tools/foldsim_trace.py prints --start-run %t/k0/run2.txt --scope tb.target --rename 'g_(\d+)=g[\1]' --json %t/st/foldsim_sim.json %t/k0/profile2.bin -o %t/k0/prints2.csv
+# RUN: python3 %S/shell-print.test.py %t/k0/ref2.txt %t/k0/prints2.csv %t/k0/run2.txt | FileCheck %s --check-prefix=SAME
+# RUN: %t/st/ref/Vtb +run=%t/k1/run2.txt +out=%t/k1/ref2 > %t/k1/ref2.txt
+# RUN: %foldsim_tools/foldsim_trace.py prints --start-run %t/k1/run2.txt --scope tb.target --rename 'g_(\d+)=g[\1]' --json %t/st/foldsim_sim.json %t/k1/profile2.bin -o %t/k1/prints2.csv
+# RUN: python3 %S/shell-print.test.py %t/k1/ref2.txt %t/k1/prints2.csv %t/k1/run2.txt | FileCheck %s --check-prefix=SAME
+# AFU: The profile stream's ring master
+# AFU: `FOLDSIM_PROF_RING_PORT(FOLDSIM_DRAIN_MEM);
+# SRCS: foldsim_prof_ring.sv
+# SRCS: foldsim_axi_drain.sv
+# SRCS: foldsim_afu_reset.sv
+# CHECK: run 1: ring of 2^9 words: {{[0-9]+}} words read, {{[1-9][0-9]*}} wraps
+# CHECK: run 1: {{.*}} lost 0;
+# CHECK: drain-reset after {{[01]}} reads (ring WP {{[0-9]+}} at the go): status 0x{{[0-9a-f]+}} DONE, gates
+# CHECK-NOT: REFUSED
+# CHECK-NOT: DIRTY
+# CHECK: run 2: ring of 2^9 words: {{[0-9]+}} words read, {{[1-9][0-9]*}} wraps
+# CHECK: run 2: {{.*}} lost 0;
+# CHECK: PASSED
+# FLIGHT: IN FLIGHT
+# SAME: PRINTS SAME {{[1-9][0-9][0-9]+}} lines

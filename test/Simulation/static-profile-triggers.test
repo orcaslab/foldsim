@@ -1,0 +1,29 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C7 v1 end to end: the per-instance triggers of Driver/Inputs/trigger (start/stop with a multi-bit
+# start, a generate scope's window of target cycles) gate accumulators, extremes, a value and a histogram, folded with
+# their class: the decoded profile stream equals, at every sampled target cycle and instance, the observers of the
+# unfolded models, with stalled channels, a held stream, two copies and bubbles (the bench of the C1 test, whose
+# ports these are). The frame is the plain build's (II 10 one copy, 9 two copies with bubbles; checked by hand).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --top Top --out %t/one --static --profile Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/\.g_\([0-9]\)\.foldsim_obs/.g_\12Ffoldsim_obs/g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/one/ref.svh > %t/one/ref_dump.svh
+# RUN: firtool --format=mlir %t/one/models.mlir --preserve-values=named -o %t/one/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_events.sv %t/one/target.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=7 +phase=1 +stall=20 +pstall=30 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: test -s %t/one/sim.csv
+# RUN: foldsim --src %S/../Driver/Inputs/trigger/top.sv --top Top --out %t/two --static --bubbles --copies Leaf:2 --profile Leaf > %t/two.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/two/foldsim_sim.json --target target -o %t/two/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/\.g_\([0-9]\)\.foldsim_obs/.g_\12Ffoldsim_obs/g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/two/ref.svh > %t/two/ref_dump.svh
+# RUN: firtool --format=mlir %t/two/models.mlir --preserve-values=named -o %t/two/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/two -Mdir %t/two/obj %S/Inputs/tb_prof_events.sv %t/two/target.sv %t/two/foldsim_sim.sv > %t/two/build.log 2>&1
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=7 +bubble=50 +stall=20 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +mask=7 +phase=3 +bubble=80 +pstall=40 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# CHECK-NOT: MISMATCH
+# CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0

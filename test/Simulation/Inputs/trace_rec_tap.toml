@@ -1,0 +1,19 @@
+# static-trace-rtl.test: the target's ports a cycle (inp, outp, as image V's tap file) and a record of Leaf whose
+# fields share their names with the attribute record ev's (pc, acc).
+[[trace]]
+module = "Top"
+name = "inp"
+valid = "1'b1"
+fields = { rst = "rst", x = "x" }
+
+[[trace]]
+module = "Top"
+name = "outp"
+valid = "1'b1"
+fields = { y = "y" }
+
+[[trace]]
+module = "Leaf"
+name = "lf"
+valid = "d[7] | pc[0]"
+fields = { pc = "pc", acc = "acc[69:3]" }

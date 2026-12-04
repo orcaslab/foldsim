@@ -116,6 +116,12 @@ VPORT_PARTS = 32
 VENGINE_PARTS = 8
 
 
+def prof_ring(sim_vh):
+    """C6: the profile stream's ring in device memory (foldsim --profile-ring): a master of its own, after every
+    other (FOLDSIM_PROF_RING_PORT(f) in the header)."""
+    return any(re.match(r'\s*`define\s+FOLDSIM_PROF_RING\b', ln) for ln in open(sim_vh))
+
+
 def vmem_count(sim_vh):
     with open(sim_vh) as f:
         m = re.search(r'^`define FOLDSIM_VMEM_COUNT (\d+)\s*$', f.read(), re.M)
@@ -337,7 +343,10 @@ def main():
     ap.add_argument('--s28-slr2-masters', type=int, default=8, choices=(1, 2, 4, 8),
                     help='S28: the masters of a region on MEM (SLR2; default 8)')
     a = ap.parse_args()
+    ring = prof_ring(a.sim_vh)
     if s28_regions(a.sim_vh) is not None:
+        if ring:
+            sys.exit('vmem_ports.py: the profile ring (foldsim --profile-ring) is not built for the s28 layout')
         if vengine_count(a.sim_vh):
             sys.exit('vmem_ports.py: fixed engines (FOLDSIM_VENGINES) beside S28 regions: not bound')
         if a.port_masters:
@@ -377,6 +386,14 @@ def main():
                      f'masters; the kernel has at most {MAX_MASTERS}')
         if m == n and not nv and not ne:
             of = mslr = None
+    if ring and p + m + 1 > MAX_MASTERS:
+        sys.exit(f'vmem_ports.py: the profile ring needs a master beside {p + m}; the kernel has at most '
+                 f'{MAX_MASTERS}')
+    if ring and a.direct_vports and p + m >= 24:
+        # (A master's drain gate is its bit of RST_GATES / RST_BUSY, m_axi_mem_<i> bit i; the direct static ports'
+        # are bits 24 and up: the ring's master there would share one.)
+        sys.exit(f'vmem_ports.py: the profile ring\'s master m_axi_mem_{p + m} beside direct HBM ports: its drain '
+                 f'bit {p + m} is a direct port\'s (24 and up); the ring needs at most 23 masters before it')
     if a.sp:
         tags, level, slr_of = {}, [], {}
         for line in open(a.sp):
@@ -422,6 +439,9 @@ def main():
             key = id(t)
             out.append(t[used.get(key, 0) % len(t)])
             used[key] = used.get(key, 0) + 1
+        if ring:
+            # (The ring's master after every other, on the level's ports the endpoint does not own.)
+            out.append(lists[-1][(p + m) % len(lists[-1])])
         for i, t in enumerate(out):
             print(f'sp={a.sp_kernel}.m_axi_mem_{i}:{t}' if a.sp_kernel else f'm_axi_mem_{i} {t}')
         return
@@ -429,8 +449,10 @@ def main():
         print(p)
         return
     if a.masters:
-        print(p + m)
+        print(p + m + int(ring))
         return
+    if ring and not a.floorplan:
+        print(f'`define FOLDSIM_PROF_RING_PORT(f) `f({p + m})')
     if not a.floorplan and endpoint_slr(a.sim_vh) and p == 4:
         # The folded endpoint's PC demux (foldsim --mem-endpoint-slr): its 4 masters, master k the target's PC k.
         print('`define FOLDSIM_MEM_PC_DEMUX 4')

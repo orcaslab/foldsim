@@ -1,0 +1,25 @@
+# Kern on the kernel shell (shell-profile.test): the control endpoint's roles
+# bound to Kern's ports, one idle AXI4 memory port.
+[design]
+format = 1
+name = "prof-kern"
+top = "Kern"
+
+[env]
+sinks = ["host_rsp_valid", "host_rsp_data", "running"]
+
+[platform]
+kernel = "foldsim_afu"
+mem_ports = 1                    # m_axi_mem_0, idle
+mem_id_width = 4
+mem_channel_shift = 0
+clock_mhz = 250
+
+[platform.control]
+reset = "rst"
+start = "go"
+busy = "running"
+csr_addr_width = 12
+csr_data_width = 32
+csr_req = { valid = "host_req_valid", rw = "host_req_write", addr = "host_req_addr", data = "host_req_data" }
+csr_rsp = { valid = "host_rsp_valid", data = "host_rsp_data" }

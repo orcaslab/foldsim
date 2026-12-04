@@ -1,0 +1,23 @@
+# UNSUPPORTED: profile
+# A foldsim built without FOLDSIM_PROFILE (cmake -DFOLDSIM_PROFILE=ON): C10's
+# snapshot options, whose import is FOLDSIM_PROFILE's (foldsim-moore-to-hw
+# {parts-report}), are refused by name before anything is elaborated, as
+# --profile is (and each option that implies it, named as given); a design
+# with covers, asserts or prints (which only FOLDSIM_PROFILE's
+# foldsim-profile-covers{drop} takes out) is refused by name where the
+# one-step import leaves them, and the design without them folds.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/paged
+# RUN: not foldsim --srcs top.f --top Top --out %t/s --static --snapshot Leaf 2>&1 | FileCheck %s --check-prefix=SNAP
+# RUN: not foldsim --srcs top.f --top Top --out %t/s --static --snapshot-port --snapshot-restore Leaf 2>&1 | FileCheck %s --check-prefix=PORTS
+# RUN: not foldsim --srcs top.f --top Top --out %t/s --static --profile Leaf 2>&1 | FileCheck %s --check-prefix=PROF
+# RUN: not foldsim --srcs top.f --top Top --out %t/s --static --hold-at Leaf 2>&1 | FileCheck %s --check-prefix=HOLD
+# RUN: not foldsim --srcs top.f --top Top --out %t/s --static --profile --trace-compact Leaf 2>&1 | FileCheck %s --check-prefix=BOTH
+# RUN: not ls %t/s
+# RUN: not foldsim --src %S/Inputs/events/covers.sv --define COV --top Top --out %t/cov --static Leaf 2>&1 | FileCheck %s --check-prefix=COV
+# RUN: foldsim --src %S/Inputs/events/covers.sv --top Top --out %t/nocov --static Leaf > %t/nocov.log 2>&1
+# SNAP: foldsim: --snapshot: FOLDSIM_PROFILE's (the snapshot of the target), which this foldsim is built without (cmake -DFOLDSIM_PROFILE=ON)
+# PORTS: foldsim: --snapshot-port, --snapshot-restore: FOLDSIM_PROFILE's (the snapshot of the target), which this foldsim is built without (cmake -DFOLDSIM_PROFILE=ON)
+# PROF: foldsim: --profile: FOLDSIM_PROFILE's (profiling of the target), which this foldsim is built without (cmake -DFOLDSIM_PROFILE=ON)
+# HOLD: foldsim: --hold-at: FOLDSIM_PROFILE's (profiling of the target), which this foldsim is built without (cmake -DFOLDSIM_PROFILE=ON)
+# BOTH: foldsim: --profile, --trace-compact: FOLDSIM_PROFILE's (profiling of the target), which this foldsim is built without (cmake -DFOLDSIM_PROFILE=ON)
+# COV: foldsim: the design has covers, asserts or prints ($display, $error), which only a foldsim built with FOLDSIM_PROFILE folds (cmake -DFOLDSIM_PROFILE=ON); without them, it folds here

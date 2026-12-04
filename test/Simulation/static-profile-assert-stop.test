@@ -1,0 +1,41 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C9, --profile-assert-stop (with --profile-stall: no row lost while sampling every cycle): the
+# first assert failing in any instance (its `asf` wire on the copy's obs_live) sets the sticky prof_assert and
+# holds the simulator by bubbles (prof_hold, which the bench ANDs into `advance` as the kernel does). Measured
+# here: every instance is held just after the failing target cycle (the output tokens are that cycle's + 1), and
+# each instance's failures of the cycles its last sample covers, and its first, equal Verilator's report of the
+# RTL (Driver/Inputs/assert, vl_asserts.py --like with cycles). One copy (the first failure: an always_comb assert
+# of u_0 in cycle 3); two copies with bubbles, LATE (a_cnt alone: u_3, cycle 124).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --top-module tb -Mdir %t/rtl %S/../Driver/Inputs/assert/top.sv %S/../Driver/Inputs/assert/tb_ref.sv > %t/rtl.log 2>&1
+# RUN: %t/rtl/Vtb +verilator+error+limit+1000000 > %t/rtl.txt 2>&1
+# RUN: %verilator --binary --timing --assert -Wno-fatal -Wno-lint --top-module tb -DLATE -Mdir %t/rtllate %S/../Driver/Inputs/assert/top.sv %S/../Driver/Inputs/assert/tb_ref.sv > %t/rtllate.log 2>&1
+# RUN: %t/rtllate/Vtb +verilator+error+limit+1000000 > %t/rtllate.txt 2>&1
+#
+# RUN: foldsim --src %S/../Driver/Inputs/assert/top.sv --top Top --out %t/one --static --bubbles --profile --profile-stall --profile-assert-stop Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/one/ref.svh > %t/one/ref_dump.svh
+# RUN: firtool --format=mlir %t/one/models.mlir --preserve-values=named -o %t/one/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTOP -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_events.sv %t/one/target.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=0 +bubble=30 +stall=10 +dir=%t/one | FileCheck %s --check-prefix=ONE
+# RUN: %foldsim_tools/foldsim_profile.py asserts --cycles --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/rtl.txt --like %t/one/asserts.csv | diff - %t/one/asserts.csv
+# RUN: FileCheck %s --check-prefix=ONEROWS < %t/one/asserts.csv
+# ONE: STOPPED 1 at 4 output tokens, held 1, lost 0
+# ONEROWS: u_0.l,,a_comb,assert,1,3,4
+#
+# RUN: foldsim --src %S/../Driver/Inputs/assert/top.sv --define LATE --top Top --out %t/two --static --bubbles --copies Leaf:2 --profile --profile-stall --profile-assert-stop Leaf > %t/two.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/two/foldsim_sim.json --target target -o %t/two/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/two/ref.svh > %t/two/ref_dump.svh
+# RUN: firtool --format=mlir %t/two/models.mlir --preserve-values=named -o %t/two/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DSTOP -I%t/two -Mdir %t/two/obj %S/Inputs/tb_prof_events.sv %t/two/target.sv %t/two/foldsim_sim.sv > %t/two/build.log 2>&1
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=0 +bubble=30 +stall=10 +dir=%t/two | FileCheck %s --check-prefix=TWO
+# RUN: %foldsim_tools/foldsim_profile.py asserts --cycles --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/rtllate.txt --like %t/two/asserts.csv | diff - %t/two/asserts.csv
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+7 +mask=2 +bubble=70 +stall=20 +dir=%t/two | FileCheck %s --check-prefix=TWO
+# RUN: %foldsim_tools/foldsim_profile.py asserts --cycles --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/asserts.csv
+# RUN: python3 %S/../Driver/Inputs/assert/vl_asserts.py %t/rtllate.txt --like %t/two/asserts.csv | diff - %t/two/asserts.csv
+# RUN: FileCheck %s --check-prefix=TWOROWS < %t/two/asserts.csv
+# TWO: STOPPED 1 at 125 output tokens, held 1, lost 0
+# TWOROWS: u_0.l,,a_cnt,assert,0,-,125
+# TWOROWS: u_3.l,,a_cnt,assert,1,124,125

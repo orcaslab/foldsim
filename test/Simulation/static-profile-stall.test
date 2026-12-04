@@ -1,0 +1,41 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE (--profile-stall): an exact profile whatever the stream's
+# rate, as a user's switch. Sampling EVERY target cycle (+mask=0) into a
+# stream that takes a word in a tenth or a twentieth of the host cycles:
+# without the switch the target is never slowed and the full queues drop
+# rows (counted: `lost`); with it the simulator's prof_hold asks for bubbles
+# and no row is lost -- every instance's observers at every target cycle
+# equal the unfolded target's -- with one copy, with nested sequencers over
+# three chained copies, and with a short lead.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_late
+# RUN: foldsim --srcs top.f --top Top --out %t/drop --static --profile --bubbles Leaf > %t/drop.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/drop/foldsim_sim.json --target target -o %t/drop/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/drop -Mdir %t/drop/obj %S/Inputs/tb_prof_late.sv top.sv %t/drop/foldsim_sim.sv > %t/drop/build.log 2>&1
+# RUN: %t/drop/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +mask=0 +pstall=90 +dir=%t/drop | FileCheck %s --check-prefix=DROP
+# RUN: not foldsim --srcs top.f --top Top --out %t/no --static --profile --profile-stall Leaf 2>&1 | FileCheck %s --check-prefix=NEEDS
+# RUN: foldsim --srcs top.f --top Top --out %t/one --static --profile --profile-stall --bubbles  Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DPROF_HOLD -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_late.sv top.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=0 +pstall=90 +bubble=20 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: test -s %t/one/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --profile --profile-stall --bubbles --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/nest.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/nest/foldsim_sim.json --target target -o %t/nest/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DPROF_HOLD -I%t/nest -Mdir %t/nest/obj %S/Inputs/tb_prof_late.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build.log 2>&1
+# RUN: %t/nest/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=0 +pstall=95 +stall=20 +dir=%t/nest | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nest/foldsim_sim.json %t/nest/profile.hex -o %t/nest/sim.csv
+# RUN: env LC_ALL=C sort %t/nest/ref.csv | cmp - %t/nest/sim.csv
+# RUN: test -s %t/nest/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/short --static --profile --profile-stall --bubbles --short-lead Leaf > %t/short.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/short/foldsim_sim.json --target target -o %t/short/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DPROF_HOLD -I%t/short -Mdir %t/short/obj %S/Inputs/tb_prof_late.sv top.sv %t/short/foldsim_sim.sv > %t/short/build.log 2>&1
+# RUN: %t/short/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +mask=1 +pstall=97 +dir=%t/short | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/short/foldsim_sim.json %t/short/profile.hex -o %t/short/sim.csv
+# RUN: env LC_ALL=C sort %t/short/ref.csv | cmp - %t/short/sim.csv
+# RUN: test -s %t/short/sim.csv
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# DROP: MATCH
+# DROP-SAME: lost {{[1-9]}}
+# NEEDS: --profile-stall needs --bubbles

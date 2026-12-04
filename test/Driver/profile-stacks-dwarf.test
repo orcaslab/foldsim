@@ -1,0 +1,56 @@
+# foldsim_profile_stacks.py (FOLDSIM_PROFILE, C8): inlined frames and source lines from DWARF (--inline, --lines) are exact.
+# stacks_gen.py --dwarf writes random RISC-V programs (RV32/RV64, with and without the compressed forms, both rule
+# sets) whose ELF carries DWARF 4 or 5: random inlined subroutines nested up to three deep over each function's
+# code (some with two address ranges around a gap that stays in the parent, some in a lexical block, names
+# repeated across functions, one with a linkage name, one named through DW_AT_specification), two compilation
+# units, a line table with repeated rows at one address; version 5 with the index forms (strx1, addrx, rnglistx and
+# the unit's bases) and line_strp paths. The stacks with --inline, --lines and both must equal the generator's own
+# truth (its regions and rows, never the tool's reading), with no resynchronisation; the symbol-table stacks and
+# the calls stay exact.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/stacks/stacks_sweep.py %foldsim_tools/foldsim_profile_stacks.py %t/sw --seeds 1 --dwarf | FileCheck %s --check-prefix=SWEEP
+# SWEEP-NOT: DIFFERS
+# SWEEP: stacks sweep (DWARF): 36 of 36 cases exact
+#
+# The DWARF reading itself against llvm-symbolizer --inlining, at every instruction address (each version).
+# RUN: python3 %S/Inputs/stacks/stacks_gen.py %t/g5 --seed 3 --xlen 32 --compressed --contexts 2 --records 400 --dwarf 5
+# RUN: python3 %S/Inputs/stacks/stacks_gen.py %t/g4 --seed 4 --xlen 64 --contexts 2 --records 400 --dwarf 4
+# RUN: python3 %S/Inputs/stacks/dwarf_check.py %foldsim_tools/foldsim_profile_stacks.py %t/g5/prog.elf --step 2 | FileCheck %s --check-prefix=SYM
+# RUN: python3 %S/Inputs/stacks/dwarf_check.py %foldsim_tools/foldsim_profile_stacks.py %t/g4/prog.elf --step 2 | FileCheck %s --check-prefix=SYM
+# SYM: dwarf check: {{[0-9]+}} addresses, {{[1-9][0-9]*}} in inlined code, {{[0-9]+}} agree, 0 differ
+#
+# What the summary says: symbol-table frames by default (and that the ELF has DWARF), the DWARF frames when asked.
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/g5/trace.csv --elf %t/g5/prog.elf --rules riscv 2>&1 | FileCheck %s --check-prefix=NOTE
+# NOTE: 0 resynchronisations; frames from the symbol table (the ELF has DWARF: --inline and --lines add inlined frames and source lines)
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/g5/trace.csv --elf %t/g5/prog.elf --rules riscv --inline --lines \
+# RUN:   --collapsed %t/b.txt --functions %t/f.csv --svg %t/g.svg 2>&1 | FileCheck %s --check-prefix=BOTH
+# BOTH: 0 resynchronisations; frames from the symbol table + DWARF (inlined frames, source lines; 1 of 1 ELFs with DWARF)
+# RUN: diff %t/g5/expect.both.collapsed %t/b.txt
+# RUN: FileCheck %s --check-prefix=COL < %t/b.txt
+# COL: {{^}}ctx0;fn_0 (/{{[^;]*}}:{{[0-9]+}}){{.*}} [inline] (/{{[^;]*}}:{{[0-9]+}}){{.* [0-9]+$}}
+# The functions CSV names the inlined frames too; their calls are empty (an inlined frame makes no call).
+# RUN: FileCheck %s --check-prefix=FN < %t/f.csv
+# FN: context,function,calls,inclusive_cycles,exclusive_cycles
+# FN: ctx0,{{[a-z_]+}} [inline],,{{[0-9]+}},{{[0-9]+}}
+# RUN: FileCheck %s --check-prefix=SVG < %t/g.svg
+# SVG: [inline] (/
+#
+# A record at a pc no DWARF unit holds keeps its symbol-table frame and is counted.
+# RUN: python3 -c "import sys; r=open(sys.argv[1]).read().splitlines(); print(r[0]); print(r[1]); print(r[1].split(',')[0] + ',999999,0x7fffffff')" %t/g5/trace.csv > %t/out.csv
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/out.csv --elf %t/g5/prog.elf --rules riscv --inline --collapsed %t/o.txt 2>&1 | FileCheck %s --check-prefix=OUT
+# OUT: 1 records at a pc no DWARF unit holds: symbol-table frames only there
+# RUN: FileCheck %s --check-prefix=OUTC < %t/o.txt
+# OUTC: {{^}}ctx{{[0-9]+}};fn_0{{(;[^;]* \[inline\])*}};[no symbol] 1
+#
+# Refused by name: --inline or --lines with no DWARF in the ELF (the default says so instead), a DWARF version
+# this reader does not know.
+# RUN: python3 %S/Inputs/stacks/stacks_gen.py %t/p --seed 7 --xlen 32 --contexts 1 --records 50
+# RUN: python3 %foldsim_tools/foldsim_profile_stacks.py %t/p/trace.csv --elf %t/p/prog.elf --rules riscv 2>&1 | FileCheck %s --check-prefix=NODW
+# NODW: frames from the symbol table (no DWARF in the ELF)
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/p/trace.csv --elf %t/p/prog.elf --rules riscv --inline 2>&1 | FileCheck %s --check-prefix=REFUSE
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/p/trace.csv --elf %t/p/prog.elf --rules riscv --lines 2>&1 | FileCheck %s --check-prefix=REFUSEL
+# REFUSE: foldsim-stacks: --inline needs DWARF (a .debug_info section) and {{.*}}prog.elf has none (built without -g?). Without it the frames come from the symbol table.
+# REFUSEL: foldsim-stacks: --lines needs DWARF (a .debug_info section)
+# RUN: python3 %S/Inputs/stacks/elf_patch.py %t/g5/prog.elf %t/v9.elf .debug_info 4 0900
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/g5/trace.csv --elf %t/v9.elf --rules riscv --inline 2>&1 | FileCheck %s --check-prefix=V9
+# V9: foldsim-stacks: --inline: the DWARF is not read: {{.*}}v9.elf: .debug_info unit at 0: DWARF version 9 (2 to 5 are read)

@@ -1,0 +1,25 @@
+# REQUIRES: cc
+# foldsim_profile_stacks.py (FOLDSIM_PROFILE, C8): the DWARF of a real compiler's output, read as llvm-symbolizer reads it.
+# Inputs/stacks/dwarf (a.c, b.c, inl.h: functions inlined two and three deep, in loops and lexical blocks, a header
+# function inlined into both units) built with the host's cc at -O2 and -O3 with DWARF 4, DWARF 5 and zlib-
+# compressed debug sections: the tool's inlined chain and locations equal llvm-symbolizer --inlining's at every byte
+# address of the code. (Checked by hand on 2026-12-03 with RV32/RV64 builds of the same sources by Vortex's clang
+# 20.1.8 + lld, host clang 18 with -gdwarf64, and design D's vecadd kernel rebuilt with -g: all agree.)
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: cc -O2 -g -gdwarf-4 -ffreestanding -nostdlib -static -Wl,-e,_start -o %t/d4.elf %S/Inputs/stacks/dwarf/a.c %S/Inputs/stacks/dwarf/b.c
+# RUN: cc -O2 -g -gdwarf-5 -ffreestanding -nostdlib -static -Wl,-e,_start -o %t/d5.elf %S/Inputs/stacks/dwarf/a.c %S/Inputs/stacks/dwarf/b.c
+# RUN: cc -O3 -g -gz=zlib -ffreestanding -nostdlib -static -Wl,-e,_start -o %t/gz.elf %S/Inputs/stacks/dwarf/a.c %S/Inputs/stacks/dwarf/b.c
+# RUN: python3 %S/Inputs/stacks/dwarf_check.py %foldsim_tools/foldsim_profile_stacks.py %t/d4.elf | FileCheck %s
+# RUN: python3 %S/Inputs/stacks/dwarf_check.py %foldsim_tools/foldsim_profile_stacks.py %t/d5.elf | FileCheck %s
+# RUN: python3 %S/Inputs/stacks/dwarf_check.py %foldsim_tools/foldsim_profile_stacks.py %t/gz.elf | FileCheck %s
+# CHECK-NOT: DIFFERS
+# CHECK: dwarf check: {{[0-9]+}} addresses, {{[1-9][0-9]*}} in inlined code, {{[0-9]+}} agree, 0 differ
+#
+# Refused by name: an object file (its debug sections need relocation) and split DWARF.
+# RUN: cc -O2 -g -c -o %t/a.o %S/Inputs/stacks/dwarf/a.c
+# RUN: printf 'context,cycle,pc\nh,0,0x0\n' > %t/t.csv
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/t.csv --elf %t/a.o --rules entry --inline 2>&1 | FileCheck %s --check-prefix=REL
+# REL: foldsim-stacks: --inline: the DWARF is not read: {{.*}}a.o is a relocatable object: its debug sections need relocation; link it first
+# RUN: cd %t && cc -O2 -g -gsplit-dwarf -ffreestanding -nostdlib -static -Wl,-e,_start -o %t/split.elf %S/Inputs/stacks/dwarf/a.c %S/Inputs/stacks/dwarf/b.c
+# RUN: not python3 %foldsim_tools/foldsim_profile_stacks.py %t/t.csv --elf %t/split.elf --rules entry --lines 2>&1 | FileCheck %s --check-prefix=SPLIT
+# SPLIT: foldsim-stacks: --lines: the DWARF is not read: {{.*}}split.elf: .debug_info unit at 0 is split DWARF (a skeleton or .dwo unit), which is not read

@@ -1,0 +1,69 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE --profile-row-store (C2/C3 cost cut (c), a user flag): a matching class's observers are kept in one
+# row per instance of one memory (block RAM, or ultra RAM by its spec), written whole at each state pass (an
+# enabled observer's hold is in its next value, so there is no lane mask), read two host cycles ahead, and swept at
+# the reset. The frame is the build's without it, and the decoded stream is the unfolded RTL's at every sampled
+# target cycle and instance: an enabled observer (a high-water mark), with stalls, bubbles, copies, nested
+# sequencers (modulo), the exact stall at a sample every cycle, and a second design (prof_count). The row replaces
+# the observers' own stores (none named after them is left). Refused by name: a bad spec, and the flag without
+# --profile.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_page
+# RUN: foldsim --srcs top.f --top Top --out %t/p --static --profile Leaf > %t/p.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/p/schedule.txt | head -1 > %t/p.ii
+# RUN: foldsim --srcs top.f --top Top --out %t/r --static --profile --profile-row-store Leaf Leaf > %t/r.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/r.log
+# RUN: grep -o 'II = [0-9]*' %t/r/schedule.txt | head -1 | cmp - %t/p.ii
+# RUN: grep -q 'obs_row_store' %t/r/foldsim_sim.sv
+# RUN: not grep -q 'foldsim_obs_max__a_wdata' %t/r/foldsim_sim.sv
+# RUN: grep -q 'foldsim_obs_max__a_wdata' %t/p/foldsim_sim.sv
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/r/foldsim_sim.json --target target -o %t/r/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/r -Mdir %t/r/obj %S/Inputs/tb_prof_late.sv top.sv %t/r/foldsim_sim.sv > %t/r/build.log 2>&1
+# RUN: %t/r/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=20 +mask=1 +dir=%t/r | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/r/foldsim_sim.json %t/r/profile.hex -o %t/r/sim.csv
+# RUN: env LC_ALL=C sort %t/r/ref.csv | cmp - %t/r/sim.csv
+# RUN: test -s %t/r/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/b --static --profile --profile-row-store 'Le*:ultra' --bubbles Leaf > %t/b.log 2>&1
+# RUN: FileCheck %s --check-prefix=ULTRA < %t/b.log
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/b/foldsim_sim.json --target target -o %t/b/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/b -Mdir %t/b/obj %S/Inputs/tb_prof_late.sv top.sv %t/b/foldsim_sim.sv > %t/b/build.log 2>&1
+# RUN: %t/b/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +bubble=60 +burst=8 +stall=20 +mask=1 +dir=%t/b | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/b/foldsim_sim.json %t/b/profile.hex -o %t/b/sim.csv
+# RUN: env LC_ALL=C sort %t/b/ref.csv | cmp - %t/b/sim.csv
+# RUN: test -s %t/b/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/n --static --profile --profile-row-store Leaf --bubbles --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/n.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/n/foldsim_sim.json --target target -o %t/n/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/n -Mdir %t/n/obj %S/Inputs/tb_prof_late.sv top.sv %t/n/foldsim_sim.sv > %t/n/build.log 2>&1
+# RUN: %t/n/obj/Vtb +verilator+rand+reset+2 +verilator+seed+4 +bubble=60 +stall=20 +mask=1 +dir=%t/n | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/n/foldsim_sim.json %t/n/profile.hex -o %t/n/sim.csv
+# RUN: env LC_ALL=C sort %t/n/ref.csv | cmp - %t/n/sim.csv
+# RUN: test -s %t/n/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/h --static --profile --profile-row-store Leaf --bubbles --profile-stall Leaf > %t/h.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/h/foldsim_sim.json --target target -o %t/h/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -DPROF_HOLD -I%t/h -Mdir %t/h/obj %S/Inputs/tb_prof_late.sv top.sv %t/h/foldsim_sim.sv > %t/h/build.log 2>&1
+# RUN: %t/h/obj/Vtb +verilator+rand+reset+2 +verilator+seed+10 +bubble=20 +pstall=95 +mask=0 +dir=%t/h | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/h/foldsim_sim.json %t/h/profile.hex -o %t/h/sim.csv
+# RUN: env LC_ALL=C sort %t/h/ref.csv | cmp - %t/h/sim.csv
+# RUN: test -s %t/h/sim.csv
+# A second design (prof_count).
+# RUN: cd %S/../Driver/Inputs/prof_count
+# RUN: foldsim --srcs top.f --top Top --out %t/c --static --profile --profile-row-store Leaf --define N=8 Leaf > %t/c.log 2>&1
+# RUN: FileCheck %s --check-prefix=COUNT < %t/c.log
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/c/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/c/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DN=8 -I%t/c -Mdir %t/c/obj %S/Inputs/tb_prof_late.sv top.sv %t/c/foldsim_sim.sv > %t/c/build.log 2>&1
+# RUN: %t/c/obj/Vtb +verilator+rand+reset+2 +verilator+seed+3 +stall=30 +mask=1 +dir=%t/c | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/c/foldsim_sim.json %t/c/profile.hex -o %t/c/sim.csv
+# RUN: env LC_ALL=C sort %t/c/ref.csv | cmp - %t/c/sim.csv
+# RUN: test -s %t/c/sim.csv
+# RUN: cd %S/../Driver/Inputs/prof_page
+# A class the spec does not match keeps a store each.
+# RUN: foldsim --srcs top.f --top Top --out %t/x --static --profile --profile-row-store Other Leaf > %t/x.log 2>&1
+# RUN: not grep -q 'obs_row_store' %t/x/foldsim_sim.sv
+# Refused by name.
+# RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --profile --profile-row-store Leaf:lut Leaf 2>&1 | FileCheck %s --check-prefix=BAD
+# RUN: not foldsim --srcs top.f --top Top --out %t/np --static --profile-row-store Leaf Leaf 2>&1 | FileCheck %s --check-prefix=NOPROF
+# CHECK: {{^}}MATCH {{[0-9]+}} cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0
+# LOG: profile-row-store: Leaf: 3 observers, 40 bits a row, 4 rows, block
+# COUNT: profile-row-store: Leaf: 3 observers, 40 bits a row, 8 rows, block
+# ULTRA: profile-row-store: Leaf: 3 observers, 40 bits a row, 4 rows, ultra
+# BAD: profile-row-store: 'Leaf:lut' is not <glob>[:block|ultra]
+# NOPROF: foldsim: --profile-row-store needs --profile

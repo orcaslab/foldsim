@@ -1,0 +1,55 @@
+# REQUIRES: verilator, profile
+# C6c through the kernel: shell-trace.test with --trace-compact (the leaves' and the top's trace records in batches,
+# kind 7, between the counter rows of every cycle on the same stream). Read from the ring of 2^9 words (many wraps)
+# and, a second time, popped from the FIFO by MMIO: the trace records decoded from either equal the RTL's, the
+# counter rows (foldsim_profile.py walks the batches by the JSON) are exact, nothing is lost, and the stream has
+# batches.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/prof_kernel
+# RUN: foldsim --srcs prof_chain.f --top Kern --out %t/st --static --profile --profile-stall --bubbles --profile-ring --trace-compact --define TRACE --env-sinks host_rsp_valid,host_rsp_data,running Leaf > %t/st.log 2>&1
+# RUN: FileCheck %s --check-prefix=VH < %t/st/foldsim_sim.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=KVH < %t/st/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest ../prof_kernel/kern.toml --gen %t/st -o %t/st/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/st -o %t/st/kernel_srcs.f
+# RUN: %verilator --build --exe --cc --trace -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN --x-initial 0 --x-assign 0 -j 2 -f %t/st/kernel_srcs.f --top-module foldsim_afu %foldsim_shell/emul/foldsim_emul.cpp %foldsim_shell/test/foldsim_prof/main.cpp -CFLAGS "-std=c++17 -O1 -I%foldsim_shell/include -DFOLDSIM_MEM_MASTERS=1 -DFOLDSIM_PROF_RING_MASTERS=1" --Mdir %t/st/obj -o ../host > %t/st/build.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/st/foldsim_sim.json --rename 'g_(\d+)=g[\1]' --target target -o %t/st/ref_dump.svh
+# RUN: %foldsim_tools/foldsim_trace.py refgen --rtl --json %t/st/foldsim_sim.json --target target --rename '^target\.logic\.=target.' --rename 'g_(\d+)=g[\1]' --rename 'foldsim_obs_trv__(\w+)$=\1_v' --rename 'foldsim_obs_trf__=' -o %t/st/trace_ref.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DTRACE -I%t/st -f prof_chain.f tb_prof_kern.sv --top-module tb -Mdir %t/st/ref > %t/st/ref.log 2>&1
+# RUN: mkdir -p %t/st/run
+# RUN: %t/st/host %t/st/run --mask 0 --trace --ring 9 2>&1 | FileCheck %s --check-prefixes=CHECK,RING
+# RUN: %t/st/ref/Vtb +run=%t/st/run/run1.txt +out=%t/st/run/ref1 > %t/st/run/ref1.log
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --start-run %t/st/run/run1.txt --json %t/st/foldsim_sim.json %t/st/run/profile1.bin -o %t/st/run/tr1.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/st/foldsim_sim.json %t/st/run/profile1.bin -o %t/st/run/sim1.csv
+# RUN: env LC_ALL=C sort %t/st/run/ref1.csv > %t/st/run/ref1.s
+# RUN: env LC_ALL=C sort %t/st/run/ref1_edge.csv > %t/st/run/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/st/run/sim1.csv %t/st/run/edge1.s | cmp %t/st/run/ref1.s -
+# RUN: env LC_ALL=C sort %t/st/run/ref1_trace.csv > %t/st/run/tref1.s
+# RUN: env LC_ALL=C sort %t/st/run/ref1_trace_edge.csv > %t/st/run/tedge1.s
+# RUN: env LC_ALL=C comm -23 %t/st/run/tr1.csv %t/st/run/tedge1.s | cmp %t/st/run/tref1.s -
+# RUN: env LC_ALL=C sort %t/st/run/ref1_trace.csv %t/st/run/ref1_trace_edge.csv | env LC_ALL=C comm -23 %t/st/run/tr1.csv - | count 0
+# RUN: test -s %t/st/run/tref1.s
+# RUN: wc -l < %t/st/run/tref1.s | FileCheck %s --check-prefix=MANY
+# RUN: python3 %S/static-trace-compact.test.py %foldsim_tools %t/st/foldsim_sim.json %t/st/run/profile1.bin | FileCheck %s --check-prefix=BATCH
+#
+# The FIFO, popped by MMIO.
+# RUN: mkdir -p %t/st/fifo
+# RUN: %t/st/host %t/st/fifo --mask 0 --trace 2>&1 | FileCheck %s
+# RUN: %t/st/ref/Vtb +run=%t/st/fifo/run1.txt +out=%t/st/fifo/ref1 > %t/st/fifo/ref1.log
+# RUN: %foldsim_tools/foldsim_trace.py decode --sort --start-run %t/st/fifo/run1.txt --json %t/st/foldsim_sim.json %t/st/fifo/profile1.bin -o %t/st/fifo/tr1.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/st/foldsim_sim.json %t/st/fifo/profile1.bin -o %t/st/fifo/sim1.csv
+# RUN: env LC_ALL=C sort %t/st/fifo/ref1.csv > %t/st/fifo/ref1.s
+# RUN: env LC_ALL=C sort %t/st/fifo/ref1_edge.csv > %t/st/fifo/edge1.s
+# RUN: env LC_ALL=C comm -23 %t/st/fifo/sim1.csv %t/st/fifo/edge1.s | cmp %t/st/fifo/ref1.s -
+# RUN: env LC_ALL=C sort %t/st/fifo/ref1_trace.csv > %t/st/fifo/tref1.s
+# RUN: env LC_ALL=C sort %t/st/fifo/ref1_trace_edge.csv > %t/st/fifo/tedge1.s
+# RUN: env LC_ALL=C comm -23 %t/st/fifo/tr1.csv %t/st/fifo/tedge1.s | cmp %t/st/fifo/tref1.s -
+# RUN: env LC_ALL=C sort %t/st/fifo/ref1_trace.csv %t/st/fifo/ref1_trace_edge.csv | env LC_ALL=C comm -23 %t/st/fifo/tr1.csv - | count 0
+# RUN: wc -l < %t/st/fifo/tref1.s | FileCheck %s --check-prefix=MANY
+# RUN: python3 %S/static-trace-compact.test.py %foldsim_tools %t/st/foldsim_sim.json %t/st/fifo/profile1.bin | FileCheck %s --check-prefix=BATCH
+# BATCH: BATCHES {{[1-9][0-9]*}} COMPACT {{[1-9][0-9]*}} LOST 0
+# VH: `define FOLDSIM_PROF_TRACE
+# VH: `define FOLDSIM_PROF_RING
+# KVH: `define FOLDSIM_PROF_RING_PORT(f) `f(1)
+# RING: run 1: ring of 2^9 words: {{[0-9]+}} words read, {{[1-9][0-9]*}} wraps
+# CHECK: run 1: {{.*}} lost 0;
+# MANY: {{[0-9][0-9][0-9]+}}

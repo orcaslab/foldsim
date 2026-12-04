@@ -1,0 +1,75 @@
+# REQUIRES: verilator, profile
+# C10: the simulator holds itself at a target cycle (--hold-at) and its readout goes on its profile stream
+# (--snapshot-port with --profile: records of kind 6), in the replay harness (static-snapshot.test's designs and
+# check): every input token is offered as it comes, stalls and bubbles at random, the kernel's `advance & ~prof_hold`
+# done by the harness; the simulator must say it is held with exactly F frames started (HELD-MATCH; the harness
+# fails with HOLD-MISMATCH otherwise), its readout decoded from the stream's records is what the back door shows
+# (READOUT-MATCH), the state the design's own at F (STATE-MATCH), the replay from it the simulator's outputs
+# (REPLAY-MATCH) and the design's state after them (end: STATE-MATCH); then the hold is let go (tokens and bubbles
+# go on during the readout) and the run's whole trace is the design's. F: 0 (held before the first frame), 1, the
+# cycles next to each other, ones at random, the last. Shapes: a sweep of one record (N=1) and of several (banks:
+# 288 words), a short lead, rings of copies, two classes nested with modulo, folded pipelines.
+# --profile-self records count the hold's host cycles as the profile's own (`trace`).
+# Refused by name: --hold-at without --bubbles.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/snapshot_mix
+# RUN: foldsim --srcs top.f --top Top --out %t/h4 --static --bubbles --profile-self --hold-at --snapshot-port Cell > %t/h4.log 2>&1
+# RUN: FileCheck %s --check-prefix=LOG < %t/h4.log
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/h4 --work %t/h4/w --verilator %verilator --hold-at --at 0,1,6,7,137,333,399 --window 50 --cycles 400 --seed 3 --stall 20 --bubble 20 --reset rst:5 top.sv | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/n1 --static --bubbles --profile-self --hold-at --snapshot-port --define N=1 Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n1 --work %t/n1/w --verilator %verilator --hold-at --define N=1 --at 3,77 --window 40 --cycles 200 --seed 4 --stall 40 --bubble 40 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n5 --static --bubbles --profile-self --hold-at --snapshot-port --short-lead --define N=5 Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n5 --work %t/n5/w --verilator %verilator --hold-at --define N=5 --at 29,113 --window 40 --cycles 200 --seed 7 --stall 40 --bubble 40 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n7c3 --static --bubbles --profile-self --hold-at --snapshot-port --define N=7 --copies Cell:3 --zero-latency-links --zero-latency-chains Cell > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n7c3 --work %t/n7c3/w --verilator %verilator --hold-at --define N=7 --at 3,77 --window 40 --cycles 200 --seed 8 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: foldsim --srcs top.f --top Top --out %t/n6nc --static --bubbles --profile-self --hold-at --snapshot-port --define N=6 --nest --modulo --copies Acc:3 Cell Acc > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/n6nc --work %t/n6nc/w --verilator %verilator --hold-at --define N=6 --at 3,77 --window 40 --cycles 200 --seed 11 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWO
+# RUN: cd %S/../Driver/Inputs/snapshot_pipe
+# RUN: foldsim --srcs top.f --top Top --out %t/p5c --static --bubbles --profile-self --hold-at --snapshot-port --define N=5 --define S=6 --copies Stage:2 Stage > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/p5c --work %t/p5c/w --verilator %verilator --hold-at --define N=5 --define S=6 --at 60,131 --window 40 --cycles 200 --seed 14 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWOP
+# RUN: cd %S/../Driver/Inputs/snapshot_bank
+# RUN: foldsim --srcs top.f --top Top --out %t/b16 --static --bubbles --profile-self --hold-at --snapshot-port Leaf > /dev/null 2>&1
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py check --gen %t/b16 --work %t/b16/w --verilator %verilator --hold-at --at 40,150 --window 40 --cycles 200 --seed 15 --stall 25 --bubble 25 --reset rst:5 top.sv | FileCheck %s --check-prefix=TWOB
+# Refusals.
+# RUN: cd %S/../Driver/Inputs/snapshot_mix
+# RUN: not foldsim --srcs top.f --top Top --out %t/nb --static --profile-self --hold-at Cell 2>&1 | FileCheck %s --check-prefix=NOBUB
+# LOG: on the profile stream (kind 6, source 1)
+# NOBUB: --hold-at needs --bubbles
+# CHECK: at 0: HELD-MATCH HELD at 0 frames
+# CHECK-NEXT: at 0: READOUT-MATCH 117 values
+# CHECK-NEXT: at 0: STATE-MATCH 33 registers, 80 memory words
+# CHECK-NEXT: at 0: REPLAY-MATCH 50 cycles
+# CHECK-NEXT: at 0: end: STATE-MATCH 33 registers, 80 memory words
+# CHECK-NEXT: at 1: HELD-MATCH HELD at 1 frames
+# CHECK: at 6: HELD-MATCH HELD at 6 frames
+# CHECK: at 7: HELD-MATCH HELD at 7 frames
+# CHECK: at 137: HELD-MATCH HELD at 137 frames
+# CHECK: at 333: HELD-MATCH HELD at 333 frames
+# CHECK-NEXT: at 333: READOUT-MATCH 117 values
+# CHECK-NEXT: at 333: STATE-MATCH 33 registers, 80 memory words
+# CHECK-NEXT: at 333: REPLAY-MATCH 50 cycles
+# CHECK-NEXT: at 333: end: STATE-MATCH 33 registers, 80 memory words
+# CHECK-NEXT: at 399: HELD-MATCH HELD at 399 frames
+# CHECK-NEXT: at 399: READOUT-MATCH 117 values
+# CHECK-NEXT: at 399: STATE-MATCH
+# CHECK-NEXT: at 399: REPLAY-MATCH 1 cycles
+# CHECK-NEXT: at 399: end: STATE-MATCH
+# CHECK-NOT: MISMATCH
+# TWO: at [[A:[0-9]+]]: HELD-MATCH HELD at [[A]] frames
+# TWO-NEXT: at [[A]]: READOUT-MATCH
+# TWO-NEXT: at [[A]]: STATE-MATCH
+# TWO-NEXT: at [[A]]: REPLAY-MATCH 40 cycles
+# TWO-NEXT: at [[A]]: end: STATE-MATCH
+# TWO-NEXT: at [[B:[0-9]+]]: HELD-MATCH HELD at [[B]] frames
+# TWO-NEXT: at [[B]]: READOUT-MATCH
+# TWO-NEXT: at [[B]]: STATE-MATCH
+# TWO-NEXT: at [[B]]: REPLAY-MATCH 40 cycles
+# TWO-NEXT: at [[B]]: end: STATE-MATCH
+# TWO-NOT: MISMATCH
+# TWOP: at 60: HELD-MATCH HELD at 60 frames
+# TWOP-NEXT: at 60: READOUT-MATCH 108 values
+# TWOP: at 131: end: STATE-MATCH
+# TWOP-NOT: MISMATCH
+# TWOB: at 40: HELD-MATCH HELD at 40 frames
+# TWOB-NEXT: at 40: READOUT-MATCH 288 values
+# TWOB: at 150: end: STATE-MATCH
+# TWOB-NOT: MISMATCH

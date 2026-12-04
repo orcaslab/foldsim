@@ -1,0 +1,29 @@
+# REQUIRES: profile
+# C10-E (image V): the snapshot map with the profile's tap observers. The tap file's observers are made after the
+# design is flat (foldsim-profile-events), so the register-bit tracker (snapshot_bits) must run that step too, else
+# its models are not the simulator's and every narrowed register is refused ("#refused").
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/snapshot_bits
+# RUN: foldsim --srcs top.f --top Top --out %t/g --static --bubbles --profile --hold-at --snapshot-port --events %S/Inputs/snapshot_ports/lane.toml Lane > /dev/null 2>&1
+# RUN: FileCheck %s --check-prefix=BITS < %t/g/snapshot_bits.json
+# BITS-NOT: #refused
+# BITS: "Lane": {"cnt": {"bits": 8
+# BITS-NOT: #refused
+# foldsim_snapshot.py ports: a trace of the target's port records (inp, outp) made the RTL's stimulus (run-length)
+# and its expected outputs; --fill: the cycles before the trace, NAME 1 the first N; a cycle without its record:
+# refused by name; --from > 0 without --fill: the cycles before are 0.
+# RUN: cd %t && python3 %foldsim_tools/foldsim_snapshot.py ports --sim-json g/foldsim_sim.json --trace %S/Inputs/snapshot_ports/trace.csv --from 3 --to 6 --stim s.rle --expect e.txt --fill rst=2
+# RUN: cat s.rle e.txt | FileCheck %s --check-prefix=FILL
+# FILL: 20b*2
+# FILL-NEXT: 00b*1
+# FILL-NEXT: 00b*2
+# FILL-NEXT: 00e*1
+# FILL-NEXT: 0a
+# FILL-NEXT: 0b
+# FILL-NEXT: 0c
+# RUN: not python3 %foldsim_tools/foldsim_snapshot.py ports --sim-json g/foldsim_sim.json --trace %S/Inputs/snapshot_ports/trace.csv --from 3 --to 7 --stim s2.rle --expect e2.txt 2>&1 | FileCheck %s --check-prefix=MISS
+# MISS: ports: record inp: 1 of cycles 3..6 have none (first 6)
+# RUN: python3 %foldsim_tools/foldsim_snapshot.py ports --sim-json g/foldsim_sim.json --trace %S/Inputs/snapshot_ports/trace.csv --from 4 --to 6 --stim s3.rle --expect e3.txt
+# RUN: FileCheck %s --check-prefix=ZERO < s3.rle
+# ZERO: 0*4
+# ZERO-NEXT: 00b*1
+# ZERO-NEXT: 00e*1

@@ -782,11 +782,27 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
     return bits;
   };
 
+  // The hold of a state restore: the inverse of the model's input
+  // `restore_prime` (foldsim-restore-prime), off in every cycle but the
+  // restore's own.
+  std::optional<Leaf> primeLeaf;
+  for (auto [i, name] : llvm::enumerate(d.model.getInputNames()))
+    if (cast<StringAttr>(name).getValue() == "restore_prime")
+      primeLeaf = Leaf{body->getArgument(i), 0};
+  auto isHold = [&](Value v) {
+    auto x = v.getDefiningOp<comb::XorOp>();
+    return primeLeaf && x && x.isBinaryNot() &&
+           x.getOperand(0) == primeLeaf->value;
+  };
+  DenseMap<std::pair<Value, Value>, Value> heldEnables;
+
   // Nodes are connected only through compatible enables: both always
   // written, or with a term in common. Others read each other as inputs.
   std::vector<SmallVector<Value>> factorsOf(nodes.size());
-  for (unsigned n = 0; n < nodes.size(); ++n)
+  for (unsigned n = 0; n < nodes.size(); ++n) {
     andFactors(nodes[n].enable, factorsOf[n]);
+    llvm::erase_if(factorsOf[n], isHold);
+  }
   auto compatible = [&](unsigned n, unsigned m) {
     if (factorsOf[n].empty() || factorsOf[m].empty())
       return factorsOf[n].empty() && factorsOf[m].empty();
@@ -1018,6 +1034,16 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
         }
         if (!gate.empty())
           comp.gated = true;
+        // The hold of a state restore (foldsim-restore-prime: `~restore_prime`
+        // in every enable) is no term of the pipeline's own: its chains are
+        // traced with it off, and the pipeline's enable is the rest and it.
+        Value hold;
+        if (auto it = llvm::find_if(common, isHold); it != common.end()) {
+          hold = *it;
+          common.erase(it);
+          for (auto n : comp.nodes)
+            llvm::erase_if(factors[n], isHold);
+        }
         if (common.empty()) {
           comp.base = {};
         } else if (common.size() == 1) {
@@ -1028,9 +1054,34 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
           continue;
         } else {
           comp.base = nodes[comp.nodes[0]].enable;
+          hold = {};
         }
-        if (!comp.gated)
+        auto withHold = [&](Value base) -> Value {
+          if (!hold)
+            return base;
+          // A node's own enable if it is that (a register of the first
+          // layer written on it tells the pipeline's enabled edges).
+          for (auto n : comp.nodes) {
+            SmallVector<Value> f;
+            andFactors(nodes[n].enable, f);
+            auto holds = llvm::count_if(f, isHold);
+            if (holds && f.size() == size_t(holds) + (base ? 1 : 0) &&
+                (!base || llvm::is_contained(f, base)))
+              return nodes[n].enable;
+          }
+          if (!base)
+            return hold;
+          auto &held = heldEnables[std::make_pair(base, hold)];
+          if (!held) {
+            OpBuilder h(body->getTerminator());
+            held = comb::AndOp::create(h, hold.getLoc(), base, hold, true);
+          }
+          return held;
+        };
+        if (!comp.gated) {
+          comp.base = withHold(comp.base);
           continue;
+        }
         if (comp.stored) {
           for (auto [n, g] : gate)
             violate(n, "gated pipeline into a black box");
@@ -1058,6 +1109,8 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
               return std::nullopt;
           }
           d.assume.clear();
+          if (primeLeaf)
+            d.assume[*primeLeaf] = 0;
           if (enableLeaf)
             d.assume[*enableLeaf] = 1;
           Leaves on;
@@ -1105,6 +1158,7 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
           lastGated = std::max(lastGated, layer[n]);
         }
         (void)lastGated;
+        comp.base = withHold(comp.base);
       }
     }
 

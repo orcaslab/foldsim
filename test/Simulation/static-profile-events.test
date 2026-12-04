@@ -1,0 +1,57 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE C1 + C4 end to end: the events of Driver/Inputs/events (SV attributes, a generate scope's, a cover
+# property, an immediate cover in an always_ff, a tap file's accumulate and histogram) and the structural events
+# (active, toggles, memports, links) become observers, folded with their class, sampled out of band: the decoded
+# profile stream equals, at every sampled target cycle and instance, the observers of the unfolded models (exported
+# with firtool, refgen's names mapped to firtool's), with stalled channels, a held stream, two copies and bubbles.
+# Both start from zeroed state (+verilator+rand+reset+0): structural events read the target's state, which before
+# its first reset is whatever each simulation made it.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: foldsim --src %S/../Driver/Inputs/events/top.sv --top Top --out %t/one --static --events %S/../Driver/Inputs/events/events.toml --profile-structural active,toggles,memports,links Leaf > %t/one.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/one/foldsim_sim.json --target target -o %t/one/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/\.g_\([0-9]\)\.foldsim_obs/.g_\12Ffoldsim_obs/g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/one/ref.svh > %t/one/ref_dump.svh
+# RUN: firtool --format=mlir %t/one/models.mlir --preserve-values=named -o %t/one/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/one -Mdir %t/one/obj %S/Inputs/tb_prof_events.sv %t/one/target.sv %t/one/foldsim_sim.sv > %t/one/build.log 2>&1
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+1 +mask=7 +phase=1 +stall=20 +pstall=30 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: test -s %t/one/sim.csv
+# RUN: %t/one/obj/Vtb +verilator+rand+reset+0 +verilator+seed+3 +mask=15 +phase=7 +pstall=60 +dir=%t/one | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/one/foldsim_sim.json %t/one/profile.hex -o %t/one/sim.csv
+# RUN: env LC_ALL=C sort %t/one/ref.csv | cmp - %t/one/sim.csv
+# RUN: foldsim --src %S/../Driver/Inputs/events/top.sv --top Top --out %t/two --static --bubbles --copies Leaf:2 --events %S/../Driver/Inputs/events/events.toml --profile-structural active,toggles,memports,links Leaf > %t/two.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/two/foldsim_sim.json --target target -o %t/two/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/\.g_\([0-9]\)\.foldsim_obs/.g_\12Ffoldsim_obs/g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/two/ref.svh > %t/two/ref_dump.svh
+# RUN: firtool --format=mlir %t/two/models.mlir --preserve-values=named -o %t/two/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/two -Mdir %t/two/obj %S/Inputs/tb_prof_events.sv %t/two/target.sv %t/two/foldsim_sim.sv > %t/two/build.log 2>&1
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+4 +mask=3 +bubble=50 +stall=20 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# RUN: %t/two/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +mask=7 +phase=3 +bubble=80 +pstall=40 +dir=%t/two | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/two/foldsim_sim.json %t/two/profile.hex -o %t/two/sim.csv
+# RUN: env LC_ALL=C sort %t/two/ref.csv | cmp - %t/two/sim.csv
+# --profile-toggles-chunk 3: toggles as a counter a chunk of 3 state bits (each an observer, exact as any).
+# RUN: foldsim --src %S/../Driver/Inputs/events/top.sv --top Top --out %t/chk --static --profile-structural toggles --profile-toggles-chunk 3 Leaf > %t/chk.log 2>&1
+# RUN: FileCheck %s --check-prefix=CHUNK < %t/chk/profile_structural.json
+# CHUNK: "group": "toggles"
+# CHUNK: "label": "toggles_1"
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/chk/foldsim_sim.json --target target -o %t/chk/ref.svh
+# RUN: sed -e 's/target\.u_\([0-9]\)\.l\./target.u_\1_l./g' -e 's/\.g_\([0-9]\)\.foldsim_obs/.g_\12Ffoldsim_obs/g' -e 's/target\.foldsim_obs/target.logic_0.foldsim_obs/g' %t/chk/ref.svh > %t/chk/ref_dump.svh
+# RUN: firtool --format=mlir %t/chk/models.mlir --preserve-values=named -o %t/chk/target.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/chk -Mdir %t/chk/obj %S/Inputs/tb_prof_events.sv %t/chk/target.sv %t/chk/foldsim_sim.sv > %t/chk/build.log 2>&1
+# RUN: %t/chk/obj/Vtb +verilator+rand+reset+0 +verilator+seed+6 +mask=7 +stall=20 +dir=%t/chk | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/chk/foldsim_sim.json %t/chk/profile.hex -o %t/chk/sim.csv
+# RUN: env LC_ALL=C sort %t/chk/ref.csv | cmp - %t/chk/sim.csv
+# RUN: grep -c toggles_ %t/chk/sim.csv
+# The chunks' group (C4): the JSON keeps it, and decode --groups adds a line a sample and instance, their sum (the
+# whole event's count); without --groups the lines are unchanged; with --raw it is refused by name.
+# RUN: FileCheck %s --check-prefix=GJSON < %t/chk/foldsim_sim.json
+# GJSON: "group": "toggles"
+# RUN: %foldsim_tools/foldsim_profile.py decode --json %t/chk/foldsim_sim.json %t/chk/profile.hex -o %t/chk/plain.csv
+# RUN: %foldsim_tools/foldsim_profile.py decode --groups --json %t/chk/foldsim_sim.json %t/chk/profile.hex -o %t/chk/groups.csv
+# RUN: python3 %S/Inputs/check_groups.py %t/chk/plain.csv %t/chk/groups.csv toggles | FileCheck %s --check-prefix=GROUPS
+# GROUPS: groups: {{[1-9][0-9]*}} lines of toggles, each the sum of its 2 fields
+# RUN: not %foldsim_tools/foldsim_profile.py decode --groups --raw --json %t/chk/foldsim_sim.json %t/chk/profile.hex 2>&1 | FileCheck %s --check-prefix=GRAW
+# GRAW: --groups with --raw: the sampled bits are not totals
+# CHECK-NOT: MISMATCH
+# CHECK: MATCH 596 cycles in {{[0-9]+}} host cycles, H {{[0-9.]+}}, lost 0

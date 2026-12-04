@@ -1,0 +1,70 @@
+# REQUIRES: verilator, profile
+# FOLDSIM_PROFILE (--lift-counters): the design's own counters, found by
+# structure, are read out of band. prof_lift's leaf has three dead counters
+# (one of an event under the target's reset, a saturating one that reads a
+# dead register, one counting down from a reload value) and a live one the
+# target only reads out; its top a dead sum of three events. `dead` keeps the
+# dead ones as observers (kind cnt); `watch` also samples the live one in
+# place (kind reg: the target's register, no state added). A register the
+# target compares (ptr) is no counter to lift. At every sampled target cycle
+# the profile holds the values the unfolded target's registers of those names
+# have, for every instance, with one copy and with nested sequencers over
+# three chained copies under bubbles; the target's tokens are the target's,
+# and the frame is the frame without --profile.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/../Driver/Inputs/prof_lift
+# RUN: foldsim --srcs top.f --top Top --out %t/plain --static Leaf > %t/plain.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/dead --static --profile --lift-counters dead Leaf > %t/dead.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/plain/schedule.txt | head -1 > %t/plain.ii
+# RUN: grep -o 'II = [0-9]*' %t/dead/schedule.txt | head -1 | cmp - %t/plain.ii
+# RUN: %python -c "import json,sys; [print(f['label'], f['kind'], f['rtl']) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields']]" %t/dead/foldsim_sim.json | FileCheck %s --check-prefix=DEAD
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/dead/foldsim_sim.json --target target -o %t/dead/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/dead -Mdir %t/dead/obj %S/Inputs/tb_prof_late.sv top.sv %t/dead/foldsim_sim.sv > %t/dead/build.log 2>&1
+# RUN: %t/dead/obj/Vtb +verilator+rand+reset+2 +verilator+seed+1 +stall=30 +mask=3 +phase=1 +dir=%t/dead | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/dead/foldsim_sim.json %t/dead/profile.hex -o %t/dead/sim.csv
+# RUN: env LC_ALL=C sort %t/dead/ref.csv | cmp - %t/dead/sim.csv
+# RUN: test -s %t/dead/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/watch --static --profile --lift-counters watch Leaf > %t/watch.log 2>&1
+# RUN: grep -o 'II = [0-9]*' %t/watch/schedule.txt | head -1 | cmp - %t/plain.ii
+# RUN: %python -c "import json,sys; [print(f['label'], f['kind'], f['rtl']) for s in json.load(open(sys.argv[1]))['profile']['sources'] for f in s['fields']]" %t/watch/foldsim_sim.json | FileCheck %s --check-prefix=WATCH
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/watch/foldsim_sim.json --target target -o %t/watch/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -I%t/watch -Mdir %t/watch/obj %S/Inputs/tb_prof_late.sv top.sv %t/watch/foldsim_sim.sv > %t/watch/build.log 2>&1
+# RUN: %t/watch/obj/Vtb +verilator+rand+reset+2 +verilator+seed+2 +stall=20 +mask=7 +dir=%t/watch | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/watch/foldsim_sim.json %t/watch/profile.hex -o %t/watch/sim.csv
+# RUN: env LC_ALL=C sort %t/watch/ref.csv | cmp - %t/watch/sim.csv
+# RUN: grep -c ',perf,reg,' %t/watch/sim.csv
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --profile --lift-counters watch --bubbles --nest --modulo --copies Leaf:3 --zero-latency-links --zero-latency-chains Leaf > %t/nest.log 2>&1
+# RUN: %foldsim_tools/foldsim_profile.py refgen --json %t/nest/foldsim_sim.json --target target -o %t/nest/ref_dump.svh
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique --top-module tb -DBUBBLES -I%t/nest -Mdir %t/nest/obj %S/Inputs/tb_prof_late.sv top.sv %t/nest/foldsim_sim.sv > %t/nest/build.log 2>&1
+# RUN: %t/nest/obj/Vtb +verilator+rand+reset+2 +verilator+seed+5 +bubble=50 +stall=20 +mask=3 +phase=1 +dir=%t/nest | FileCheck %s
+# RUN: %foldsim_tools/foldsim_profile.py decode --raw --sort --json %t/nest/foldsim_sim.json %t/nest/profile.hex -o %t/nest/sim.csv
+# RUN: env LC_ALL=C sort %t/nest/ref.csv | cmp - %t/nest/sim.csv
+# RUN: test -s %t/nest/sim.csv
+# The pass alone: what it names, and that a foldsim-remove-dead-state after it
+# keeps the lifted with keep-observers alone.
+# RUN: foldsim-opt %t/dead/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{watch},hw.module(foldsim-remove-dead-state{keep-observers}))' | FileCheck %s --check-prefix=PASS
+# RUN: foldsim-opt %t/dead/flat.mlir --pass-pipeline='builtin.module(foldsim-lift-counters{watch},hw.module(foldsim-remove-dead-state))' | FileCheck %s --check-prefix=GONE
+# RUN: not foldsim --srcs top.f --top Top --out %t/no --static --lift-counters dead Leaf 2>&1 | FileCheck %s --check-prefix=NEEDS
+# CHECK: MATCH
+# CHECK-SAME: lost 0
+# DEAD-DAG: hits cnt hits
+# DEAD-DAG: sat cnt sat
+# DEAD-DAG: down cnt down
+# DEAD-DAG: burst cnt burst
+# DEAD-DAG: per_r_2 cnt per_r
+# DEAD-DAG: total cnt total
+# DEAD-NOT: perf
+# DEAD-NOT: ptr
+# WATCH-DAG: perf reg perf
+# WATCH-DAG: hits cnt hits
+# WATCH-NOT: ptr
+# PASS-DAG: %foldsim_obs_cnt__hits = seq.firreg
+# PASS-DAG: %foldsim_obs_cnt__sat = seq.firreg
+# PASS-DAG: %foldsim_obs_aux__seen = seq.firreg
+# PASS-DAG: %foldsim_obs_cnt__down = seq.firreg
+# PASS-DAG: %foldsim_obs_reg__perf = seq.firreg
+# PASS-DAG: %foldsim_obs_cnt__total = seq.firreg
+# PASS-DAG: %ptr = seq.firreg
+# GONE-NOT: foldsim_obs_cnt
+# GONE-NOT: foldsim_obs_aux
+# GONE: %foldsim_obs_reg__perf = seq.firreg
+# NEEDS: --lift-counters needs --profile
