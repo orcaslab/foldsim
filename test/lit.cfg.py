@@ -26,6 +26,8 @@ if config.circt_tools_dir and config.circt_tools_dir != config.llvm_tools_dir:
     llvm_config.with_environment("PATH", config.circt_tools_dir, append_path=True)
 # The driver's Python tools beside it (foldsim_manifest.py, foldsim_gate.py, ...).
 config.substitutions.append(("%foldsim_tools", config.foldsim_tools_dir))
+# The FPGA shell as the build stages it (shell/: rtl, include, emul, test).
+config.substitutions.append(("%foldsim_shell", os.path.join(config.foldsim_obj_root, "share", "foldsim", "shell")))
 llvm_config.add_tool_substitutions(["foldsim-opt", "foldsim"],
                                   [config.foldsim_tools_dir])
 
@@ -35,6 +37,10 @@ if (config.verilator and os.path.isfile(config.verilator) and
         shutil.which("firtool", path=os.pathsep.join([config.circt_tools_dir, config.llvm_tools_dir]))):
     config.available_features.add("verilator")
     config.substitutions.append(("%verilator", config.verilator))
+
+# FOLDSIM_PROFILE (at configuration): the target's out-of-band profiling (observers).
+if str(getattr(config, "foldsim_profile", "")).upper() in ("ON", "1", "TRUE", "YES"):
+    config.available_features.add("profile")
 
 # foldsim_degree.py state --exact solves a 0-1 program with scipy (HiGHS):
 # FOLDSIM_PYTHON, a python that has it, else python3 if it has it.
@@ -55,3 +61,7 @@ if _py and subprocess.run([_py, "-c", "import importlib.util as u, sys; "
 # The Vivado Tcl tests run their script under tclsh with Vivado stubbed.
 if shutil.which("tclsh"):
     config.available_features.add("tclsh")
+
+# The DWARF tests of foldsim_profile_stacks.py build a small C program with -g using the host's cc (any ISA).
+if shutil.which("cc"):
+    config.available_features.add("cc")
