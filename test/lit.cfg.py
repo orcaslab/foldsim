@@ -30,6 +30,10 @@ config.substitutions.append(("%foldsim_tools", config.foldsim_tools_dir))
 config.substitutions.append(("%foldsim_shell", os.path.join(config.foldsim_obj_root, "share", "foldsim", "shell")))
 llvm_config.add_tool_substitutions(["foldsim-opt", "foldsim"],
                                   [config.foldsim_tools_dir])
+# FoldScout (FOLDSCOUT_ENABLE at configuration): its tool and its tests.
+if str(config.foldscout).upper() in ("ON", "1", "TRUE", "YES"):
+    config.available_features.add("foldscout")
+    llvm_config.add_tool_substitutions(["foldscout"], [config.foldsim_tools_dir])
 
 # The simulation tests build a simulator with firtool and run it with
 # Verilator (FOLDSIM_VERILATOR at configuration).

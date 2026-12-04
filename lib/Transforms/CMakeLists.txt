@@ -54,6 +54,7 @@ add_mlir_library(FoldsimTransforms
   CIRCTSupport
   CIRCTSynth
   MLIRIR
+  MLIRParser
   MLIRPass
   MLIRTransforms
 )
