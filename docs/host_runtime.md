@@ -229,6 +229,15 @@ A host that loads the image when it opens the card (the V80's VRT library
 programs the device at open) has no chance to park before that load: parking
 at exit is what keeps the next host's load safe.
 
+Direct HBM masters (`hbm_vmem`) need the park on every load, not only on the
+U55C. A stopped target keeps issuing the same virtual-memory requests until it
+is held in reset, and a reset starts the lanes' zero fill. On the V80, a direct
+port (`HBM_AXI_<k>`, static shell) whose transaction is cut off by the load
+never answers again until the shell is reset: the next image hangs at "the
+region placed" with that master's gate busy. The V80 host programs the image
+when it opens, so it cannot run `--park` before the next load as a separate
+step. It parks at exit instead, in the same process, after its last run.
+
 When to run a drain-then-reset is the runtime's choice. The sequencer's
 design intent is that "a new run or a new image never needs a power cycle"
 (`foldsim_afu_reset.sv`): run one on a timeout, and before loading a new
