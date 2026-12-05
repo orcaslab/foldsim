@@ -6,7 +6,8 @@ endpoint's channels by its own names, profile_finish) and, per static port p, th
 observable (no behaviour). Ports differ: port 0 copies (COPY), port 1 has 1024-bit rows of two beats, port 2 takes its
 write numbers from its sender (NEED_IN), port 3 keeps a write-number table (HZ 4); the rest 512-bit rows. With M, also
 M virtual memories (vm<k>_*, FOLDSIM_VMEM_*: 512-bit rows, 16 of them, 2 instances; memory 1 read-first), whose
-regions come first in the kernel's vmem space; --pool: those memories one foldsim_vmem_pool (FOLDSIM_VMEM_POOLS). BYTES: each
+regions come first in the kernel's vmem space; --pool: those memories one foldsim_vmem_pool (FOLDSIM_VMEM_POOLS); --vport: its
+controller foldsim_vport_ctl (foldsim --vmem-controller vport: FOLDSIM_VMEM_VPORT). BYTES: each
 port's region (default 2^28).
 Fixed engines: --engines <D:L:FENCE:BW:ROWS[:GROUP],...> --foldsim <foldsim driver> adds the simulator's ve<k>_* ports
 (foldsim_vmem_engine's other side) and the FOLDSIM_VENGINE* lines foldsim.py writes of those foldsim.vengines entries
@@ -26,6 +27,9 @@ if grouped:
 pooled = '--pool' in args
 if pooled:
     args.remove('--pool')
+vported = '--vport' in args
+if vported:
+    args.remove('--vport')
 n, out = int(args[0]), args[1]
 nvm = int(args[2]) if len(args) > 2 else 0
 port_bytes = int(args[3]) if len(args) > 3 else 1 << 28
@@ -108,8 +112,10 @@ if nvm and pooled:
            f'`define FOLDSIM_VMEM_G0_AW {clog2(rows)}', '`define FOLDSIM_VMEM_G0_DW 512', '`define FOLDSIM_VMEM_G0_MW 64',
            '`define FOLDSIM_VMEM_G0_INSTANCES 1', '`define FOLDSIM_VMEM_G0_RDWRF 0', '`define FOLDSIM_VMEM_G0_POOL 1',
            "`define FOLDSIM_VMEM_G0_BASE 64'h0", '`define FOLDSIM_VMEM_G0_ROW_BYTES 64', '`define FOLDSIM_VMEM_G0_KNOWN_ZERO 1',
-           '`define FOLDSIM_VMEM_G0_KZ_SHIFT 0']
+           '`define FOLDSIM_VMEM_G0_KZ_SHIFT 0', f"`define FOLDSIM_VMEM_G0_BYTES 64'h{rows * 64:x}"]
     vbase = -(-rows * 64 // 4096) * 4096
+if nvm and vported:
+    vh.append('`define FOLDSIM_VMEM_VPORT')
 if nvm:
     vh += [f'`define FOLDSIM_VMEM_COUNT {nvm}', '`define FOLDSIM_VMEM_FORWARD 0', f"`define FOLDSIM_VMEM_BYTES 64'h{vbase:x}"]
 # Fixed engines: foldsim.py's own parse, layout and header lines of the simulator's foldsim.vengines.

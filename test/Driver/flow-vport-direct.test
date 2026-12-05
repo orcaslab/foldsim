@@ -62,7 +62,7 @@
 # N32: {{^}}32{{$}}
 # TOP: input wire hbm_clk,
 # TOP: output wire m_axi_hbm_0_awvalid,
-# TOP: output wire [255:0] m_axi_hbm_31_wdata,
+# TOP: output wire [256-1:0] m_axi_hbm_31_wdata,
 # TOP: localparam VP_ASYNC = 1, VP_ALIGNED = 1, VP_BURST = 8, VP_RD_OUT = 16, VP_WR_OUT = 16, VP_WRITES = 64, VP_OUT = 128;
 # TOP: .ASYNC (VP_ASYNC),
 # TOP: .m_clk (hbm_clk),

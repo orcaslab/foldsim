@@ -238,14 +238,17 @@ def emit_mk(c: Card) -> str:
 
 
 def emit_cfg(c: Card, mem_tag: str, host_tag: str, kernel_mhz: int,
-             kernel: str = "vortex_afu", mem_ports: int = 1, hbm_direct=()) -> str:
+             kernel: str = "vortex_afu", mem_ports: int = 1, hbm_direct=(), hbm_kclk=False) -> str:
     """The linker config of `kernel`; one with no host-memory port has no host tag.
     A kernel with several device-memory masters (m_axi_mem_0..mem_ports-1) binds
     each to the memory tag: the linker gives each its own way into it.
     `hbm_direct` lists HBM channels: the kernel's static ports m_axi_hbm_<i>
     (256 bits, their AXI side in the kernel's hbm_clk) wired straight to
     HBM_AXI_<hbm_direct[i]>, one master a channel, and hbm_clk driven by the
-    static region clock (the direct HBM ports' 400 MHz)."""
+    static region clock (the direct HBM ports' 400 MHz). With `hbm_kclk` they are
+    512-bit masters in the kernel's clock instead, each bound to its HBM<k> as
+    any kernel master (the linker's SmartConnect crosses to the port), no
+    hbm_clk."""
     if c.flow != "aved":
         raise DescriptorError(f"card '{c.name}' is an {c.flow} card; cfg is for the aved flow")
     if host_tag:
@@ -263,8 +266,8 @@ def emit_cfg(c: Card, mem_tag: str, host_tag: str, kernel_mhz: int,
         f"nk={kernel}:1:{inst}",
     ] + [f"sp={inst}.m_axi_mem_{i}:{mem_tag}" for i in range(mem_ports)
     ] + ([f"sp={inst}.m_axi_host:{host_tag}"] if host_tag else []
-    ) + [f"sp={inst}.m_axi_hbm_{i}:HBM{h}:DIRECT" for i, h in enumerate(hbm_direct)
-    ] + ([f"clk={inst}.hbm_clk:STATIC"] if hbm_direct else []) + [
+    ) + [f"sp={inst}.m_axi_hbm_{i}:HBM{h}" + ("" if hbm_kclk else ":DIRECT") for i, h in enumerate(hbm_direct)
+    ] + ([f"clk={inst}.hbm_clk:STATIC"] if hbm_direct and not hbm_kclk else []) + [
         "",
         "# Kernel clock, in Hz rather than via the linker's --clock-hz flag, whose",
         "# name and help text disagree on the unit.",
@@ -391,6 +394,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="xrt-link: the memory ports' masters (m_axi_mem_0 on)")
     ap.add_argument("--region-masters", type=int, default=0,
                     help="xrt-link: the virtual memories' region masters, after the memory ports'")
+    ap.add_argument("--hbm-kclk", action="store_true",
+                    help="the direct masters are in the kernel's clock (no hbm_clk): each bound to its HBM<k> as any "
+                         "kernel master, the linker's interconnect crossing to the port's clock and width")
     ap.add_argument("--platform-dir", default=PLATFORM_DIR)
     ap.add_argument("-o", "--output", default="-")
     a = ap.parse_args(argv)
@@ -411,7 +417,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 out = emit_cfg(c, a.mem_tag or c.mem_tags[0],
                                "" if a.no_host else (a.host_tag or c.host_tag),
                                a.kernel_mhz or c.kernel_mhz, a.kernel, a.mem_ports,
-                               [int(h) for h in a.hbm_direct.split(",") if h.strip()])
+                               [int(h) for h in a.hbm_direct.split(",") if h.strip()], a.hbm_kclk)
             elif a.emit == "xrt-link":
                 out = emit_xrt_link(c, a.kernel, a.mem_ports, a.port_masters, a.region_masters)
             elif a.emit == "firesim-mk":

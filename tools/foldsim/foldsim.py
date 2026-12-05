@@ -2976,6 +2976,9 @@ def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None, entries=None, balanc
             for j, k in enumerate(ks):
                 vmems[k].update(group=len(groups), group_member=j, group_row=0, pool_base=pbase[k],
                                 base=offset + pbase[k] * rb)
+        # (Its traffic, the beats a frame of its members by the estimate above: the kernel flow gives a controller
+        # on direct HBM ports its lanes by it, foldsim_flow.py kernel-vh.)
+        g['load_beats'] = round(sum(load(k) for k in ks), 3)
         groups.append(g)
         offset += -(-g['bytes'] // 4096) * 4096
     return groups

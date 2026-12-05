@@ -88,6 +88,14 @@ the static ports here: 0 where they are direct), and like them always share
 their masters, one id (0), a beat a burst. FOLDSIM_VENGINE_REPEAT<q>(f,s)
 lists them, `f(k)` 8 a part (parts 0-7: at most 64). Engine k's SLR group is
 FOLDSIM_VENGINE<k>_SLR, its port bits 2 x 512 + ABW, its cell vengine<k>.
+
+Controllers on direct HBM ports (--direct-groups G,...: the kernel flow's
+[platform] hbm_vmem, groups whose rows the kernel stripes over direct masters
+m_axi_hbm_<p>) take no master here: the masters above are the other
+controllers' (numbered as before; a direct group keeps its controller number),
+FOLDSIM_VMEM_REPEAT and its parts leave them out, FOLDSIM_VMEM_DIRECT_REPEAT(f,s)
+lists them, `f(dg<g>, g)`, and with sharing FOLDSIM_VMEM_MASTER_OF gives them
+-1. With no other controller the header says FOLDSIM_VMEM_NO_MASTERS.
 """
 
 import argparse
@@ -325,6 +333,8 @@ def main():
     ap.add_argument('--port-masters', action='store_true', help="print the memory ports' masters")
     ap.add_argument('--direct-vports', action='store_true',
                     help='the static ports are bound straight to HBM channels: not on these masters')
+    ap.add_argument('--direct-groups', default='', metavar='G,...',
+                    help='groups (controllers) on direct HBM ports: no device-memory master here')
     ap.add_argument('--vmem-masters', type=int, default=None,
                     help="the controllers' own masters (default: one each, or as many as fit; "
                          "0: none, on the memory ports' masters)")
@@ -358,9 +368,20 @@ def main():
     nv = 0 if a.direct_vports else vport_count(a.sim_vh)
     ne = vengine_count(a.sim_vh)
     n = nm + nv + ne
+    direct = sorted({int(x) for x in a.direct_groups.split(',') if x.strip()})
+    if direct and groups is None:
+        sys.exit('vmem_ports.py: --direct-groups: the simulator has no groups (foldsim --vmem-group)')
+    if any(not 0 <= g < nm for g in direct):
+        sys.exit(f'vmem_ports.py: --direct-groups {direct}: groups 0-{nm - 1}')
+    # The controllers on these masters (a direct group's number is kept, its slot left out).
+    live = [k for k in range(n) if k not in direct]
+    rank = {k: i for i, k in enumerate(live)}
+    nl = len(live)
     p = port_masters(a.sim_vh, a.mem_ports)
     room = MAX_MASTERS - p
-    m = min(n, room if a.vmem_masters is None else a.vmem_masters)
+    m = min(nl, room if a.vmem_masters is None else a.vmem_masters)
+    if direct and m == 0 and nl:
+        sys.exit('vmem_ports.py: --direct-groups beside controllers on the memory ports\' masters (no master left)')
     if m < 0:
         sys.exit(f'vmem_ports.py: {p} memory-port masters, beyond the kernel\'s {MAX_MASTERS}')
     if m > room:
@@ -371,25 +392,30 @@ def main():
     slr, names = vmem_slr(a.sim_vh, groups, nm, nv, ne) if n else (None, None)
     of = mslr = None
     k_stream, stream_of = stream_masters(a.sim_vh, groups, nm)
+    if k_stream and direct:
+        sys.exit('vmem_ports.py: --stream-masters beside --direct-groups: not bound')
     if k_stream and slr is None and not nv and not ne and a.vmem_masters is None and k_stream < nm:
         # (foldsim --stream-masters: the controllers on K masters by their bits a frame.)
         if k_stream > room:
             sys.exit(f'vmem_ports.py: --stream-masters {k_stream} beside {p} memory-port masters; the kernel has at '
                      f'most {MAX_MASTERS} (direct HBM ports: --vport-engines)')
         m, of, mslr = k_stream, stream_of, [-1] * k_stream
-    if slr is not None and 0 < m < n:
+    if slr is not None and 0 < m < nl:
         # (A master at least for each group with controllers: m grows to the groups.)
-        of, mslr = masters_by_slr(slr, port_bits(a.sim_vh, groups, n, nm, nv), n, m)
+        bits = port_bits(a.sim_vh, groups, n, nm, nv)
+        of_l, mslr = masters_by_slr({rank[k]: g for k, g in slr.items() if k in rank}, [bits[k] for k in live],
+                                    nl, m)
+        of = [of_l[rank[k]] if k in rank else -1 for k in range(n)]
         m = len(mslr)
         if m > room:
             sys.exit(f'vmem_ports.py: {m} SLR groups of controllers need a master each beside {p} memory-port '
                      f'masters; the kernel has at most {MAX_MASTERS}')
-        if m == n and not nv and not ne:
+        if m == nl and not nv and not ne and not direct:
             of = mslr = None
     if ring and p + m + 1 > MAX_MASTERS:
         sys.exit(f'vmem_ports.py: the profile ring needs a master beside {p + m}; the kernel has at most '
                  f'{MAX_MASTERS}')
-    if ring and a.direct_vports and p + m >= 24:
+    if ring and (a.direct_vports or direct) and p + m >= 24:
         # (A master's drain gate is its bit of RST_GATES / RST_BUSY, m_axi_mem_<i> bit i; the direct static ports'
         # are bits 24 and up: the ring's master there would share one.)
         sys.exit(f'vmem_ports.py: the profile ring\'s master m_axi_mem_{p + m} beside direct HBM ports: its drain '
@@ -468,15 +494,22 @@ def main():
             sys.exit('vmem_ports.py: --floorplan: foldsim_sim.vh gives no SLR group (foldsim --vmem-slr-groups)')
         print(floorplan(slr, names, of or list(range(n)), mslr or [], groups, nm, nv))
         return
+    shared = 0 < m < nl or (m and (nv or ne))
+    if direct and shared and of is None:
+        # (Sharing with direct groups: every controller's master given, the direct ones -1.)
+        of = [rank[k] % m if k in rank else -1 for k in range(n)]
+        mslr = [-1] * m
     if of is not None:
         port = lambda k: p + of[k]
     else:
-        port = (lambda k: k % p) if m == 0 else (lambda k: p + k % m)
+        port = (lambda k: k % p) if m == 0 else (lambda k: p + rank[k] % m)
     def masters():
-        if m == 0:
+        if m == 0 and nl:
             print('`define FOLDSIM_VMEM_ON_PORTS')
+        if nl == 0:
+            print('`define FOLDSIM_VMEM_NO_MASTERS')
         # (Static ports and fixed engines on the masters: always shared, even one controller a master.)
-        if 0 < m < n or (m and (nv or ne)):
+        if shared:
             print(f'`define FOLDSIM_VMEM_MASTERS {m}')
             print('`define FOLDSIM_VMEM_MASTER_REPEAT(f,s) '
                   + ' `s '.join(f'`f({p + j}, {j})' for j in range(m)))
@@ -499,13 +532,15 @@ def main():
     if nm == 0:
         masters()
         return
-    print('`define FOLDSIM_VMEM_REPEAT(f,s) ' + ' `s '.join(f'`f({port(k)}, {k})' for k in range(nm)))
+    print('`define FOLDSIM_VMEM_REPEAT(f,s) ' + ' `s '.join(f'`f({port(k)}, {k})' for k in range(nm) if k in rank))
+    if direct:
+        print('`define FOLDSIM_VMEM_DIRECT_REPEAT(f,s) ' + ' `s '.join(f'`f(dg{g}, {g})' for g in direct))
     # The same in parts of PART_SIZE, each a line of its own where the kernel
     # instantiates the controllers (a part after the first led by `s unless
     # it is empty): Verilator takes at most 40000 tokens on a line.
     print(f'`define FOLDSIM_VMEM_PARTS {PARTS}')
     for q in range(PARTS):
-        ks = range(q * PART_SIZE, min(nm, (q + 1) * PART_SIZE))
+        ks = [k for k in range(nm) if k in rank][q * PART_SIZE:(q + 1) * PART_SIZE]
         print(f'`define FOLDSIM_VMEM_REPEAT_P{q}(f,s) ' + ('`s ' if q and ks else '')
               + ' `s '.join(f'`f({port(k)}, {k})' for k in ks))
     if nm > PARTS * PART_SIZE:
