@@ -1,0 +1,18 @@
+# gen_platform.py --emit xrt-link: a foldsim kernel's v++ connectivity on an XRT HBM card: the memory ports' masters
+# and those after the region's (the profile ring's) on the first pseudo-channel, each virtual-memory region master on
+# one of its own (wrapping past the last), refused on a non-XRT card or with more masters named than the kernel has.
+# RUN: python3 %foldsim_tools/flow/platform/gen_platform.py --card u55c --emit xrt-link --kernel foldsim_afu --mem-ports 4 --port-masters 1 --region-masters 2 | FileCheck %s
+# RUN: python3 %foldsim_tools/flow/platform/gen_platform.py --card u55c --emit xrt-link --kernel foldsim_afu --mem-ports 34 --port-masters 1 --region-masters 33 | FileCheck %s --check-prefix=WRAP
+# RUN: not python3 %foldsim_tools/flow/platform/gen_platform.py --card v80 --emit xrt-link --kernel foldsim_afu --mem-ports 3 2>&1 | FileCheck %s --check-prefix=AVED
+# RUN: not python3 %foldsim_tools/flow/platform/gen_platform.py --card u55c --emit xrt-link --kernel foldsim_afu --mem-ports 2 --port-masters 1 --region-masters 2 2>&1 | FileCheck %s --check-prefix=MANY
+# CHECK: [connectivity]
+# CHECK-NEXT: nk=foldsim_afu:1:foldsim_afu_1
+# CHECK-NEXT: sp=foldsim_afu_1.m_axi_mem_0:HBM[0]
+# CHECK-NEXT: sp=foldsim_afu_1.m_axi_mem_1:HBM[1]
+# CHECK-NEXT: sp=foldsim_afu_1.m_axi_mem_2:HBM[2]
+# CHECK-NEXT: sp=foldsim_afu_1.m_axi_mem_3:HBM[0]
+# WRAP: sp=foldsim_afu_1.m_axi_mem_31:HBM[31]
+# WRAP-NEXT: sp=foldsim_afu_1.m_axi_mem_32:HBM[1]
+# WRAP-NEXT: sp=foldsim_afu_1.m_axi_mem_33:HBM[2]
+# AVED: error: card 'v80' is an aved card; xrt-link is for the xrt flow
+# MANY: error: 2 masters: 1 memory ports' and 2 region masters

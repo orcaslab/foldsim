@@ -82,7 +82,11 @@ module foldsim_afu_reset #(
     parameter TIMEOUT       = 1 << 20,
     parameter SETTLE_CYCLES = 1 << 20,
     parameter RESET_CYCLES  = 64,
-    parameter CTL_TIMEOUT   = 4096
+    parameter CTL_TIMEOUT   = 4096,
+    // The device-memory masters with a window (FOLDSIM_REG_MWIN, at most
+    // FOLDSIM_MWIN_MAX; 0: none) and what FOLDSIM_REG_MWIN_INFO reads.
+    parameter MWIN          = 0,
+    parameter [31:0] MWIN_INFO = 32'd0
 ) (
     input  wire              clk,
 
@@ -130,7 +134,10 @@ module foldsim_afu_reset #(
 
     output reg               core_reset,
     input  wire              core_in_reset,
-    input  wire              progress
+    input  wire              progress,
+
+    // Master i's window, bits [64 i +: 64] (zero past MWIN).
+    output wire [64*`FOLDSIM_MWIN_MAX-1:0] mwin
 );
     localparam [1:0] PASS = 2'b00, QUIESCE = 2'b01, ABSORB = 2'b11, CLOSE = 2'b10;
     localparam [3:0] S_IDLE = 4'd0, S_QUIESCE = 4'd1, S_HOLD = 4'd3, S_RESET = 4'd4,
@@ -147,6 +154,7 @@ module foldsim_afu_reset #(
     reg        go_req, wd_clear;
     reg [15:0] wd_limit;
     reg [31:0] r_local;
+    reg [31:0] mwin_word;   // the window register a read names (below)
     localparam CW = $clog2(CTL_TIMEOUT + 1);
     reg [CW-1:0] c_wait;
     reg          c_lost;      // an access the endpoint never answered (sticky)
@@ -163,9 +171,14 @@ module foldsim_afu_reset #(
         c_stale_r = 1'b0; c_stale_b = 1'b0;
     end
 `endif
-    // The reset block: 0x1000-0x101F.
+    // The reset block: 0x1000-0x103F (its registers and MWIN_INFO), and the
+    // masters' windows, 0x1100-0x11FF.
     function automatic logic local_addr(input [ADDR_W-1:0] a);
-        local_addr = (32'(a) >> 5) == (32'(`FOLDSIM_REG_RST_ID) >> 5);
+        local_addr = ((32'(a) >> 6) == (32'(`FOLDSIM_REG_RST_ID) >> 6))
+                  || ((32'(a) >> 8) == (32'(`FOLDSIM_REG_MWIN(0)) >> 8));
+    endfunction
+    function automatic logic mwin_addr(input [ADDR_W-1:0] a);
+        mwin_addr = (32'(a) >> 8) == (32'(`FOLDSIM_REG_MWIN(0)) >> 8);
     endfunction
     assign s_awready = ~aw_got;
     assign s_wready  = ~w_got;
@@ -190,11 +203,11 @@ module foldsim_afu_reset #(
             aw_got   <= 1'b0;
             w_got    <= 1'b0;
             s_bvalid <= 1'b1;
-            if (aw_addr[4:0] == 5'(`FOLDSIM_REG_RST_CTRL)) begin
+            if (!mwin_addr(aw_addr) && aw_addr[5:0] == 6'(`FOLDSIM_REG_RST_CTRL)) begin
                 go_req   <= w_data[0];
                 wd_clear <= w_data[1];
             end
-            if (aw_addr[4:0] == 5'(`FOLDSIM_REG_RST_WDOG))
+            if (!mwin_addr(aw_addr) && aw_addr[5:0] == 6'(`FOLDSIM_REG_RST_WDOG))
                 wd_limit <= w_data[15:0];
         end else if (wr_go && to_ctrl) begin
             wr_act    <= 1'b1;
@@ -421,19 +434,57 @@ module foldsim_afu_reset #(
     wire [31:0] status = {seqs, 2'd0, c_lost, active, state, gate_cmd[1], wd_trip, (gate_busy == '0), dirty, unsettled, refused,
                           done, (state != S_IDLE)};
     always @(*) begin
-        case (ar_addr[4:0])
-        5'(`FOLDSIM_REG_RST_ID):      r_local = `FOLDSIM_RST_ID;
-        5'(`FOLDSIM_REG_RST_STATUS):  r_local = status;
-        5'(`FOLDSIM_REG_RST_WDOG):    r_local = {stall[31:16], wd_limit};
-        5'(`FOLDSIM_REG_RST_GATES):   r_local = 32'(GATES);
-        5'(`FOLDSIM_REG_RST_BUSY):    r_local = gate_busy;
-        5'(`FOLDSIM_REG_RST_REFUSED): r_local = refused_busy;
-        5'(`FOLDSIM_REG_RST_CYCLES):  r_local = last_cycles;
+        case (ar_addr[5:0])
+        6'(`FOLDSIM_REG_RST_ID):      r_local = `FOLDSIM_RST_ID;
+        6'(`FOLDSIM_REG_RST_STATUS):  r_local = status;
+        6'(`FOLDSIM_REG_RST_WDOG):    r_local = {stall[31:16], wd_limit};
+        6'(`FOLDSIM_REG_RST_GATES):   r_local = 32'(GATES);
+        6'(`FOLDSIM_REG_RST_BUSY):    r_local = gate_busy;
+        6'(`FOLDSIM_REG_RST_REFUSED): r_local = refused_busy;
+        6'(`FOLDSIM_REG_RST_CYCLES):  r_local = last_cycles;
+        6'(`FOLDSIM_REG_MWIN_INFO):   r_local = (MWIN != 0) ? MWIN_INFO : 32'd0;
         default:                      r_local = 32'd0;
         endcase
+        if (mwin_addr(ar_addr))
+            r_local = mwin_word;
+    end
+
+    // ---- The masters' windows ----
+    // Master i's offset, bits [63:12] (4 KiB aligned). Configured zero; no
+    // reset (as the rest here). A window is written while its master is
+    // quiet: the runtime writes them before it places anything a master
+    // reaches.
+    // (FOLDSIM_MWIN_MAX entries, indexed by the address's 5 bits; those past
+    // MWIN are never written and read zero.)
+    reg  [51:0] mwin_r [`FOLDSIM_MWIN_MAX];
+`ifdef SIMULATION
+    initial
+        for (int i = 0; i < `FOLDSIM_MWIN_MAX; ++i)
+            mwin_r[i] = '0;
+`endif
+    wire [4:0] mwin_wi = aw_addr[7:3], mwin_ri = ar_addr[7:3];
+    always @(posedge clk)
+        if (MWIN != 0 && wr_go && mwin_addr(aw_addr) && 32'(mwin_wi) < MWIN) begin
+            if (aw_addr[2])
+                mwin_r[mwin_wi][51:20] <= w_data;
+            else
+                mwin_r[mwin_wi][19:0]  <= w_data[31:12];
+        end
+    always @(*) begin
+        mwin_word = 32'd0;
+        if (MWIN != 0 && 32'(mwin_ri) < MWIN)
+            mwin_word = ar_addr[2] ? mwin_r[mwin_ri][51:20] : {mwin_r[mwin_ri][19:0], 12'd0};
+    end
+    for (genvar i = 0; i < `FOLDSIM_MWIN_MAX; ++i) begin : g_mwin
+        if (i < MWIN) begin : g_on
+            assign mwin[64 * i +: 64] = {mwin_r[i], 12'd0};
+        end else begin : g_off
+            assign mwin[64 * i +: 64] = 64'd0;
+        end
     end
 
     /* verilator lint_off UNUSEDSIGNAL */
-    wire unused = (|aw_addr[ADDR_W-1:12]) | (|aw_addr[11:5]) | (|ar_addr[ADDR_W-1:12]) | (|ar_addr[11:5]);
+    wire unused = (|aw_addr[ADDR_W-1:12]) | (|aw_addr[11:8]) | (|ar_addr[ADDR_W-1:12]) | (|ar_addr[11:8])
+                | (|aw_addr[1:0]) | (|ar_addr[1:0]) | (|w_data[11:0]);
     /* verilator lint_on UNUSEDSIGNAL */
 endmodule

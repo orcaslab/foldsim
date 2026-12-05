@@ -160,6 +160,13 @@ enum {
 #define FOLDSIM_REG_RST_BUSY        0x1014u
 #define FOLDSIM_REG_RST_REFUSED     0x1018u
 #define FOLDSIM_REG_RST_CYCLES      0x101Cu
+// The device-memory masters' windows (foldsim_regs.vh): master i adds MWIN(i) (4 KiB aligned) to every address.
+#define FOLDSIM_REG_MWIN_INFO       0x1020u
+#define FOLDSIM_REG_MWIN(i)         (0x1100u + 8u * (i))
+#define FOLDSIM_MWIN_MAX            32u
+#define FOLDSIM_MWIN_N(w)           ((w) & 0xffu)          // masters with a window
+#define FOLDSIM_MWIN_PORTS(w)       (((w) >> 8) & 0xffu)   // the memory ports' masters, first
+#define FOLDSIM_MWIN_REGION(w)      (((w) >> 16) & 0xffu)  // the virtual memories' region masters, next
 #define FOLDSIM_RST_GO              0x1u
 #define FOLDSIM_RST_WDOG_CLEAR      0x2u
 #define FOLDSIM_RST_STATUS_BUSY      (1u << 0)

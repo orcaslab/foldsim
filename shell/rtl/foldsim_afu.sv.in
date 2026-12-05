@@ -17,6 +17,7 @@
 
 `include "foldsim_sim.vh"
 `include "foldsim_kernel.vh"
+`include "foldsim_regs.vh"
 
 `define FOLDSIM_COMMA ,
 `define FOLDSIM_SEMI  ;
@@ -267,11 +268,19 @@ module foldsim_afu #(
 `define FOLDSIM_NONE
     wire [1:0] drn_cmd;
     wire       drn_on;
+    // Each device-memory master's window (foldsim_afu_reset, FOLDSIM_REG_MWIN):
+    // added to the addresses its gate passes on (bits [63:12]; all zero until
+    // the runtime writes them, as for a card whose masters share one bank).
+    // (Only the kernel's own masters' windows are used.)
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [64*`FOLDSIM_MWIN_MAX-1:0] mwin;
+    wire [63:0]                     mwin_none = 64'd0;   // (the direct HBM ports': none)
+    /* verilator lint_on UNUSEDSIGNAL */
 // A master's wires on the kernel's side, its gate's status and ids on the
 // interconnect side (drn_*id_<tag>), the gate, and its status's receiver
 // (foldsim_drain_rx, in ap_clk: the gate sits beside the master it gates,
 // possibly an SLR from the sequencer; its status arrives in registers).
-`define FOLDSIM_DRAIN_GATE(nm, tag, clk_, idw, dw, async_, idx) \
+`define FOLDSIM_DRAIN_GATE(nm, tag, clk_, idw, dw, async_, idx, win) \
     wire                      fs_axi_``nm``_awvalid, fs_axi_``nm``_awready; \
     wire [63:0]               fs_axi_``nm``_awaddr, fs_axi_``nm``_araddr; \
     wire [idw-1:0]            fs_axi_``nm``_awid, fs_axi_``nm``_arid, fs_axi_``nm``_bid, fs_axi_``nm``_rid; \
@@ -308,12 +317,14 @@ module foldsim_afu #(
             .sunk      (drg_sunk_``tag), \
             .filled    (drg_fill_``tag), \
             .s_awvalid (fs_axi_``nm``_awvalid), .s_awready (fs_axi_``nm``_awready), \
-            .s_awaddr  (fs_axi_``nm``_awaddr), .s_awid (fs_axi_``nm``_awid), .s_awlen (fs_axi_``nm``_awlen), \
+            .s_awaddr  ({fs_axi_``nm``_awaddr[63:12] + win[63:12], fs_axi_``nm``_awaddr[11:0]}), \
+            .s_awid    (fs_axi_``nm``_awid), .s_awlen (fs_axi_``nm``_awlen), \
             .s_wvalid  (fs_axi_``nm``_wvalid), .s_wready (fs_axi_``nm``_wready), .s_wdata (fs_axi_``nm``_wdata), \
             .s_wstrb   (fs_axi_``nm``_wstrb), .s_wlast (fs_axi_``nm``_wlast), \
             .s_bvalid  (fs_axi_``nm``_bvalid), .s_bready (fs_axi_``nm``_bready), .s_bid (fs_axi_``nm``_bid), \
             .s_arvalid (fs_axi_``nm``_arvalid), .s_arready (fs_axi_``nm``_arready), \
-            .s_araddr  (fs_axi_``nm``_araddr), .s_arid (fs_axi_``nm``_arid), .s_arlen (fs_axi_``nm``_arlen), \
+            .s_araddr  ({fs_axi_``nm``_araddr[63:12] + win[63:12], fs_axi_``nm``_araddr[11:0]}), \
+            .s_arid    (fs_axi_``nm``_arid), .s_arlen (fs_axi_``nm``_arlen), \
             .s_rvalid  (fs_axi_``nm``_rvalid), .s_rready (fs_axi_``nm``_rready), .s_rdata (fs_axi_``nm``_rdata), \
             .s_rlast   (fs_axi_``nm``_rlast), .s_rid (fs_axi_``nm``_rid), \
             .m_awid    (drn_awid_``tag), .m_bid (drn_bid_``tag), .m_arid (drn_arid_``tag), .m_rid (drn_rid_``tag), \
@@ -331,7 +342,8 @@ module foldsim_afu #(
     // bit i of the busy mask. (Not every master uses every wire of its side:
     // the memory ports' have no ids.)
 `define FOLDSIM_DRAIN_MEM(i) \
-    `FOLDSIM_DRAIN_GATE(mem_``i, m``i, ap_clk, C_M_AXI_MEM_ID_WIDTH, C_M_AXI_MEM_DATA_WIDTH, 0, i); \
+    wire [63:0] mwin_m``i = mwin[64 * (i) +: 64]; \
+    `FOLDSIM_DRAIN_GATE(mem_``i, m``i, ap_clk, C_M_AXI_MEM_ID_WIDTH, C_M_AXI_MEM_DATA_WIDTH, 0, i, mwin_m``i); \
     assign m_axi_mem_``i``_awid = drn_awid_m``i; \
     assign m_axi_mem_``i``_arid = drn_arid_m``i; \
     assign drn_bid_m``i         = m_axi_mem_``i``_bid; \
@@ -389,7 +401,7 @@ module foldsim_afu #(
     // The direct static ports' masters, in hbm_clk: the gates cross to it.
     // Their reset-free logic needs no hbm_clk reset.
 `define FOLDSIM_DRAIN_HBM(p) \
-    `FOLDSIM_DRAIN_GATE(hbm_``p, h``p, hbm_clk, 1, 256, 1, 24 + p); \
+    `FOLDSIM_DRAIN_GATE(hbm_``p, h``p, hbm_clk, 1, 256, 1, 24 + p, mwin_none); \
     assign drn_bid_h``p          = 1'b0; \
     assign drn_rid_h``p          = 1'b0; \
     assign fs_axi_hbm_``p``_awid = 1'b0; \
@@ -452,6 +464,12 @@ module foldsim_afu #(
     wire        drn_dirty = drn_dirty_mem | drn_dirty_vm | drn_dirty_hbm | drn_dirty_pr;
     wire [31:0] drn_busy  = drn_bm_mem | drn_bm_vm | drn_bm_hbm | drn_bm_pr;
     localparam  DRN_GATES = DRN_MEM + DRN_VM + DRN_HBM + DRN_PR;
+    // The device-memory masters (m_axi_mem_<i>): the memory ports', the
+    // virtual memories' region's, the profile ring's; a window each.
+    localparam  MWIN_N    = DRN_MEM + DRN_VM + DRN_PR;
+    if (MWIN_N > `FOLDSIM_MWIN_MAX) begin : g_mwin_max
+        $error("foldsim_afu: %0d device-memory masters, windows for %0d", MWIN_N, `FOLDSIM_MWIN_MAX);
+    end
 `undef FOLDSIM_DRAIN_VMEM_LIST
 `undef FOLDSIM_NONE_LIST
 `undef FOLDSIM_DRAIN_GATE
@@ -2452,7 +2470,9 @@ module foldsim_afu #(
     foldsim_afu_reset #(
         .ADDR_W   (C_S_AXI_CONTROL_ADDR_WIDTH),
         .C_ADDR_W (C_ADDR_W),
-        .GATES    (DRN_GATES)
+        .GATES    (DRN_GATES),
+        .MWIN     (MWIN_N),
+        .MWIN_INFO ({8'(DRN_PR), 8'(DRN_VM), 8'(DRN_MEM), 8'(MWIN_N)})
     ) afu_reset (
         .clk           (ap_clk),
         .s_awvalid     (s_axi_control_awvalid),
@@ -2492,7 +2512,8 @@ module foldsim_afu #(
         .core_reset    (core_reset),
         .core_in_reset (reset),
         // A target cycle finished: the first memory port's reset token taken.
-        .progress      (mem_reset_valid[0] & mem_reset_ready[0])
+        .progress      (mem_reset_valid[0] & mem_reset_ready[0]),
+        .mwin          (mwin)
     );
 
     // `zero` held low while a drain-then-reset runs: a controller that finds

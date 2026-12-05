@@ -210,6 +210,24 @@ reset (`ap_rst_n`, asserted when the kernel clock changes) does not drain;
 see [shell.md](shell.md#why-the-kernel-resets-itself) and
 [v80_bringup.md](v80_bringup.md).
 
+### The masters' windows
+
+The same block holds a window for each device-memory master `m_axi_mem_<i>`
+(`FOLDSIM_REG_MWIN(i)` at `0x1100 + 8 i`, low word then high, 4 KiB
+aligned): the master sends every address it computes plus its window. They
+are zero when the kernel is configured, so a runtime that never writes them
+sees no change, and no reset clears them. `MWIN_INFO` (`0x1020`) says how many
+masters have one and which are which: the memory ports' first, then the
+virtual memories' region masters, then the rest (the profile ring's).
+
+They exist for cards whose masters reach separate banks at separate
+addresses, such as an XRT card's HBM pseudo-channels: bind each region master
+to a channel of its own (`gen_platform.py --emit xrt-link`), put a copy of
+the region in each such bank, and set each region master's window to its
+copy's address minus the region's base, before placing the region. The region
+masters' traffic then stays on their own channels instead of queueing on one.
+The memory ports' masters share the target's memory, so they stay in one bank.
+
 ## The in-process emulator
 
 `foldsim::foldsim_emul` (`shell/include/foldsim_emul.h`,

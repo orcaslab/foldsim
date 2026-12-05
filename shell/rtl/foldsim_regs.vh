@@ -124,6 +124,24 @@
 `define FOLDSIM_REG_RST_BUSY     16'h1014
 `define FOLDSIM_REG_RST_REFUSED  16'h1018
 `define FOLDSIM_REG_RST_CYCLES   16'h101C
+// The device-memory masters' windows (foldsim_afu_reset, beside the gates):
+// master i (m_axi_mem_i) sends every address it is given plus MWIN(i), so
+// that a card whose masters reach separate memory banks (an XRT card's HBM
+// pseudo-channels, a master bound to each) can send each master's traffic to
+// the bank the runtime placed its buffer in. All zero when the kernel is
+// configured (every master at the addresses it computes, as without
+// windows); no reset clears them. The runtime writes them before it places
+// anything a master reaches (target memory, the virtual memories' region).
+// (A kernel without the reset block reads FOLDSIM_ID at RST_ID and has none.)
+//   MWIN_INFO  read only: [7:0] the masters with a window, [15:8] the memory
+//              ports' masters (m_axi_mem_0 on), [23:16] the virtual memories'
+//              region masters (next), [31:24] the masters after them (the
+//              profile ring's).
+//   MWIN(i)    master i's offset, low word then high: 4 KiB aligned (bits
+//              [11:0] read zero and are ignored when written).
+`define FOLDSIM_REG_MWIN_INFO    16'h1020
+`define FOLDSIM_REG_MWIN(i)      (16'h1100 + 16'(8 * (i)))
+`define FOLDSIM_MWIN_MAX         32
 
 // The profile stream's registers (foldsim_prof.sv, FOLDSIM_PROFILE): in a
 // kernel whose simulator was built with --profile (foldsim_sim.vh
