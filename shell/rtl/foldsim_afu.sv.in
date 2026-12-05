@@ -45,13 +45,16 @@
 `endif
 // The direct masters' clock and width: 256 bits in their own clock hbm_clk (the
 // static region's: the linker binds them straight to the HBM_AXI ports), or,
-// with FOLDSIM_HBM_KCLK (foldsim_kernel.vh: [platform] hbm_clock "kernel"), 512
-// bits in ap_clk and no hbm_clk (the linker's interconnect crosses to the HBM
-// port's clock and width, as the SLASH linker's root SmartConnect does).
+// with FOLDSIM_HBM_KCLK (foldsim_kernel.vh: [platform] hbm_clock "kernel"), 256
+// bits in ap_clk and no hbm_clk: the linker's interconnect crosses to the HBM
+// port's clock but not its width (the SLASH linker's root SmartConnect is 256
+// bits on both sides; a 512-bit master's 64-byte beats hang the 256-bit port).
+// The masters keep their crossing logic (ASYNC), here with one clock on both
+// sides: correct, a few cycles longer.
 `ifdef FOLDSIM_HBM_KCLK
 `define FOLDSIM_HBM_CLK ap_clk
-`define FOLDSIM_HBM_DW  512
-`define FOLDSIM_HBM_ASYNC 0
+`define FOLDSIM_HBM_DW  256
+`define FOLDSIM_HBM_ASYNC 1
 `else
 `define FOLDSIM_HBM_CLK hbm_clk
 `define FOLDSIM_HBM_DW  256

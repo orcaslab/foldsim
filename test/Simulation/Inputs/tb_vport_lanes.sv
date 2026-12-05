@@ -7,7 +7,8 @@
 // its B (1 to +hi lane-clock cycles after its last W beat, in order) and a
 // read takes memory's words as its AR is taken (answered 1 to +hi cycles on,
 // in order). With LANE_ASYNC the lanes' AXI side runs in m_clk (half period
-// +mhalf ps against the host clock's 1000) at 256 bits. Every answer's own
+// +mhalf ps against the host clock's 1000; SAME_MCLK: the host clock itself) at
+// 256 bits. Every answer's own
 // beats are checked against a reference RAM (a read and a write of one row
 // in one host cycle by RDW_READ_FIRST). +stall (percent) holds the channels'
 // ready low at random, independently a lane. With LANE_FIXED the lanes'
@@ -20,7 +21,7 @@
 module tb;
     parameter IW = 3, AW = 4, DW = 1600, MW = 1, RDW_READ_FIRST = 1, QUEUE = 32, OUTSTANDING = 32,
               KNOWN_ZERO = 1, KZ_SHIFT = 0, WRITES_OUT = 16, CYCLES = 30000, LANES = 2, LANE_ASYNC = 0,
-              LANE_FIXED = 0, RCAP = 64;
+              LANE_FIXED = 0, RCAP = 64, SAME_MCLK = 0;
     localparam INST = 1 << IW, ROWS = 1 << AW, DB = (DW + 7) / 8 * 8, BYTES = DB / 8;
     localparam RB = (BYTES > 64) ? (1 << $clog2(BYTES)) : 64;
     localparam BEATS = (DB + 511) / 512, LW = $clog2(BEATS + 1);
@@ -40,7 +41,8 @@ module tb;
     always #1 clk = ~clk;
     integer mhalf = 1000;
     always #(mhalf * 1ps) m_clk = ~m_clk;
-    wire aclk = LANE_ASYNC ? m_clk : clk;
+    wire mclk = (SAME_MCLK != 0) ? clk : m_clk;
+    wire aclk = LANE_ASYNC ? mclk : clk;
 
     reg rd_valid = 0, wr_valid = 0, zero = 1;
     reg [IW-1:0] rd_inst, wr_inst;
@@ -84,7 +86,7 @@ module tb;
         .m_bvalid(1'b0), .m_bready(m_bready), .m_bid(1'b0), .m_arvalid(m_arvalid), .m_arready(1'b0),
         .m_araddr(m_araddr), .m_arid(m_arid), .m_arlen(m_arlen), .m_rvalid(1'b0), .m_rready(m_rready),
         .m_rdata(512'd0), .m_rid(1'b0), .m_rlast(1'b0),
-        .m_clk(m_clk), .l_awvalid(l_awvalid), .l_awready(l_awready), .l_awaddr(l_awaddr), .l_awlen(l_awlen),
+        .m_clk(mclk), .l_awvalid(l_awvalid), .l_awready(l_awready), .l_awaddr(l_awaddr), .l_awlen(l_awlen),
         .l_wvalid(l_wvalid), .l_wready(l_wready), .l_wdata(l_wdata), .l_wstrb(l_wstrb), .l_wlast(l_wlast),
         .l_bvalid(l_bvalid), .l_bready(l_bready), .l_arvalid(l_arvalid), .l_arready(l_arready),
         .l_araddr(l_araddr), .l_arlen(l_arlen), .l_rvalid(l_rvalid), .l_rready(l_rready), .l_rdata(l_rdata),

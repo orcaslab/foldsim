@@ -8,8 +8,8 @@
 #  - region lanes (LANE_FIXED=0: lane l at base + l*span, the host clears) in
 #    the host clock, as a card-neutral pool's N masters;
 #  - fixed lanes (direct HBM apertures the host never clears, starting as
-#    garbage) whose AXI side runs at 256 bits in their own clock: zero fill of
-#    their own, resets with requests in flight, `zero` taken back and raised;
+#    garbage) whose AXI side runs at 256 bits in their own clock, or in the
+#    host clock itself (SAME_MCLK: hbm_clock "kernel"): zero fill of their own, resets with requests in flight, `zero` taken back and raised;
 #  - 1, 2, 3 and 4 lanes, rows of 16 to 3200 bits, byte and whole-row enables,
 #    write-first, known-zero blocks of 4 beats, the controller without known
 #    zero;
@@ -33,6 +33,9 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=3 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GDW=3193 -GMW=1 -GKZ_SHIFT=2 -GOUTSTANDING=128 -GRCAP=128 -Mdir %t/a3k %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/a3k.log 2>&1
 # RUN: %t/a3k/Vtb +verilator+seed+7 +hi=1 | FileCheck %s
 # RUN: %t/a3k/Vtb +verilator+seed+8 +hi=400 +stall=30 +resets=2 +ztoggle=2 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=3 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GSAME_MCLK=1 -GDW=1600 -GMW=200 -Mdir %t/k3 %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/k3.log 2>&1
+# RUN: %t/k3/Vtb +verilator+seed+10 +hi=1 | FileCheck %s
+# RUN: %t/k3/Vtb +verilator+seed+11 +hi=200 +stall=25 +resets=2 +ztoggle=2 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=2 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GKNOWN_ZERO=0 -Mdir %t/a2nz %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/a2nz.log 2>&1
 # RUN: %t/a2nz/Vtb +verilator+seed+9 +hi=60 +resets=2 +ztoggle=2 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=3 -GDW=1600 -GMW=200 -Mdir %t/s3m %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/s3m.log 2>&1

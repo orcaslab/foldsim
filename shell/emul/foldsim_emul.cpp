@@ -71,7 +71,7 @@ constexpr uint32_t kBeat = 64;
 #ifndef FOLDSIM_HBM_MASTERS
 #define FOLDSIM_HBM_MASTERS 0
 #endif
-// FOLDSIM_HBM_KCLK: those masters are 512 bits in the kernel's clock instead.
+// FOLDSIM_HBM_KCLK: those masters are in the kernel's clock instead (still 256 bits).
 #if FOLDSIM_HBM_MASTERS > 0 && !defined(FOLDSIM_HBM_KCLK) && !(defined(FOLDSIM_HBM_MHZ) && defined(FOLDSIM_KERNEL_MHZ))
 #error "direct HBM masters: FOLDSIM_HBM_MHZ and FOLDSIM_KERNEL_MHZ give their clock against the kernel's"
 #endif
@@ -670,11 +670,7 @@ private:
   // its B, each answered hbm_latency_ hbm_clk cycles on (stressed as the
   // masters: FOLDSIM_EMUL_STALL, FOLDSIM_EMUL_MEM_JITTER). Bytes never written
   // read as garbage (FOLDSIM_EMUL_HBM_ZERO=1: zero).
-#ifdef FOLDSIM_HBM_KCLK
-  static constexpr uint32_t kHBeat = 64;
-#else
   static constexpr uint32_t kHBeat = 32;
-#endif
   using hwide_t = std::remove_reference_t<decltype(Vfoldsim_afu::m_axi_hbm_0_wdata)>;
   using hstrb_t = std::remove_reference_t<decltype(Vfoldsim_afu::m_axi_hbm_0_wstrb)>;
   struct hport_t {

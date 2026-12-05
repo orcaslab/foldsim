@@ -665,8 +665,9 @@ direct masters: beat *j* of a row on lane *j* mod *N*. Each lane is its own
 `LANE_FIXED` = 1 gives each lane a fixed aperture (`LANE_BASE`, a packed
 vector, lane *l* at bits *l*·64) that the lane zero-fills itself after reset.
 `LANE_FIXED` = 0 places lane *l* at `base` + *l*·span in the controller's
-region. `LANE_ASYNC` = 1 puts each lane's AXI side at 256 bits in `m_clk`;
-otherwise 512 bits in `clk` (`FOLDSIM_HBM_KCLK`). The module is card-neutral:
+region. `LANE_ASYNC` = 1 puts each lane's AXI side at 256 bits in `m_clk`
+(`hbm_clk`, or `ap_clk` itself with `FOLDSIM_HBM_KCLK`: the crossing logic is
+correct with one clock); otherwise 512 bits in `clk`. The module is card-neutral:
 the flow binds its masters to channels. `foldsim_vmem_pool` passes lanes
 through.
 

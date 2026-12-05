@@ -3,7 +3,7 @@
 # a stand-in simulator with three memories in one foldsim_vport_ctl pool (Inputs/flow/vport_stub.py 0 <dir> 3 --pool
 # --vport). Its controller takes a lane on the first channel of the list (an even one first) and no m_axi_mem master;
 # the lane's region is that channel's aperture (FOLDSIM_VMEM_G0_LANE_BASES, lane l at bits l*64).
-#  - hbm_clock "kernel": the lanes 512-bit masters in ap_clk (FOLDSIM_HBM_KCLK), each bound to its HBM<k> as any
+#  - hbm_clock "kernel": the lanes 256-bit masters in ap_clk (FOLDSIM_HBM_KCLK), each bound to its HBM<k> as any
 #    kernel master (no :DIRECT, no hbm_clk);
 #  - hbm_clock "static" (default): 256 bits in hbm_clk, bound :DIRECT, hbm_clk on the static clock;
 #  - cfg keeps the lanes kernel-vh chose (foldsim_vmem_lanes.json), whatever clock it is given;
@@ -54,7 +54,7 @@
 # RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/k %t/k/foldsim_afu.sv | sed -E 's/^ +//' > %t/k.sv
 # RUN: FileCheck %s --check-prefix=KTOP < %t/k.sv
 # KTOP-NOT: hbm_clk
-# KTOP: output wire [512-1:0] m_axi_hbm_0_wdata
+# KTOP: output wire [256-1:0] m_axi_hbm_0_wdata
 # KTOP: localparam MWIN_H0 = DRN_MEM + DRN_VM;
 # KTOP: localparam MWIN_HWIN = (MWIN_H0 + MWIN_HN <= 32) ? 1 : 0;
 # KTOP: wire [63:0] mwin_h0 = (MWIN_HWIN ? mwin[64 * ((MWIN_H0 + 0) % 32) +: 64] : 64'd0);
@@ -109,9 +109,9 @@
 # RUN: python3 -c "import json, sys; p = sys.argv[1]; j = json.load(open(p)); j['vmem_groups'] = [dict(load_beats=1000, load_members=[[1000, 1]])]; json.dump(j, open(p, 'w'))" %t/w1/foldsim_sim.json
 # RUN: python3 -c "import json, sys; p = sys.argv[1]; j = json.load(open(p)); j['vmem_groups'] = [dict(load_beats=700, load_members=[[100, 7]])]; json.dump(j, open(p, 'w'))" %t/w7/foldsim_sim.json
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w1 -o %t/w1/k.vh 2>&1 | FileCheck %s --check-prefix=NARROW
-# NARROW: foldsim_flow: vmem lanes (0.625 beats a host cycle a lane): g0 1 (7-beat rows, 1000 beats a frame)
+# NARROW: foldsim_flow: vmem lanes (0.5 beats a host cycle a lane): g0 1 (7-beat rows, 1000 beats a frame)
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w7 -o %t/w7/k.vh 2>&1 | FileCheck %s --check-prefix=WIDE
-# WIDE: foldsim_flow: vmem lanes (0.625 beats a host cycle a lane): g0 7 (7-beat rows, 700 beats a frame)
+# WIDE: foldsim_flow: vmem lanes (0.5 beats a host cycle a lane): g0 7 (7-beat rows, 700 beats a frame)
 #
 # RUN: sed 's/hbm_clock = "kernel"/hbm_clock = "fast"/' %t/k.toml > %t/bad.toml
 # RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/bad.toml --gen %t/k -o %t/bad.vh 2>&1 | FileCheck %s --check-prefix=BADCLK

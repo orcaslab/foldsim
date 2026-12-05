@@ -279,7 +279,8 @@ order on its port after `FOLDSIM_EMUL_MEM_LATENCY` cycles (100 by default).
 The direct HBM masters (`m_axi_hbm_<p>`: direct static ports and virtual
 memories' lanes) are served too: in their own `hbm_clk`, whose edges are
 interleaved by time with the kernel's (`FOLDSIM_HBM_MHZ` against
-`FOLDSIM_KERNEL_MHZ`), or on the kernel's edge with `FOLDSIM_HBM_KCLK`. Their
+`FOLDSIM_KERNEL_MHZ`), or on the kernel's edge with `FOLDSIM_HBM_KCLK`; 256
+bits either way. Their
 latency is the same time as the kernel masters'. A write reaches HBM at its
 B and a read takes it at its AR. A byte of HBM never written reads as garbage,
 as on the card, where the host never clears the direct apertures.

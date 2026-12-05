@@ -198,7 +198,7 @@ def vmem_lanes(a, m, static):
     A controller on lanes stripes its rows' 512-bit beats over N direct masters (foldsim_vport_ctl LANES), N beats
     a host cycle where each lane moves one: a lane's 256 bits at the HBM ports' clock ([platform] hbm_mhz, default
     250: the asl12 static region clock) against the kernel's, at most a beat a host cycle (its answers cross as
-    512-bit beats). Only foldsim_vport_ctl controllers take lanes (foldsim --vmem-controller vport, --vmem-group:
+    512-bit beats); with hbm_clock "kernel", 256 bits in the kernel's clock: half a beat a host cycle. Only foldsim_vport_ctl controllers take lanes (foldsim --vmem-controller vport, --vmem-group:
     a pool or a memory alone); others keep their masters m_axi_mem_<i>. Every such controller gets a lane while
     channels last (the busiest first); the rest go one at a time to the controller of the most host cycles a frame
     (the larger of its requests a frame, one a host cycle, and its first lane's beats a frame over a lane's beats a
@@ -223,7 +223,9 @@ def vmem_lanes(a, m, static):
     js = os.path.join(a.gen, 'foldsim_sim.json')
     info = json.load(open(js)).get('vmem_groups', []) if os.path.exists(js) else []
     ng = num('FOLDSIM_VMEM_GROUPS')
-    rate = min(1.0, 256.0 * float(m.get('platform.hbm_mhz', 250)) / (512.0 * freq(a, m)))
+    # (A lane's 256 bits a cycle of its clock: the HBM ports' ([platform] hbm_mhz), or the kernel's own with
+    # hbm_clock "kernel": half a beat a host cycle.)
+    rate = 0.5 if hbm_kclk(m) else min(1.0, 256.0 * float(m.get('platform.hbm_mhz', 250)) / (512.0 * freq(a, m)))
     cap = int(m.get('platform.hbm_vmem_lanes', 64))
     groups = {}
     for g in range(ng):
