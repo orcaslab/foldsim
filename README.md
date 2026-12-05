@@ -394,9 +394,14 @@ with (among them `pp-idle-skip`, `link-engines`, `stream-masters`, the
   rest of its SLR connected, with the fewest SLR-crossing rows, the fewest
   regions and the fewest sides shared with the rest (`--slr` picks the SLR
   tried first; `--ip-cache <dir>` shares the platform's synthesized IPs between
-  builds, which then synthesize only the kernel). A switch of backend: load the backend's child xclbin
+  builds, which then synthesize only the kernel). A switch of backend: park the kernel
+  (`RST_CTRL` = `FOLDSIM_RST_PARK`, wait for `DONE` with `ISOLATED`; `cfg_host --park`): XRT's
+  child load asserts `ap_rst_n` without a drain, and the platform hands the parked kernel
+  stray R and B meanwhile, which its gates drop
+  ([host_runtime.md](docs/host_runtime.md#timeouts-and-recovery)). Then load the backend's child xclbin
   (`xbutil program`, or `xrt::device::load_xclbin`: XRT's own load writes
   only the child's frames, the kernel's AXI gate frozen meanwhile), then the
+  GO that reopens the masters (the next open does it when `ISOLATED` is set), then the
   configuration change to its value above; the child's registers start from
   their initial values, and nothing of the target's state is kept across it.
   A host's device buffer goes into the memory the kernel's masters are
