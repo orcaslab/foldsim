@@ -144,6 +144,8 @@ This repository has no XRT host program; a host follows
    and `xrt::ip k(dev, uuid, "foldsim_afu:{foldsim_afu_1}");`. Every register
    access is `k.read_register(off)` / `k.write_register(off, v)` with the
    offsets of `shell/include/foldsim_regs.h`.
+   Read `RST_STATUS`: if `ISOLATED` (bit 7) is set, the last host parked
+   the kernel; run a GO sequence before the first run.
 2. The target's memory: an `xrt::bo` in the bank of `m_axi_mem_0`
    (`xrt::bo(dev, bytes, 0, bank)`, the bank from the xclbin's memory
    topology). Write its `address()` to `MEM_BASE_LO` / `_HI`.
@@ -154,6 +156,11 @@ This repository has no XRT host program; a host follows
    before the region is placed ([host_runtime.md](host_runtime.md#the-masters-windows)).
    Clear every copy, then place the region as the protocol says.
 4. Load inputs, start, wait and read results exactly as on the V80.
+5. Before loading another xclbin, and at exit, park the kernel: write
+   `RST_CTRL` = `FOLDSIM_RST_PARK` and wait for `COUNT` to move with `DONE`
+   ([host_runtime.md](host_runtime.md#timeouts-and-recovery)). A load does
+   not drain the kernel's masters; without the park a read in flight through
+   it is lost and the kernel waits for it for good.
 
 Run the same image in the emulator first: `shell/emul` takes the same
 register sequence, so a host can switch transports without other change.

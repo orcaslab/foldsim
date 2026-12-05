@@ -234,7 +234,7 @@ From `shell/include/foldsim_regs.h` and `shell/rtl/foldsim_regs.vh`:
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | 0x1000 | `FOLDSIM_REG_RST_ID` | read | `FOLDSIM_RST_ID` = `0x46525354` (ASCII `FRST`). A kernel without the block reads `FOLDSIM_ID` here. |
-| 0x1004 | `FOLDSIM_REG_RST_CTRL` | write | bit 0 `FOLDSIM_RST_GO`: start a sequence; bit 1 `FOLDSIM_RST_WDOG_CLEAR`: clear the watchdog. |
+| 0x1004 | `FOLDSIM_REG_RST_CTRL` | write | bit 0 `FOLDSIM_RST_GO`: start a sequence; bit 1 `FOLDSIM_RST_WDOG_CLEAR`: clear the watchdog; bit 2 `FOLDSIM_RST_PARK`: the sequence ends with the masters isolated (park before a load and at the host's exit). |
 | 0x1008 | `FOLDSIM_REG_RST_STATUS` | read | the outcome (next table) |
 | 0x100C | `FOLDSIM_REG_RST_WDOG` | read/write | [15:0] the watchdog limit, in units of 65,536 host cycles without a target cycle (0: off); reads [31:16] the count now |
 | 0x1010 | `FOLDSIM_REG_RST_GATES` | read | the masters gated |
@@ -309,6 +309,16 @@ after the reset ([host_runtime.md](host_runtime.md)).
 | `DONE` + `DIRTY` | Safe to program; load a new image before the next run, since the kernel's AXI side lost answers. |
 | `UNSETTLED` | The masters stay isolated: a design load is safe, the kernel is not clean. A new sequence resets the kernel again, still isolated. |
 | `REFUSED` | A master did not drain (`RST_REFUSED` names it). Nothing was reset. A design load is unsafe while `DRAINED` is low. Wait and retry; if a memory never answers, the interconnect itself is stuck. |
+
+Park before every load, including the next host's. The VRT library programs
+the image when the host opens the card, so the host that ran last must park
+the kernel at its exit, in the same process: write `FOLDSIM_RST_PARK` (4)
+instead of GO and wait for `COUNT` to move (`DONE` with `ISOLATED`). A kernel
+with direct HBM ports (`m_axi_hbm_<p>`) needs this most: a load that cuts a
+transaction on one leaves that port of the static shell wedged until the shell
+is reset, for every later image. At open, a host that finds `ISOLATED` set
+runs a GO sequence before its first run
+([host_runtime.md](host_runtime.md#timeouts-and-recovery)).
 
 ### The control port always answers
 

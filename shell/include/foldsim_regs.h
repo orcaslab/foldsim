@@ -153,7 +153,7 @@ enum {
 // it reads FOLDSIM_ID at FOLDSIM_REG_RST_ID; the words written here fall on its read-only VERSION and STATUS.
 #define FOLDSIM_RST_ID              0x46525354u
 #define FOLDSIM_REG_RST_ID          0x1000u
-#define FOLDSIM_REG_RST_CTRL        0x1004u  // write: FOLDSIM_RST_GO, FOLDSIM_RST_WDOG_CLEAR
+#define FOLDSIM_REG_RST_CTRL        0x1004u  // write: FOLDSIM_RST_GO, FOLDSIM_RST_WDOG_CLEAR, FOLDSIM_RST_PARK
 #define FOLDSIM_REG_RST_STATUS      0x1008u
 #define FOLDSIM_REG_RST_WDOG        0x100Cu  // [15:0] limit (65,536 host cycles); reads [31:16] the count now
 #define FOLDSIM_REG_RST_GATES       0x1010u
@@ -169,6 +169,7 @@ enum {
 #define FOLDSIM_MWIN_REGION(w)      (((w) >> 16) & 0xffu)  // the virtual memories' region masters, next
 #define FOLDSIM_RST_GO              0x1u
 #define FOLDSIM_RST_WDOG_CLEAR      0x2u
+#define FOLDSIM_RST_PARK            0x4u  // a sequence ending with the masters isolated (before a design load)
 #define FOLDSIM_RST_STATUS_BUSY      (1u << 0)
 #define FOLDSIM_RST_STATUS_DONE      (1u << 1)
 #define FOLDSIM_RST_STATUS_REFUSED   (1u << 2)

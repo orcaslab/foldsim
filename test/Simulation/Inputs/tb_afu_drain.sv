@@ -419,11 +419,11 @@ module tb;
     endtask
 
     // A sequence: started, then its STATUS once the count moved.
-    task automatic sequence_(output [31:0] st);
+    task automatic sequence_(output [31:0] st, input [31:0] ctl = 32'h1);
         reg [31:0] s0;
         longint t0;
         host_read(16'h1008, s0);
-        host_write(16'h1004, 32'h1);
+        host_write(16'h1004, ctl);
         t0 = now;
         do begin
             repeat (8) @(posedge clk);
@@ -494,6 +494,32 @@ module tb;
             sequence_(st);
             if (st[3:1] != 3'b001) begin $display("FAIL: after recovery: status %h (want DONE)", st); errors++; end
             else n_done++;
+        end else if (scenario == "park") begin
+            // PARK (RST_CTRL bit 2) with the traffic running: DONE with the
+            // masters isolated; a shell reset (a design load) while parked,
+            // the masters issuing all along: memory sees none of it (the
+            // isolation check above); then GO: reset again behind the gates,
+            // closed and reopened, DONE, no longer isolated; traffic after it
+            // is checked against memory.
+            for (int i = 0; i < seqs; ++i) begin
+                repeat (2000 + $urandom % 6000) @(posedge clk);
+                forget();
+                sequence_(st, 32'h4);
+                if (st[3:1] != 3'b001 || st[4] || !st[7]) begin
+                    $display("FAIL: park %0d ended with status %h (want DONE, clean, isolated)", i, st); errors++;
+                end else n_done++;
+                repeat (500 + $urandom % 3000) @(posedge clk);
+                forget();
+                shell_rst <= 1; repeat (8) @(posedge clk); shell_rst <= 0;
+                repeat (500 + $urandom % 3000) @(posedge clk);
+                host_read(16'h1008, st);
+                if (!st[7]) begin $display("FAIL: park %0d: not isolated after the shell reset (status %h)", i, st); errors++; end
+                forget();
+                sequence_(st);
+                if (st[3:1] != 3'b001 || st[4] || st[7]) begin
+                    $display("FAIL: after park %0d: status %h (want DONE, clean, open)", i, st); errors++;
+                end else n_done++;
+            end
         end else if (scenario == "midburst") begin
             // Master 0 stops after the first beat of a long burst.
             repeat (2000) @(posedge clk);

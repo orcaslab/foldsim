@@ -95,7 +95,9 @@
 // free of side effects (a status query never starts, stops or clears
 // anything); only writes of RST_CTRL and RST_WDOG act. The map is fixed: a
 // host (the runtime, a card runner, vrtd) may rely on it.
-//   RST_CTRL    write: [0] start a sequence; [1] clear the watchdog.
+//   RST_CTRL    write: [0] start a sequence; [1] clear the watchdog; [2] PARK:
+//               a sequence that ends with the masters isolated (DONE and
+//               [7]), before a design load; the next [0] reopens them.
 //   RST_STATUS  [0] a sequence runs; [1] DONE: the last one drained, reset
 //               and reopened the kernel; [2] REFUSED: a master did not drain,
 //               nothing was reset and the masters stay quiesced; [3]

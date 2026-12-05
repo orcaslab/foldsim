@@ -202,6 +202,33 @@ to `RST_WDOG` bits 15:0, in units of 65,536 host cycles without a target
 cycle. `RST_STATUS` bit 6 then rises once the target has stalled that long.
 Clear it with `RST_CTRL` bit 1. The watchdog only reports; it never resets.
 
+Before a design load over the kernel, park it instead: write `RST_CTRL` =
+`FOLDSIM_RST_PARK` (bit 2). The same sequence runs but ends after the kernel's
+reset with its masters still isolated (`DONE` and `ISOLATED`, bit 7). The
+load's own reset (`ap_rst_n`) does not drain, and whatever the kernel still
+has in flight then, or issues on its way through that reset (a virtual
+memory's controller reads), reaches an interconnect that is
+being reconfigured and is never answered. On an XRT card the gates and the
+controllers then wait for good; on the V80 a direct HBM port
+(`m_axi_hbm_<p>`) with a cut transaction stays wedged until the card's static
+shell is reset. Parked, the gates answer the kernel through the load. After
+the load, the next `RST_CTRL` GO resets the kernel again behind the gates,
+then closes and reopens them.
+
+A host should therefore:
+
+1. At open, read `RST_STATUS`; if `ISOLATED` is set (the last host parked
+   the kernel, or a sequence ended `UNSETTLED`), run a GO sequence before the
+   first run.
+2. Park the kernel before it loads a new image itself, and at its own exit,
+   in the same process, after the last run (a target that has reported done
+   may still have its controllers' traffic in flight). Wait for `COUNT` to move
+   and check `DONE`; on `REFUSED` (a master did not drain) do not load.
+
+A host that loads the image when it opens the card (the V80's VRT library
+programs the device at open) has no chance to park before that load: parking
+at exit is what keeps the next host's load safe.
+
 When to run a drain-then-reset is the runtime's choice. The sequencer's
 design intent is that "a new run or a new image never needs a power cycle"
 (`foldsim_afu_reset.sv`): run one on a timeout, and before loading a new

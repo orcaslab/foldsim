@@ -331,7 +331,7 @@ fixed, so any host may rely on it (`shell/rtl/foldsim_regs.vh`).
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1000` | `RST_ID` | R | `0x46525354` (`FOLDSIM_RST_ID`, "FRST"). |
-| `0x1004` | `RST_CTRL` | W | Bit 0 (`FOLDSIM_RST_GO`): start a sequence. Bit 1 (`FOLDSIM_RST_WDOG_CLEAR`): clear the watchdog. Reads 0. |
+| `0x1004` | `RST_CTRL` | W | Bit 0 (`FOLDSIM_RST_GO`): start a sequence. Bit 1 (`FOLDSIM_RST_WDOG_CLEAR`): clear the watchdog. Bit 2 (`FOLDSIM_RST_PARK`): a sequence that ends after SETTLE with the masters still isolated (`DONE` and `ISOLATED`), before a design load or at the host's exit ([host_runtime.md](host_runtime.md#timeouts-and-recovery)). Reads 0. |
 | `0x1008` | `RST_STATUS` | R | See the next table. |
 | `0x100C` | `RST_WDOG` | R/W | Bits 15:0: the watchdog's limit, in units of 65,536 host cycles without a target cycle (0: off). Reads bits 31:16: that count now. |
 | `0x1010` | `RST_GATES` | R | The number of gated masters. |
@@ -763,6 +763,7 @@ stateDiagram-v2
     RESET --> SETTLE: RESET_CYCLES and gates absorbing
     RESET --> IDLE: TIMEOUT, UNSETTLED
     SETTLE --> CLOSE: quiet, or SETTLE_CYCLES (ACTIVE)
+    SETTLE --> IDLE: PARK, quiet or SETTLE_CYCLES, DONE (isolated)
     CLOSE --> REOPEN: gates done
     CLOSE --> IDLE: SETTLE_CYCLES, UNSETTLED (isolated)
     REOPEN --> IDLE: gates passing, DONE
