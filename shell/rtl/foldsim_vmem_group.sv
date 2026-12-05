@@ -502,6 +502,14 @@ module foldsim_vmem_group #(
         .m_rdata   (m_rdata),
         .m_rid     (m_rid),
         .m_rlast   (m_rlast),
+        // (One master: no lanes.)
+        .m_clk     (clk),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .l_awvalid (), .l_awready (1'b0), .l_awaddr (), .l_awlen (), .l_wvalid (), .l_wready (1'b0),
+        .l_wdata   (), .l_wstrb (), .l_wlast (), .l_bvalid (1'b0), .l_bready (), .l_arvalid (),
+        .l_arready (1'b0), .l_araddr (), .l_arlen (), .l_rvalid (1'b0), .l_rready (), .l_rdata ('0),
+        .l_rlast   (1'b0),
+        /* verilator lint_on PINCONNECTEMPTY */
         .tel       (tel)
     );
 

@@ -85,6 +85,13 @@
 // only drains; the new base takes effect once nothing is in flight, and the
 // port follows `base` from then on (a high word written after the move).
 //
+// A region of its own (OWN_FILL): one the host never clears (a fixed HBM
+// aperture, not the region the runtime places), so `zero` rising says
+// nothing of it. The port keeps it clean itself: clean once its own zero
+// fill is done, until a write is taken; `zero` rising while it is not
+// clean starts a drain and the fill (as a reset with `zero` does), and a
+// reset with `zero` fills unless it is clean.
+//
 // Clocks (ASYNC): the AXI side runs in m_clk at 256 bits (the shell's direct
 // HBM ports: 256 bits at the static region's clock); the write queue's rows
 // are read there half a beat at a time (the queue is the clock crossing), the
@@ -138,6 +145,11 @@ module foldsim_vport #(
     // `base` is aligned to the region's span (2^(OW+6) bytes): addresses
     // are base's high bits and the offset, no adder.
     parameter BASE_ALIGNED = 0,
+    // The region is the port's own (see above): it zero-fills it itself.
+    parameter OWN_FILL     = 0,
+    // A reset with `zero` fills (where ZERO_FILL); 0: only `zero` rising
+    // does (OWN_FILL), as the host's clear of a placed region after it.
+    parameter RESET_FILL   = 1,
     localparam BEATS       = (DW + 511) / 512,
     localparam LW          = (BEATS > 1) ? $clog2(BEATS) : 1,
     localparam LRW         = (LMAX > 1) ? $clog2(LMAX) : 1,
@@ -306,6 +318,9 @@ module foldsim_vport #(
     localparam AL = OW + 6;
     reg  [63-AL:0] base_hi1;
     reg            fill_go, clean, z_q;
+    // (OWN_FILL) `zero` rose while the region was not clean: a fill to start
+    // once no drain runs.
+    reg            z_fill;
     // The zero fill: the next burst's beat offset and the beats left.
     reg  [OW-1:0]  fill_at;
     reg  [OW:0]    fill_left;
@@ -844,7 +859,13 @@ module foldsim_vport #(
         if (ZERO_FILL != 0) begin
             z_q <= zero;
             if (take_wr || take_cp) clean <= 1'b0;
-            else if (zero && !z_q) clean <= 1'b1;
+            else if (OWN_FILL == 0 && zero && !z_q) clean <= 1'b1;
+            else if (OWN_FILL != 0 && fill_go && !fill_more && drained) clean <= 1'b1;
+            if (OWN_FILL != 0) begin
+                if ((reset && RESET_FILL != 0 && zero && !clean) || (z_fill && !draining && !reset && !move))
+                    z_fill <= 1'b0;
+                else if (zero && !z_q && !clean) z_fill <= 1'b1;
+            end
         end
         if (take_rd) begin rq_tail <= rq_tail + 1'b1; r_in <= r_in + 1'b1; end
         if (take_cp) c_in <= c_in + 1'b1;
@@ -923,11 +944,19 @@ module foldsim_vport #(
             draining  <= 1'b1;
             fill_go   <= 1'b0;
             fill_at   <= '0;
-            fill_left <= (ZERO_FILL != 0 && zero && !clean) ? bytes[OW+6:6] : '0;
+            fill_left <= (ZERO_FILL != 0 && RESET_FILL != 0 && zero && !clean) ? bytes[OW+6:6] : '0;
             rd_free   <= '0;
             wr_free   <= '0;
         end else if (move) begin
             draining  <= 1'b1;
+        end else if (OWN_FILL != 0 && ZERO_FILL != 0 && z_fill && !draining) begin
+            // (The region's own fill on `zero` rising: a drain, then the fill.)
+            draining  <= 1'b1;
+            fill_go   <= 1'b0;
+            fill_at   <= '0;
+            fill_left <= bytes[OW+6:6];
+            rd_free   <= '0;
+            wr_free   <= '0;
         end
     end
 
@@ -1286,7 +1315,7 @@ module foldsim_vport #(
         rq_head = '0; rq_tail = '0; wq_head = '0; wq_tail = '0;
         w_taken = '0; w_done = '0; w_inflight = '0; r_in = '0; r_done = '0; stale = '0;
         c_in = '0; c_done = '0; epoch = '0; tick = '0; ring_at = '0; draining = 1'b1; fill_go = 1'b0;
-        clean = 1'b0; z_q = 1'b0; base_q = '0; base_hi1 = (64-AL)'(1); fill_at = '0; fill_left = '0;
+        clean = 1'b0; z_q = 1'b0; z_fill = 1'b0; base_q = '0; base_hi1 = (64-AL)'(1); fill_at = '0; fill_left = '0;
         r_end = '0; w_end = '0; w_end_ok = 1'b0;
         p_valid = 1'b0; h_valid = 1'b0; p_ok = 1'b0; h_ok = 1'b0; r_room = 1'b0; of_room = 1'b0;
         pw_valid = 1'b0; g_valid = 1'b0; pw_ok = 1'b0; g_ok = 1'b0; g_okd = 1'b0; w_room = 1'b0;

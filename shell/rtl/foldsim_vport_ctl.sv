@@ -35,6 +35,27 @@
 // right after its clear (the port keeps that state for its fill); so is
 // the known-zero bits' sweep.
 //
+// Lanes (LANES >= 1): N masters instead of the one (m_*), a row's beats
+// striped over them so the controller moves up to N beats a host cycle --
+// row beat b on lane b mod N, as that lane's beat b / N. Each lane is a
+// foldsim_vport of its own on its master (l_*): rows of LB = ceil(BEATS / N)
+// beats in its own region, row `row` of instance `inst` at the lane's base +
+// ((row * INSTANCES + inst) << log2(LANE_ROW_BYTES)). A request goes to
+// every lane holding one of its beats (VAR_LEN: the lanes below its beats
+// count), each lane with its own write numbers (a table a lane, as below),
+// so every guarantee holds per lane, and a row is the sum of its lanes'
+// beats. The lanes' answers wait in a beat FIFO each; a row leaves once
+// every lane of it gave its beats (in request order: each lane answers in
+// order). The reads between the input and their row's answer are at most
+// RCAP (the room counts them), so the FIFOs never overflow. Lane regions:
+// LANE_FIXED, a fixed base each (LANE_BASE[l*64 +: 64], up to 64 lanes: a channel's aperture, the V80's
+// direct HBM ports), each lane zero-filling its own region (foldsim_vport
+// OWN_FILL: where `zero` rises, as the host clears a placed region, and
+// with KNOWN_ZERO at a reset with `zero`, as the one port does); else slices of the placed region, lane l at base + l x the
+// lane's bytes (the host clears them with the region). LANE_ASYNC: the lanes'
+// AXI side in m_clk at 256 bits (foldsim_vport ASYNC), else 512 bits in clk.
+// LANES 0: the one master m_* (the lanes' ports unused).
+//
 // `moving` is high from `move` until the drain ends; the new base takes
 // effect then. Telemetry: [0] reads taken, [1] writes taken, [2] reads
 // answered on chip (known-zero), [3] host cycles the head read waited (fence
@@ -81,8 +102,17 @@ module foldsim_vport_ctl #(
     // request's are left over from earlier answers: the receiver takes only
     // its own bits) nor written. 0: every request the whole row.
     parameter VAR_LEN        = 0,
+    // Lanes (above): 0 for the one master m_*.
+    parameter LANES          = 0,
+    parameter LANE_ASYNC     = 0,
+    parameter LANE_FIXED     = 0,
+    parameter [64*64-1:0] LANE_BASE = '0,
+    // (Lanes) Reads between the input and their answer, at most.
+    parameter RCAP           = 64,
     localparam TEL_N         = 7,
-    localparam TEL_W         = 48
+    localparam TEL_W         = 48,
+    localparam NL            = (LANES > 0) ? LANES : 1,
+    localparam LAXW          = (LANE_ASYNC != 0) ? 256 : 512
 ) (
     input  wire                        clk,
     input  wire                        reset,
@@ -112,6 +142,8 @@ module foldsim_vport_ctl #(
     input  wire                        move,
     output wire                        moving,
 
+    // (Unused with lanes; the lanes' ports unused without.)
+    /* verilator lint_off UNUSEDSIGNAL */
     output wire                        m_awvalid,
     input  wire                        m_awready,
     output wire [63:0]                 m_awaddr,
@@ -124,9 +156,7 @@ module foldsim_vport_ctl #(
     output wire                        m_wlast,
     input  wire                        m_bvalid,
     output wire                        m_bready,
-    /* verilator lint_off UNUSEDSIGNAL */
     input  wire [AXI_ID_W-1:0]         m_bid,
-    /* verilator lint_on UNUSEDSIGNAL */
     output wire                        m_arvalid,
     input  wire                        m_arready,
     output wire [63:0]                 m_araddr,
@@ -135,10 +165,32 @@ module foldsim_vport_ctl #(
     input  wire                        m_rvalid,
     output wire                        m_rready,
     input  wire [511:0]                m_rdata,
-    /* verilator lint_off UNUSEDSIGNAL */
     input  wire [AXI_ID_W-1:0]         m_rid,
-    /* verilator lint_on UNUSEDSIGNAL */
     input  wire                        m_rlast,
+
+    // (Lanes) The lanes' masters, lane l's bits at l: one AXI id (0) each,
+    // in m_clk where LANE_ASYNC.
+    input  wire                        m_clk,
+    output wire [NL-1:0]               l_awvalid,
+    input  wire [NL-1:0]               l_awready,
+    output wire [NL*64-1:0]            l_awaddr,
+    output wire [NL*8-1:0]             l_awlen,
+    output wire [NL-1:0]               l_wvalid,
+    input  wire [NL-1:0]               l_wready,
+    output wire [NL*LAXW-1:0]          l_wdata,
+    output wire [NL*LAXW/8-1:0]        l_wstrb,
+    output wire [NL-1:0]               l_wlast,
+    input  wire [NL-1:0]               l_bvalid,
+    output wire [NL-1:0]               l_bready,
+    output wire [NL-1:0]               l_arvalid,
+    input  wire [NL-1:0]               l_arready,
+    output wire [NL*64-1:0]            l_araddr,
+    output wire [NL*8-1:0]             l_arlen,
+    input  wire [NL-1:0]               l_rvalid,
+    output wire [NL-1:0]               l_rready,
+    input  wire [NL*LAXW-1:0]          l_rdata,
+    input  wire [NL-1:0]               l_rlast,
+    /* verilator lint_on UNUSEDSIGNAL */
 
     output wire [TEL_N*TEL_W-1:0]      tel
 );
@@ -216,17 +268,13 @@ module foldsim_vport_ctl #(
             clean <= 1'b1;
     end
     wire [FW-1:0]  rd_free, wr_free;
-    wire           p_rsp_valid, p_rsp_last;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire           p_rsp_copied;         // (no copies)
-    /* verilator lint_on UNUSEDSIGNAL */
-    wire [IT-1:0]  p_rsp_tag;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [LW-1:0]  p_rsp_beat;            // (unused with one-beat rows)
-    /* verilator lint_on UNUSEDSIGNAL */
-    wire [511:0]   p_rsp_data;
     wire           busy;
     wire [2:0]     p_stat;
+    // A row answered by the port(s) this cycle (its tag), a zero answer.
+    wire           c_emit, z_emit;
+    wire [IT-1:0]  c_tag;
+    // (Lanes) The room the rows in flight leave (QUEUE with one master).
+    wire [FW-1:0]  cap_room;
 
     // ---- Known-zero blocks: looked up at the input register, the read
     // decided a host cycle later (q2): an untouched block (and `zero`) is
@@ -283,38 +331,7 @@ module foldsim_vport_ctl #(
         end
     end
     wire           z_ans  = (KZ != 0) && q2_rd && kz_hit && zero;
-
-    // ---- The write-number table (HZ > 0): 2^HZE entries by a hash of the
-    // row (its beat offset above its alignment bits, as foldsim_vport's),
-    // each the number of the newest write taken of a row hashing there, in
-    // a block RAM: written as a write is taken (q2), read a host cycle ahead
-    // at the input register (q) for the read the port takes at q2. A write
-    // taken in the lookup's own cycle is the newest of its entry (a bypass);
-    // a write-first pair's read takes its own write's number. The port
-    // checks the number against the writes in flight (foldsim_vport NEED_IN).
-    localparam HZE = (HZ < AW + KB) ? HZ : AW + KB;
-    localparam HB  = (HZE > 0) ? HZE : 1;
-    localparam KSH = RB - 6;
-    function automatic [HB-1:0] bucket_of(input [OW-1:0] a);
-        bucket_of = '0;
-        for (int i = KSH; i < OW; i++)
-            bucket_of[(i - KSH) % HB] = bucket_of[(i - KSH) % HB] ^ a[i];
-    endfunction
-    wire [15:0]    w_count;
-    (* ram_style = "block" *) reg [15:0] hz_ram [1 << HB];
-    reg  [15:0]    hz_q, hz_byp_n;
-    reg            hz_byp;
-    wire [HB-1:0]  hz_ra = bucket_of(q_raddr);
-    wire [HB-1:0]  hz_wa = bucket_of(q2_waddr);
-    always @(posedge clk) begin
-        if (HZE > 0 && q2_wr)
-            hz_ram[hz_wa] <= w_count + 16'd1;
-        hz_q     <= hz_ram[hz_ra];
-        hz_byp   <= q2_wr && hz_wa == hz_ra;
-        hz_byp_n <= w_count + 16'd1;
-    end
-    wire [15:0]    p_need = q2_new ? w_count + 16'd1 : hz_byp ? hz_byp_n : hz_q;
-    wire           p_rd   = q2_rd && !z_ans;
+    wire           p_rd   = q2_rd && !z_ans;     // a read for the port(s)
 
     // Zero answers waiting for a cycle without the port's answer (a cycle
     // with no beat, between rows): while the port's rows stream back to back
@@ -327,68 +344,362 @@ module foldsim_vport_ctl #(
     reg  [ZW:0]    zq_head, zq_tail;
     wire           zq_any = zq_head != zq_tail;
 
-    foldsim_vport #(
-        .DW(DB), .MW(MW), .TW(IT), .OW(OW), .QUEUE(QUEUE), .OUTSTANDING(OUTSTANDING), .WRITES_OUT(WRITES_OUT),
-        .AXI_RD_OUT(0), .AXI_WR_OUT(0), .MAX_BURST(1),
-        .ZERO_FILL(KNOWN_ZERO), .HZ(HZE), .KS(RB - 6), .NEED_IN(1)
-    ) port (
-        .clk(clk), .reset(reset),
-        .rd_valid(p_rd), .rd_addr(q2_raddr), .rd_len(q2_rlen), .rd_tag(q2_rtag), .rd_fence(4'd0),
-        .rd_new(q2_new), .rd_copy(1'b0), .rd_copy_addr({OW{1'b0}}), .rd_after_copies(1'b0),
-        .wr_valid(q2_wr), .wr_addr(q2_waddr), .wr_len(q2_wlen), .wr_pair(q2_pair && p_rd),
-        .wr_data(DB'(q2_wdata)), .wr_mask(q2_wmask),
-        .rsp_valid(p_rsp_valid), .rsp_tag(p_rsp_tag), .rsp_beat(p_rsp_beat), .rsp_last(p_rsp_last), .rsp_copied(p_rsp_copied),
-        .rsp_data(p_rsp_data),
-        .rd_free(rd_free), .wr_free(wr_free),
-        .base(base), .bytes(64'(BYTES)), .zero(zero), .move(move), .busy(busy), .stat(p_stat), .m_clk(clk),
-        .rd_need(p_need), .w_count(w_count),
-        .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awaddr(m_awaddr), .m_awlen(m_awlen),
-        .m_wvalid(m_wvalid), .m_wready(m_wready), .m_wdata(m_wdata), .m_wstrb(m_wstrb), .m_wlast(m_wlast),
-        .m_bvalid(m_bvalid), .m_bready(m_bready), .m_arvalid(m_arvalid), .m_arready(m_arready),
-        .m_araddr(m_araddr), .m_arlen(m_arlen), .m_rvalid(m_rvalid), .m_rready(m_rready), .m_rdata(m_rdata),
-        .m_rlast(m_rlast));
+    if (LANES == 0) begin : g_one
+        /* verilator lint_off UNUSEDSIGNAL */
+        wire           p_rsp_copied;         // (no copies)
+        /* verilator lint_on UNUSEDSIGNAL */
+        wire           p_rsp_valid, p_rsp_last;
+        wire [IT-1:0]  p_rsp_tag;
+        /* verilator lint_off UNUSEDSIGNAL */
+        wire [LW-1:0]  p_rsp_beat;            // (unused with one-beat rows)
+        /* verilator lint_on UNUSEDSIGNAL */
+        wire [511:0]   p_rsp_data;
+        // ---- The write-number table (HZ > 0): 2^HZE entries by a hash of the
+        // row (its beat offset above its alignment bits, as foldsim_vport's),
+        // each the number of the newest write taken of a row hashing there, in
+        // a block RAM: written as a write is taken (q2), read a host cycle ahead
+        // at the input register (q) for the read the port takes at q2. A write
+        // taken in the lookup's own cycle is the newest of its entry (a bypass);
+        // a write-first pair's read takes its own write's number. The port
+        // checks the number against the writes in flight (foldsim_vport NEED_IN).
+        localparam HZE = (HZ < AW + KB) ? HZ : AW + KB;
+        localparam HB  = (HZE > 0) ? HZE : 1;
+        localparam KSH = RB - 6;
+        function automatic [HB-1:0] bucket_of(input [OW-1:0] a);
+            bucket_of = '0;
+            for (int i = KSH; i < OW; i++)
+                bucket_of[(i - KSH) % HB] = bucket_of[(i - KSH) % HB] ^ a[i];
+        endfunction
+        wire [15:0]    w_count;
+        (* ram_style = "block" *) reg [15:0] hz_ram [1 << HB];
+        reg  [15:0]    hz_q, hz_byp_n;
+        reg            hz_byp;
+        wire [HB-1:0]  hz_ra = bucket_of(q_raddr);
+        wire [HB-1:0]  hz_wa = bucket_of(q2_waddr);
+        always @(posedge clk) begin
+            if (HZE > 0 && q2_wr)
+                hz_ram[hz_wa] <= w_count + 16'd1;
+            hz_q     <= hz_ram[hz_ra];
+            hz_byp   <= q2_wr && hz_wa == hz_ra;
+            hz_byp_n <= w_count + 16'd1;
+        end
+        wire [15:0]    p_need = q2_new ? w_count + 16'd1 : hz_byp ? hz_byp_n : hz_q;
+    
+        foldsim_vport #(
+            .DW(DB), .MW(MW), .TW(IT), .OW(OW), .QUEUE(QUEUE), .OUTSTANDING(OUTSTANDING), .WRITES_OUT(WRITES_OUT),
+            .AXI_RD_OUT(0), .AXI_WR_OUT(0), .MAX_BURST(1),
+            .ZERO_FILL(KNOWN_ZERO), .HZ(HZE), .KS(RB - 6), .NEED_IN(1)
+        ) port (
+            .clk(clk), .reset(reset),
+            .rd_valid(p_rd), .rd_addr(q2_raddr), .rd_len(q2_rlen), .rd_tag(q2_rtag), .rd_fence(4'd0),
+            .rd_new(q2_new), .rd_copy(1'b0), .rd_copy_addr({OW{1'b0}}), .rd_after_copies(1'b0),
+            .wr_valid(q2_wr), .wr_addr(q2_waddr), .wr_len(q2_wlen), .wr_pair(q2_pair && p_rd),
+            .wr_data(DB'(q2_wdata)), .wr_mask(q2_wmask),
+            .rsp_valid(p_rsp_valid), .rsp_tag(p_rsp_tag), .rsp_beat(p_rsp_beat), .rsp_last(p_rsp_last), .rsp_copied(p_rsp_copied),
+            .rsp_data(p_rsp_data),
+            .rd_free(rd_free), .wr_free(wr_free),
+            .base(base), .bytes(64'(BYTES)), .zero(zero), .move(move), .busy(busy), .stat(p_stat), .m_clk(clk),
+            .rd_need(p_need), .w_count(w_count),
+            .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awaddr(m_awaddr), .m_awlen(m_awlen),
+            .m_wvalid(m_wvalid), .m_wready(m_wready), .m_wdata(m_wdata), .m_wstrb(m_wstrb), .m_wlast(m_wlast),
+            .m_bvalid(m_bvalid), .m_bready(m_bready), .m_arvalid(m_arvalid), .m_arready(m_arready),
+            .m_araddr(m_araddr), .m_arlen(m_arlen), .m_rvalid(m_rvalid), .m_rready(m_rready), .m_rdata(m_rdata),
+            .m_rlast(m_rlast));
+
+        // The answer's beats put together into its row; a zero answer (in a
+        // cycle without a beat, between rows) clears the row.
+        reg            mid_row;
+        assign z_emit = zq_any && !p_rsp_valid && !mid_row;
+        assign c_emit = p_rsp_valid && p_rsp_last;
+        assign c_tag  = p_rsp_tag;
+        if (BEATS > 1) begin : g_rows
+            /* verilator lint_off UNUSEDSIGNAL */
+            reg [BEATS*512-1:0] row_q;
+            /* verilator lint_on UNUSEDSIGNAL */
+            always @(posedge clk)
+                if (z_emit)
+                    row_q <= '0;
+                else if (p_rsp_valid)
+                    row_q[32'(p_rsp_beat) * 512 +: 512] <= p_rsp_data;
+            assign rsp_data = row_q[DW-1:0];
+        end else begin : g_beat
+            /* verilator lint_off UNUSEDSIGNAL */
+            reg [511:0] row_q;
+            /* verilator lint_on UNUSEDSIGNAL */
+            always @(posedge clk)
+                if (z_emit)
+                    row_q <= '0;
+                else if (p_rsp_valid)
+                    row_q <= p_rsp_data;
+            assign rsp_data = row_q[DW-1:0];
+        end
+        always @(posedge clk) begin
+            if (p_rsp_valid) mid_row <= !p_rsp_last;
+            if (reset) mid_row <= 1'b0;
+        end
+`ifdef SIMULATION
+        initial mid_row = 1'b0;
+        initial for (int i = 0; i < (1 << HB); i++) hz_ram[i] = '0;
+        initial hz_byp = 1'b0;
+`endif
+        assign l_awvalid = '0; assign l_awaddr = '0; assign l_awlen = '0; assign l_wvalid = '0;
+        assign l_wdata = '0; assign l_wstrb = '0; assign l_wlast = '0; assign l_bready = '0;
+        assign l_arvalid = '0; assign l_araddr = '0; assign l_arlen = '0; assign l_rready = '0;
+        assign cap_room = FW'(QUEUE);
+    end else begin : g_lanes
+        // ---- Lanes: row beat b on lane b mod NL, as its beat b / NL.
+        localparam LB    = (BEATS + NL - 1) / NL;            // a lane's beats of a row
+        localparam LDB   = LB * 512;
+        localparam LRB   = 64 << $clog2(LB);                 // a lane's row bytes
+        localparam LKS   = $clog2(LRB) - 6;
+        localparam LOW   = LWID + LKS;                       // a lane's beat offset bits
+        localparam LLW   = (LB > 1) ? $clog2(LB) : 1;        // a lane request's beats - 1
+        localparam LCW   = $clog2(LB + 1);                   // a lane's beats of a row (count)
+        localparam LMW   = (MW == 1) ? 1 : LB * 64;          // a lane's mask bits (bytes, or the row's one)
+        localparam MGRP  = (DB / 8) / MW;                    // bytes a row mask bit
+        localparam longint LBYTES = (BYTES / ROW_BYTES) * LRB;
+        localparam longint LSPAN  = (LBYTES + 4095) / 4096 * 4096;
+        localparam HZL   = (HZ < LWID) ? HZ : LWID;
+        localparam HBL   = (HZL > 0) ? HZL : 1;
+        localparam OD    = 1 << $clog2(RCAP);                // the order FIFO
+        localparam ODW   = $clog2(OD);
+        localparam LFL   = $clog2(RCAP * LB);                // a lane's beat FIFO (log2)
+`ifdef SIMULATION
+        initial begin
+            if (LANE_FIXED == 0 && longint'(NL) * LSPAN > BYTES)
+                $error("foldsim_vport_ctl: %0d lanes of %0d bytes pass the image's %0d", NL, LSPAN, BYTES);
+            if (MW != 1 && (DB / 8) % MW != 0)
+                $error("foldsim_vport_ctl: lanes take a mask of a bit a row or of whole bytes a bit");
+            if (RCAP < 8)
+                $error("foldsim_vport_ctl: RCAP of at least 8");
+            if (NL > 64)
+                $error("foldsim_vport_ctl: at most 64 lanes (LANE_BASE)");
+        end
+`endif
+        // A request of len + 1 beats: lane l's beats of it.
+        function automatic [LCW-1:0] cnt_of(input [LW-1:0] len, input int l);
+            int n;
+            n = int'(len) + 1;
+            cnt_of = (n > l) ? LCW'((n - 1 - l) / NL + 1) : '0;
+        endfunction
+        function automatic [HBL-1:0] lbucket(input [LWID-1:0] idx);
+            lbucket = '0;
+            for (int i = 0; i < LWID; i++)
+                lbucket[i % HBL] = lbucket[i % HBL] ^ idx[i];
+        endfunction
+        // A row's index in the image (row * INSTANCES + inst), from its offset.
+        wire [LWID-1:0] q_ridx  = LWID'(q_raddr >> (RB - 6));
+        wire [LWID-1:0] q2_ridx = LWID'(q2_raddr >> (RB - 6));
+        wire [LWID-1:0] q2_widx = LWID'(q2_waddr >> (RB - 6));
+        wire [BEATS*512-1:0] wpad = (BEATS*512)'(q2_wdata);
+        // The write's byte enables (a row-wide bit stays one bit).
+        /* verilator lint_off UNUSEDSIGNAL */
+        wire [BEATS*64-1:0]  wbyte;                 // (unused with a row-wide bit)
+        /* verilator lint_on UNUSEDSIGNAL */
+        for (genvar k = 0; k < BEATS * 64; ++k) begin : g_wb
+            if (MW == 1) begin : g_one_bit
+                assign wbyte[k] = 1'b0;
+            end else begin : g_bytes
+                assign wbyte[k] = (k < DB / 8) ? q2_wmask[k / MGRP] : 1'b0;
+            end
+        end
+
+        wire [NL-1:0]    lr, lw, lbusy, lfv;
+        wire [NL-1:0]    lpop;
+        wire [511:0]     lfd [NL];
+        wire [FW-1:0]    lrf [NL], lwf [NL];
+        wire [2:0]       lstat [NL];
+        reg  [1:0]       rst_q;                      // the two host cycles after a reset
+        always @(posedge clk) rst_q <= {rst_q[0], reset};
+        wire             flush = reset || (|rst_q[1:0]);
+
+        for (genvar l = 0; l < NL; ++l) begin : g_lane
+            wire [LCW-1:0] rcnt = cnt_of(q2_rlen, l);
+            wire [LCW-1:0] wcnt = cnt_of(q2_wlen, l);
+            assign lr[l] = p_rd && rcnt != 0;
+            assign lw[l] = q2_wr && wcnt != 0;
+            wire [LLW-1:0] rlen = LLW'(rcnt - 1'b1);
+            wire [LLW-1:0] wlen = LLW'(wcnt - 1'b1);
+            wire [LOW-1:0] roff = LOW'(q2_ridx) << LKS;
+            wire [LOW-1:0] woff = LOW'(q2_widx) << LKS;
+            wire [LDB-1:0] ldata;
+            wire [LMW-1:0] lmask;
+            for (genvar j = 0; j < LB; ++j) begin : g_beat
+                if (j * NL + l < BEATS) begin : g_in
+                    assign ldata[j*512 +: 512] = wpad[(j*NL+l)*512 +: 512];
+                    if (MW != 1) begin : g_m
+                        assign lmask[j*64 +: 64] = wbyte[(j*NL+l)*64 +: 64];
+                    end
+                end else begin : g_pad
+                    assign ldata[j*512 +: 512] = '0;
+                    if (MW != 1) begin : g_m
+                        assign lmask[j*64 +: 64] = '0;
+                    end
+                end
+            end
+            if (MW == 1) begin : g_m1
+                assign lmask = q2_wmask;
+            end
+            // The lane's write numbers (as the one port's table above).
+            wire [15:0]    wc;
+            (* ram_style = "block" *) reg [15:0] hz_ram [1 << HBL];
+            reg  [15:0]    hz_q, hz_byp_n;
+            reg            hz_byp;
+            wire [HBL-1:0] hz_ra = lbucket(q_ridx);
+            wire [HBL-1:0] hz_wa = lbucket(q2_widx);
+            always @(posedge clk) begin
+                if (HZL > 0 && lw[l])
+                    hz_ram[hz_wa] <= wc + 16'd1;
+                hz_q     <= hz_ram[hz_ra];
+                hz_byp   <= lw[l] && hz_wa == hz_ra;
+                hz_byp_n <= wc + 16'd1;
+            end
+            wire [15:0]    need = (q2_new && lw[l]) ? wc + 16'd1 : hz_byp ? hz_byp_n : hz_q;
+            reg  [63:0]    lbase;
+            always @(posedge clk)
+                lbase <= (LANE_FIXED != 0) ? LANE_BASE[l*64 +: 64] : base + 64'(longint'(l) * LSPAN);
+            wire           rv;
+            wire [511:0]   rd;
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire           r_last, r_cp;
+            wire           r_tag;
+            wire [LLW-1:0] r_beat;
+            /* verilator lint_on UNUSEDSIGNAL */
+            foldsim_vport #(
+                .DW(LDB), .MW(LMW), .TW(1), .OW(LOW), .QUEUE(QUEUE), .OUTSTANDING(OUTSTANDING),
+                .WRITES_OUT(WRITES_OUT), .AXI_RD_OUT(0), .AXI_WR_OUT(0), .MAX_BURST(1),
+                .ZERO_FILL((KNOWN_ZERO != 0 || LANE_FIXED != 0) ? 1 : 0), .HZ(HZL), .KS(LKS), .NEED_IN(1),
+                .ASYNC(LANE_ASYNC), .BASE_ALIGNED(LANE_FIXED), .OWN_FILL(LANE_FIXED), .RESET_FILL(KNOWN_ZERO)
+            ) port (
+                .clk(clk), .reset(reset),
+                .rd_valid(lr[l]), .rd_addr(roff), .rd_len(rlen), .rd_tag(1'b0), .rd_fence(4'd0),
+                .rd_new(q2_new && lw[l]), .rd_copy(1'b0), .rd_copy_addr({LOW{1'b0}}), .rd_after_copies(1'b0),
+                .wr_valid(lw[l]), .wr_addr(woff), .wr_len(wlen), .wr_pair(q2_pair && lr[l]),
+                .wr_data(ldata), .wr_mask(lmask),
+                .rsp_valid(rv), .rsp_tag(r_tag), .rsp_beat(r_beat), .rsp_last(r_last), .rsp_copied(r_cp),
+                .rsp_data(rd),
+                .rd_free(lrf[l]), .wr_free(lwf[l]),
+                .base(lbase), .bytes(64'(LBYTES)), .zero(zero), .move(move), .busy(lbusy[l]), .stat(lstat[l]),
+                .m_clk(m_clk), .rd_need(need), .w_count(wc),
+                .m_awvalid(l_awvalid[l]), .m_awready(l_awready[l]), .m_awaddr(l_awaddr[l*64 +: 64]),
+                .m_awlen(l_awlen[l*8 +: 8]),
+                .m_wvalid(l_wvalid[l]), .m_wready(l_wready[l]), .m_wdata(l_wdata[l*LAXW +: LAXW]),
+                .m_wstrb(l_wstrb[l*LAXW/8 +: LAXW/8]), .m_wlast(l_wlast[l]),
+                .m_bvalid(l_bvalid[l]), .m_bready(l_bready[l]),
+                .m_arvalid(l_arvalid[l]), .m_arready(l_arready[l]), .m_araddr(l_araddr[l*64 +: 64]),
+                .m_arlen(l_arlen[l*8 +: 8]),
+                .m_rvalid(l_rvalid[l]), .m_rready(l_rready[l]), .m_rdata(l_rdata[l*LAXW +: LAXW]),
+                .m_rlast(l_rlast[l]));
+            // Its answers' beats, in order, until their row leaves.
+            foldsim_vport_lfifo #(.W(512), .LOG(LFL)) bq (
+                .clk(clk), .clear(flush), .push(rv && !flush), .din(rd),
+                .valid(lfv[l]), .pop(lpop[l]), .dout(lfd[l]));
+`ifdef SIMULATION
+            initial begin
+                for (int i = 0; i < (1 << HBL); i++) hz_ram[i] = '0;
+                hz_byp = 1'b0;
+            end
+`endif
+        end
+
+        // ---- The rows in flight (the order of the lanes' answers): tag, beats.
+        reg  [IT-1:0]  o_tag [OD];
+        reg  [LW-1:0]  o_len [OD];
+        reg  [ODW:0]   o_head, o_tail;
+        wire           o_push = p_rd && !flush;
+        wire           hv     = o_head != o_tail;
+        wire [LW-1:0]  hlen   = o_len[o_head[ODW-1:0]];
+        reg  [LCW-1:0] got [NL];
+        wire [NL-1:0]  ldone;
+        for (genvar l = 0; l < NL; ++l) begin : g_take
+            wire [LCW-1:0] need_b = cnt_of(hlen, l);
+            assign lpop[l]  = hv && !flush && lfv[l] && got[l] != need_b;
+            assign ldone[l] = got[l] == need_b || (lpop[l] && got[l] + 1'b1 == need_b);
+        end
+        wire           all_done = hv && !flush && (&ldone);
+        assign c_emit = all_done;
+        assign c_tag  = o_tag[o_head[ODW-1:0]];
+        /* verilator lint_off UNUSEDSIGNAL */
+        reg  [BEATS*512-1:0] row_q;
+        /* verilator lint_on UNUSEDSIGNAL */
+        reg            rz;                           // the answer out is a zero answer
+        always @(posedge clk) begin
+            if (o_push) begin
+                o_tag[o_tail[ODW-1:0]] <= q2_rtag;
+                o_len[o_tail[ODW-1:0]] <= q2_rlen;
+                o_tail <= o_tail + 1'b1;
+            end
+            for (int l = 0; l < NL; l++) begin
+                if (lpop[l])
+                    for (int j = 0; j < LB; j++)
+                        if (32'(got[l]) == j && j * NL + l < BEATS)
+                            row_q[(j*NL+l)*512 +: 512] <= lfd[l];
+                if (all_done) got[l] <= '0;
+                else if (lpop[l]) got[l] <= got[l] + 1'b1;
+            end
+            if (all_done) o_head <= o_head + 1'b1;
+            rz <= z_emit;
+            if (flush) begin
+                o_head <= o_tail + (ODW+1)'(o_push);
+                for (int l = 0; l < NL; l++) got[l] <= '0;
+            end
+        end
+        assign z_emit   = zq_any && !all_done;
+        assign rsp_data = rz ? '0 : row_q[DW-1:0];
+
+        // Room: the lanes' least, and the rows in flight within RCAP (as the
+        // zero queue's room below: every read on its way counts, with a margin).
+        wire [ODW:0]   o_used = o_tail - o_head;
+        wire [ODW+1:0] c_pend = (ODW+2)'(o_used) + (ODW+2)'(q2_rd) + (ODW+2)'(q_rd) + (ODW+2)'(rd_valid && !reset);
+        wire [ODW+1:0] c_cap  = (ODW+2)'(RCAP - 4);
+        wire [ODW+1:0] c_free = (c_pend >= c_cap) ? '0 : c_cap - c_pend;
+        reg  [FW-1:0]  c_room;
+        always @(posedge clk)
+            c_room <= (c_free >= (ODW+2)'(QUEUE)) ? FW'(QUEUE) : FW'(c_free);
+        assign cap_room = c_room;
+        reg  [FW-1:0]  rmin, wmin;
+        always @* begin
+            rmin = lrf[0];
+            wmin = lwf[0];
+            for (int l = 1; l < NL; l++) begin
+                if (lrf[l] < rmin) rmin = lrf[l];
+                if (lwf[l] < wmin) wmin = lwf[l];
+            end
+        end
+        assign rd_free = rmin;
+        assign wr_free = wmin;
+        assign busy    = |lbusy;
+        reg  [2:0]     st;
+        always @* begin
+            st = '0;
+            for (int l = 0; l < NL; l++) st = st | lstat[l];
+        end
+        assign p_stat = st;
+        assign m_awvalid = 1'b0; assign m_awaddr = '0; assign m_awlen = '0; assign m_wvalid = 1'b0;
+        assign m_wdata = '0; assign m_wstrb = '0; assign m_wlast = 1'b0; assign m_bready = 1'b0;
+        assign m_arvalid = 1'b0; assign m_araddr = '0; assign m_arlen = '0; assign m_rready = 1'b0;
+`ifdef SIMULATION
+        always @(posedge clk)
+            if (!flush && o_push && o_used == (ODW+1)'(OD))
+                $error("foldsim_vport_ctl: more than %0d rows in flight", OD);
+        initial begin
+            o_head = '0; o_tail = '0; rz = 1'b0; rst_q = '0;
+            for (int l = 0; l < NL; l++) got[l] = '0;
+        end
+`endif
+    end
     assign m_awid = '0;
     assign m_arid = '0;
     assign moving = busy || sweeping;
-
-    // The answer's beats put together into its row; a zero answer (in a
-    // cycle without a beat, between rows) clears the row.
-    reg            mid_row;
-    wire           z_emit = zq_any && !p_rsp_valid && !mid_row;
-    if (BEATS > 1) begin : g_rows
-        /* verilator lint_off UNUSEDSIGNAL */
-        reg [BEATS*512-1:0] row_q;
-        /* verilator lint_on UNUSEDSIGNAL */
-        always @(posedge clk)
-            if (z_emit)
-                row_q <= '0;
-            else if (p_rsp_valid)
-                row_q[32'(p_rsp_beat) * 512 +: 512] <= p_rsp_data;
-        assign rsp_data = row_q[DW-1:0];
-    end else begin : g_beat
-        /* verilator lint_off UNUSEDSIGNAL */
-        reg [511:0] row_q;
-        /* verilator lint_on UNUSEDSIGNAL */
-        always @(posedge clk)
-            if (z_emit)
-                row_q <= '0;
-            else if (p_rsp_valid)
-                row_q <= p_rsp_data;
-        assign rsp_data = row_q[DW-1:0];
-    end
     always @(posedge clk) begin
-        rsp_valid <= (p_rsp_valid && p_rsp_last) || z_emit;
-        rsp_inst  <= z_emit ? zq_mem[zq_head[ZW-1:0]] : p_rsp_tag;
-        if (p_rsp_valid) mid_row <= !p_rsp_last;
+        rsp_valid <= c_emit || z_emit;
+        rsp_inst  <= z_emit ? zq_mem[zq_head[ZW-1:0]] : c_tag;
         if (z_ans) begin
             zq_mem[zq_tail[ZW-1:0]] <= q2_rtag;
             zq_tail <= zq_tail + 1'b1;
         end
         if (z_emit) zq_head <= zq_head + 1'b1;
-        if (reset) begin
-            zq_head <= zq_tail + (ZW+1)'(z_ans);
-            mid_row <= 1'b0;
-        end
+        if (reset) zq_head <= zq_tail + (ZW+1)'(z_ans);
     end
 
     // Room: the port's, less the requests in the input register; and the
@@ -412,7 +723,8 @@ module foldsim_vport_ctl #(
             $error("foldsim_vport_ctl: %0d zero answers waiting, past the queue's %0d", zq_used, ZQ);
 `endif
     wire [FW-1:0] rd_room0 = rd_free - FW'(q_rd) - FW'(q2_rd);
-    wire [FW-1:0] rd_room  = (rd_room0 < zq_room) ? rd_room0 : zq_room;
+    wire [FW-1:0] rd_room1 = (rd_room0 < zq_room) ? rd_room0 : zq_room;
+    wire [FW-1:0] rd_room  = (rd_room1 < cap_room) ? rd_room1 : cap_room;
     wire [FW-1:0] wr_room  = wr_free - FW'(q_wr) - FW'(q2_wr);
     wire [FW-1:0] room_min = (rd_room < wr_room) ? rd_room : wr_room;
     always @(posedge clk) begin
@@ -452,15 +764,70 @@ module foldsim_vport_ctl #(
         kz_sweep = '0;
         z_q = 1'b0;
         clean = 1'b0;
-        hz_byp = 1'b0;
-        for (int i = 0; i < (1 << HB); i++) hz_ram[i] = '0;
         kz_rd = 1'b1;
         kz_same = 1'b0;
         zq_head = '0;
         zq_room = '0;
         zq_tail = '0;
-        mid_row = 1'b0;
         for (int i = 0; i < NBLK; i++) kz_bits[i] = 1'b0;
     end
 `endif
 endmodule
+
+// A FIFO of one clock, the first word shown (valid / dout) ahead of its pop:
+// a block RAM read into a register stage, then the output stage. Nothing
+// stops a push: its sender keeps within the entries (2^LOG, plus the two
+// stages). `clear` empties it. It lives here, beside its one user, so the
+// controller's source lists stay as they were.
+/* verilator lint_off DECLFILENAME */
+module foldsim_vport_lfifo #(
+    parameter W   = 512,
+    parameter LOG = 6
+) (
+    input  wire         clk,
+    input  wire         clear,
+    input  wire         push,
+    input  wire [W-1:0] din,
+    output reg          valid,
+    input  wire         pop,
+    output reg  [W-1:0] dout
+);
+    localparam N = 1 << LOG;
+    (* ram_style = "block" *) reg [W-1:0] mem [N];
+    reg  [LOG:0] wp, rp;
+    reg          mv;                        // the RAM's read register holds a word
+    reg  [W-1:0] md;
+    wire         m_go  = mv && (!valid || pop);
+    wire         rd_go = (wp != rp) && (!mv || m_go);
+    always @(posedge clk) begin
+        if (push) begin
+            mem[wp[LOG-1:0]] <= din;
+            wp <= wp + 1'b1;
+        end
+        if (rd_go) begin
+            md <= mem[rp[LOG-1:0]];
+            rp <= rp + 1'b1;
+        end
+        if (rd_go) mv <= 1'b1;
+        else if (m_go) mv <= 1'b0;
+        if (m_go) begin
+            dout  <= md;
+            valid <= 1'b1;
+        end else if (pop)
+            valid <= 1'b0;
+        if (clear) begin
+            rp    <= wp + (LOG+1)'(push);
+            mv    <= 1'b0;
+            valid <= 1'b0;
+        end
+    end
+`ifdef SIMULATION
+    always @(posedge clk)
+        if (!clear && push && (wp - rp) == (LOG+1)'(N))
+            $error("foldsim_vport_lfifo: a push into a full FIFO of %0d", N);
+    initial begin
+        wp = '0; rp = '0; mv = 1'b0; valid = 1'b0;
+    end
+`endif
+endmodule
+/* verilator lint_on DECLFILENAME */
