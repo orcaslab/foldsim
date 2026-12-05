@@ -138,7 +138,11 @@
 //   MWIN_INFO  read only: [7:0] the masters with a window, [15:8] the memory
 //              ports' masters (m_axi_mem_0 on), [23:16] the virtual memories'
 //              region masters (next), [31:24] the masters after them (the
-//              profile ring's).
+//              profile ring's). The direct HBM masters in the kernel's
+//              clock (m_axi_hbm_<p>, FOLDSIM_HBM_KCLK: the virtual memories'
+//              lanes) have the windows after those, m_axi_hbm_<p> window
+//              [15:8] + [23:16] + [31:24] + p, where all fit (counted in
+//              [7:0]; none otherwise).
 //   MWIN(i)    master i's offset, low word then high: 4 KiB aligned (bits
 //              [11:0] read zero and are ignored when written).
 `define FOLDSIM_REG_MWIN_INFO    16'h1020

@@ -7,6 +7,8 @@
 #    kernel master (no :DIRECT, no hbm_clk);
 #  - hbm_clock "static" (default): 256 bits in hbm_clk, bound :DIRECT, hbm_clk on the static clock;
 #  - cfg keeps the lanes kernel-vh chose (foldsim_vmem_lanes.json), whatever clock it is given;
+#  - the lanes' masters in ap_clk take the windows after the device-memory masters' (FOLDSIM_REG_MWIN: an XRT card
+#    binds each to a pseudo-channel and moves its region into a buffer there); those in hbm_clk none;
 #  - lint: only the kernel's own warnings, with lanes and without;
 #  - lane counts by the members' requests (load_members): a narrow member keeps 1 lane, whole rows take one a beat;
 #  - refused: a lane channel of a direct static port's, an unknown hbm_clock.
@@ -47,6 +49,11 @@
 # RUN: FileCheck %s --check-prefix=KTOP < %t/k.sv
 # KTOP-NOT: hbm_clk
 # KTOP: output wire [512-1:0] m_axi_hbm_0_wdata
+# KTOP: localparam MWIN_H0 = DRN_MEM + DRN_VM;
+# KTOP: localparam MWIN_HWIN = (MWIN_H0 + MWIN_HN <= 32) ? 1 : 0;
+# KTOP: wire [63:0] mwin_h0 = (MWIN_HWIN ? mwin[64 * ((MWIN_H0 + 0) % 32) +: 64] : 64'd0);
+# KTOP: .s_araddr ({fs_axi_hbm_0_araddr[63:12] + mwin_h0[63:12], fs_axi_hbm_0_araddr[11:0]}),
+# KTOP: localparam MWIN_N = DRN_MEM + DRN_VM + DRN_PR + (MWIN_HWIN ? DRN_HBM : 0);
 # KTOP: .LANES (VG0_LN),
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/k.f > %t/k.lint 2>&1
 # RUN: grep -E '^%%(Warning|Error)' %t/k.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
@@ -70,6 +77,7 @@
 # RUN: FileCheck %s --check-prefix=STOP < %t/s.sv
 # STOP: input wire hbm_clk,
 # STOP: output wire [256-1:0] m_axi_hbm_0_wdata
+# STOP: wire [63:0] mwin_h0 = 64'd0;
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/s.f > %t/s.lint 2>&1
 # RUN: grep -E '^%%(Warning|Error)' %t/s.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
 #

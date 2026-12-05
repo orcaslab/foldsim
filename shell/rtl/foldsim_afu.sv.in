@@ -329,7 +329,6 @@ module foldsim_afu #(
     // (Only the kernel's own masters' windows are used.)
     /* verilator lint_off UNUSEDSIGNAL */
     wire [64*`FOLDSIM_MWIN_MAX-1:0] mwin;
-    wire [63:0]                     mwin_none = 64'd0;   // (the direct HBM ports': none)
     /* verilator lint_on UNUSEDSIGNAL */
 // A master's wires on the kernel's side, its gate's status and ids on the
 // interconnect side (drn_*id_<tag>), the gate, and its status's receiver
@@ -452,11 +451,26 @@ module foldsim_afu #(
     wire        drn_dirty_vm = 1'b0  `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_DIRTY2, FOLDSIM_NONE);
     wire [31:0] drn_bm_vm    = 32'd0 `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_BM2, FOLDSIM_NONE);
     localparam  DRN_VM       = 0     `FOLDSIM_DRAIN_VMEM_LIST(FOLDSIM_DRAIN_ONE2, FOLDSIM_NONE);
+    // The direct HBM masters' windows, after the device-memory masters' (the
+    // profile ring's included): m_axi_hbm_<p>'s is window MWIN_H0 + p, where
+    // they are in the kernel's clock (FOLDSIM_HBM_KCLK: the windows' own) and
+    // all fit (FOLDSIM_MWIN_MAX); none otherwise (the V80's static-clock ports).
 `ifdef FOLDSIM_HBM_DIRECT
+`ifdef FOLDSIM_HBM_KCLK
+`ifdef FOLDSIM_PROF_RING
+    localparam  MWIN_H0      = DRN_MEM + DRN_VM + 1;
+`else
+    localparam  MWIN_H0      = DRN_MEM + DRN_VM;
+`endif
+`define FOLDSIM_HBM_WIN(p) (MWIN_HWIN ? mwin[64 * ((MWIN_H0 + p) % `FOLDSIM_MWIN_MAX) +: 64] : 64'd0)
+`else
+`define FOLDSIM_HBM_WIN(p) 64'd0
+`endif
     // The direct HBM masters, in hbm_clk: the gates cross to it (or in ap_clk
     // with FOLDSIM_HBM_KCLK). Their reset-free logic needs no hbm_clk reset.
 `define FOLDSIM_DRAIN_HBM(p) \
-    `FOLDSIM_DRAIN_GATE(hbm_``p, h``p, `FOLDSIM_HBM_CLK, 1, `FOLDSIM_HBM_DW, `FOLDSIM_HBM_ASYNC, 24 + p, mwin_none); \
+    wire [63:0] mwin_h``p = `FOLDSIM_HBM_WIN(p); \
+    `FOLDSIM_DRAIN_GATE(hbm_``p, h``p, `FOLDSIM_HBM_CLK, 1, `FOLDSIM_HBM_DW, `FOLDSIM_HBM_ASYNC, 24 + p, mwin_h``p); \
     assign drn_bid_h``p          = 1'b0; \
     assign drn_rid_h``p          = 1'b0; \
     assign fs_axi_hbm_``p``_awid = 1'b0; \
@@ -471,6 +485,12 @@ module foldsim_afu #(
     `FOLDSIM_HBM_REPEAT2(f, FOLDSIM_NONE) `FOLDSIM_HBM_REPEAT3(f, FOLDSIM_NONE) \
     `FOLDSIM_HBM_REPEAT4(f, FOLDSIM_NONE) `FOLDSIM_HBM_REPEAT5(f, FOLDSIM_NONE) \
     `FOLDSIM_HBM_REPEAT6(f, FOLDSIM_NONE) `FOLDSIM_HBM_REPEAT7(f, FOLDSIM_NONE)
+`ifdef FOLDSIM_HBM_KCLK
+    localparam  MWIN_HN      = 0     `FOLDSIM_DRAIN_HBM_ALL(FOLDSIM_DRAIN_ONEH);
+    localparam  MWIN_HWIN    = (MWIN_H0 + MWIN_HN <= `FOLDSIM_MWIN_MAX) ? 1 : 0;
+`else
+    localparam  MWIN_HWIN    = 0;
+`endif
     /* verilator lint_off UNUSEDSIGNAL */
     `FOLDSIM_HBM_REPEAT0(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
     `FOLDSIM_HBM_REPEAT1(FOLDSIM_DRAIN_HBM, FOLDSIM_SEMI)
@@ -487,6 +507,7 @@ module foldsim_afu #(
     wire [31:0] drn_bm_hbm    = 32'd0 `FOLDSIM_DRAIN_HBM_ALL(FOLDSIM_DRAIN_BMH);
     localparam  DRN_HBM       = 0     `FOLDSIM_DRAIN_HBM_ALL(FOLDSIM_DRAIN_ONEH);
 `undef FOLDSIM_DRAIN_HBM
+`undef FOLDSIM_HBM_WIN
 `undef FOLDSIM_DRAIN_ATH
 `undef FOLDSIM_DRAIN_ACKH
 `undef FOLDSIM_DRAIN_BMH
@@ -497,6 +518,7 @@ module foldsim_afu #(
     wire        drn_at_hbm = 1'b1, drn_ack_hbm = 1'b1, drn_dirty_hbm = 1'b0;
     wire [31:0] drn_bm_hbm = 32'd0;
     localparam  DRN_HBM    = 0;
+    localparam  MWIN_HWIN  = 0;
 `endif
 `ifdef FOLDSIM_PROF_RING
     // The profile stream's ring master (C6, m_axi_mem_<i> after every other),
@@ -520,8 +542,9 @@ module foldsim_afu #(
     wire [31:0] drn_busy  = drn_bm_mem | drn_bm_vm | drn_bm_hbm | drn_bm_pr;
     localparam  DRN_GATES = DRN_MEM + DRN_VM + DRN_HBM + DRN_PR;
     // The device-memory masters (m_axi_mem_<i>): the memory ports', the
-    // virtual memories' region's, the profile ring's; a window each.
-    localparam  MWIN_N    = DRN_MEM + DRN_VM + DRN_PR;
+    // virtual memories' region's, the profile ring's; a window each; then the
+    // direct HBM masters' where they have windows (above).
+    localparam  MWIN_N    = DRN_MEM + DRN_VM + DRN_PR + (MWIN_HWIN ? DRN_HBM : 0);
     if (MWIN_N > `FOLDSIM_MWIN_MAX) begin : g_mwin_max
         $error("foldsim_afu: %0d device-memory masters, windows for %0d", MWIN_N, `FOLDSIM_MWIN_MAX);
     end

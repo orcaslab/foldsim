@@ -167,6 +167,8 @@ enum {
 #define FOLDSIM_MWIN_N(w)           ((w) & 0xffu)          // masters with a window
 #define FOLDSIM_MWIN_PORTS(w)       (((w) >> 8) & 0xffu)   // the memory ports' masters, first
 #define FOLDSIM_MWIN_REGION(w)      (((w) >> 16) & 0xffu)  // the virtual memories' region masters, next
+#define FOLDSIM_MWIN_AFTER(w)       (((w) >> 24) & 0xffu)  // the masters after them (the profile ring's)
+// (The direct HBM masters m_axi_hbm_<p> with windows: window PORTS + REGION + AFTER + p, up to N.)
 #define FOLDSIM_RST_GO              0x1u
 #define FOLDSIM_RST_WDOG_CLEAR      0x2u
 #define FOLDSIM_RST_PARK            0x4u  // a sequence ending with the masters isolated (before a design load)
