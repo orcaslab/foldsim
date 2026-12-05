@@ -54,6 +54,19 @@
 # RUN: python3 %S/Inputs/vmem_bind.py %t/k2/foldsim_sim.json %t/k2
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -I%t/k2 --top-module tb -Mdir %t/k2/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/k2/foldsim_sim.sv > %t/k2/build.log 2>&1
 # RUN: %t/k2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=5 +hi=60 +full=30 | FileCheck %s
+# slr:K~: K pools for the busiest group and order, each other its share of the busiest's beats, rounded up. With
+# copy 1's memories weighted 0.01 (--vmem-weights, as a profile's measured accesses would), group 0 gets 2 pools and
+# group 1 keeps one (slr:2 gives each group 2); exact on the pools' contract.
+# RUN: echo '{"vm4": 0.01, "vm5": 0.01, "vm6": 0.01, "vm7": 0.01}' > %t/w.json
+# RUN: foldsim --srcs top.f --top Top --out %t/kb --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group 'slr:2~' --vmem-weights %t/w.json --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:1 Leaf 2> %t/kb.log > /dev/null
+# RUN: FileCheck %s --check-prefix=KB < %t/kb.log
+# KB: foldsim: --vmem-group slr: g0 2 memories of 1 classes, g1 2 memories of 1 classes, g2 4 memories of 1 classes
+# RUN: foldsim --srcs top.f --top Top --out %t/kn --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group slr:2 --vmem-weights %t/w.json --copies Leaf:2 --slr-groups --slr-count 2 --slr-assign Leaf:0,Leaf_copy1:1,Top_model:1 Leaf 2> %t/kn.log > /dev/null
+# RUN: FileCheck %s --check-prefix=KN < %t/kn.log
+# KN: foldsim: --vmem-group slr: g0 2 memories of 1 classes, g1 2 memories of 1 classes, g2 2 memories of 1 classes, g3 2 memories of 1 classes
+# RUN: python3 %S/Inputs/vmem_bind.py %t/kb/foldsim_sim.json %t/kb
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -I%t/kb --top-module tb -Mdir %t/kb/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/kb/foldsim_sim.sv > %t/kb/build.log 2>&1
+# RUN: %t/kb/obj/Vtb +verilator+rand+reset+0 +verilator+seed+5 +lo=5 +hi=60 +full=30 | FileCheck %s
 # pool: the same pools without SLR groups (every memory, per read-during-write order): one pool of the 8 memories,
 # no SLR line in the kernel's header.
 # RUN: foldsim --srcs top.f --top Top --out %t/nos --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group pool --copies Leaf:2 Leaf 2> %t/nos.log > /dev/null

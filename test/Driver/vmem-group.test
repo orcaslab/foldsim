@@ -100,13 +100,13 @@
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group 0 Leaf 2>&1 | FileCheck %s --check-prefix=BAD
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group all Leaf 2>&1 | FileCheck %s --check-prefix=BAD
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group auto:0 Leaf 2>&1 | FileCheck %s --check-prefix=BAD
-# BAD: --vmem-group: copy, slr[:K], pool[:K], the memories per controller (at least 1), or auto[:M]
+# BAD: --vmem-group: copy, slr[:K[~]], pool[:K[~]], the memories per controller (at least 1), or auto[:M]
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-row-bytes-min 3 Leaf 2>&1 | FileCheck %s --check-prefix=BADRB
 # BADRB: --vmem-row-bytes-min: a power of two
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-known-zero-bits 8 Leaf 2>&1 | FileCheck %s --check-prefix=BADKZ
 # BADKZ: --vmem-known-zero-bits: 0 (none) or at least 16
 # RUN: not foldsim --srcs top.f --top Top --out %t/bad --static --virtual-memories 'Leaf:.*' --vmem-group copy --vmem-weights w.json Leaf 2>&1 | FileCheck %s --check-prefix=BADW
-# BADW: --vmem-weights needs --vmem-group auto
+# BADW: --vmem-weights needs --vmem-group auto, slr or pool
 # Layout v7 (the default): a row takes its bytes rounded up to a power of two
 # (the merged 40-bit lanes 8, pair1's 8 bits 1, m16 2, m26 4), and memories of
 # different row sizes never share a controller: with --vmem-group copy, each
