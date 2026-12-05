@@ -13,7 +13,8 @@
 `timescale 1ns/1ps
 module tb;
     parameter IW = 3, AW = 4, DW = 1040, MW = 1, RDW_READ_FIRST = 1, QUEUE = 16, OUTSTANDING = 16,
-              CACHE_ROWS = 0, KNOWN_ZERO = 0, FORWARD = 0, WRITES_OUT = 8, ROW_BYTES = 0, CYCLES = 30000, KZ_SHIFT = 0;
+              CACHE_ROWS = 0, KNOWN_ZERO = 0, FORWARD = 0, WRITES_OUT = 8, ROW_BYTES = 0, CYCLES = 30000, KZ_SHIFT = 0,
+              READ_IDS = 0;
     localparam INST = 1 << IW, ROWS = 1 << AW, DB = (DW + 7) / 8 * 8, BYTES = DB / 8;
     localparam RB = ROW_BYTES ? ROW_BYTES : ((BYTES > 64) ? (1 << $clog2(BYTES)) : 64);
     localparam FW = $clog2(QUEUE + 1), GROUP = BYTES / MW;
@@ -45,7 +46,7 @@ module tb;
 `ifdef VPORT_CTL
     foldsim_vport_ctl #(.BYTES(longint'(INST) * ROWS * RB), .IW(IW),
 `else
-    foldsim_vmem #(.IW(IW),
+    foldsim_vmem #(.IW(IW), .READ_IDS(READ_IDS),
 `endif .AW(AW), .DW(DW), .MW(MW), .RDW_READ_FIRST(RDW_READ_FIRST), .QUEUE(QUEUE), .AXI_ID_W(1),
         .OUTSTANDING(OUTSTANDING), .INSTANCES(INST), .CACHE_ROWS(CACHE_ROWS), .KNOWN_ZERO(KNOWN_ZERO), .ROW_BYTES(RB),
         .WRITES_OUT(WRITES_OUT), .FORWARD(FORWARD), .KZ_SHIFT(KZ_SHIFT)) dut (
@@ -57,6 +58,13 @@ module tb;
         .m_wlast(m_wlast), .m_bvalid(m_bvalid), .m_bready(m_bready), .m_bid(m_bid), .m_arvalid(m_arvalid),
         .m_arready(m_arready), .m_araddr(m_araddr), .m_arid(m_arid), .m_arlen(m_arlen), .m_rvalid(m_rvalid),
         .m_rready(m_rready), .m_rdata(m_rdata), .m_rid(m_rid), .m_rlast(m_rlast), .tel(tel));
+
+    // READ_IDS=1 (a single-thread port's controller): every read on id 0.
+    always @(posedge clk)
+        if (READ_IDS == 1 && m_arvalid && m_arid != 0) begin
+            $display("FAIL: a read on id %0d with READ_IDS=1", m_arid);
+            errors = errors + 1;
+        end
 
     reg stop = 0;
     integer hi = 40, stall = 0, errors = 0, reads = 0, answered = 0, writes = 0, pairs = 0, hazards = 0, resets = 0;

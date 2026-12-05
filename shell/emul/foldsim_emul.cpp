@@ -102,6 +102,8 @@ public:
         stall_(env_or("FOLDSIM_EMUL_STALL", 0)),
         stall_from_(env_or("FOLDSIM_EMUL_STALL_FROM", 0)),
         jitter_(env_or("FOLDSIM_EMUL_MEM_JITTER", 0)),
+        id_serial_(env_or("FOLDSIM_EMUL_ID_SERIAL", 0)),
+        max_reads_(env_or("FOLDSIM_EMUL_MAX_READS", 0)),
         rng_(env_or("FOLDSIM_EMUL_SEED", 1) | 1) {}
 
   ~Impl() {
@@ -277,6 +279,7 @@ private:
     std::deque<response_t> writes;
     uint64_t n_ar = 0, n_aw = 0, n_r = 0, n_w = 0;
     bool r_up = false, b_up = false;   // R / B valid raised and not yet taken
+    uint64_t r_bursts = 0;             // read bursts owed (their last beat not taken)
     // (Stressed memory: the beats of the write burst being received.)
     std::vector<std::pair<uint64_t, std::array<uint8_t, 2 * kBeat>>> pend;
   };
@@ -429,6 +432,15 @@ private:
   // port); a write reaches memory only at its B, a read takes memory as its AR is
   // taken. A design that relies on a memory faster, readier or more eager than
   // AXI promises shows it here.
+  // An interconnect without ids in front of memory (FOLDSIM_EMUL_ID_SERIAL=1:
+  // the U55C's, each master's SmartConnect into an HBM port of id width 0): an
+  // AR of another id than the reads still owed waits until they are answered.
+  // FOLDSIM_EMUL_MAX_READS=<n>: at most n read bursts owed on a port.
+  bool ar_held(int k) const {
+    const auto& p = ports_[k];
+    return (id_serial_ != 0 && !p.reads.empty() && p.reads.back().id != *p.arid)
+        || (max_reads_ != 0 && p.r_bursts >= max_reads_);
+  }
   bool stressed(int k) const { return (stall_ != 0 || jitter_ != 0) && uint64_t(k) >= stall_from_; }
   bool coin(int k) {
     if (!stressed(k) || stall_ == 0)
@@ -449,7 +461,7 @@ private:
       auto& p = ports_[k];
       *p.awready = coin(k);
       *p.wready = coin(k);
-      *p.arready = coin(k);
+      *p.arready = coin(k) && !ar_held(k);
       const bool r = p.r_up || (!p.reads.empty() && p.reads.front().at <= cycle_ && coin(k));
       p.r_up = r;
       *p.rvalid = r;
@@ -535,6 +547,7 @@ private:
       }
       if (x.ar) {
         ++p.n_ar;
+        ++p.r_bursts;
         for (uint32_t i = 0; i <= x.arlen; ++i) {
           request_t req;
           req.at = due(k, p.reads.empty() ? 0 : p.reads.back().at);
@@ -546,6 +559,8 @@ private:
       }
       if (x.r_fire) {
         ++p.n_r;
+        if (p.reads.front().last)
+          --p.r_bursts;
         p.reads.pop_front();
         p.r_up = false;
       }
@@ -592,7 +607,7 @@ private:
   memory_t memory_;
   uint64_t cycle_ = 0;
   uint64_t mem_latency_, mmio_cycles_;
-  uint64_t stall_, stall_from_, jitter_, rng_;
+  uint64_t stall_, stall_from_, jitter_, id_serial_, max_reads_, rng_;
   FILE* trace_ = nullptr;
   FILE* axi_trace_ = nullptr;
   FILE* reg_trace_ = nullptr;

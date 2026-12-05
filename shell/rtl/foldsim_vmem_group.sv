@@ -80,6 +80,8 @@ module foldsim_vmem_group #(
     parameter QUEUE          = 32,
     parameter AXI_ID_W       = 4,
     parameter OUTSTANDING    = 16,
+    // foldsim_vmem READ_IDS (its controller; a static port reads on id 0).
+    parameter READ_IDS       = 0,
     parameter CACHE_ROWS     = 0,
     parameter KNOWN_ZERO     = 1,
     parameter KZ_SHIFT       = 0,
@@ -516,6 +518,7 @@ module foldsim_vmem_group #(
         .QUEUE          (QUEUE),
         .AXI_ID_W       (AXI_ID_W),
         .OUTSTANDING    (OUTSTANDING),
+        .READ_IDS       (READ_IDS),
         .INSTANCES      (INSTANCES),
         .CACHE_ROWS     (CACHE_ROWS),
         .KNOWN_ZERO     (KNOWN_ZERO),

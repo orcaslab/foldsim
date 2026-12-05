@@ -11,11 +11,16 @@
 # rows, no forwarding: the first configuration) reads on one id, each beat
 # straight into the answer. HBM latency 1 to 600 host cycles, channels stalled at random;
 # rows of three beats, of a beat with byte enables, of 32 bits sharing lines;
-# with a host cache; with forwarding.
+# with a host cache; with forwarding; on one read id (READ_IDS=1, a single-thread
+# port's controller: every read on id 0, rows of three beats and of 32 bits).
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -Mdir %t/wide %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vmem.sv > %t/wide.log 2>&1
 # RUN: %t/wide/Vtb +verilator+seed+1 +hi=1 | FileCheck %s
 # RUN: %t/wide/Vtb +verilator+seed+2 +hi=600 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GREAD_IDS=1 -GKNOWN_ZERO=1 -GMW=130 -Mdir %t/rid1 %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vmem.sv > %t/rid1.log 2>&1
+# RUN: %t/rid1/Vtb +verilator+seed+21 +hi=600 +stall=30 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GREAD_IDS=1 -GDW=32 -GMW=4 -GKNOWN_ZERO=1 -Mdir %t/rid1n %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vmem.sv > %t/rid1n.log 2>&1
+# RUN: %t/rid1n/Vtb +verilator+seed+22 +hi=300 +stall=40 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GKNOWN_ZERO=1 -GMW=130 -Mdir %t/kz %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vmem.sv > %t/kz.log 2>&1
 # RUN: %t/kz/Vtb +verilator+seed+3 +hi=60 +stall=20 | FileCheck %s
 # RUN: %t/kz/Vtb +verilator+seed+4 +hi=600 | FileCheck %s
