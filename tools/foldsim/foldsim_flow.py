@@ -201,8 +201,10 @@ def vmem_lanes(a, m, static):
     512-bit beats). Only foldsim_vport_ctl controllers take lanes (foldsim --vmem-controller vport, --vmem-group:
     a pool or a memory alone); others keep their masters m_axi_mem_<i>. Every such controller gets a lane while
     channels last (the busiest first); the rest go one at a time to the controller of the most host cycles a frame
-    (its beats a frame, foldsim_sim.json's load_beats, over its lanes' beats a host cycle), until that one has a lane
-    per beat of its row (more cannot help: no request has more) or [platform] hbm_vmem_lanes (a cap a controller)."""
+    (the larger of its requests a frame, one a host cycle, and its first lane's beats a frame over a lane's beats a
+    host cycle: every request's beats start on the first lane; foldsim_sim.json's load_members, each member's
+    requests a frame and beats a request, else load_beats in whole rows), while more lanes shorten it, up to a lane
+    per beat of its row or [platform] hbm_vmem_lanes (a cap a controller)."""
     chans = m.get('platform.hbm_vmem')
     if not chans:
         return []
@@ -231,10 +233,13 @@ def vmem_lanes(a, m, static):
         ins = num(f'FOLDSIM_VMEM_G{g}_INSTANCES', 1)
         rows = 1 << num(f'FOLDSIM_VMEM_G{g}_AW')
         load = float(info[g].get('load_beats', ins * beats)) if g < len(info) else float(ins * beats)
+        # (Its members' requests a frame and beats a request, foldsim_sim.json load_members; else whole rows.)
+        ms = [(float(r), int(b)) for r, b in info[g].get('load_members', [])] if g < len(info) else []
+        ms = ms or [(load / beats, beats)]
         # (A lane's region: the controller's rows at a lane's row bytes, aligned to its span, in the channel's
         # 512 MiB half of its pair's aperture.)
         rb = num(f'FOLDSIM_VMEM_G{g}_ROW_BYTES', 64)
-        groups[g] = dict(beats=beats, load=max(load, 1e-9), lanes=0, cap=min(beats, cap),
+        groups[g] = dict(beats=beats, load=max(load, 1e-9), ms=ms, lanes=0, cap=min(beats, cap),
                          span=(rows << max(0, (ins - 1).bit_length())) * rb)
     order = sorted(groups, key=lambda g: (-groups[g]['load'], g))
     free = list(chans)
@@ -242,12 +247,14 @@ def vmem_lanes(a, m, static):
         if free:
             groups[g]['lanes'] = 1
             free.pop()
-    # A row's beats go round its lanes: its busiest lane moves ceil(beats / lanes) of them, `rate` a host cycle,
-    # at most one row a host cycle.
-    cycles = lambda x, n=None: x['load'] / x['beats'] * max(1.0, -(-x['beats'] // (n or x['lanes'])) / rate)
-    # (The fewest lanes past n that take a beat off the busiest lane: 3 lanes move a 4-beat row as 2 do.)
-    more = lambda x: next((k for k in range(x['lanes'] + 1, x['cap'] + 1)
-                           if -(-x['beats'] // k) < -(-x['beats'] // x['lanes'])), None)
+    # A request's beats go round the lanes from the first: the first lane moves ceil(beats / lanes) of every
+    # request, `rate` beats a host cycle; and the controller takes one request a host cycle. A controller's host
+    # cycles a frame: the larger.
+    def cycles(x, n=None):
+        n = n or x['lanes']
+        return max(sum(r for r, _ in x['ms']), sum(r * -(-b // n) for r, b in x['ms']) / rate)
+    # (The fewest lanes past its own that shorten it: 3 lanes move a 4-beat row as 2 do.)
+    more = lambda x: next((k for k in range(x['lanes'] + 1, x['cap'] + 1) if cycles(x, k) < cycles(x)), None)
     while free:
         # (The busiest controller that a few more lanes shorten, while none busier is past help: lanes for one
         # that is not the frame's limit would not shorten it.)

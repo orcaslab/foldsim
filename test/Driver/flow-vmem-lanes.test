@@ -8,6 +8,7 @@
 #  - hbm_clock "static" (default): 256 bits in hbm_clk, bound :DIRECT, hbm_clk on the static clock;
 #  - cfg keeps the lanes kernel-vh chose (foldsim_vmem_lanes.json), whatever clock it is given;
 #  - lint: only the kernel's own warnings, with lanes and without;
+#  - lane counts by the members' requests (load_members): a narrow member keeps 1 lane, whole rows take one a beat;
 #  - refused: a lane channel of a direct static port's, an unknown hbm_clock.
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/gen 3 --pool --vport
@@ -82,6 +83,19 @@
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/p --rtl-dir %S/../../shell/rtl -o %t/p.f
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/p.f > %t/p.lint 2>&1
 # RUN: grep -E '^%%(Warning|Error)' %t/p.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+#
+# Lanes by the members' requests (foldsim_sim.json vmem_groups load_members: requests a frame, beats a request), on
+# 7-beat rows with 8 channels: a pool whose only member writes 1-beat slices keeps 1 lane (every request's beats on
+# the first lane: more would not shorten it); whole-row requests take a lane per beat.
+# RUN: sed 's/^hbm_vmem = .*/hbm_vmem = [16, 17, 18, 19, 20, 21, 22, 23]/' %t/k.toml > %t/w.toml
+# RUN: cp -r %t/gen %t/w1 && sed -i 's/FOLDSIM_VMEM_G0_DW 512/FOLDSIM_VMEM_G0_DW 3584/' %t/w1/foldsim_sim.vh
+# RUN: cp -r %t/w1 %t/w7
+# RUN: python3 -c "import json, sys; p = sys.argv[1]; j = json.load(open(p)); j['vmem_groups'] = [dict(load_beats=1000, load_members=[[1000, 1]])]; json.dump(j, open(p, 'w'))" %t/w1/foldsim_sim.json
+# RUN: python3 -c "import json, sys; p = sys.argv[1]; j = json.load(open(p)); j['vmem_groups'] = [dict(load_beats=700, load_members=[[100, 7]])]; json.dump(j, open(p, 'w'))" %t/w7/foldsim_sim.json
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w1 -o %t/w1/k.vh 2>&1 | FileCheck %s --check-prefix=NARROW
+# NARROW: foldsim_flow: vmem lanes (0.625 beats a host cycle a lane): g0 1 (7-beat rows, 1000 beats a frame)
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w7 -o %t/w7/k.vh 2>&1 | FileCheck %s --check-prefix=WIDE
+# WIDE: foldsim_flow: vmem lanes (0.625 beats a host cycle a lane): g0 7 (7-beat rows, 700 beats a frame)
 #
 # RUN: sed 's/hbm_clock = "kernel"/hbm_clock = "fast"/' %t/k.toml > %t/bad.toml
 # RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/bad.toml --gen %t/k -o %t/bad.vh 2>&1 | FileCheck %s --check-prefix=BADCLK

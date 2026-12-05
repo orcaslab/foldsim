@@ -276,6 +276,13 @@ register is therefore what lets the target run.
 **Memory.** Every AXI4 master of the kernel is served: the memory ports'
 masters, then the virtual memories'. Each request is accepted and answered in
 order on its port after `FOLDSIM_EMUL_MEM_LATENCY` cycles (100 by default).
+The direct HBM masters (`m_axi_hbm_<p>`: direct static ports and virtual
+memories' lanes) are served too: in their own `hbm_clk`, whose edges are
+interleaved by time with the kernel's (`FOLDSIM_HBM_MHZ` against
+`FOLDSIM_KERNEL_MHZ`), or on the kernel's edge with `FOLDSIM_HBM_KCLK`. Their
+latency is the same time as the kernel masters'. A write reaches HBM at its
+B and a read takes it at its AR. A byte of HBM never written reads as garbage,
+as on the card, where the host never clears the direct apertures.
 
 **Environment variables** (all read in `shell/emul/foldsim_emul.cpp`):
 
@@ -287,6 +294,7 @@ order on its port after `FOLDSIM_EMUL_MEM_LATENCY` cycles (100 by default).
 | `FOLDSIM_EMUL_MEM_JITTER` | Stressed memory: each answer up to this many cycles later than the latency (still in order per port). |
 | `FOLDSIM_EMUL_STALL_FROM` | Stress only masters from this index up. |
 | `FOLDSIM_EMUL_SEED` | The stress's random seed (default 1). |
+| `FOLDSIM_EMUL_HBM_ZERO` | 1: direct HBM never written reads as zero instead of garbage. |
 | `FOLDSIM_EMUL_TRACE` | File: which classes finish a thread, one byte per kernel cycle. |
 | `FOLDSIM_EMUL_AXI_TRACE` | File: one line per AXI request and response. |
 | `FOLDSIM_EMUL_REG_TRACE` | File: every register access of the host. |
@@ -302,7 +310,9 @@ stressed-memory runs.
 **Building it.** The emulator includes `Vfoldsim_afu.h`, so it is compiled
 together with the Verilated kernel. It needs `FOLDSIM_MEM_MASTERS` from the
 generated `foldsim_kernel.vh`, and `FOLDSIM_VMEM_COUNT` and
-`FOLDSIM_VMEM_MASTERS` when the kernel has virtual memories, as compile
+`FOLDSIM_VMEM_MASTERS` when the kernel has virtual memories, and
+`FOLDSIM_HBM_MASTERS` with `FOLDSIM_HBM_MHZ` and `FOLDSIM_KERNEL_MHZ` (or
+`FOLDSIM_HBM_KCLK`) when it has direct HBM masters, as compile
 definitions. On exit it prints each virtual memory master's reads and writes.
 
 **Two copies.** `tools/foldsim/flow/emul/foldsim_emul.cpp` and `.h` are an

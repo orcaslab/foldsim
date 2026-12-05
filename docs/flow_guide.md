@@ -71,6 +71,10 @@ The `[platform]` keys that `foldsim_flow.py` reads:
 | `mem_channel_shift` | `kernel_vh()` | Channel shift of the memory ports (default 0), written as `FOLDSIM_MEM_CH_SHIFT`. |
 | `axi_spec` | `kernel_vh()` | The memory endpoint's AXI speculation depth, written as `FOLDSIM_MEM_SPEC`. Looked up in `[platform]`, then `[options]`, then `[memory]`. |
 | `hbm_direct` | `vports()` | A list of HBM channels (0 to 63, distinct), one per static port of the simulator (`FOLDSIM_VPORTS` in `foldsim_sim.vh`). Without it the static ports share the virtual-memory masters. |
+| `hbm_vmem` | `vmem_lanes()` | A list of HBM channels (0 to 63, distinct, none of `hbm_direct`'s) free for the virtual memories' controllers. Each `foldsim_vport_ctl` controller (`--vmem-controller vport` with `--vmem-group`: a pool or a memory alone) then stripes its rows over its own direct masters, its *lanes*, in place of its `m_axi_mem` master. Without it, nothing changes. |
+| `hbm_mhz` | `vmem_lanes()` | The HBM ports' clock in MHz for the lane count (default 250, the asl12 static region's clock). |
+| `hbm_clock` | `hbm_kclk()` | `"static"` (default): direct masters 256 bits wide in `hbm_clk`, bound `:DIRECT`. `"kernel"`: 512 bits in `ap_clk`, bound as any kernel master; the linker's SmartConnect crosses width and clock (`FOLDSIM_HBM_KCLK`). Use `"kernel"` with a SLASH linker that cannot bind `:DIRECT`. |
+| `hbm_vmem_lanes` | `vmem_lanes()` | At most this many lanes a controller (default: a lane per 512-bit beat of its row). |
 | `clock_mhz` | `freq()` | The kernel clock in MHz. `--freq` on the command line overrides it. |
 | `device` | `cfg()` | The FPGA part. Default `DEVICE = 'xcv80-lsva4737-2MHP-e-S'`. |
 | `control` | `binding()` | The table that binds the control endpoint's roles to target ports (below). |
@@ -170,12 +174,28 @@ includes. It holds:
 - `FOLDSIM_MEM_SPEC` when `axi_spec` is set;
 - with `hbm_direct`: `FOLDSIM_VPORT_DIRECT`, each static port's HBM channel
   (`FOLDSIM_VPORT<p>_HBM`) and aperture address (`FOLDSIM_VPORT<p>_ADDR`);
+- with `hbm_vmem`: `FOLDSIM_VMEM_DIRECT`, each controller's lane count and lane
+  apertures (`FOLDSIM_VMEM_G<g>_LANES`, `FOLDSIM_VMEM_G<g>_LANE_BASES`, lane *l*
+  at bits *l*·64), `FOLDSIM_HBM_MASTERS`, `FOLDSIM_HBM_MHZ`, and
+  `FOLDSIM_HBM_KCLK` for `hbm_clock = "kernel"`;
 - then the virtual memories' part, printed by `flow/v80/vmem_ports.py`
   (below).
 
 A static port's aperture is `HBM_BASE` (0x40_0000_0000) plus the pseudo-channel
 pair's GiB plus 512 MiB for an odd channel (`kernel_vh()`). A port whose region
 does not fit its 512 MiB is refused (`vports()`).
+
+**Lanes.** `vmem_lanes()` chooses each controller's lane count from
+`foldsim_sim.json` (`vmem_groups`: `load_members`, each member's requests a
+frame and 512-bit beats a request). Beat *j* of a request goes to lane *j* mod
+*N*, so the first lane carries ceil(*b*/*N*) beats of every request. A lane
+moves `rate` = min(1, 256 · `hbm_mhz` / (512 · kernel MHz)) beats a host cycle,
+and a controller takes one request a host cycle. A controller's host cycles a
+frame are the larger of its requests and its first lane's beats over `rate`.
+Every controller gets one lane, the busiest first; the rest go to the busiest
+controller while more lanes shorten it. Channels go even first, then odd.
+`kernel-vh` writes the choice to `foldsim_vmem_lanes.json` in the gen directory,
+and `cfg` reuses it, so both agree even at different `--freq`.
 
 ### 4. afu: the kernel top
 
@@ -255,6 +275,8 @@ returns a SLASH linker configuration (`emit_cfg()` in `gen_platform.py`):
   (the count comes from `vmem_ports.py --masters`);
 - with `hbm_direct`: one `sp=...m_axi_hbm_<i>:HBM<k>:DIRECT` line per static
   port and `clk=...hbm_clk:STATIC`;
+- with `hbm_vmem`: one `sp=...m_axi_hbm_<i>:HBM<k>` line per lane, with
+  `:DIRECT` and the `hbm_clk` line only for `hbm_clock = "static"`;
 - `[clock]` with `freqhz=<MHz x 1,000,000>`.
 
 When the simulator pins its folded memory endpoint to an SLR

@@ -657,6 +657,19 @@ choice between them is a compiler option; see
 linker wires it to its HBM channel's `HBM_AXI` port. `foldsim_vport` then
 crosses clocks itself (`ASYNC`).
 
+**Lanes.** With `FOLDSIM_VMEM_DIRECT` (manifest `[platform] hbm_vmem`), a
+`foldsim_vport_ctl` controller with `LANES` = *N* > 0 stripes its rows over *N*
+direct masters: beat *j* of a row on lane *j* mod *N*. Each lane is its own
+`foldsim_vport` (`NEED_IN`, its own write-number table) with a beat FIFO
+(`foldsim_vport_lfifo`), and a combiner returns answers in request order.
+`LANE_FIXED` = 1 gives each lane a fixed aperture (`LANE_BASE`, a packed
+vector, lane *l* at bits *l*·64) that the lane zero-fills itself after reset.
+`LANE_FIXED` = 0 places lane *l* at `base` + *l*·span in the controller's
+region. `LANE_ASYNC` = 1 puts each lane's AXI side at 256 bits in `m_clk`;
+otherwise 512 bits in `clk` (`FOLDSIM_HBM_KCLK`). The module is card-neutral:
+the flow binds its masters to channels. `foldsim_vmem_pool` passes lanes
+through.
+
 **Region layout.** One region holds all of a kernel's device-memory state.
 `foldsim_afu` computes its size, `VMEM_BYTES`, as the virtual memories' bytes,
 then the static ports' (`FOLDSIM_VPORT_REGION_BYTES`), then the fixed
@@ -880,6 +893,7 @@ Verilator.
 | `shell/test/foldsim_mem_xstage/tb.sv` | `foldsim_mem_fold` + `foldsim_mem_xrsp` against `foldsim_mem_par`. Needs a threaded endpoint snapshot, so it is not part of `all`. |
 | `test/Simulation/afu-drain-reset.test` | The drain-then-reset on three masters into stressed memories: DONE, REFUSED, DIRTY (mid-burst and stuck R/B), the watchdog, a dead control endpoint, shell resets at random, a gate in its own clock; and mutated gates that must fail. |
 | `test/Simulation/vmem-reset.test` | The drain-then-reset of a pooled controller (`foldsim_vmem_pool` with `foldsim_vport_ctl`) behind a gate. |
+| `test/Simulation/vport-lanes.test` | `foldsim_vport_ctl` with 1 to 4 lanes, region and fixed apertures, both clockings, against a reference RAM with stalls, resets in flight and zero toggles; the elaboration guard. |
 | `test/Simulation/ctrl-start-busy.test` | `STATUS.BUSY` across a start with target output lag 0 to 4. |
 | `test/Simulation/ctrl-vmem-bytes.test` | `VMEM_BYTES` and `VMEM_BYTES_HI` past 4 GiB. |
 | `test/Simulation/hbm-bridge.test` | `foldsim_hbm_bridge` at several clock ratios with random stalls. |
