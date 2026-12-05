@@ -1,9 +1,10 @@
 # package_xo.tcl: the foldsim kernel (foldsim_afu: the shell around a generated simulator) as a Vitis RTL kernel
 # (.xo) for an XRT card such as the U55C. The kernel's ports are already a Vitis RTL kernel's: ap_clk, ap_rst_n,
 # s_axi_control (AXI4-Lite, 16 address bits: the shell's registers 0x0000-0x0FFF, the drain-then-reset's
-# 0x1000-0x101F, the profile stream's 0x2000-0x2FFF, FoldScout's configuration registers 0x3000-0x3BFF), m_axi_mem_<i>
-# (AXI4, 512 bits). The kernel is user-managed (no ap_ctrl_hs block: the host drives the shell's own registers
-# through xrt::ip), as Vortex's XRT flow packages its AFU (hw/syn/xilinx/xrt/package_kernel.tcl).
+# 0x1000-0x101F and the masters' windows 0x1020, 0x1100-0x11FF, the profile stream's 0x2000-0x2FFF, FoldScout's
+# configuration registers 0x3000-0x3BFF), m_axi_mem_<i> (AXI4, 512 bits). The kernel is user-managed (no ap_ctrl_hs
+# block: the host drives the shell's own registers through xrt::ip), as Vortex's XRT flow packages its AFU
+# (hw/syn/xilinx/xrt/package_kernel.tcl).
 #
 #   vivado -mode batch -source package_xo.tcl -tclargs <kernel_srcs.f> <out dir> <part>
 #
@@ -82,8 +83,10 @@ foreach m $masters {
     }
     ipx::associate_bus_interfaces -busif $m -clock ap_clk $core
     set bif [ipx::get_bus_interfaces $m -of_objects $core]
-    # Without NUM_*_OUTSTANDING the linker sizes the platform side of a port for 2 transactions in flight.
-    foreach {p v} {NUM_READ_OUTSTANDING 32 NUM_WRITE_OUTSTANDING 32 HAS_BURST 0 SUPPORTS_NARROW_BURST 0} {
+    # Without NUM_*_OUTSTANDING the linker sizes the platform side of a port for 2 transactions in flight. 64: an
+    # HBM read's round trip through the platform's interconnect is ~0.5-1 us, 56-112 kernel cycles at 112 MHz, and a
+    # master that keeps a beat a cycle in flight needs that many (the virtual memories' controllers issue up to 128).
+    foreach {p v} {NUM_READ_OUTSTANDING 64 NUM_WRITE_OUTSTANDING 64 HAS_BURST 0 SUPPORTS_NARROW_BURST 0} {
         if {[llength [ipx::get_bus_parameters $p -of_objects $bif]] == 0} { ipx::add_bus_parameter $p $bif }
         set_property value $v [ipx::get_bus_parameters $p -of_objects $bif]
     }
