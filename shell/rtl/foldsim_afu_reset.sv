@@ -57,6 +57,8 @@
 // XRT card the platform loses it and the gate and the controller wait for its
 // answer for good; on the V80 a direct HBM port left with a cut transaction
 // stays wedged until the static shell is reset.
+// A platform may also hand the kernel R and B answers no request asked for
+// during the load: parked, the gates take and drop them (foldsim_axi_drain).
 // Parked, the gates answer whatever the kernel issues through the load; the
 // next GO resets the kernel again behind them (as after UNSETTLED), then
 // closes and reopens them.

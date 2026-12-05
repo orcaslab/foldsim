@@ -218,6 +218,10 @@ module tb;
     wire [G-1:0] g_at, g_ack, g_busy, g_sunk, g_fill;
     reg  [G-1:0] stop_m = 0, freeze_w = 0, no_ready = 0, dead = 0;
     reg          unknown = 0;
+    // A stray answer on a gate's interconnect side (an R beat with RLAST, a B)
+    // that no request of its asked for: what an XRT card's platform hands a
+    // parked kernel while it loads a design over it.
+    reg  [G-1:0] stray = 0;
     int          m_err [G], m_chk [G], m_out_r [G], m_out_w [G], s_err [G], s_pend [G];
 `define AXI_WIRES(p) \
     wire p``awvalid, p``awready, p``wvalid, p``wready, p``wlast, p``bvalid, p``bready, p``arvalid, p``arready; \
@@ -271,13 +275,17 @@ module tb;
             .m_bvalid(m_bvalid), .m_bready(m_bready), .m_bid(m_bid),
             .m_arvalid(m_arvalid), .m_arready(m_arready), .m_araddr(m_araddr), .m_arid(m_arid), .m_arlen(m_arlen),
             .m_rvalid(m_rvalid), .m_rready(m_rready), .m_rdata(m_rdata), .m_rlast(m_rlast), .m_rid(m_rid));
+        wire mm_rvalid, mm_rlast, mm_bvalid;
+        assign m_rvalid = mm_rvalid | stray[g];
+        assign m_rlast  = mm_rlast | stray[g];
+        assign m_bvalid = mm_bvalid | stray[g];
         axi_stress_mem #(.ID_W(ID_W), .DW(DW), .NAME($sformatf("mem%0d", g))) mem (
             .clk(gclk), .dead(dead[g]),
             .awvalid(m_awvalid), .awready(m_awready), .awaddr(m_awaddr), .awid(m_awid), .awlen(m_awlen),
             .wvalid(m_wvalid), .wready(m_wready), .wdata(m_wdata), .wstrb(m_wstrb), .wlast(m_wlast),
-            .bvalid(m_bvalid), .bready(m_bready), .bid(m_bid),
+            .bvalid(mm_bvalid), .bready(m_bready), .bid(m_bid),
             .arvalid(m_arvalid), .arready(m_arready), .araddr(m_araddr), .arid(m_arid), .arlen(m_arlen),
-            .rvalid(m_rvalid), .rready(m_rready), .rdata(m_rdata), .rlast(m_rlast), .rid(m_rid),
+            .rvalid(mm_rvalid), .rready(m_rready), .rdata(m_rdata), .rlast(mm_rlast), .rid(m_rid),
             .pending(s_pend[g]), .errors(s_err[g]));
         // While isolated, memory sees no request.
         always @(posedge gclk)
@@ -510,7 +518,12 @@ module tb;
                 end else n_done++;
                 repeat (500 + $urandom % 3000) @(posedge clk);
                 forget();
-                shell_rst <= 1; repeat (8) @(posedge clk); shell_rst <= 0;
+                shell_rst <= 1; repeat (3) @(posedge clk);
+                // The platform's stray answers through the load: the gates
+                // isolated, nothing asked them (the interconnect side's
+                // counters must not take them: a reopened gate busy for good).
+                stray <= '1; @(posedge clk2); @(posedge clk2); stray <= '0;
+                repeat (5) @(posedge clk); shell_rst <= 0;
                 repeat (500 + $urandom % 3000) @(posedge clk);
                 host_read(16'h1008, st);
                 if (!st[7]) begin $display("FAIL: park %0d: not isolated after the shell reset (status %h)", i, st); errors++; end
@@ -519,6 +532,8 @@ module tb;
                 if (st[3:1] != 3'b001 || st[4] || st[7]) begin
                     $display("FAIL: after park %0d: status %h (want DONE, clean, open)", i, st); errors++;
                 end else n_done++;
+                host_read(16'h1018, busy);
+                if (busy != 0) begin $display("FAIL: after park %0d: busy %b (want none)", i, busy); errors++; end
             end
         end else if (scenario == "midburst") begin
             // Master 0 stops after the first beat of a long burst.
