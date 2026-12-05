@@ -237,6 +237,7 @@ window are answered beside it:
 | Block | Offsets | Answered by | In a kernel |
 |---|---|---|---|
 | RST | `0x1000`–`0x101F` | `foldsim_afu_reset` (drain-then-reset) | always |
+| MWIN | `0x1020`, `0x1100`–`0x11FF` | `foldsim_afu_reset` (the masters' windows) | always |
 | PROF | `0x2000`–`0x205F` | `foldsim_prof` (profile stream; `foldsim_prof_ring` for the ring) | whose simulator was built with `--profile` (`FOLDSIM_PROF_TICK_BITS`) |
 
 `foldsim_afu_reset` answers RST and forwards the rest; `foldsim_axil_split`
@@ -355,6 +356,26 @@ assembled as `status` in `foldsim_afu_reset`):
 | 12 | `ACTIVE` | The kernel still issued requests when the sequence closed. It runs on after its reset; DONE all the same. |
 | 13 | `CTL_LOST` | A host access the control endpoint never answered was answered here (sticky). |
 | 31:16 | `COUNT` | Sequences ended (DONE, REFUSED or UNSETTLED). |
+
+### The masters' windows (MWIN)
+
+`foldsim_afu_reset` also holds a window for each device-memory master
+`m_axi_mem_<i>`. The master sends every address it computes plus its window,
+added at its drain gate. A card whose masters reach separate banks at
+separate addresses, such as an XRT card's HBM pseudo-channels, uses them to
+send each master's traffic to the bank the host put its buffer in
+([hbm_bandwidth.md](hbm_bandwidth.md#xrt-cards-one-pseudo-channel-per-master)).
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1020` | `MWIN_INFO` | R | Bits 7:0: masters with a window. 15:8: the memory ports' masters (`m_axi_mem_0` on). 23:16: the virtual memories' region masters (next). 31:24: the masters after them (the profile ring's). |
+| `0x1100 + 8i` | `MWIN(i)` | R/W | Master `i`'s window, low word then high, 4 KiB aligned: bits 11:0 read zero and are ignored when written. `i` < 32 (`FOLDSIM_MWIN_MAX`). |
+
+The windows are zero when the kernel is configured, and no reset clears them.
+A host that never writes them, such as the V80's, sees every master at the
+addresses it computes. A host that uses them writes them before it places
+anything a master reaches (the target's memory, the virtual memories'
+region). The direct masters `m_axi_hbm_<p>` have no window.
 
 **Kernels without the block.** A kernel built before the drain-then-reset has
 no RST block. Its control endpoint decodes only 12 address bits, so offsets
@@ -621,8 +642,8 @@ choice between them is a compiler option; see
 |---|---|---|
 | `foldsim_vmem` | One [virtual memory](glossary.md#vmem) (`--virtual-memories`) | Rows of every instance in device memory behind a 512-bit AXI4 master. Host cache, write buffer, hazard table, known-zero bits. The simulator never waits for it: it issues only when `free` allows, and takes a bubble while a read is pending. |
 | `foldsim_vmem_group` | `--vmem-group copy` or `N` | Several memories of one class copy share one controller. |
-| `foldsim_vmem_pool` | `--vmem-group slr[:K]` | The memories of every class of an SLR group share one controller, with per-member row descriptors. |
-| `foldsim_vport_ctl` | `--vmem-controller vport` | A static port in a controller's place: one AXI id, in order, counter fences, a zero fill after reset instead of known-zero bits. |
+| `foldsim_vmem_pool` | `--vmem-group slr[:K[~]]`, `pool[:K[~]]` | The memories of every class of an SLR group (or of the design) share one controller, with per-member row descriptors. With `VPORT`, a member's request moves only its own beats. |
+| `foldsim_vport_ctl` | `--vmem-controller vport` | A static port in a controller's place: one AXI id, in order, counter fences, a zero fill after reset instead of known-zero bits. With `VAR_LEN`, each request carries its own burst length (`rd_len`, `wr_len`: beats − 1; 0 the whole row). |
 | `foldsim_vport` | Static ports (`--vport-engines`) | One master that carries every request the schedule placed on it, in issue order. |
 | `foldsim_vmem_engine`, `foldsim_vmem_seq` | `--vmem-sir-engine`, `--vmem-link-engine` | A fixed-latency pipe: a read issued at step q lands at step q + L. Sized by the device, never by the instance count. |
 | `foldsim_vmem_share` | `FOLDSIM_VMEM_MASTERS`, `FOLDSIM_VMEM_ON_PORTS` | N controllers on one master; ids pass through and a FIFO per id routes answers back. |

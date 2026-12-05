@@ -1,0 +1,202 @@
+# HBM bandwidth: how virtual memories reach device memory, and what limits them
+
+A simulator that keeps state in HBM ([virtual memories](glossary.md#vmem),
+[state_and_memory.md](state_and_memory.md#in-hbm-virtual-memories)) is exact
+whatever the memory does: a slot whose row has not come back waits in a
+bubble. How many bubbles it takes is a matter of bandwidth and latency. This
+guide explains where a controller's traffic goes on each card, what bounds
+it, which options change that, and how to read the kernel's counters to see
+which bound a run hits.
+
+The measured numbers here are examples, each with its card and shell named.
+Your design's will differ.
+
+## Contents
+
+- [The path from a controller to HBM](#the-path-from-a-controller-to-hbm)
+- [What limits a controller](#what-limits-a-controller)
+- [Per-member beats](#per-member-beats)
+- [More controllers: pools and K](#more-controllers-pools-and-k)
+- [XRT cards: one pseudo-channel per master](#xrt-cards-one-pseudo-channel-per-master)
+- [Reading the telemetry](#reading-the-telemetry)
+- [Defaults per card](#defaults-per-card)
+- [Tests](#tests)
+
+## The path from a controller to HBM
+
+Each virtual memory, group or pool has one controller in the kernel
+(`foldsim_vmem`, `foldsim_vport_ctl`, `foldsim_vmem_group`,
+`foldsim_vmem_pool`; [shell.md](shell.md#virtual-memory-controllers-and-static-ports)).
+A controller issues AXI bursts on a 512-bit master `m_axi_mem_<i>` in the
+kernel clock. `flow/v80/vmem_ports.py` gives each controller its own master
+while masters remain (32 in all), and shares masters beyond that
+([flow_guide.md](flow_guide.md#the-virtual-memories-masters)).
+
+| Card | Where a master goes | Example of the raw rate |
+|---|---|---|
+| V80 | the NoC into HBM (`sp=...:MEM`), one 32 GB window shared by every master | all masters busy, asl12 shell: 56 GB/s read in total |
+| U55C | the platform's HBM switch into the pseudo-channels it is linked to (`sp=...:HBM[k]`) | one pseudo-channel: 12.1 GB/s (`xbutil validate -r mem-bw`) |
+
+On the V80 every master sees the whole window. On the U55C a master is fast
+only into its own pseudo-channel, so how the masters are linked matters
+([below](#xrt-cards-one-pseudo-channel-per-master)).
+
+## What limits a controller
+
+A controller's traffic per frame is bounded by the first of these:
+
+1. **Its master's data path.** A master moves at most one 512-bit beat (64
+   bytes) per host cycle on R and one on W. A row of `B` bits costs
+   `ceil(B / 512)` beats.
+2. **Reads in flight.** A controller's reads go out on one AXI id and come
+   back in order. With `L` host cycles of round trip and `n` reads in flight,
+   it cannot exceed `n / L` reads a host cycle. The controllers keep up to
+   `VMEM_OUTSTANDING` reads in flight (128 unless `foldsim --hbm-round-trip`
+   sets it; `foldsim_afu.sv.in`); the platform's side of the port must accept as many (on an XRT card,
+   `flow/xrt/package_xo.tcl` asks for 64).
+3. **The memory behind the master.** The pseudo-channel or NoC path it
+   reaches, shared with the other masters there.
+4. **The controller's own rate.** A controller takes one read and one write
+   a host cycle. A group or pool takes its members' requests round robin from
+   FIFOs, still one a host cycle.
+
+A frame's length in host cycles is at least its busiest controller's beats
+(bound 1). That is the first number to compute for a design.
+
+## Per-member beats
+
+A group or pool keeps every member's rows at the width of its widest member.
+With the static-port controller (`--vmem-controller vport`), each request of
+a member moves only that member's own beats, `ceil(member bits / 512)`, not
+the whole row (`foldsim_vport_ctl` `VAR_LEN`, in `foldsim_vmem_pool` and
+`foldsim_vmem_group`). The rest of a row is padding that is never read or
+written. Nothing more needs enabling. The default controller (`foldsim_vmem`)
+keeps whole rows, because its host cache holds whole rows.
+
+Example (V80, asl9 shell, 100 MHz): a design of 16 leaves, each with four
+narrow virtual memories and one 1600-bit memory in one pool. Before, every
+narrow access moved the 1600-bit row's 4 beats. Host cycles per target cycle
+at 16 leaves went from 301.8 to 158.8, with every run exact.
+
+## More controllers: pools and K
+
+`--vmem-group` decides which memories share a controller
+([state_and_memory.md](state_and_memory.md#sharing-controllers-groups-and-pools)).
+For bandwidth, the pool forms matter:
+
+| Value | Controllers |
+|---|---|
+| `pool` | One pool per read-during-write order, for every virtual memory of the design. |
+| `pool:K` | K pools per order; the memories given out by load (largest first, to the least loaded). |
+| `pool:K~` | K pools for the busiest order, and for each other order its share of the busiest's load, rounded up (at least one). |
+| `slr`, `slr:K`, `slr:K~` | The same per SLR group and order (needs `--slr-groups`). |
+
+A memory's load is its entries a frame times its beats, times its weight from
+`--vmem-weights` (a JSON object by port `vm<k>` or memory name; default 1).
+Without weights, every memory counts as accessed once per instance a frame.
+Measured accesses (from a trace or a profile) give a much better split when a
+few memories carry most of the traffic.
+
+**Choosing K.**
+
+1. Compute each pool's beats a frame for K = 1, 2, 3, ... (the driver prints
+   the pools it made; the load is entries x beats x weight).
+2. Stop when the busiest pool's beats no longer fall: one memory's beats
+   cannot be split over pools, so the busiest single memory is a floor.
+3. Use `~` when the orders' loads are uneven: it keeps one controller for an
+   order that is nearly idle instead of K.
+
+Each pool is a controller and a master. Area grows with K, and so does the
+master count, which is at most 32 in all.
+
+Example (V80, asl9 shell): the 1600-bit design above with `--vmem-group
+pool:4` (four masters instead of one) went from 158.8 to 146.1 host cycles a
+target cycle. Example (V80, a 16-SM GPU design, measured weights):
+`slr:3~` made 6 controllers instead of `slr:3`'s 12. The busiest pool dropped
+from 284.5M to 101.3M beats per run, which is the floor of its two widest
+memories.
+
+## XRT cards: one pseudo-channel per master
+
+On a U55C, a master linked to `HBM[0]` reaches only that 512 MB
+pseudo-channel at its full rate. If every master is on `HBM[0]`, every
+controller queues on one pseudo-channel. Two pieces fix that:
+
+- **The link.** `gen_platform.py --emit xrt-link` keeps the memory ports'
+  masters on `HBM[0]` (they share the target's memory) and gives each
+  virtual-memory region master a pseudo-channel of its own
+  ([cards.md](cards.md#3-the-connectivity)).
+- **The masters' windows.** The region is one address range, but each region
+  master now reaches a different bank. Each master `m_axi_mem_<i>` adds a
+  host-written, 4 KiB aligned offset, `MWIN(i)`, to every address it sends
+  (`foldsim_afu_reset`, registers `MWIN_INFO` at `0x1020` and `MWIN(i)` at
+  `0x1100 + 8i`). The host puts a copy of the region in each region master's
+  bank and sets the window to the copy's address minus the region's
+  ([host_runtime.md](host_runtime.md#the-masters-windows)). The windows are
+  zero after configuration, so a host that never writes them, such as the
+  V80's, sees no change.
+
+Example (U55C, 16 leaves of the design above, 5 region masters): host
+cycles a target cycle at 16 leaves went from 684 (all masters on `HBM[0]`) to
+267 (each region master on its own pseudo-channel), 24 of 24 runs exact.
+
+## Reading the telemetry
+
+Every count below is a register read; [shell.md](shell.md#register-map) has
+the offsets.
+
+- **H.** `HCYCLES` / `TCYCLES`: host cycles per target cycle. This is the
+  number to lower.
+- **A controller's counters.** Write the controller's index to
+  `VMEM_TEL_SEL`, wait a few cycles, then read `VMEM_TEL(0..6)` (48 bits
+  each). Controllers are numbered as `foldsim_kernel.vh` lists them: the
+  memories (or groups and pools), then the static ports, then the fixed
+  engines.
+
+  | Counter | `foldsim_vmem` | `foldsim_vport_ctl` (and pools, groups of `--vmem-controller vport`) |
+  |---|---|---|
+  | 0 | reads taken | reads taken |
+  | 1 | writes taken | writes taken |
+  | 2 | reads answered on chip | reads answered as zero (rows not written since the zero fill) |
+  | 3 | row fetches (AR) | host cycles a read waited for AR |
+  | 4 | write-backs (AW) | host cycles a write waited for AW |
+  | 5 | host cycles with no room for the simulator | host cycles with no room for the simulator |
+  | 6 | host cycles with a read on AXI | host cycles with a read on AXI |
+
+- **A memory port's AXI counters.** `MEM_AXI(p, i)`: AR, R, AW, W and B
+  handshakes, host cycles with no R while reads are out, and host cycles
+  with R offered and not taken.
+
+How to tell the bounds apart, for the busiest controller over a run of `C`
+host cycles:
+
+| What you see | The bound |
+|---|---|
+| Its beats (reads x beats + writes x beats) close to `C` | the master's data path: split the controller (more pools, a larger K) or narrow its rows |
+| Counter 6 close to `C`, beats far below `C` | reads in flight against the round trip: latency-bound. More reads in flight or more masters help; a faster memory does not |
+| Counter 5 (no room) large, counter 6 small | the controller's request rate or its FIFOs; a group's members waiting on each other |
+| Several controllers latency-bound on one pseudo-channel (XRT) | the masters share a bank: link them apart (`xrt-link`) |
+
+Example (U55C, the 5-master design above): the busiest master moved about
+2.4 GB/s against the 12.1 GB/s of one pseudo-channel, with a read on AXI
+nearly every cycle. That run was latency-bound, not bank-bound.
+
+## Defaults per card
+
+| | V80 | U55C (XRT) |
+|---|---|---|
+| Per-member beats | with `--vmem-controller vport` | the same |
+| Controllers | one per memory, or as `--vmem-group` says | the same |
+| Masters | NoC masters, one per controller up to 32 | the same masters, packaged with 64 transactions in flight |
+| Link | all masters on the NoC window | `xrt-link`: memory ports on `HBM[0]`, each region master on its own pseudo-channel; or all on `HBM[0]` |
+| Windows | unused (zero) | set by the host for the per-channel link |
+
+## Tests
+
+- `test/Simulation/vmem-pool.test`: every burst a pool issues has its
+  member's beats, at latencies 1 to 600 with stalls.
+- `test/Simulation/static-vmem-pool.test`: `--vmem-group pool`, and `slr:2~`
+  with weights, exact with the FIFOs held full.
+- `test/Driver/vmem-group.test`: the driver's pool forms and refusals.
+- `test/Simulation/afu-mwin.test`: the windows on every master's addresses.
+- `test/Driver/flow-xrt-link.test`: the per-channel connectivity.

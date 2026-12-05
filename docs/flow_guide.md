@@ -1,7 +1,8 @@
 # Flow guide: from a design to an FPGA image
 
 This guide follows a design from its [manifest](glossary.md#manifest) to an
-image for the AMD Alveo [V80](glossary.md#v80). It names the script behind each
+image for the AMD Alveo [V80](glossary.md#v80). [cards.md](cards.md) says which
+steps are the same on other cards and walks through an XRT card (U55C). It names the script behind each
 step and the checks to run before Vivado is started.
 
 Read [getting_started.md](getting_started.md) first: it builds foldsim and runs
@@ -307,9 +308,10 @@ configuration or other artifacts (its module docstring). The script and the
 descriptors are shared with the Vortex project; `gen_config.py` holds the
 small TOML reader they use (`TinyTOML`).
 
-foldsim uses only the V80 descriptor: `foldsim_flow.py cfg` always calls
-`gen_platform.py --flow=aved`, and `emit_cfg()` refuses a card of the `xrt`
-flow. The V80 descriptor (`platforms/v80.toml`) records:
+`foldsim_flow.py cfg` always calls `gen_platform.py --flow=aved`, and
+`emit_cfg()` refuses a card of the `xrt` flow. An XRT card (the U55C) is
+linked with `gen_platform.py --emit xrt-link` instead: see
+[cards.md](cards.md) for that flow. The V80 descriptor (`platforms/v80.toml`) records:
 
 | Section | Facts |
 |---|---|
@@ -458,3 +460,5 @@ Other flow tests: `flow-afu.test` (the control binding and its errors),
   timing or fails routing.
 - [shell.md](shell.md): the kernel shell the flow wraps around the simulator.
 - [v80_bringup.md](v80_bringup.md): running the image on the card.
+- [cards.md](cards.md): the parts shared by every card, and an XRT (U55C) image.
+- [hbm_bandwidth.md](hbm_bandwidth.md): how the virtual memories' traffic reaches HBM, and what limits it.
