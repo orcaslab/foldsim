@@ -897,11 +897,13 @@ module foldsim_afu #(
             .rd_valid  (vm``k``_rd_valid), \
             .rd_inst   (vm``k``_rd_inst), \
             .rd_row    (vm``k``_rd_row), \
+            .rd_len    ('0), \
             .wr_valid  (vm``k``_wr_valid), \
             .wr_inst   (vm``k``_wr_inst), \
             .wr_row    (vm``k``_wr_row), \
             .wr_data   (vm``k``_wr_data), \
             .wr_mask   (vm``k``_wr_mask), \
+            .wr_len    ('0), \
             .rsp_valid (vm``k``_rsp_valid), \
             .rsp_inst  (vm``k``_rsp_inst), \
             .rsp_data  (vm``k``_rsp_data), \
@@ -1125,11 +1127,13 @@ module foldsim_afu #(
             .rd_valid  (vg``g``_rd_valid[0]), \
             .rd_inst   (vg``g``_rd_inst[0]), \
             .rd_row    (vg``g``_rd_row[0]), \
+            .rd_len    ('0), \
             .wr_valid  (vg``g``_wr_valid[0]), \
             .wr_inst   (vg``g``_wr_inst[0]), \
             .wr_row    (vg``g``_wr_row[0]), \
             .wr_data   (vg``g``_wr_data[0]), \
             .wr_mask   (vg``g``_wr_mask[0]), \
+            .wr_len    ('0), \
             .rsp_valid (vg``g``_rsp_valid[0]), \
             .rsp_inst  (vg``g``_rsp_inst), \
             .rsp_data  (vg``g``_rsp_data), \

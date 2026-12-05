@@ -73,6 +73,14 @@ module foldsim_vport_ctl #(
     // The image's bytes (the zero fill's extent; the compiler's, from
     // foldsim_sim.json: its rows times INSTANCES times ROW_BYTES).
     parameter longint BYTES  = 0,
+    // Requests of their own beats (1): rd_len / wr_len give each request's
+    // beats - 1 (at most the row's), its burst covering those beats of its
+    // row only -- a pool's member narrower than the pool's rows
+    // (foldsim_vmem_pool) moves its own beats, not the widest member's. A
+    // row's other beats are then neither read (the answer's beats above the
+    // request's are left over from earlier answers: the receiver takes only
+    // its own bits) nor written. 0: every request the whole row.
+    parameter VAR_LEN        = 0,
     localparam TEL_N         = 7,
     localparam TEL_W         = 48
 ) (
@@ -82,12 +90,16 @@ module foldsim_vport_ctl #(
     input  wire                        rd_valid,
     input  wire [IW+TAGW-1:0]          rd_inst,
     input  wire [AW-1:0]               rd_row,
+    // (VAR_LEN) The read's beats - 1, with rd_valid; else unused.
+    input  wire [$clog2(((DW + 7) / 8 * 8 + 511) / 512 + 1)-1:0] rd_len,
 
     input  wire                        wr_valid,
     input  wire [IW+TAGW-1:0]          wr_inst,
     input  wire [AW-1:0]               wr_row,
     input  wire [DW-1:0]               wr_data,
     input  wire [MW-1:0]               wr_mask,
+    // (VAR_LEN) The write's beats - 1, with wr_valid; else unused.
+    input  wire [$clog2(((DW + 7) / 8 * 8 + 511) / 512 + 1)-1:0] wr_len,
 
     output reg                         rsp_valid,
     output reg  [IW+TAGW-1:0]          rsp_inst,
@@ -147,6 +159,9 @@ module foldsim_vport_ctl #(
         if (BYTES % 64 != 0)
             $error("foldsim_vport_ctl: the image must be whole beats");
     end
+    always @(posedge clk)
+        if (VAR_LEN != 0 && !reset && ((rd_valid && 32'(rd_len) >= BEATS) || (wr_valid && 32'(wr_len) >= BEATS)))
+            $error("foldsim_vport_ctl: a request of more beats than its row's %0d", BEATS);
 `endif
 
     // A row's beat offset: (row * INSTANCES + inst) << (RB - 6).
@@ -175,7 +190,10 @@ module foldsim_vport_ctl #(
     reg  [IT-1:0]  q_rtag;
     reg  [DW-1:0]  q_wdata;
     reg  [MW-1:0]  q_wmask;
+    reg  [LW-1:0]  q_rlen, q_wlen;
     always @(posedge clk) begin
+        q_rlen  <= (VAR_LEN != 0) ? LW'(rd_len) : LW'(BEATS - 1);
+        q_wlen  <= (VAR_LEN != 0) ? LW'(wr_len) : LW'(BEATS - 1);
         q_rd    <= rd_valid && !reset;
         q_wr    <= wr_valid && !reset;
         q_pair  <= rd_valid && wr_valid && rd_inst == wr_inst && rd_row == wr_row;
@@ -225,6 +243,7 @@ module foldsim_vport_ctl #(
     reg  [MW-1:0]  q2_wmask;
     reg  [OW-1:0]  q2_raddr;
     reg  [IT-1:0]  q2_rtag;
+    reg  [LW-1:0]  q2_rlen, q2_wlen;
     reg  [KZB:0]   kz_sweep;                 // blocks left to clear (+1: busy)
     wire           sweeping = (KZ != 0) && kz_sweep != 0;
     // (The bit memory in the plain form of a RAM -- one write port, one
@@ -252,6 +271,8 @@ module foldsim_vport_ctl #(
         q2_wmask <= q_wmask;
         q2_raddr <= q_raddr;
         q2_rtag  <= q_rtag;
+        q2_rlen  <= q_rlen;
+        q2_wlen  <= q_wlen;
         // (A clean image skips the sweep too: a block's stale bit then only
         // sends its reads to memory, which holds zero.)
         if (KZ != 0) begin
@@ -312,9 +333,9 @@ module foldsim_vport_ctl #(
         .ZERO_FILL(KNOWN_ZERO), .HZ(HZE), .KS(RB - 6), .NEED_IN(1)
     ) port (
         .clk(clk), .reset(reset),
-        .rd_valid(p_rd), .rd_addr(q2_raddr), .rd_len(LW'(BEATS - 1)), .rd_tag(q2_rtag), .rd_fence(4'd0),
+        .rd_valid(p_rd), .rd_addr(q2_raddr), .rd_len(q2_rlen), .rd_tag(q2_rtag), .rd_fence(4'd0),
         .rd_new(q2_new), .rd_copy(1'b0), .rd_copy_addr({OW{1'b0}}), .rd_after_copies(1'b0),
-        .wr_valid(q2_wr), .wr_addr(q2_waddr), .wr_len(LW'(BEATS - 1)), .wr_pair(q2_pair && p_rd),
+        .wr_valid(q2_wr), .wr_addr(q2_waddr), .wr_len(q2_wlen), .wr_pair(q2_pair && p_rd),
         .wr_data(DB'(q2_wdata)), .wr_mask(q2_wmask),
         .rsp_valid(p_rsp_valid), .rsp_tag(p_rsp_tag), .rsp_beat(p_rsp_beat), .rsp_last(p_rsp_last), .rsp_copied(p_rsp_copied),
         .rsp_data(p_rsp_data),

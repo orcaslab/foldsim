@@ -36,7 +36,12 @@
 // with that instance. The controller's rows are the widest member's bytes; a
 // member's data is zero-extended to DW bits, and its mask enables its own bytes
 // (all of them with a whole-row enable) and the padding above (written as zeros,
-// never read).
+// never read). With foldsim_vport_ctl (VPORT) a member's request moves only its
+// own beats, ceil(MDW/512) of the row's (its read's burst, and its write's):
+// a pool of narrow and wide members (a 32-bit and a 3200-bit memory) spends
+// on each request its member's beats, not the widest member's -- the beats of
+// a controller's one AXI master are the pool's bandwidth. The beats above a
+// member's own are padding, never read, so not written either.
 //
 // Reset and moves are foldsim_vmem_group's: a reset drains the FIFOs' writes
 // into the controller (their reads dropped) and then resets the controller;
@@ -191,6 +196,15 @@ module foldsim_vmem_pool #(
     end
 `endif
 
+    // A row's beats, and each member's own (VPORT: its requests' bursts).
+    localparam RBEATS = ((DW + 7) / 8 * 8 + 511) / 512;
+    localparam LLW    = $clog2(RBEATS + 1);
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic int member_beats(input int m);
+        member_beats = ((MDW[m] + 7) / 8 * 8 + 511) / 512;
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
+
     // ---- The members' FIFOs, their heads in the controller's terms ----
     wire [N-1:0]      push, nonempty, many, grant_pop;
     wire [CW-1:0]     cnt_next [N];
@@ -320,6 +334,7 @@ module foldsim_vmem_pool #(
     reg [AW-1:0]     s_rrow, s_wrow;
     reg [DW-1:0]     s_wdata;
     reg [MW-1:0]     s_wmask;
+    reg [LLW-1:0]    s_len;
     always @(*) begin
         s_rd    = 1'b0;
         s_wr    = 1'b0;
@@ -330,8 +345,10 @@ module foldsim_vmem_pool #(
         s_wrow  = '0;
         s_wdata = '0;
         s_wmask = '0;
+        s_len   = '0;
         for (integer m = 0; m < N; ++m) begin
             if (grant[m]) begin
+                s_len   = s_len   | LLW'(member_beats(m) - 1);
                 s_rd    = s_rd    | h_rd[m];
                 s_wr    = s_wr    | h_wr[m];
                 s_tag   = s_tag   | TW'(m);
@@ -419,18 +436,21 @@ module foldsim_vmem_pool #(
         .TAGW           (CT),
         .WRITES_OUT     (WRITES_OUT),
         .TELEMETRY      (TELEMETRY),
-        .BYTES          (BYTES)
+        .BYTES          (BYTES),
+        .VAR_LEN        (1)
     ) vport (
         .clk       (clk),
         .reset     (c_reset),
         .rd_valid  (c_rd),
         .rd_inst   (c_rinst),
         .rd_row    (c_rrow),
+        .rd_len    (s_len),
         .wr_valid  (c_wr),
         .wr_inst   (c_winst),
         .wr_row    (c_wrow),
         .wr_data   (c_wdata),
         .wr_mask   (c_wmask),
+        .wr_len    (s_len),
         .rsp_valid (c_rsp_valid),
         .rsp_inst  (c_rsp_inst),
         .rsp_data  (rsp_data),
@@ -466,6 +486,9 @@ module foldsim_vmem_pool #(
     );
 
     end else begin : g_vmem
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_len = |s_len;      // (foldsim_vmem: whole rows)
+    /* verilator lint_on UNUSEDSIGNAL */
     foldsim_vmem #(
         .IW             (1),
         .AW             (AW),

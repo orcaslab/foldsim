@@ -2837,7 +2837,7 @@ def vmem_slr_of(info, sched, pairs):
     engines = page_engine_slr(sched, pairs)
     ctrls = info.get('vmem_groups') or info.get('vmem') or []
     # (A pool, --vmem-group slr: the group it was made for.)
-    return [c['slr_group'] if c.get('pool') else engines.get(c['class'], of.get(c['class'], -1)) for c in ctrls]
+    return [c.get('slr_group', -1) if c.get('pool') else engines.get(c['class'], of.get(c['class'], -1)) for c in ctrls]
 
 
 def vmem_groups(vmems, choice, weights=None, kz_bits=0):
@@ -2917,13 +2917,17 @@ def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None, entries=None):
     largest first (so aligned); the controller's rows are the widest member's bytes. A pool of one memory is that
     memory's own controller. `per` (slr:K): at most K pools per SLR group and order, the memories given out largest
     load first to the least loaded (LPT; a memory's load its entries a frame, `entries` (vmem_entries), else its
-    instances, times its weight, `weights` by port or memory name, else 1): a pool issues one entry a host cycle, so K pools take K times its members' traffic. Regions 4 KiB
+    instances, times its row's 512-bit beats, times its weight, `weights` by port or memory name, else 1): a pool issues one entry a host cycle, so K pools take K times its members' traffic. Regions 4 KiB
     aligned; each memory's `base` is its block's offset in the vmem space. Updates `vmems` in place."""
     keys = {}
     for k, v in enumerate(vmems):
         keys.setdefault((slrs[k], v['read_first']), []).append(k)
     weights = weights or {}
-    load = lambda k: (entries[k] if entries else vmems[k]['instances']) * float(
+    # (A memory's load is in AXI beats: each of its entries moves its own row's beats, ceil(data bits / 512) -- the
+    # kernel's pool sends a member's request as its own burst -- and a controller's one master moves a beat a host
+    # cycle, so beats, not entries, are what a pool's traffic costs.)
+    beats = lambda k: max(1, -(-(-(-vmems[k]['data_width'] // 8) * 8) // 512))
+    load = lambda k: (entries[k] if entries else vmems[k]['instances']) * beats(k) * float(
         weights.get(vmems[k]['port'], weights.get(vmems[k]['memory'], 1.0)))
     parts = {}
     for key, ks in keys.items():
@@ -3493,7 +3497,7 @@ def build_parser():
                          "amount's low ceil(log2 width) bits and an OR of the rest (out of range), so a pass "
                          'split carries those bits, not the whole amount (foldsim-narrow-shift-amounts; exact; '
                          '0: none)')
-    ap.add_argument('--vmem-group', metavar='copy|slr[:K]|N|auto[:M]',
+    ap.add_argument('--vmem-group', metavar='copy|slr[:K]|pool[:K]|N|auto[:M]',
                     help="with --virtual-memories: one kernel controller (foldsim_vmem_group) for a "
                          "class copy's virtual memories of the same row size and read-during-write "
                          "order (copy), or for at most N of them, or (auto) M controllers in all "
@@ -3501,7 +3505,8 @@ def build_parser():
                          "or (slr[:K], with --slr-groups) one controller (K, the memories balanced by expected "
                          "accesses) per SLR group and read-during-write order for the memories of every class "
                          "in it (foldsim_vmem_pool: a request queue and per-member row descriptors, any "
-                         "instances, rows, widths, tags and pages); "
+                         "instances, rows, widths, tags and pages); or (pool[:K]) the same pools without SLR "
+                         "groups: K per read-during-write order for every memory of the design; "
                          "each memory keeps its own region within the controller's, and the "
                          "simulator's ports are unchanged. Absent: a controller per memory")
     ap.add_argument('--vmem-weights', metavar='JSON',
@@ -5213,13 +5218,13 @@ def main():
         if not a.virtual_memories and a.state != 'auto' and not getattr(a, 'vmem_auto_bits', 0) and not getattr(a, 'vmem_auto_instance_bits', 0):
             sys.exit('--vmem-group needs --virtual-memories (or --state auto, --vmem-auto-bits)')
         if not (a.vmem_group == 'copy' or (a.vmem_group.isdigit() and int(a.vmem_group) >= 1)
-                or re.fullmatch(r'(auto|slr)(:[1-9][0-9]*)?', a.vmem_group)):
-            sys.exit('--vmem-group: copy, slr[:K], the memories per controller (at least 1), or auto[:M]')
+                or re.fullmatch(r'(auto|slr|pool)(:[1-9][0-9]*)?', a.vmem_group)):
+            sys.exit('--vmem-group: copy, slr[:K], pool[:K], the memories per controller (at least 1), or auto[:M]')
         if a.vmem_group.startswith('slr') and not a.slr_groups:
             sys.exit('--vmem-group slr needs --slr-groups')
-        if a.vmem_group.startswith('slr') and a.vmem_cache_rows not in (None, '0'):
-            sys.exit('--vmem-group slr: no host cache (--vmem-cache-rows)')
-    if a.vmem_weights and not (a.vmem_group or '').startswith(('auto', 'slr')):
+        if a.vmem_group.startswith(('slr', 'pool')) and a.vmem_cache_rows not in (None, '0'):
+            sys.exit('--vmem-group slr/pool: no host cache (--vmem-cache-rows)')
+    if a.vmem_weights and not (a.vmem_group or '').startswith(('auto', 'slr', 'pool')):
         sys.exit('--vmem-weights needs --vmem-group auto')
     m = a.vmem_row_bytes_min
     if m < 1 or m & (m - 1):
@@ -5507,17 +5512,22 @@ def main():
             f'{r["bytes"]} bytes' for r in info['s28']['regions']), file=sys.stderr)
     if a.vmem_group is not None and info['vmem']:
         weights = json.load(open(a.vmem_weights)) if a.vmem_weights else None
-        if a.vmem_group.split(':')[0] == 'slr':
+        if a.vmem_group.split(':')[0] in ('slr', 'pool'):
             # Each memory's SLR group, as the controllers' (vmem_slr_of): the fold's own groups, or
-            # --vmem-slr-groups'.
+            # --vmem-slr-groups'; pool: none (-1), every memory in the pools of its read-during-write order.
             sched_p = open(out('schedule.txt')).read() if os.path.exists(out('schedule.txt')) else ''
             pairs_p = (vmem_slr_map(a.vmem_slr_groups) if getattr(a, 'vmem_slr_groups', '')
                        else schedule_slr_pairs(sched_p))
-            info['vmem_groups'] = vmem_pools(info['vmem'], vmem_slr_of({'vmem': info['vmem']}, sched_p, pairs_p),
+            slrs_p = (vmem_slr_of({'vmem': info['vmem']}, sched_p, pairs_p) if a.vmem_group.startswith('slr')
+                      else [-1] * len(info['vmem']))
+            info['vmem_groups'] = vmem_pools(info['vmem'], slrs_p,
                                              a.vmem_known_zero_bits,
                                              int(a.vmem_group.split(':')[1]) if ':' in a.vmem_group else 1, weights,
                                              vmem_entries(info['vmem'], sched_p))
-            print('foldsim: --vmem-group slr: ' + ', '.join(
+            if not a.vmem_group.startswith('slr'):
+                for g in info['vmem_groups']:
+                    g.pop('slr_group', None)
+            print(f'foldsim: --vmem-group {a.vmem_group.split(":")[0]}: ' + ', '.join(
                 f'g{i} {g["size"]} memories' + (f' of {len(g["classes"])} classes' if g.get('pool') else '')
                 for i, g in enumerate(info['vmem_groups'])), file=sys.stderr)
         else:

@@ -54,3 +54,11 @@
 # RUN: python3 %S/Inputs/vmem_bind.py %t/k2/foldsim_sim.json %t/k2
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -I%t/k2 --top-module tb -Mdir %t/k2/obj %S/Inputs/tb_vmem_multi.sv top.sv %t/k2/foldsim_sim.sv > %t/k2/build.log 2>&1
 # RUN: %t/k2/obj/Vtb +verilator+rand+reset+0 +verilator+seed+9 +lo=5 +hi=60 +full=30 | FileCheck %s
+# pool: the same pools without SLR groups (every memory, per read-during-write order): one pool of the 8 memories,
+# no SLR line in the kernel's header.
+# RUN: foldsim --srcs top.f --top Top --out %t/nos --static --virtual-memories 'Leaf:.*' --vmem-merge-lanes --vmem-group pool --copies Leaf:2 Leaf 2> %t/nos.log > /dev/null
+# RUN: FileCheck %s --check-prefix=NOS < %t/nos.log
+# RUN: FileCheck %s --check-prefix=NOSVH < %t/nos/foldsim_sim.vh
+# NOS: foldsim: --vmem-group pool: g0 8 memories of 2 classes
+# NOSVH: `define FOLDSIM_VMEM_G0_POOL 1
+# NOSVH-NOT: _SLR

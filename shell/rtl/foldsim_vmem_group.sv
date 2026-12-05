@@ -43,7 +43,8 @@
 // byte enables (MW = DW/8), its mask enables its own bytes as it says (every
 // one with a whole-row enable, MMW = 1) and the padding above them (written
 // as zeros, never read), so a member's whole-row write stays whole for the
-// cache.
+// cache. With foldsim_vport_ctl (VPORT, no cache) a member's request moves only
+// its own beats, ceil(MDW/512) of the row's (foldsim_vmem_pool's rule).
 //
 // Reset and moves keep the controller's contract for every member:
 //  * reset: no member is answered from then on for a request before it; the
@@ -345,6 +346,14 @@ module foldsim_vmem_group #(
     reg [AW-1:0]     s_rrow, s_wrow;
     reg [DW-1:0]     s_wdata;
     reg [MW-1:0]     s_wmask;
+    localparam RBEATS = ((DW + 7) / 8 * 8 + 511) / 512;
+    localparam LLW    = $clog2(RBEATS + 1);
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic int member_beats(input int m);
+        member_beats = ((MDW[m] + 7) / 8 * 8 + 511) / 512;
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
+    reg [LLW-1:0]    s_len;
     always @(*) begin
         s_rd    = 1'b0;
         s_wr    = 1'b0;
@@ -354,8 +363,10 @@ module foldsim_vmem_group #(
         s_wrow  = '0;
         s_wdata = '0;
         s_wmask = '0;
+        s_len   = '0;
         for (integer m = 0; m < N; ++m) begin
             if (grant[m]) begin
+                s_len   = s_len   | LLW'(member_beats(m) - 1);
                 s_rd    = s_rd    | h_rd[m];
                 s_wr    = s_wr    | h_wr[m];
                 s_tag   = s_tag   | TW'(m);
@@ -443,18 +454,21 @@ module foldsim_vmem_group #(
         .TAGW           (TW),
         .WRITES_OUT     (WRITES_OUT),
         .TELEMETRY      (TELEMETRY),
-        .BYTES          (BYTES)
+        .BYTES          (BYTES),
+        .VAR_LEN        (1)
     ) vport (
         .clk       (clk),
         .reset     (c_reset),
         .rd_valid  (c_rd),
         .rd_inst   (c_inst),
         .rd_row    (c_rrow),
+        .rd_len    (s_len),
         .wr_valid  (c_wr),
         .wr_inst   (c_inst),
         .wr_row    (c_wrow),
         .wr_data   (c_wdata),
         .wr_mask   (c_wmask),
+        .wr_len    (s_len),
         .rsp_valid (c_rsp_valid),
         .rsp_inst  (c_rsp_inst),
         .rsp_data  (rsp_data),
@@ -490,6 +504,9 @@ module foldsim_vmem_group #(
     );
 
     end else begin : g_vmem
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_len = |s_len;      // (foldsim_vmem: whole rows)
+    /* verilator lint_on UNUSEDSIGNAL */
     foldsim_vmem #(
         .IW             (IW),
         .AW             (AW),
