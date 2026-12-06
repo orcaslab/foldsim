@@ -150,3 +150,33 @@
 # RUN: sed 's/^mem_read_ids = 1/mem_read_ids = -1/' %t/x.toml > %t/xi.toml
 # RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/xi.toml --gen %t/x -o %t/xi.vh 2>&1 | FileCheck %s --check-prefix=BADIDS
 # BADIDS: [platform] mem_read_ids -1: an integer, 0 or more
+#
+# hbm_kernel_width 512 (an XRT card's HBM switch converts the width): the lanes 512 bits in ap_clk, no crossing
+# logic (LANE_ASYNC 0), a whole beat a host cycle a lane; refused with hbm_clock "static" or another width.
+# RUN: sed 's/^hbm_clock = "kernel"/hbm_clock = "kernel"\nhbm_kernel_width = 512/' %t/x.toml > %t/x5.toml
+# RUN: cp -r %t/gen %t/x5
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/x5.toml --gen %t/x5 -o %t/x5/foldsim_kernel.vh 2> %t/x5.err
+# RUN: FileCheck %s --check-prefix=X5RATE < %t/x5.err
+# X5RATE: foldsim_flow: vmem lanes (1 beats a host cycle a lane)
+# RUN: FileCheck %s --check-prefix=X5VH < %t/x5/foldsim_kernel.vh
+# X5VH: `define FOLDSIM_HBM_KCLK
+# X5VH-NEXT: `define FOLDSIM_HBM_KCLK_512
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/x5.toml --gen %t/x5 --rtl-dir %S/../../shell/rtl -o %t/x5/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/x5 --rtl-dir %S/../../shell/rtl -o %t/x5.f
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/x5 %t/x5/foldsim_afu.sv | sed -E 's/^ +//' > %t/x5.sv
+# RUN: FileCheck %s --check-prefix=X5TOP < %t/x5.sv
+# X5TOP-NOT: hbm_clk
+# X5TOP: output wire [512-1:0] m_axi_hbm_0_wdata
+# X5TOP: localparam VMEM_LANE_ASYNC = 0, VMEM_LANE_FIXED = 1, VMEM_LAXW = 512;
+# (512 bits in ap_clk: no crossing, so no same-clock mode.)
+# RUN: grep -c '^localparam VMEM_LANE_SAME_CLOCK = 0;' %t/x5.sv | FileCheck %s --check-prefix=SAMECLK
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/x5.f > %t/x5.lint 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/x5.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# RUN: FileCheck %s --check-prefix=XNO512 < %t/x/foldsim_kernel.vh
+# XNO512-NOT: FOLDSIM_HBM_KCLK_512
+# RUN: sed 's/^clock_mhz = 200/clock_mhz = 200\nhbm_kernel_width = 512/' %t/s.toml > %t/s5.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/s5.toml --gen %t/x -o %t/s5.vh 2>&1 | FileCheck %s --check-prefix=BADW
+# BADW: [platform] hbm_kernel_width needs hbm_clock = "kernel"
+# RUN: sed 's/^hbm_kernel_width = 512/hbm_kernel_width = 384/' %t/x5.toml > %t/x3.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/x3.toml --gen %t/x -o %t/x3.vh 2>&1 | FileCheck %s --check-prefix=BADW3
+# BADW3: [platform] hbm_kernel_width 384: 256 or 512

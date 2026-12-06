@@ -230,8 +230,9 @@ def vmem_lanes(a, m, static):
     info = json.load(open(js)).get('vmem_groups', []) if os.path.exists(js) else []
     ng = num('FOLDSIM_VMEM_GROUPS')
     # (A lane's 256 bits a cycle of its clock: the HBM ports' ([platform] hbm_mhz), or the kernel's own with
-    # hbm_clock "kernel": half a beat a host cycle.)
-    rate = 0.5 if hbm_kclk(m) else min(1.0, 256.0 * float(m.get('platform.hbm_mhz', 250)) / (512.0 * freq(a, m)))
+    # hbm_clock "kernel": half a beat a host cycle; a whole one with hbm_kernel_width 512.)
+    width = hbm_kernel_width(m)                      # (checked here for every lane manifest)
+    rate = (1.0 if width == 512 else 0.5) if hbm_kclk(m) else min(1.0, 256.0 * float(m.get('platform.hbm_mhz', 250)) / (512.0 * freq(a, m)))
     cap = int(m.get('platform.hbm_vmem_lanes', 64))
     groups = {}
     for g in range(ng):
@@ -320,6 +321,19 @@ def hbm_kclk(m):
     if c not in ('static', 'kernel'):
         sys.exit(f'foldsim_flow: [platform] hbm_clock {c!r}: "static" or "kernel"')
     return c == 'kernel'
+
+
+def hbm_kernel_width(m):
+    """[platform] hbm_kernel_width: the kernel-clock direct masters' width (hbm_clock "kernel"): 256 (default: the
+    SLASH linker's root SmartConnect, 256 bits on both sides, which converts the clock but not the width) or 512 (an
+    interconnect that converts the width too, as an XRT card's HBM switch does: a whole 512-bit beat a kernel cycle,
+    no crossing logic, a shorter round trip; FOLDSIM_HBM_KCLK_512)."""
+    w = m.get('platform.hbm_kernel_width', 256)
+    if w not in (256, 512) or isinstance(w, bool):
+        sys.exit(f'foldsim_flow: [platform] hbm_kernel_width {w!r}: 256 or 512')
+    if w == 512 and not hbm_kclk(m):
+        sys.exit('foldsim_flow: [platform] hbm_kernel_width needs hbm_clock = "kernel" (masters in hbm_clk are 256 bits)')
+    return w
 
 
 def hbm_vmem_windows(m):
@@ -517,6 +531,8 @@ def kernel_vh(a, m):
         lines += [f'`define FOLDSIM_HBM_MASTERS {n}', f"`define FOLDSIM_HBM_MHZ {m.get('platform.hbm_mhz', 250)}"]
         if hbm_kclk(m):
             lines.append('`define FOLDSIM_HBM_KCLK')
+            if hbm_kernel_width(m) == 512:
+                lines.append('`define FOLDSIM_HBM_KCLK_512')
     header = vmem_ports(a, ports)
     lines += mem_windows(a, m, ports, masters, header)
     return '\n'.join(lines) + '\n' + header

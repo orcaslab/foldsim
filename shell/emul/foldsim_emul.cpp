@@ -71,7 +71,7 @@ constexpr uint32_t kBeat = 64;
 #ifndef FOLDSIM_HBM_MASTERS
 #define FOLDSIM_HBM_MASTERS 0
 #endif
-// FOLDSIM_HBM_KCLK: those masters are in the kernel's clock instead (still 256 bits).
+// FOLDSIM_HBM_KCLK: those masters are in the kernel's clock instead (256 bits, or 512 with FOLDSIM_HBM_KCLK_512).
 #if FOLDSIM_HBM_MASTERS > 0 && !defined(FOLDSIM_HBM_KCLK) && !(defined(FOLDSIM_HBM_MHZ) && defined(FOLDSIM_KERNEL_MHZ))
 #error "direct HBM masters: FOLDSIM_HBM_MHZ and FOLDSIM_KERNEL_MHZ give their clock against the kernel's"
 #endif
@@ -670,14 +670,16 @@ private:
   }
 
 #if FOLDSIM_HBM_MASTERS > 0
-  // A direct HBM master (256 bits, one id): reads and writes in order, a read
+  // A direct HBM master (256 or 512 bits, one id): reads and writes in order, a read
   // taking memory's words as its AR is taken, a write reaching memory only at
   // its B, each answered hbm_latency_ hbm_clk cycles on (stressed as the
   // masters: FOLDSIM_EMUL_STALL, FOLDSIM_EMUL_MEM_JITTER). Bytes never written
   // read as garbage (FOLDSIM_EMUL_HBM_ZERO=1: zero).
-  static constexpr uint32_t kHBeat = 32;
   using hwide_t = std::remove_reference_t<decltype(Vfoldsim_afu::m_axi_hbm_0_wdata)>;
   using hstrb_t = std::remove_reference_t<decltype(Vfoldsim_afu::m_axi_hbm_0_wstrb)>;
+  // (A beat's bytes: the port's width, 256 bits or, FOLDSIM_HBM_KCLK_512, 512.)
+  static constexpr uint32_t kHBeat = sizeof(hwide_t);
+  static_assert(kHBeat == 32 || kHBeat == 64, "direct HBM masters of 256 or 512 bits");
   struct hport_t {
     CData *awvalid, *awready, *wvalid, *wready, *wlast, *arvalid, *arready;
     CData *rvalid, *rready, *rlast, *rresp, *bvalid, *bready, *bresp;

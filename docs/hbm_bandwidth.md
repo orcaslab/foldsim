@@ -249,8 +249,11 @@ one beat keeps one lane, and whole rows take up to a lane per beat
 
 On an XRT card, the lanes need three more manifest settings and a host step:
 
-- `hbm_clock = "kernel"`: the lanes are 512-bit masters in the kernel's
-  clock, packaged as any master.
+- `hbm_clock = "kernel"` and `hbm_kernel_width = 512`: the lanes are 512-bit
+  masters in the kernel's clock, packaged as any master; the card's HBM
+  switch converts them to the pseudo-channel's width. (The default width,
+  256, is for the V80's SLASH linker, whose interconnect converts the clock
+  only.)
 - `hbm_vmem_windows = true`: every lane's region starts at 0, and the lane's
   window (`MWIN`, numbered after the `m_axi_mem` masters' windows) moves it
   into a buffer in the lane's own bank. `hbm_vmem` then only says how many

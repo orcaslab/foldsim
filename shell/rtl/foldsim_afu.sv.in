@@ -51,12 +51,21 @@
 // bits on both sides; a 512-bit master's 64-byte beats hang the 256-bit port).
 // The masters keep their 256-bit side (ASYNC), here with one clock on both
 // sides: the lanes and the direct static ports then cross without the
-// synchronizers (FOLDSIM_HBM_SAME_CLOCK: foldsim_vport SAME_CLOCK).
+// synchronizers (FOLDSIM_HBM_SAME_CLOCK: foldsim_vport SAME_CLOCK). With
+// FOLDSIM_HBM_KCLK_512 ([platform] hbm_kernel_width 512: an interconnect that
+// converts the width, as an XRT card's HBM switch does) they are 512 bits in
+// ap_clk with no crossing logic: a whole beat a kernel cycle.
 `ifdef FOLDSIM_HBM_KCLK
 `define FOLDSIM_HBM_CLK ap_clk
+`ifdef FOLDSIM_HBM_KCLK_512
+`define FOLDSIM_HBM_DW  512
+`define FOLDSIM_HBM_ASYNC 0
+`define FOLDSIM_HBM_SAME_CLOCK 0
+`else
 `define FOLDSIM_HBM_DW  256
 `define FOLDSIM_HBM_ASYNC 1
 `define FOLDSIM_HBM_SAME_CLOCK 1
+`endif
 `else
 `define FOLDSIM_HBM_CLK hbm_clk
 `define FOLDSIM_HBM_DW  256
@@ -1222,7 +1231,7 @@ module foldsim_afu #(
     // Group g's lanes (FOLDSIM_VMEM_DIRECT: FOLDSIM_VMEM_G<g>_LANES, 0 for none)
     // and their regions' bases; the lanes' AXI side as the direct masters'
     // (hbm_clk at 256 bits, foldsim_vport_ctl LANE_ASYNC; FOLDSIM_HBM_KCLK:
-    // ap_clk at 512), each lane's region fixed (LANE_FIXED: a channel's
+    // ap_clk at FOLDSIM_HBM_DW), each lane's region fixed (LANE_FIXED: a channel's
     // aperture, zero-filled by the lane).
 `ifdef FOLDSIM_VMEM_DIRECT
 `define FOLDSIM_VMEM_LN(g) (`FOLDSIM_VMEM_G``g``_LANES)
@@ -1990,7 +1999,7 @@ module foldsim_afu #(
 
 `ifdef FOLDSIM_VPORTS
     // ---- The static ports: a foldsim_vport each. Direct (FOLDSIM_VPORT_DIRECT):
-    // ASYNC, its AXI side in hbm_clk at 256 bits (FOLDSIM_HBM_KCLK: ap_clk at 512); its region its channel's
+    // ASYNC, its AXI side in hbm_clk at 256 bits (FOLDSIM_HBM_KCLK: ap_clk, FOLDSIM_HBM_DW); its region its channel's
     // half of the pair's aperture, FOLDSIM_VPORT<p>_ADDR, aligned: no adder.
     // On the virtual memories' masters (FOLDSIM_VPORT_MEM): controller
     // VMEM_MEMS + p of their sharing, its AXI side 512 bits in ap_clk, one id
