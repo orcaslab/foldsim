@@ -73,7 +73,7 @@ The `[platform]` keys that `foldsim_flow.py` reads:
 | `hbm_direct` | `vports()` | A list of HBM channels (0 to 63, distinct), one per static port of the simulator (`FOLDSIM_VPORTS` in `foldsim_sim.vh`). Without it the static ports share the virtual-memory masters. |
 | `hbm_vmem` | `vmem_lanes()` | A list of HBM channels (0 to 63, distinct, none of `hbm_direct`'s) free for the virtual memories' controllers. Each `foldsim_vport_ctl` controller (`--vmem-controller vport` with `--vmem-group`: a pool or a memory alone) then stripes its rows over its own direct masters, its *lanes*, in place of its `m_axi_mem` master. Without it, nothing changes. |
 | `hbm_mhz` | `vmem_lanes()` | The HBM ports' clock in MHz for the lane count (default 250, the asl12 static region's clock). |
-| `hbm_clock` | `hbm_kclk()` | `"static"` (default): direct masters 256 bits wide in `hbm_clk`, bound `:DIRECT`. `"kernel"`: 512 bits in `ap_clk`, bound as any kernel master; the linker's SmartConnect crosses width and clock (`FOLDSIM_HBM_KCLK`). Use `"kernel"` with a SLASH linker that cannot bind `:DIRECT`. |
+| `hbm_clock` | `hbm_kclk()` | `"static"` (default): direct masters 256 bits wide in `hbm_clk`, bound `:DIRECT`. `"kernel"`: 512 bits in `ap_clk`, bound as any kernel master; the linker's SmartConnect crosses width and clock (`FOLDSIM_HBM_KCLK`). Use `"kernel"` with a SLASH linker that cannot bind `:DIRECT`; `cfg()` then also asks for its `hbm_port_regslice` register slices. |
 | `hbm_vmem_lanes` | `vmem_lanes()` | At most this many lanes a controller (default: a lane per 512-bit beat of its row). |
 | `hbm_vmem_windows` | `hbm_vmem_windows()` | `true` for an XRT card: every lane's region at 0, moved into its own bank by its window, which the host sets ([hbm_bandwidth.md](hbm_bandwidth.md#lanes-one-controller-over-several-channels)). Needs `hbm_clock = "kernel"`. Default `false`: the V80's apertures. |
 | `mem_read_ids` | `mem_read_ids()` | The read ids a virtual memory's controller takes in turn at most (`FOLDSIM_MEM_READ_IDS`, the default of the kernel's `C_M_AXI_MEM_READ_IDS`). `1` for single-thread ports into memory, such as the U55C's. Default 0: all of the id width's. |
@@ -279,6 +279,10 @@ returns a SLASH linker configuration (`emit_cfg()` in `gen_platform.py`):
   port and `clk=...hbm_clk:STATIC`;
 - with `hbm_vmem`: one `sp=...m_axi_hbm_<i>:HBM<k>` line per lane, with
   `:DIRECT` and the `hbm_clk` line only for `hbm_clock = "static"`;
+- with `hbm_vmem` and `hbm_clock = "kernel"`: `[user_region]`
+  `hbm_port_regslice=1`, a register slice in front of each HBM port the
+  linker's SmartConnects feed (a SLASH linker option, opt-in from the SLASH
+  pull request that adds it; a linker without it ignores the key);
 - `[clock]` with `freqhz=<MHz x 1,000,000>`.
 
 When the simulator pins its folded memory endpoint to an SLR

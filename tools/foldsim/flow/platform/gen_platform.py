@@ -248,7 +248,9 @@ def emit_cfg(c: Card, mem_tag: str, host_tag: str, kernel_mhz: int,
     static region clock (the direct HBM ports' 400 MHz). With `hbm_kclk` they are
     512-bit masters in the kernel's clock instead, each bound to its HBM<k> as
     any kernel master (the linker's SmartConnect crosses to the port), no
-    hbm_clk."""
+    hbm_clk, and `[user_region] hbm_port_regslice=1`: a register slice on the
+    static clock in front of each such HBM port, which the SLASH linker adds
+    only on request (a linker without the option ignores the key)."""
     if c.flow != "aved":
         raise DescriptorError(f"card '{c.name}' is an {c.flow} card; cfg is for the aved flow")
     if host_tag:
@@ -275,7 +277,13 @@ def emit_cfg(c: Card, mem_tag: str, host_tag: str, kernel_mhz: int,
         f"krnl={inst}",
         f"freqhz={kernel_mhz * 1000000}",
         "",
-    ])
+    ] + ([
+        "# A register slice in front of each HBM port the linker's SmartConnects",
+        "# feed: the kernel-clock masters' paths to the HBM ports close timing.",
+        "[user_region]",
+        "hbm_port_regslice=1",
+        "",
+    ] if hbm_direct and hbm_kclk else []))
 
 
 def _bank_range(c: Card):
@@ -412,7 +420,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "lanes), a bank each after the region masters'")
     ap.add_argument("--hbm-kclk", action="store_true",
                     help="the direct masters are in the kernel's clock (no hbm_clk): each bound to its HBM<k> as any "
-                         "kernel master, the linker's interconnect crossing to the port's clock and width")
+                         "kernel master, the linker's interconnect crossing to the port's clock and width; cfg also asks the "
+                         "linker for a register slice in front of each HBM port ([user_region] hbm_port_regslice=1)")
     ap.add_argument("--platform-dir", default=PLATFORM_DIR)
     ap.add_argument("-o", "--output", default="-")
     a = ap.parse_args(argv)
