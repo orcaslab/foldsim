@@ -659,7 +659,9 @@ crosses clocks itself (`ASYNC`).
 
 **Lanes.** With `FOLDSIM_VMEM_DIRECT` (manifest `[platform] hbm_vmem`), a
 `foldsim_vport_ctl` controller with `LANES` = *N* > 0 stripes its rows over *N*
-direct masters: beat *j* of a row on lane *j* mod *N*. Each lane is its own
+direct masters: beat *j* of row *r* (its index in the image) on lane
+(*j* + *r*) mod *N* (`LANE_ROTATE` = 1, the default; 0: *j* mod *N*), so
+narrow requests spread over the lanes. Each lane is its own
 `foldsim_vport` (`NEED_IN`, its own write-number table) with a beat FIFO
 (`foldsim_vport_lfifo`), and a combiner returns answers in request order.
 `LANE_FIXED` = 1 gives each lane a fixed aperture (`LANE_BASE`, a packed

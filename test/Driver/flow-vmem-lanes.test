@@ -101,15 +101,16 @@
 # RUN: grep -E '^%%(Warning|Error)' %t/p.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
 #
 # Lanes by the members' requests (foldsim_sim.json vmem_groups load_members: requests a frame, beats a request), on
-# 7-beat rows with 8 channels: a pool whose only member writes 1-beat slices keeps 1 lane (every request's beats on
-# the first lane: more would not shorten it); whole-row requests take a lane per beat.
+# 7-beat rows with 8 channels: a pool whose only member writes 1-beat slices takes 2 lanes (rows rotate over the
+# lanes, so 2 lanes at half a beat a host cycle each meet its request a host cycle: more would not shorten it);
+# whole-row requests take a lane per beat.
 # RUN: sed 's/^hbm_vmem = .*/hbm_vmem = [16, 17, 18, 19, 20, 21, 22, 23]/' %t/k.toml > %t/w.toml
 # RUN: cp -r %t/gen %t/w1 && sed -i 's/FOLDSIM_VMEM_G0_DW 512/FOLDSIM_VMEM_G0_DW 3584/' %t/w1/foldsim_sim.vh
 # RUN: cp -r %t/w1 %t/w7
 # RUN: python3 -c "import json, sys; p = sys.argv[1]; j = json.load(open(p)); j['vmem_groups'] = [dict(load_beats=1000, load_members=[[1000, 1]])]; json.dump(j, open(p, 'w'))" %t/w1/foldsim_sim.json
 # RUN: python3 -c "import json, sys; p = sys.argv[1]; j = json.load(open(p)); j['vmem_groups'] = [dict(load_beats=700, load_members=[[100, 7]])]; json.dump(j, open(p, 'w'))" %t/w7/foldsim_sim.json
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w1 -o %t/w1/k.vh 2>&1 | FileCheck %s --check-prefix=NARROW
-# NARROW: foldsim_flow: vmem lanes (0.5 beats a host cycle a lane): g0 1 (7-beat rows, 1000 beats a frame)
+# NARROW: foldsim_flow: vmem lanes (0.5 beats a host cycle a lane): g0 2 (7-beat rows, 1000 beats a frame)
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w7 -o %t/w7/k.vh 2>&1 | FileCheck %s --check-prefix=WIDE
 # WIDE: foldsim_flow: vmem lanes (0.5 beats a host cycle a lane): g0 7 (7-beat rows, 700 beats a frame)
 #

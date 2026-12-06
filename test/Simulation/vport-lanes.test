@@ -1,6 +1,6 @@
 # REQUIRES: verilator
 # A static-port controller whose rows are striped over LANES masters
-# (shell/rtl/foldsim_vport_ctl.sv LANES >= 1: beat j of a row on lane j mod N)
+# (shell/rtl/foldsim_vport_ctl.sv LANES >= 1: beat j of row r on lane (j + r) mod N)
 # against Inputs/tb_vport_lanes.sv: requests of 1 to the row's beats, one AXI
 # memory a lane that keeps writes late and reads early, latency 1 to +hi lane
 # cycles, channels stalled at random, answers checked beat for beat against a
@@ -13,7 +13,10 @@
 #  - 1, 2, 3 and 4 lanes, rows of 16 to 3200 bits, byte and whole-row enables,
 #    write-first, known-zero blocks of 4 beats, the controller without known
 #    zero;
-#  - the guard: region lanes that would pass the image stop at elaboration.
+#  - the guard: region lanes that would pass the image stop at elaboration;
+#  - lane rotation (+narrow: one-beat requests over all rows): 4 and 3 lanes
+#    each take at least half an even share of the AR beats; with
+#    LANE_ROTATE=0 lane 0 takes them all and the check fails (ROT0).
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=2 -Mdir %t/s2 %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/s2.log 2>&1
 # RUN: %t/s2/Vtb +verilator+seed+1 +hi=1 | FileCheck %s
@@ -40,10 +43,19 @@
 # RUN: %t/a2nz/Vtb +verilator+seed+9 +hi=60 +resets=2 +ztoggle=2 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=3 -GDW=1600 -GMW=200 -Mdir %t/s3m %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/s3m.log 2>&1
 # RUN: not %t/s3m/Vtb +verilator+seed+1 2>&1 | FileCheck %s --check-prefix=GUARD
+# RUN: %t/a4w/Vtb +verilator+seed+12 +hi=60 +stall=20 +narrow | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=3 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GDW=1600 -GMW=200 -GAW=6 -Mdir %t/n3 %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/n3.log 2>&1
+# RUN: %t/n3/Vtb +verilator+seed+13 +hi=30 +narrow | FileCheck %s
+# RUN: %t/n3/Vtb +verilator+seed+15 +hi=200 +stall=25 +resets=2 +ztoggle=2 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=4 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GDW=3200 -GMW=400 -GLANE_ROTATE=0 -Mdir %t/r0 %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/r0.log 2>&1
+# RUN: %t/r0/Vtb +verilator+seed+12 +hi=60 +stall=20 +narrow | FileCheck %s --check-prefix=ROT0
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_vport_ctl -GLANES=3 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GDW=1600 -GMW=200 %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/lint.log 2>&1
 # RUN: FileCheck %s --check-prefix=LINT < %t/lint.log
 # CHECK-NOT: FAIL
 # CHECK: PASS
 # GUARD: 3 lanes of 16384 bytes pass the image's 32768
+# ROT0: lane AR beats: {{[0-9]+}} 0 0 0 (rotate 0)
+# ROT0: FAIL: lane 1 took 0 of
+# ROT0: FAILED
 # LINT-NOT: %Warning
 # LINT-NOT: %Error

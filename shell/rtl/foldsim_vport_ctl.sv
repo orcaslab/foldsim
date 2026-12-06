@@ -37,7 +37,10 @@
 //
 // Lanes (LANES >= 1): N masters instead of the one (m_*), a row's beats
 // striped over them so the controller moves up to N beats a host cycle --
-// row beat b on lane b mod N, as that lane's beat b / N. Each lane is a
+// row beat b on lane (b + rot) mod N, as that lane's beat b / N, where rot is
+// the row's rotation (LANE_ROTATE, default 1: its index in the image mod N;
+// 0: none), so the rows' first beats, and the narrow requests, spread over
+// the lanes instead of all starting on lane 0. Each lane is a
 // foldsim_vport of its own on its master (l_*): rows of LB = ceil(BEATS / N)
 // beats in its own region, row `row` of instance `inst` at the lane's base +
 // ((row * INSTANCES + inst) << log2(LANE_ROW_BYTES)). A request goes to
@@ -107,6 +110,8 @@ module foldsim_vport_ctl #(
     parameter LANE_ASYNC     = 0,
     parameter LANE_FIXED     = 0,
     parameter [64*64-1:0] LANE_BASE = '0,
+    // (Lanes) Rotate each row's lanes by its index (above); 0: beat b on lane b mod N.
+    parameter LANE_ROTATE    = 1,
     // (Lanes) Reads between the input and their answer, at most.
     parameter RCAP           = 64,
     localparam TEL_N         = 7,
@@ -447,7 +452,7 @@ module foldsim_vport_ctl #(
         assign l_arvalid = '0; assign l_araddr = '0; assign l_arlen = '0; assign l_rready = '0;
         assign cap_room = FW'(QUEUE);
     end else begin : g_lanes
-        // ---- Lanes: row beat b on lane b mod NL, as its beat b / NL.
+        // ---- Lanes: row beat b on lane (b + rot) mod NL, as its beat b / NL.
         localparam LB    = (BEATS + NL - 1) / NL;            // a lane's beats of a row
         localparam LDB   = LB * 512;
         localparam LRB   = 64 << $clog2(LB);                 // a lane's row bytes
@@ -464,6 +469,10 @@ module foldsim_vport_ctl #(
         localparam OD    = 1 << $clog2(RCAP);                // the order FIFO
         localparam ODW   = $clog2(OD);
         localparam LFL   = $clog2(RCAP * LB);                // a lane's beat FIFO (log2)
+        localparam VW    = (NL > 1) ? $clog2(NL) : 1;        // a lane number
+        // (The rotation: the row index mod NL, from its low bits: exact for a power of two, else of the
+        // low log2(NL) + 4 bits, within 1/16 of even.)
+        localparam RTW   = (NL > 1 && (1 << $clog2(NL)) == NL) ? $clog2(NL) : (($clog2(NL) + 4 < LWID) ? $clog2(NL) + 4 : LWID);
 `ifdef SIMULATION
         initial begin
             if (LANE_FIXED == 0 && longint'(NL) * LSPAN > BYTES)
@@ -476,11 +485,24 @@ module foldsim_vport_ctl #(
                 $error("foldsim_vport_ctl: at most 64 lanes (LANE_BASE)");
         end
 `endif
-        // A request of len + 1 beats: lane l's beats of it.
-        function automatic [LCW-1:0] cnt_of(input [LW-1:0] len, input int l);
+        // A request of len + 1 beats: its beats at row beats v, v + NL, .. (lane (v + rot) mod NL).
+        function automatic [LCW-1:0] cnt_of(input [LW-1:0] len, input int v);
             int n;
             n = int'(len) + 1;
-            cnt_of = (n > l) ? LCW'((n - 1 - l) / NL + 1) : '0;
+            cnt_of = (n > v) ? LCW'((n - 1 - v) / NL + 1) : '0;
+        endfunction
+        // A row's rotation; lane l's row beats under a rotation (v: beats v, v + NL, ..).
+        function automatic [VW-1:0] rot_of(input [LWID-1:0] idx);
+            /* verilator lint_off UNUSEDSIGNAL */
+            reg [LWID-1:0] x;
+            /* verilator lint_on UNUSEDSIGNAL */
+            x = idx;
+            rot_of = (LANE_ROTATE != 0 && NL > 1) ? VW'(int'(x[RTW-1:0]) % NL) : '0;
+        endfunction
+        function automatic [VW-1:0] v_of(input int l, input [VW-1:0] r);
+            int t;
+            t = l + NL - int'(r);
+            v_of = VW'((t >= NL) ? t - NL : t);
         endfunction
         function automatic [HBL-1:0] lbucket(input [LWID-1:0] idx);
             lbucket = '0;
@@ -491,6 +513,8 @@ module foldsim_vport_ctl #(
         wire [LWID-1:0] q_ridx  = LWID'(q_raddr >> (RB - 6));
         wire [LWID-1:0] q2_ridx = LWID'(q2_raddr >> (RB - 6));
         wire [LWID-1:0] q2_widx = LWID'(q2_waddr >> (RB - 6));
+        wire [VW-1:0]   q2_rrot = rot_of(q2_ridx);
+        wire [VW-1:0]   q2_wrot = rot_of(q2_widx);
         wire [BEATS*512-1:0] wpad = (BEATS*512)'(q2_wdata);
         // The write's byte enables (a row-wide bit stays one bit).
         /* verilator lint_off UNUSEDSIGNAL */
@@ -514,31 +538,36 @@ module foldsim_vport_ctl #(
         wire             flush = reset || (|rst_q[1:0]);
 
         for (genvar l = 0; l < NL; ++l) begin : g_lane
-            wire [LCW-1:0] rcnt = cnt_of(q2_rlen, l);
-            wire [LCW-1:0] wcnt = cnt_of(q2_wlen, l);
+            wire [VW-1:0]  rv_l = v_of(l, q2_rrot);
+            wire [VW-1:0]  wv_l = v_of(l, q2_wrot);
+            wire [LCW-1:0] rcnt = cnt_of(q2_rlen, int'(rv_l));
+            wire [LCW-1:0] wcnt = cnt_of(q2_wlen, int'(wv_l));
             assign lr[l] = p_rd && rcnt != 0;
             assign lw[l] = q2_wr && wcnt != 0;
             wire [LLW-1:0] rlen = LLW'(rcnt - 1'b1);
             wire [LLW-1:0] wlen = LLW'(wcnt - 1'b1);
             wire [LOW-1:0] roff = LOW'(q2_ridx) << LKS;
             wire [LOW-1:0] woff = LOW'(q2_widx) << LKS;
-            wire [LDB-1:0] ldata;
-            wire [LMW-1:0] lmask;
-            for (genvar j = 0; j < LB; ++j) begin : g_beat
-                if (j * NL + l < BEATS) begin : g_in
-                    assign ldata[j*512 +: 512] = wpad[(j*NL+l)*512 +: 512];
-                    if (MW != 1) begin : g_m
-                        assign lmask[j*64 +: 64] = wbyte[(j*NL+l)*64 +: 64];
-                    end
-                end else begin : g_pad
-                    assign ldata[j*512 +: 512] = '0;
-                    if (MW != 1) begin : g_m
-                        assign lmask[j*64 +: 64] = '0;
-                    end
-                end
+            // Its beat j: the row's beat j * NL + wv_l (none past the row).
+            reg  [LDB-1:0] ldata;
+            reg  [LMW-1:0] lmask;
+            always @* begin
+                ldata = '0;
+                for (int j = 0; j < LB; j++)
+                    for (int u = 0; u < NL; u++)
+                        if (j * NL + u < BEATS && 32'(wv_l) == u)
+                            ldata[j*512 +: 512] = wpad[(j*NL+u)*512 +: 512];
             end
             if (MW == 1) begin : g_m1
-                assign lmask = q2_wmask;
+                always @* lmask = q2_wmask;
+            end else begin : g_mb
+                always @* begin
+                    lmask = '0;
+                    for (int j = 0; j < LB; j++)
+                        for (int u = 0; u < NL; u++)
+                            if (j * NL + u < BEATS && 32'(wv_l) == u)
+                                lmask[j*64 +: 64] = wbyte[(j*NL+u)*64 +: 64];
+                end
             end
             // The lane's write numbers (as the one port's table above).
             wire [15:0]    wc;
@@ -605,14 +634,18 @@ module foldsim_vport_ctl #(
         // ---- The rows in flight (the order of the lanes' answers): tag, beats.
         reg  [IT-1:0]  o_tag [OD];
         reg  [LW-1:0]  o_len [OD];
+        reg  [VW-1:0]  o_rot [OD];
         reg  [ODW:0]   o_head, o_tail;
         wire           o_push = p_rd && !flush;
         wire           hv     = o_head != o_tail;
         wire [LW-1:0]  hlen   = o_len[o_head[ODW-1:0]];
+        wire [VW-1:0]  hrot   = o_rot[o_head[ODW-1:0]];
+        wire [VW-1:0]  hv_l [NL];
         reg  [LCW-1:0] got [NL];
         wire [NL-1:0]  ldone;
         for (genvar l = 0; l < NL; ++l) begin : g_take
-            wire [LCW-1:0] need_b = cnt_of(hlen, l);
+            assign hv_l[l] = v_of(l, hrot);
+            wire [LCW-1:0] need_b = cnt_of(hlen, int'(hv_l[l]));
             assign lpop[l]  = hv && !flush && lfv[l] && got[l] != need_b;
             assign ldone[l] = got[l] == need_b || (lpop[l] && got[l] + 1'b1 == need_b);
         end
@@ -627,13 +660,15 @@ module foldsim_vport_ctl #(
             if (o_push) begin
                 o_tag[o_tail[ODW-1:0]] <= q2_rtag;
                 o_len[o_tail[ODW-1:0]] <= q2_rlen;
+                o_rot[o_tail[ODW-1:0]] <= q2_rrot;
                 o_tail <= o_tail + 1'b1;
             end
             for (int l = 0; l < NL; l++) begin
                 if (lpop[l])
                     for (int j = 0; j < LB; j++)
-                        if (32'(got[l]) == j && j * NL + l < BEATS)
-                            row_q[(j*NL+l)*512 +: 512] <= lfd[l];
+                        for (int u = 0; u < NL; u++)
+                            if (32'(got[l]) == j && 32'(hv_l[l]) == u && j * NL + u < BEATS)
+                                row_q[(j*NL+u)*512 +: 512] <= lfd[l];
                 if (all_done) got[l] <= '0;
                 else if (lpop[l]) got[l] <= got[l] + 1'b1;
             end

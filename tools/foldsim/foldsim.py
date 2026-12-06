@@ -2979,7 +2979,7 @@ def vmem_pools(vmems, slrs, kz_bits=0, per=1, weights=None, entries=None, balanc
         # (Its traffic, the beats a frame of its members by the estimate above: the kernel flow gives a controller
         # on direct HBM ports its lanes by it, foldsim_flow.py kernel-vh.)
         g['load_beats'] = round(sum(load(k) for k in ks), 3)
-        # (Each member's requests and beats a request: a narrow member's beats all land on the first lanes.)
+        # (Each member's requests and beats a request: rows rotate over the lanes, so a narrow member's beats spread.)
         g['load_members'] = [[round(load(k) / beats(k), 3), beats(k)] for k in ks]
         groups.append(g)
         offset += -(-g['bytes'] // 4096) * 4096

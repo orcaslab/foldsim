@@ -201,10 +201,12 @@ def vmem_lanes(a, m, static):
     512-bit beats); with hbm_clock "kernel", 256 bits in the kernel's clock: half a beat a host cycle. Only foldsim_vport_ctl controllers take lanes (foldsim --vmem-controller vport, --vmem-group:
     a pool or a memory alone); others keep their masters m_axi_mem_<i>. Every such controller gets a lane while
     channels last (the busiest first); the rest go one at a time to the controller of the most host cycles a frame
-    (the larger of its requests a frame, one a host cycle, and its first lane's beats a frame over a lane's beats a
-    host cycle: every request's beats start on the first lane; foldsim_sim.json's load_members, each member's
-    requests a frame and beats a request, else load_beats in whole rows), while more lanes shorten it, up to a lane
-    per beat of its row or [platform] hbm_vmem_lanes (a cap a controller)."""
+    (the larger of its requests a frame, one a host cycle, and a lane's beats a frame over a lane's beats a host
+    cycle: each row's lanes are rotated by its index (foldsim_vport_ctl LANE_ROTATE), so a request of b beats puts
+    b / N on a lane on average; foldsim_sim.json's load_members, each member's requests a frame and beats a request,
+    else load_beats in whole rows), while more lanes shorten it, up to a lane per beat of its row or [platform]
+    hbm_vmem_lanes (a cap a controller); channels still spare then go where more lanes shorten a request's fullest
+    lane (ceil(beats / N) beats: its answer's latency)."""
     chans = m.get('platform.hbm_vmem')
     if not chans:
         return []
@@ -249,13 +251,13 @@ def vmem_lanes(a, m, static):
         if free:
             groups[g]['lanes'] = 1
             free.pop()
-    # A request's beats go round the lanes from the first: the first lane moves ceil(beats / lanes) of every
-    # request, `rate` beats a host cycle; and the controller takes one request a host cycle. A controller's host
-    # cycles a frame: the larger.
+    # A request's beats go round the lanes from its row's rotation (the row index mod N): over a frame's rows a
+    # lane moves beats / lanes of each request on average, `rate` beats a host cycle; and the controller takes one
+    # request a host cycle. A controller's host cycles a frame: the larger.
     def cycles(x, n=None):
         n = n or x['lanes']
-        return max(sum(r for r, _ in x['ms']), sum(r * -(-b // n) for r, b in x['ms']) / rate)
-    # (The fewest lanes past its own that shorten it: 3 lanes move a 4-beat row as 2 do.)
+        return max(sum(r for r, _ in x['ms']), sum(r * b for r, b in x['ms']) / n / rate)
+    # (The fewest lanes past its own that shorten it.)
     more = lambda x: next((k for k in range(x['lanes'] + 1, x['cap'] + 1) if cycles(x, k) < cycles(x)), None)
     while free:
         # (The busiest controller that a few more lanes shorten, while none busier is past help: lanes for one
@@ -268,6 +270,20 @@ def vmem_lanes(a, m, static):
         for _ in range(more(groups[g]) - groups[g]['lanes']):
             free.pop()
         groups[g]['lanes'] = more(groups[g])
+    # Spare channels: a request answers when its fullest lane has (ceil(beats / lanes) beats), so they go to the
+    # controller whose requests' fullest-lane beats a frame a few more lanes shorten, the most first.
+    lat = lambda x, n=None: sum(r * -(-b // (n or x['lanes'])) for r, b in x['ms'])
+    lmore = lambda x: next((k for k in range(x['lanes'] + 1, x['cap'] + 1) if lat(x, k) < lat(x)), None)
+    while free:
+        cand = [g for g in groups if groups[g]['lanes'] and lmore(groups[g])
+                and lmore(groups[g]) - groups[g]['lanes'] <= len(free)]
+        g = max(cand, key=lambda g: (lat(groups[g]), -g), default=None)
+        if g is None:
+            break
+        k = lmore(groups[g])
+        for _ in range(k - groups[g]['lanes']):
+            free.pop()
+        groups[g]['lanes'] = k
     # (Each controller's lanes on distinct pseudo-channel pairs first: the even channels, then the odd.)
     pool = sorted(chans, key=lambda c: (c & 1, c))
     out, at = [], 0

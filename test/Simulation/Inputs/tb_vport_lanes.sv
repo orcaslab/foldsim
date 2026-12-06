@@ -16,12 +16,15 @@
 // clears them): only the lanes' own zero fill makes unwritten rows read zero.
 // +resets=N resets with requests in flight; +ztoggle=N takes `zero` back and
 // raises it again N times (no reset): fixed lanes fill again (every row zero
-// after), region lanes keep their rows. Prints PASS or the first mismatches.
+// after), region lanes keep their rows. +narrow: one-beat requests over all
+// rows; each lane's share of the AR beats is then checked to be at least half
+// an even share (LANE_ROTATE spreads the rows' first beats; without it lane
+// 0 takes them all). Prints PASS or the first mismatches.
 `timescale 1ns/1ps
 module tb;
     parameter IW = 3, AW = 4, DW = 1600, MW = 1, RDW_READ_FIRST = 1, QUEUE = 32, OUTSTANDING = 32,
               KNOWN_ZERO = 1, KZ_SHIFT = 0, WRITES_OUT = 16, CYCLES = 30000, LANES = 2, LANE_ASYNC = 0,
-              LANE_FIXED = 0, RCAP = 64, SAME_MCLK = 0;
+              LANE_FIXED = 0, RCAP = 64, SAME_MCLK = 0, LANE_ROTATE = 1;
     localparam INST = 1 << IW, ROWS = 1 << AW, DB = (DW + 7) / 8 * 8, BYTES = DB / 8;
     localparam RB = (BYTES > 64) ? (1 << $clog2(BYTES)) : 64;
     localparam BEATS = (DB + 511) / 512, LW = $clog2(BEATS + 1);
@@ -74,7 +77,7 @@ module tb;
     foldsim_vport_ctl #(.BYTES(longint'(INST) * ROWS * RB), .IW(IW), .AW(AW), .DW(DW), .MW(MW),
         .RDW_READ_FIRST(RDW_READ_FIRST), .QUEUE(QUEUE), .AXI_ID_W(1), .OUTSTANDING(OUTSTANDING),
         .INSTANCES(INST), .KNOWN_ZERO(KNOWN_ZERO), .ROW_BYTES(RB), .WRITES_OUT(WRITES_OUT), .KZ_SHIFT(KZ_SHIFT),
-        .VAR_LEN(1), .LANES(LANES), .LANE_ASYNC(LANE_ASYNC), .LANE_FIXED(LANE_FIXED), .RCAP(RCAP),
+        .VAR_LEN(1), .LANES(LANES), .LANE_ROTATE(LANE_ROTATE), .LANE_ASYNC(LANE_ASYNC), .LANE_FIXED(LANE_FIXED), .RCAP(RCAP),
         .LANE_BASE(LBASE)
     ) dut (
         .clk(clk), .reset(reset), .rd_valid(rd_valid), .rd_inst(rd_inst), .rd_row(rd_row), .rd_len(rd_len),
@@ -96,6 +99,8 @@ module tb;
     integer hi = 40, stall = 0, errors = 0, reads = 0, answered = 0, writes = 0, pairs = 0, resets = 0, ztoggle = 0;
     integer full = 0, axi_ok = 1;
     longint bad_addr = 0;
+    longint ar_beats [LANES];
+    int     narrow = 0;
     // The reference RAM, and each instance's pending read's expected row and beats.
     reg [DB-1:0] ram [INST][ROWS];
     reg [DB-1:0] expect_row [INST];
@@ -181,6 +186,7 @@ module tb;
             end
             if (l_arvalid[l] & l_arready[l]) begin
                 longint t;
+                ar_beats[l] += longint'(l_arlen[l*8 +: 8]) + 1;
                 if (l_araddr[l*64 +: 64] < lbase(l) || l_araddr[l*64 +: 64] >= lbase(l) + 64'h2000_0000) begin
                     axi_ok = 0; bad_addr = longint'(l_araddr[l*64 +: 64]);
                 end
@@ -239,10 +245,11 @@ module tb;
             w = AW'($urandom % ((AW > 2) ? 4 : ROWS));
             dr = 1'($urandom % 2);
             dw = 1'($urandom % 2);
-            if ($urandom % 4 == 0) begin r = AW'($urandom); w = AW'($urandom); end
+            if ($urandom % 4 == 0 || narrow) begin r = AW'($urandom); w = AW'($urandom); end
             if ($urandom % 3 == 0) w = r;
             rn = full ? BEATS : 1 + int'($urandom % BEATS);
             wn = full ? BEATS : (($urandom % 2) ? rn : 1 + int'($urandom % BEATS));
+            if (narrow) begin rn = 1; wn = 1; end
             if (!pending[i] && (dr || dw)) begin
                 reg [DB-1:0] d;
                 reg [MW-1:0] m;
@@ -277,6 +284,8 @@ module tb;
         void'($value$plusargs("ztoggle=%d", ztoggle));
         void'($value$plusargs("mhalf=%d", mhalf));
         if ($test$plusargs("full")) full = 1;
+        if ($test$plusargs("narrow")) narrow = 1;
+        for (int l = 0; l < LANES; ++l) ar_beats[l] = 0;
         for (int i = 0; i < INST; ++i) begin
             pending[i] = 0;
             for (int r = 0; r < ROWS; ++r) ram[i][r] = '0;
@@ -332,6 +341,21 @@ module tb;
         if (!axi_ok) begin
             $display("FAIL: an AXI address outside its lane's region: %h", bad_addr);
             errors = errors + 1;
+        end
+        begin
+            longint tot;
+            tot = 0;
+            for (int l = 0; l < LANES; ++l) tot += ar_beats[l];
+            $write("lane AR beats:");
+            for (int l = 0; l < LANES; ++l) $write(" %0d", ar_beats[l]);
+            $display(" (rotate %0d)", LANE_ROTATE);
+            if (narrow && LANES > 1)
+                for (int l = 0; l < LANES; ++l)
+                    if (ar_beats[l] * 2 * LANES < tot) begin
+                        $display("FAIL: lane %0d took %0d of %0d AR beats of one-beat requests, under half an even share",
+                                 l, ar_beats[l], tot);
+                        errors = errors + 1;
+                    end
         end
         $display("tel: %0d %0d %0d %0d %0d %0d %0d at host cycle %0d", tel[0 +: 48], tel[48 +: 48], tel[96 +: 48],
                  tel[144 +: 48], tel[192 +: 48], tel[240 +: 48], tel[288 +: 48], now);

@@ -189,14 +189,18 @@ does not fit its 512 MiB is refused (`vports()`).
 
 **Lanes.** `vmem_lanes()` chooses each controller's lane count from
 `foldsim_sim.json` (`vmem_groups`: `load_members`, each member's requests a
-frame and 512-bit beats a request). Beat *j* of a request goes to lane *j* mod
-*N*, so the first lane carries ceil(*b*/*N*) beats of every request. A lane
+frame and 512-bit beats a request). Beat *j* of a request on row *r* goes to
+lane (*j* + *r*) mod *N* (the row's rotation, `foldsim_vport_ctl`
+`LANE_ROTATE`), so a lane carries *b*/*N* beats of a request on average,
+and narrow requests spread over the lanes instead of all starting on lane 0. A lane
 moves `rate` = min(1, 256 · `hbm_mhz` / (512 · kernel MHz)) beats a host cycle
 (0.5 with `hbm_clock = "kernel"`),
 and a controller takes one request a host cycle. A controller's host cycles a
-frame are the larger of its requests and its first lane's beats over `rate`.
+frame are the larger of its requests and a lane's beats over `rate`.
 Every controller gets one lane, the busiest first; the rest go to the busiest
-controller while more lanes shorten it. Channels go even first, then odd.
+controller while more lanes shorten it; channels still spare then go where
+more lanes shorten a request's fullest lane (ceil(*b*/*N*) beats, its answer's
+latency). Channels go even first, then odd.
 `kernel-vh` writes the choice to `foldsim_vmem_lanes.json` in the gen directory,
 and `cfg` reuses it, so both agree even at different `--freq`.
 
