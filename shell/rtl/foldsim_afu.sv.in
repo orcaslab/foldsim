@@ -335,8 +335,9 @@ module foldsim_afu #(
     wire [1:0] drn_cmd;
     wire       drn_on;
     // Each device-memory master's window (foldsim_afu_reset, FOLDSIM_REG_MWIN):
-    // added to the addresses its gate passes on (bits [63:12]; all zero until
-    // the runtime writes them, as for a card whose masters share one bank).
+    // added to the addresses its gate passes on (bits [63:12]; until the
+    // runtime writes them all zero, as for a card whose masters share one
+    // bank, or the kernel's defaults, MWIN_DEFAULT below).
     // (Only the kernel's own masters' windows are used.)
     /* verilator lint_off UNUSEDSIGNAL */
     wire [64*`FOLDSIM_MWIN_MAX-1:0] mwin;
@@ -559,6 +560,23 @@ module foldsim_afu #(
     if (MWIN_N > `FOLDSIM_MWIN_MAX) begin : g_mwin_max
         $error("foldsim_afu: %0d device-memory masters, windows for %0d", MWIN_N, `FOLDSIM_MWIN_MAX);
     end
+    // The windows when the kernel is configured (foldsim_afu_reset
+    // MWIN_DEFAULT): zero, or (FOLDSIM_MEM_WINDOW_STRIDE, the flow's
+    // [platform] mem_window_stride) the virtual memories' region masters a
+    // stride apart, region master j's (window DRN_MEM + j) at
+    // FOLDSIM_MEM_WINDOW_FIRST + j strides, so that each master's part of
+    // the region is in memory of its own (an HBM pseudo-channel each) under
+    // a host that never writes the windows. Every other master's stays zero.
+`ifdef FOLDSIM_MEM_WINDOW_STRIDE
+    function automatic [64*`FOLDSIM_MWIN_MAX-1:0] mwin_default(input [63:0] first, input [63:0] stride);
+        mwin_default = '0;
+        for (int j = 0; j < DRN_VM && DRN_MEM + j < `FOLDSIM_MWIN_MAX; ++j)
+            mwin_default[64 * (DRN_MEM + j) +: 64] = first + 64'(j) * stride;
+    endfunction
+    localparam [64*`FOLDSIM_MWIN_MAX-1:0] MWIN_DEFAULT = mwin_default(`FOLDSIM_MEM_WINDOW_FIRST, `FOLDSIM_MEM_WINDOW_STRIDE);
+`else
+    localparam [64*`FOLDSIM_MWIN_MAX-1:0] MWIN_DEFAULT = '0;
+`endif
 `undef FOLDSIM_DRAIN_VMEM_LIST
 `undef FOLDSIM_NONE_LIST
 `undef FOLDSIM_DRAIN_GATE
@@ -2718,7 +2736,8 @@ module foldsim_afu #(
         .C_ADDR_W (C_ADDR_W),
         .GATES    (DRN_GATES),
         .MWIN     (MWIN_N),
-        .MWIN_INFO ({8'(DRN_PR), 8'(DRN_VM), 8'(DRN_MEM), 8'(MWIN_N)})
+        .MWIN_INFO ({8'(DRN_PR), 8'(DRN_VM), 8'(DRN_MEM), 8'(MWIN_N)}),
+        .MWIN_DEFAULT (MWIN_DEFAULT)
     ) afu_reset (
         .clk           (ap_clk),
         .s_awvalid     (s_axi_control_awvalid),

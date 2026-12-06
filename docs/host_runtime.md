@@ -264,6 +264,16 @@ copy's address minus the region's base, before placing the region. The region
 masters' traffic then stays on their own channels instead of queueing on one.
 The memory ports' masters share the target's memory, so they stay in one bank.
 
+A kernel built with `[platform] mem_window_stride` comes with its region
+masters' windows already set
+([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)):
+`MWIN(i)` reads them. A runtime that leaves them alone clears only the region
+it placed; the masters' rows are a window away, and the kernel answers every
+row it has not written on chip. Such a runtime must write `VMEM_BASE_LO`
+before each clear it declares with `VMEM_ZERO`, as step 6 above does, and
+must not read the region back. A runtime that writes the windows itself
+clears every copy as before.
+
 ## The in-process emulator
 
 `foldsim::foldsim_emul` (`shell/include/foldsim_emul.h`,

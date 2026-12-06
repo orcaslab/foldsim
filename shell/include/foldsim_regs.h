@@ -160,7 +160,9 @@ enum {
 #define FOLDSIM_REG_RST_BUSY        0x1014u
 #define FOLDSIM_REG_RST_REFUSED     0x1018u
 #define FOLDSIM_REG_RST_CYCLES      0x101Cu
-// The device-memory masters' windows (foldsim_regs.vh): master i adds MWIN(i) (4 KiB aligned) to every address.
+// The device-memory masters' windows (foldsim_regs.vh): master i adds MWIN(i) (4 KiB aligned) to every address. They
+// read zero when the kernel is configured, or the kernel's defaults for its region masters ([platform]
+// mem_window_stride), until the host writes them.
 #define FOLDSIM_REG_MWIN_INFO       0x1020u
 #define FOLDSIM_REG_MWIN(i)         (0x1100u + 8u * (i))
 #define FOLDSIM_MWIN_MAX            32u

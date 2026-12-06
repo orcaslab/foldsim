@@ -4,11 +4,16 @@
 # info word, 200 random windows written in either word order and read back (bits [11:0] zero) and driven on their
 # masters' bits only, masters past the kernel's count untouched; the reset block's registers and the control
 # endpoint's every other address (0x1040, 0x1200, 0x0100) as before. A kernel without windows (-DNO_WIN): MWIN_INFO 0,
-# every window 0. The block lint-clean at -Wall with windows.
+# every window 0. A kernel with default windows (-DDFL: MWIN_DEFAULT, the flow's [platform] mem_window_stride): each
+# window reads and drives its default when configured, and the host's writes replace it as any window's. A
+# drain-then-reset changes none. The block lint-clean at -Wall with windows.
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -I%S/../../shell/rtl --top-module tb -Mdir %t/w %S/Inputs/tb_afu_mwin.sv %S/../../shell/rtl/foldsim_afu_reset.sv > %t/w.log 2>&1
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DNO_WIN -I%S/../../shell/rtl --top-module tb -Mdir %t/n %S/Inputs/tb_afu_mwin.sv %S/../../shell/rtl/foldsim_afu_reset.sv > %t/n.log 2>&1
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DDFL -I%S/../../shell/rtl --top-module tb -Mdir %t/d %S/Inputs/tb_afu_mwin.sv %S/../../shell/rtl/foldsim_afu_reset.sv > %t/d.log 2>&1
 # RUN: %t/w/Vtb +verilator+seed+1 | FileCheck %s
+# RUN: %t/d/Vtb +verilator+seed+1 | FileCheck %s
+# RUN: %t/d/Vtb +verilator+seed+3 | FileCheck %s
 # RUN: %t/w/Vtb +verilator+seed+2 | FileCheck %s
 # RUN: %t/n/Vtb +verilator+seed+1 | FileCheck %s
 # RUN: %verilator --lint-only -Wall -DSIMULATION -I%S/../../shell/rtl --top-module foldsim_afu_reset -GMWIN=32 %S/../../shell/rtl/foldsim_afu_reset.sv > %t/lint.log 2>&1

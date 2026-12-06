@@ -1,13 +1,16 @@
 // tb_afu_mwin: the device-memory masters' windows of the kernel's drain-then-reset block
 // (shell/rtl/foldsim_afu_reset.sv, FOLDSIM_REG_MWIN_INFO / FOLDSIM_REG_MWIN(i)), through the host's control port, with
 // a stand-in control endpoint behind it that answers every access with its address.
-//   - configured zero: every window reads 0 and drives 0;
+//   - configured zero: every window reads 0 and drives 0; with defaults (-DDFL: MWIN_DEFAULT for masters 1 to 3,
+//     as a kernel's region masters a stride apart), each reads and drives its default (bits [11:0] zero) before any
+//     write, the host's writes replace them (zero among them) and a default written again reads back;
 //   - MWIN_INFO reads the kernel's parameter (0 in a kernel without windows: -DNO_WIN);
 //   - each window written low then high word, in random order and values, reads back with bits [11:0] zero and
 //     drives {value[63:12], 12'b0} on its master's bits, every other master's unchanged; a master past MWIN reads 0
 //     and drives 0, writes to it change nothing;
 //   - the reset block's registers still answer (RST_ID), and the endpoint still gets every other address, among them
 //     the ones next to the windows' (0x1040, 0x1200, 0x0100).
+//   - a drain-then-reset (RST_CTRL GO: the kernel's reset) leaves every window as it was.
 // Prints PASS or the failures.
 `timescale 1ns/1ps
 `include "foldsim_regs.vh"
@@ -18,6 +21,13 @@ module tb;
     localparam MWIN = 5;
 `endif
     localparam [31:0] INFO = 32'h0102_0205;
+`ifdef DFL
+    // Masters 1 to 3 a GiB apart from 0x40_4000_0000, master 2's with bits set in every word and below 4 KiB.
+    localparam [64*`FOLDSIM_MWIN_MAX-1:0] DFLT = {{(`FOLDSIM_MWIN_MAX - 4){64'd0}}, 64'h0000_0040_c000_0000,
+                                                  64'hfedc_ba98_7654_3fff, 64'h0000_0040_4000_0000, 64'd0};
+`else
+    localparam [64*`FOLDSIM_MWIN_MAX-1:0] DFLT = '0;
+`endif
     reg clk = 0;
     always #2 clk = ~clk;
 
@@ -35,7 +45,9 @@ module tb;
     wire [1:0]  gate_cmd;
     wire        drain_on, core_reset;
 
-    foldsim_afu_reset #(.ADDR_W (16), .C_ADDR_W (16), .GATES (1), .MWIN (MWIN), .MWIN_INFO (INFO)) dut (
+    foldsim_afu_reset #(.ADDR_W (16), .C_ADDR_W (16), .GATES (1), .TIMEOUT (64), .SETTLE_CYCLES (64),
+                        .MWIN (MWIN), .MWIN_INFO (INFO),
+                        .MWIN_DEFAULT (DFLT)) dut (
         .clk (clk),
         .s_awvalid (awvalid), .s_awready (awready), .s_awaddr (awaddr), .s_wvalid (wvalid), .s_wready (wready),
         .s_wdata (wdata), .s_bvalid (bvalid), .s_bready (bready), .s_arvalid (arvalid), .s_arready (arready),
@@ -68,6 +80,9 @@ module tb;
     end
 
     int errors = 0;
+    int resets = 0;
+    always @(posedge clk)
+        if (core_reset) resets <= resets + 1;
     task automatic wr(input [15:0] a, input [31:0] d);
         @(negedge clk);
         awvalid = 1; awaddr = a; wvalid = 1; wdata = d;
@@ -113,9 +128,25 @@ module tb;
         logic [31:0] v;
         logic [63:0] x;
         int i, n0;
-        for (int k = 0; k < `FOLDSIM_MWIN_MAX; ++k) ref_w[k] = '0;
+        for (int k = 0; k < `FOLDSIM_MWIN_MAX; ++k)
+            ref_w[k] = (k < MWIN) ? {DFLT[64 * k + 12 +: 52], 12'd0} : '0;
         repeat (4) @(posedge clk);
         check_all("configured");
+`ifdef DFL
+        if (ref_w[1] != 64'h0000_0040_4000_0000 || ref_w[2] != 64'hfedc_ba98_7654_3000 || ref_w[0] != '0) begin
+            $display("FAIL the test's defaults");
+            errors++;
+        end
+        // A window written zero, then its default again, the others at their defaults.
+        wr(`FOLDSIM_REG_MWIN(2), 32'd0);
+        wr(`FOLDSIM_REG_MWIN(2) + 16'd4, 32'd0);
+        ref_w[2] = '0;
+        check_all("a default cleared");
+        wr(`FOLDSIM_REG_MWIN(2) + 16'd4, 32'hfedc_ba98);
+        wr(`FOLDSIM_REG_MWIN(2), 32'h7654_3abc);
+        ref_w[2] = 64'hfedc_ba98_7654_3000;
+        check_all("a default written again");
+`endif
         rd(`FOLDSIM_REG_MWIN_INFO, v);
         expect32("MWIN_INFO", v, (MWIN != 0) ? INFO : 32'd0);
         rd(`FOLDSIM_REG_RST_ID, v);
@@ -148,6 +179,18 @@ module tb;
             errors++;
         end
         check_all("end");
+        // A drain-then-reset (the kernel's reset, core_reset) changes no window: the host's values and the
+        // defaults never written stay.
+        resets = 0;
+        wr(`FOLDSIM_REG_RST_CTRL, 32'd1);
+        v = 32'd1;
+        for (int k = 0; k < 2000 && v[1:0] != 2'b10; ++k)
+            rd(`FOLDSIM_REG_RST_STATUS, v);
+        if (v[1:0] != 2'b10 || resets == 0) begin
+            $display("FAIL the drain-then-reset: status 0x%08x, %0d reset cycles", v, resets);
+            errors++;
+        end
+        check_all("after a drain-then-reset");
         if (errors == 0) $display("PASS");
         $finish;
     end

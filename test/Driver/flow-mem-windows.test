@@ -1,0 +1,108 @@
+# REQUIRES: verilator
+# The region masters' default windows (manifest [platform] mem_window_stride / mem_window_first, foldsim_flow.py
+# mem_windows): a kernel whose virtual memories' masters start a stride apart with no host support (the windows'
+# registers, FOLDSIM_REG_MWIN, configured at the defaults: foldsim_afu_reset MWIN_DEFAULT). A stand-in simulator with
+# three virtual memories, a master each (Inputs/flow/vport_stub.py 0 <dir> 3):
+#  - without the keys, or both 0: no line of the kernel header changes;
+#  - with them: FOLDSIM_MEM_WINDOW_FIRST / _STRIDE and nothing else; the kernel's top gives foldsim_afu_reset the
+#    defaults, region master j's first + j strides; lint as without; CIRCT elaborates it;
+#  - the top in Verilator (Inputs/flow/tb_afu_windows.sv): the windows read their defaults when configured, every
+#    master's AW and AR address carries its window, a host write replaces one, a reset of the kernel changes none;
+#    a kernel without the keys: every window 0;
+#  - refused: a value not 4 KiB aligned or no byte count; a controller whose known-zero bits do not cover every row
+#    (kz_shift, known_zero, FOLDSIM_VMEM_KNOWN_ZERO 0); a foldsim_vport_ctl controller with partial writes (accepted
+#    with whole-row writes); static ports on the region masters; a snapshot readout; no region master; a stride below
+#    the region's bytes.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: grep -v hbm_direct %S/Inputs/flow/vport32.toml > %t/plain.toml
+# RUN: sed 's/^clock_mhz = 200/clock_mhz = 200\nmem_window_stride = 0x4000_0000\nmem_window_first = 0x40_0000_0000/' %t/plain.toml > %t/w.toml
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/gen 3
+# RUN: cp -r %t/gen %t/w
+#
+# Without the keys, and with both 0.
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/gen -o %t/gen/foldsim_kernel.vh 2> %t/plain.err
+# RUN: not grep -E 'WINDOW|default windows' %t/gen/foldsim_kernel.vh %t/plain.err
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/gen --set platform.mem_window_stride=0 --set platform.mem_window_first=0 | cmp - %t/gen/foldsim_kernel.vh
+#
+# With them: the two lines, the rest of the header as without.
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w -o %t/w/foldsim_kernel.vh 2> %t/w.err
+# RUN: FileCheck %s --check-prefix=NOTE < %t/w.err
+# NOTE: foldsim_flow: default windows: 3 region master(s), m_axi_mem_1 at 0x4000000000, 0x40000000 apart
+# RUN: FileCheck %s --check-prefix=KVH < %t/w/foldsim_kernel.vh
+# KVH: `define FOLDSIM_MEM_WINDOW_FIRST 64'h4000000000
+# KVH-NEXT: `define FOLDSIM_MEM_WINDOW_STRIDE 64'h40000000
+# RUN: grep -v FOLDSIM_MEM_WINDOW %t/w/foldsim_kernel.vh | cmp - %t/gen/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/plain.toml --gen %t/gen --rtl-dir %S/../../shell/rtl -o %t/gen/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/w.toml --gen %t/w --rtl-dir %S/../../shell/rtl -o %t/w/foldsim_afu.sv
+# RUN: cmp %t/gen/foldsim_afu.sv %t/w/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/gen --rtl-dir %S/../../shell/rtl -o %t/gen/srcs.f
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/w --rtl-dir %S/../../shell/rtl -o %t/w/srcs.f
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/w %t/w/foldsim_afu.sv | sed -E 's/^ +//' > %t/w/top.sv
+# RUN: FileCheck %s --check-prefix=TOP < %t/w/top.sv
+# TOP: .s_awaddr ({fs_axi_mem_1_awaddr[63:12] + mwin_m1[63:12], fs_axi_mem_1_awaddr[11:0]}),
+# TOP: .s_araddr ({fs_axi_mem_1_araddr[63:12] + mwin_m1[63:12], fs_axi_mem_1_araddr[11:0]}),
+# TOP: mwin_default[64 * (DRN_MEM + j) +: 64] = first + 64'(j) * stride;
+# TOP: localparam [64*32-1:0] MWIN_DEFAULT = mwin_default(64'h4000000000, 64'h40000000);
+# TOP: .MWIN_DEFAULT (MWIN_DEFAULT)
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/gen %t/gen/foldsim_afu.sv | sed -E 's/^ +//' > %t/gen/top.sv
+# RUN: FileCheck %s --check-prefix=PTOP < %t/gen/top.sv
+# PTOP-NOT: mwin_default
+# PTOP: localparam [64*32-1:0] MWIN_DEFAULT = '0;
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/gen/srcs.f > %t/gen/lint.log 2>&1
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/w/srcs.f > %t/w/lint.log 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/gen/lint.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' > %t/gen/lint.txt
+# RUN: grep -E '^%%(Warning|Error)' %t/w/lint.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' > %t/w/lint.txt
+# RUN: cmp %t/gen/lint.txt %t/w/lint.txt
+# RUN: not grep -E '^%%Error|mwin|MWIN' %t/w/lint.txt
+# RUN: circt-verilog --ir-hw --allow-use-before-declare -DSYNTHESIS -I %S/../../shell/rtl -I %t/w --top foldsim_afu %t/w/foldsim_sim.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_mem_bmap.sv %S/../../shell/rtl/foldsim_mem_bank.sv %S/../../shell/rtl/foldsim_mem.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vmem_share.sv %S/../../shell/rtl/foldsim_vmem_group.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_ctrl.sv %S/../../shell/rtl/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_drain_rx.sv %S/../../shell/rtl/foldsim_afu_reset.sv %t/w/foldsim_afu.sv -o %t/w/afu.mlir 2> /dev/null
+# RUN: grep -c 'hw.instance "afu_reset" @foldsim_afu_reset' %t/w/afu.mlir | FileCheck %s --check-prefix=INST
+# INST: 1
+#
+# The tops in Verilator, built as the emulator builds a kernel (registers at zero, as configured).
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial 0 --x-assign 0 "-DWIN_FIRST=64'h4000000000" "-DWIN_STRIDE=64'h40000000" --top-module tb -Mdir %t/w/sim %S/Inputs/flow/tb_afu_windows.sv -f %t/w/srcs.f > %t/w/sim.log 2>&1
+# RUN: %t/w/sim/Vtb | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial 0 --x-assign 0 "-DWIN_FIRST=64'h0" "-DWIN_STRIDE=64'h0" --top-module tb -Mdir %t/gen/sim %S/Inputs/flow/tb_afu_windows.sv -f %t/gen/srcs.f > %t/gen/sim.log 2>&1
+# RUN: %t/gen/sim/Vtb | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: PASS
+#
+# Refused: values.
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/gen --set platform.mem_window_stride=1073741825 2>&1 | FileCheck %s --check-prefix=ALIGN
+# ALIGN: foldsim_flow: [platform] mem_window_stride 1073741825: bytes, 4 KiB aligned
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/gen --set platform.mem_window_first=2048 2>&1 | FileCheck %s --check-prefix=ALIGN1
+# ALIGN1: foldsim_flow: [platform] mem_window_first 2048: bytes, 4 KiB aligned
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/gen --set 'platform.mem_window_stride="1G"' 2>&1 | FileCheck %s --check-prefix=TEXT
+# TEXT: foldsim_flow: [platform] mem_window_stride '1G': bytes, 4 KiB aligned
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/gen --set platform.mem_window_stride=8192 2>&1 | FileCheck %s --check-prefix=SMALL
+# SMALL: mem_window_stride / mem_window_first: a stride of 8192 bytes is less than the region (12288 bytes): the masters' parts would overlap
+#
+# Refused: a controller that reads rows the host cleared.
+# RUN: cp -r %t/w %t/kzs && %python -c "import json, sys; j = json.load(open(sys.argv[1])); j['vmem'][1]['kz_shift'] = 3; json.dump(j, open(sys.argv[1], 'w'))" %t/kzs/foldsim_sim.json
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/kzs 2>&1 | FileCheck %s --check-prefix=KZS
+# KZS: mem_window_stride / mem_window_first: virtual-memory controller 1 (vm1) does not answer every never-written row on chip (foldsim_sim.json known_zero 1, kz_shift 3: 1 and 0 needed
+# RUN: cp -r %t/w %t/kz0 && %python -c "import json, sys; j = json.load(open(sys.argv[1])); j['vmem'][2]['known_zero'] = 0; json.dump(j, open(sys.argv[1], 'w'))" %t/kz0/foldsim_sim.json
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/kz0 2>&1 | FileCheck %s --check-prefix=KZ0
+# KZ0: virtual-memory controller 2 (vm2) does not answer every never-written row on chip (foldsim_sim.json known_zero 0, kz_shift 0
+# RUN: cp -r %t/w %t/kzoff && echo '`define FOLDSIM_VMEM_KNOWN_ZERO 0' >> %t/kzoff/foldsim_sim.vh
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/kzoff 2>&1 | FileCheck %s --check-prefix=KZOFF
+# KZOFF: mem_window_stride / mem_window_first: FOLDSIM_VMEM_KNOWN_ZERO 0 turns the known-zero rows off
+# RUN: cp -r %t/w %t/snap && echo '`define FOLDSIM_PROF_SNAP' >> %t/snap/foldsim_sim.vh
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/snap 2>&1 | FileCheck %s --check-prefix=SNAP
+# SNAP: mem_window_stride / mem_window_first: the snapshot readout has the host read the region where it placed it
+# RUN: python3 %S/Inputs/flow/vport_stub.py 2 %t/sp 3
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/sp 2>&1 | FileCheck %s --check-prefix=PORTS
+# PORTS: mem_window_stride / mem_window_first: the static ports on the region masters read rows as the host cleared them
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w --vmem-masters 0 2>&1 | FileCheck %s --check-prefix=NONE
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/novm
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/novm 2>&1 | FileCheck %s --check-prefix=NONE
+# NONE: mem_window_stride / mem_window_first: the kernel has no region master
+#
+# A foldsim_vport_ctl controller (a pool of the three memories on one master): refused with byte strobes, accepted
+# with whole-row writes (one region master: its window the first).
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/vp 3 --pool --vport
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/vp 2>&1 | FileCheck %s --check-prefix=PART
+# PART: mem_window_stride / mem_window_first: virtual-memory controller 0 (group) takes partial writes (mask_width 64)
+# RUN: %python -c "import json, sys; j = json.load(open(sys.argv[1])); j['vmem_groups'][0]['mask_width'] = 1; json.dump(j, open(sys.argv[1], 'w'))" %t/vp/foldsim_sim.json
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/vp 2>&1 | FileCheck %s --check-prefix=WHOLE
+# WHOLE: foldsim_flow: default windows: 1 region master(s), m_axi_mem_1 at 0x4000000000{{$}}
+# WHOLE: `define FOLDSIM_MEM_WINDOW_FIRST 64'h4000000000

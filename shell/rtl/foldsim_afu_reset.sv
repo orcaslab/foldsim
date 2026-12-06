@@ -101,7 +101,12 @@ module foldsim_afu_reset #(
     // The device-memory masters with a window (FOLDSIM_REG_MWIN, at most
     // FOLDSIM_MWIN_MAX; 0: none) and what FOLDSIM_REG_MWIN_INFO reads.
     parameter MWIN          = 0,
-    parameter [31:0] MWIN_INFO = 32'd0
+    parameter [31:0] MWIN_INFO = 32'd0,
+    // Each window when the kernel is configured, master i's at bits
+    // [64 i +: 64] (4 KiB aligned: its bits [11:0] are ignored): what a
+    // master adds until the host writes its window. 0: nothing, every master
+    // at the addresses it computes.
+    parameter [64*`FOLDSIM_MWIN_MAX-1:0] MWIN_DEFAULT = '0
 ) (
     input  wire              clk,
 
@@ -474,34 +479,42 @@ module foldsim_afu_reset #(
     end
 
     // ---- The masters' windows ----
-    // Master i's offset, bits [63:12] (4 KiB aligned). Configured zero; no
-    // reset (as the rest here). A window is written while its master is
-    // quiet: the runtime writes them before it places anything a master
-    // reaches.
+    // Master i's offset, bits [63:12] (4 KiB aligned). Configured at its
+    // default (MWIN_DEFAULT: zero unless the kernel gives one); no reset (as
+    // the rest here). A window is written while its master is quiet: the
+    // runtime writes them before it places anything a master reaches.
     // (FOLDSIM_MWIN_MAX entries, indexed by the address's 5 bits; those past
     // MWIN are never written and read zero.)
+    // A register holds its window XOR the window's default, so that it too
+    // is zero when the kernel is configured, and the default needs no
+    // initial value of the device's.
     reg  [51:0] mwin_r [`FOLDSIM_MWIN_MAX];
 `ifdef SIMULATION
     initial
         for (int i = 0; i < `FOLDSIM_MWIN_MAX; ++i)
             mwin_r[i] = '0;
 `endif
-    wire [4:0] mwin_wi = aw_addr[7:3], mwin_ri = ar_addr[7:3];
+    function automatic [51:0] mwin_dflt(input [4:0] i);
+        mwin_dflt = MWIN_DEFAULT[64 * 32'(i) + 12 +: 52];
+    endfunction
+    wire [4:0]  mwin_wi = aw_addr[7:3], mwin_ri = ar_addr[7:3];
+    wire [51:0] mwin_wd = mwin_dflt(mwin_wi);
+    wire [51:0] mwin_rv = mwin_r[mwin_ri] ^ mwin_dflt(mwin_ri);
     always @(posedge clk)
         if (MWIN != 0 && wr_go && mwin_addr(aw_addr) && 32'(mwin_wi) < MWIN) begin
             if (aw_addr[2])
-                mwin_r[mwin_wi][51:20] <= w_data;
+                mwin_r[mwin_wi][51:20] <= w_data ^ mwin_wd[51:20];
             else
-                mwin_r[mwin_wi][19:0]  <= w_data[31:12];
+                mwin_r[mwin_wi][19:0]  <= w_data[31:12] ^ mwin_wd[19:0];
         end
     always @(*) begin
         mwin_word = 32'd0;
         if (MWIN != 0 && 32'(mwin_ri) < MWIN)
-            mwin_word = ar_addr[2] ? mwin_r[mwin_ri][51:20] : {mwin_r[mwin_ri][19:0], 12'd0};
+            mwin_word = ar_addr[2] ? mwin_rv[51:20] : {mwin_rv[19:0], 12'd0};
     end
     for (genvar i = 0; i < `FOLDSIM_MWIN_MAX; ++i) begin : g_mwin
         if (i < MWIN) begin : g_on
-            assign mwin[64 * i +: 64] = {mwin_r[i], 12'd0};
+            assign mwin[64 * i +: 64] = {mwin_r[i] ^ MWIN_DEFAULT[64 * i + 12 +: 52], 12'd0};
         end else begin : g_off
             assign mwin[64 * i +: 64] = 64'd0;
         end

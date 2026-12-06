@@ -136,11 +136,87 @@ controller queues on one pseudo-channel. Two pieces fix that:
   bank and sets the window to the copy's address minus the region's
   ([host_runtime.md](host_runtime.md#the-masters-windows)). The windows are
   zero after configuration, so a host that never writes them, such as the
-  V80's, sees no change.
+  V80's, sees no change (unless the kernel was built with
+  [default windows](#default-windows-one-pseudo-channel-per-master-without-the-host)).
 
 Example (U55C, 16 leaves of the design above, 5 region masters): host
 cycles a target cycle at 16 leaves went from 684 (all masters on `HBM[0]`) to
 267 (each region master on its own pseudo-channel), 24 of 24 runs exact.
+
+## Default windows: one pseudo-channel per master without the host
+
+The windows also help where every master reaches all of memory, as on the
+V80: region masters that share one pseudo-channel queue behind each other's
+mixed reads and writes there. Windows a pseudo-channel apart give each
+controller's master a channel of its own. A host that cannot be changed
+never writes the windows, so the kernel can be built with them:
+
+```toml
+[platform]
+mem_window_stride = 0x4000_0000   # region master j at first + j x stride (bytes, 4 KiB aligned)
+mem_window_first  = 0x4000_0000   # optional, default 0
+```
+
+`foldsim_flow.py kernel-vh` writes `FOLDSIM_MEM_WINDOW_FIRST` and
+`FOLDSIM_MEM_WINDOW_STRIDE`; `foldsim_afu` gives them to `foldsim_afu_reset`
+(`MWIN_DEFAULT`), whose window registers then hold `first` + *j* · `stride`
+for region master *j* (window `FOLDSIM_MWIN_PORTS` + *j*) from the moment the
+kernel is configured. No reset changes them, `MWIN(i)` reads them back, and a
+host that knows the windows can still write them. The memory ports' masters
+and the profile ring's keep window 0. Without the keys nothing changes.
+
+Master *j*'s rows are then at `VMEM_BASE` + `first` + *j* · `stride` + the
+controller's offset, where the host neither clears nor looks. That is correct
+only when the kernel never depends on what memory held there:
+
+- Every controller on a region master must answer never-written rows on chip,
+  one bit per row: `known_zero` 1 and `kz_shift` 0 in `foldsim_sim.json`
+  (`--vmem-known-zero-bits` large enough), and `FOLDSIM_VMEM_KNOWN_ZERO` not
+  0. With a bit per block of rows, one written row sends the reads of the
+  block's other rows to memory.
+- A `foldsim_vport_ctl` controller (`--vmem-controller vport`) must write
+  whole rows (`mask_width` 1): it passes a partial write's strobes on, and the
+  rest of a never-written row would stay as memory held it. `foldsim_vmem`
+  makes such a write whole itself.
+- Nothing else may be in the region or read it: static ports and fixed
+  engines on the region masters and `s28` region controllers have no such
+  bits, and a snapshot readout (`--snapshot-port`) has the host read the rows
+  back from where it placed the region.
+
+`kernel-vh` refuses the keys with a message naming the first of these it
+finds, a value that is not 4 KiB aligned, a kernel without region masters,
+and a stride smaller than the region when there are several masters.
+
+Two things the flow cannot check are the host's:
+
+- The host must follow the region protocol of
+  [shell.md](shell.md#virtual-memory-region-protocol): each time it says the
+  region is zero (`VMEM_ZERO` = 1), a write of `VMEM_BASE_LO` or a reset of
+  the kernel came since the last run, because only those clear the
+  controllers' bits, and `VMEM_ZERO` is 1 before the simulator's first
+  request. A host that clears the region in place and writes `VMEM_ZERO`
+  alone, or runs with `VMEM_ZERO` = 0 on a region it cleared, reads rows
+  from the windows that it never cleared.
+- The windows must point at memory the host uses for nothing else: it does
+  not know that the kernel writes there. On the V80 the region is in the
+  32 GB HBM window at `0x40_0000_0000` and a pseudo-channel is 1 GiB, so
+  `first` and `stride` are multiples of 1 GiB that keep
+  `VMEM_BASE` + `first` + *j* · `stride` inside it and off the target's
+  memory and the profile ring.
+
+Measured on the V80 card, design H (4 `foldsim_vport_ctl` controllers on 4
+NoC region masters, 100 MHz, one bitstream; host cycles per frame):
+
+| Leaves | All masters in one pseudo-channel | Windows 1 GiB apart |
+|---|---|---|
+| 16 | 146.2 | 64.4 |
+| 8 | 76.1 | 44.2 |
+| 1 | 45.7 | 37.6 |
+
+All runs were exact, also with the windows set and no host write into the
+windowed channels (stale rows of earlier runs there), which is the case the
+default windows rely on. Those runs set the windows from the host; the
+default windows give the same addresses.
 
 ## Lanes: one controller over several channels
 
@@ -249,7 +325,7 @@ nearly every cycle. That run was latency-bound, not bank-bound.
 | Controllers | one per memory, or as `--vmem-group` says | the same |
 | Masters | NoC masters, one per controller up to 32 | the same masters, packaged with 64 transactions in flight |
 | Link | all masters on the NoC window | `xrt-link`: memory ports on `HBM[0]`, each region master on its own pseudo-channel; or all on `HBM[0]` |
-| Windows | unused (zero) | set by the host for the per-channel link and for lanes |
+| Windows | zero, or the region masters' defaults (`mem_window_stride`) | set by the host for the per-channel link and for lanes |
 | Lanes | `hbm_vmem`, direct HBM ports | `hbm_vmem` with `hbm_clock = "kernel"`, `hbm_vmem_windows = true`, `xrt-link --hbm-masters` |
 | Read ids | all of the id width's | `mem_read_ids = 1` |
 
@@ -260,7 +336,10 @@ nearly every cycle. That run was latency-bound, not bank-bound.
 - `test/Simulation/static-vmem-pool.test`: `--vmem-group pool`, and `slr:2~`
   with weights, exact with the FIFOs held full.
 - `test/Driver/vmem-group.test`: the driver's pool forms and refusals.
-- `test/Simulation/afu-mwin.test`: the windows on every master's addresses.
+- `test/Simulation/afu-mwin.test`: the windows on every master's addresses,
+  and their defaults.
+- `test/Driver/flow-mem-windows.test`: `mem_window_stride`, what it is
+  refused for, and the generated top's windows and addresses.
 - `test/Driver/flow-xrt-link.test`: the per-channel connectivity, lanes
   included.
 - `test/Simulation/vport-lanes.test`: a controller on 1 to 4 lanes against

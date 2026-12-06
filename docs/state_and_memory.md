@@ -393,6 +393,13 @@ runtime allocates and places:
 The register details are in [shell.md](shell.md#virtual-memory-region-protocol)
 and the host sequence in [host_runtime.md](host_runtime.md).
 
+Each region master adds its window to these addresses. The windows are zero
+unless the host writes them or the kernel was built with default windows
+(`[platform] mem_window_stride`), which put each master's controllers a
+stride from the placed region, in an HBM pseudo-channel of their own. The
+flow allows that only for controllers whose known-zero rows cover every row
+([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)).
+
 ## Tests
 
 | Test | What it checks |

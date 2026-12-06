@@ -151,5 +151,13 @@ sv += [f'    assign {nm} = {{{w}{{mix}}}};' for nm, w in outs]
 sv.append('endmodule')
 open(os.path.join(out, 'foldsim_sim.sv'), 'w').write('\n'.join(sv) + '\n')
 open(os.path.join(out, 'foldsim_sim.vh'), 'w').write('\n'.join(vh) + '\n')
-json.dump({'top': 'Stub', 'ports': [dict(dir=d, name=nm, width=w) for d, nm, w in ports]},
-          open(os.path.join(out, 'foldsim_sim.json'), 'w'), indent=1)
+info = {'top': 'Stub', 'ports': [dict(dir=d, name=nm, width=w) for d, nm, w in ports]}
+if nvm:
+    # (The memories as foldsim.py describes them: their controllers' known-zero bits, a bit a row.)
+    info['vmem'] = [dict(port=f'vm{k}', inst_width=1, row_width=4, data_width=512, mask_width=64, instances=2, row_bytes=64,
+                         base=k * 4096, bytes=16 * 2 * 64, known_zero=1, kz_shift=0) for k in range(nvm)]
+    info['vmem_bytes'] = vbase
+    if pooled:
+        info['vmem_groups'] = [dict(members=list(range(nvm)), pool=True, rows=32 * nvm, data_width=512, mask_width=64,
+                                    row_bytes=64, base=0, bytes=32 * nvm * 64, known_zero=1, kz_shift=0)]
+json.dump(info, open(os.path.join(out, 'foldsim_sim.json'), 'w'), indent=1)

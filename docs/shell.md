@@ -371,9 +371,14 @@ send each master's traffic to the bank the host put its buffer in
 | `0x1020` | `MWIN_INFO` | R | Bits 7:0: masters with a window. 15:8: the memory ports' masters (`m_axi_mem_0` on). 23:16: the virtual memories' region masters (next). 31:24: the masters after them (the profile ring's). |
 | `0x1100 + 8i` | `MWIN(i)` | R/W | Master `i`'s window, low word then high, 4 KiB aligned: bits 11:0 read zero and are ignored when written. `i` < 32 (`FOLDSIM_MWIN_MAX`). |
 
-The windows are zero when the kernel is configured, and no reset clears them.
+The windows are zero when the kernel is configured, and no reset changes them.
 A host that never writes them, such as the V80's, sees every master at the
-addresses it computes. A host that uses them writes them before it places
+addresses it computes. A kernel built with `[platform] mem_window_stride`
+is configured with its region masters' windows a stride apart instead
+(`foldsim_afu_reset` parameter `MWIN_DEFAULT`, from `FOLDSIM_MEM_WINDOW_FIRST`
+and `FOLDSIM_MEM_WINDOW_STRIDE` in `foldsim_kernel.vh`): region master *j*
+reads `first` + *j* · `stride` until the host writes it
+([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)). A host that uses them writes them before it places
 anything a master reaches (the target's memory, the virtual memories'
 region). The direct masters `m_axi_hbm_<p>` have no window.
 

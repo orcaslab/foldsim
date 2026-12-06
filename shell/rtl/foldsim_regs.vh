@@ -132,8 +132,12 @@
 // pseudo-channels, a master bound to each) can send each master's traffic to
 // the bank the runtime placed its buffer in. All zero when the kernel is
 // configured (every master at the addresses it computes, as without
-// windows); no reset clears them. The runtime writes them before it places
-// anything a master reaches (target memory, the virtual memories' region).
+// windows), unless the kernel was built with defaults for the virtual
+// memories' region masters (the flow's [platform] mem_window_stride: region
+// master j at mem_window_first + j strides, read back here as any window);
+// no reset changes them. A runtime that sets them writes them before it
+// places anything a master reaches (target memory, the virtual memories'
+// region).
 // (A kernel without the reset block reads FOLDSIM_ID at RST_ID and has none.)
 //   MWIN_INFO  read only: [7:0] the masters with a window, [15:8] the memory
 //              ports' masters (m_axi_mem_0 on), [23:16] the virtual memories'

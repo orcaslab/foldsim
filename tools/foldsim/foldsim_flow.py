@@ -10,7 +10,11 @@
                masters (one per port, or one where the simulator folds its
                ports), the masters' repeat macros (8 a line: Verilator takes at
                most 40000 tokens on a line), the AXI speculation depth, then the
-               virtual memories' masters (flow/v80/vmem_ports.py). A simulator
+               virtual memories' masters (flow/v80/vmem_ports.py); with
+               [platform] mem_window_stride, the region masters' windows
+               when the kernel is configured (FOLDSIM_MEM_WINDOW_FIRST,
+               _STRIDE: a master a stride apart, refused unless every
+               controller answers never-written rows on chip). A simulator
                with static ports (FOLDSIM_VPORTS in foldsim_sim.vh) binds them
                straight to HBM channels, one a port ([platform] hbm_direct, a
                channel list): their channels, aperture addresses and repeat
@@ -341,6 +345,78 @@ def mem_read_ids(m):
     return n
 
 
+def mem_windows(a, m, ports, masters, header):
+    """[platform] mem_window_stride and mem_window_first (bytes, 4 KiB aligned; default 0): the virtual memories'
+    region masters' windows (FOLDSIM_REG_MWIN) when the kernel is configured, region master j's at mem_window_first +
+    j x mem_window_stride, so that each master's part of the region is in memory of its own (an HBM pseudo-channel
+    each: 1 GiB apart on the V80) under a host that knows nothing of windows. The kernel header's lines, [] for none
+    (both 0: every window zero until a host writes it). `masters`: the memory ports' masters; `header`: the virtual
+    memories' part of the kernel header (vmem_ports.py).
+
+    Such a host clears [VMEM_BASE, VMEM_BASE + VMEM_BYTES) and nothing where the windows put the masters' rows, so
+    the kernel must never read a row there that it has not written whole: refused unless every controller on a region
+    master answers never-written rows on chip, a bit a row (foldsim_sim.json known_zero 1, kz_shift 0: a block's bit
+    would send its other rows' reads to memory once one is written), and writes whole rows (a foldsim_vport_ctl
+    controller passes a partial write's strobes on: mask_width 1; foldsim_vmem makes a never-written row's write
+    whole itself). Refused too with anything else in the region or reading it: static ports and fixed engines on
+    the masters (no bits: they read what the host cleared), s28 region controllers, a snapshot readout (the host
+    reads the region's rows back from where it placed it)."""
+    val = {}
+    for key in ('mem_window_first', 'mem_window_stride'):
+        v = m.get(f'platform.{key}', 0)
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v < (1 << 64) or v & 4095:
+            sys.exit(f'foldsim_flow: [platform] {key} {v!r}: bytes, 4 KiB aligned')
+        val[key] = v
+    first, stride = val['mem_window_first'], val['mem_window_stride']
+    if not first and not stride:
+        return []
+    no = lambda why: sys.exit(f'foldsim_flow: [platform] mem_window_stride / mem_window_first: {why}')
+    d = sim_defines(a)
+    js = os.path.join(a.gen, 'foldsim_sim.json')
+    info = json.load(open(js)) if os.path.exists(js) else {}
+    ring = int('FOLDSIM_PROF_RING_PORT' in header)
+    region = int(vmem_ports(a, ports, '--masters').strip()) - masters - ring
+    if (not int(d.get('FOLDSIM_VMEM_COUNT', '0'), 0) or region <= 0
+            or re.search(r'^`define FOLDSIM_VMEM_(ON_PORTS|NO_MASTERS)\s*$', header, re.M)):
+        no('the kernel has no region master (virtual memories on masters of their own)')
+    if 'FOLDSIM_S28' in d:
+        no('s28 region controllers have no known-zero rows a row (their rows are read as the host cleared them)')
+    if 'FOLDSIM_VPORTS' in d and not getattr(a, 'direct_vports', False):
+        no('the static ports on the region masters read rows as the host cleared them ([platform] hbm_direct takes '
+           'them off the masters)')
+    if 'FOLDSIM_VENGINES' in d:
+        no('the fixed engines on the region masters read rows as the host cleared them')
+    if 'FOLDSIM_PROF_SNAP' in d:
+        no('the snapshot readout has the host read the region where it placed it (--snapshot-port)')
+    if re.fullmatch(r"(\d*'[dhb])?0+", d.get('FOLDSIM_VMEM_KNOWN_ZERO', '1')) \
+            or re.search(r"^`define FOLDSIM_VMEM_KNOWN_ZERO\s+(\d*'[dhb])?0+\s*$", header, re.M):
+        no('FOLDSIM_VMEM_KNOWN_ZERO 0 turns the known-zero rows off')
+    grouped = 'FOLDSIM_VMEM_GROUPS' in d
+    ctl = info.get('vmem_groups' if grouped else 'vmem')
+    if not ctl:
+        no(f'no virtual memories in {js}')
+    lanes = set(getattr(a, 'direct_groups', None) or [])
+    for k, c in enumerate(ctl):
+        if grouped and k in lanes:
+            continue  # (On direct lanes: no region master.)
+        name = f'virtual-memory controller {k} ({"group" if grouped else c.get("port", "memory")})'
+        if c.get('known_zero') != 1 or c.get('kz_shift') != 0:
+            no(f'{name} does not answer every never-written row on chip (foldsim_sim.json known_zero '
+               f'{c.get("known_zero")}, kz_shift {c.get("kz_shift")}: 1 and 0 needed; foldsim --vmem-known-zero-bits), '
+               'and the host clears only the region where it placed it')
+        if 'FOLDSIM_VMEM_VPORT' in d and c.get('mask_width') != 1:
+            no(f'{name} takes partial writes (mask_width {c.get("mask_width")}), which leave the rest of a '
+               'never-written row as memory held it (foldsim --vmem-controller vport makes no write whole)')
+    size = int(info.get('vmem_bytes', 0))
+    if stride and stride < size and region > 1:
+        no(f'a stride of {stride} bytes is less than the region ({size} bytes): the masters\' parts would overlap')
+    if first + (region - 1) * stride + size > (1 << 64):
+        no(f'{region} region masters pass the address space')
+    print(f'foldsim_flow: default windows: {region} region master(s), m_axi_mem_{masters} at 0x{first:x}'
+          + (f', 0x{stride:x} apart' if region > 1 else ''), file=sys.stderr)
+    return [f"`define FOLDSIM_MEM_WINDOW_FIRST 64'h{first:x}", f"`define FOLDSIM_MEM_WINDOW_STRIDE 64'h{stride:x}"]
+
+
 def hbm_aperture(k):
     """HBM_AXI_<k>'s half of its pseudo-channel pair's aperture."""
     return HBM_BASE + (k >> 1) * (1 << 30) + (k & 1) * (1 << 29)
@@ -430,7 +506,9 @@ def kernel_vh(a, m):
         lines += [f'`define FOLDSIM_HBM_MASTERS {n}', f"`define FOLDSIM_HBM_MHZ {m.get('platform.hbm_mhz', 250)}"]
         if hbm_kclk(m):
             lines.append('`define FOLDSIM_HBM_KCLK')
-    return '\n'.join(lines) + '\n' + vmem_ports(a, ports)
+    header = vmem_ports(a, ports)
+    lines += mem_windows(a, m, ports, masters, header)
+    return '\n'.join(lines) + '\n' + header
 
 
 def binding(m):
