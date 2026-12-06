@@ -11,6 +11,9 @@
 #    binds each to a pseudo-channel and moves its region into a buffer there); those in hbm_clk none;
 #  - lint: only the kernel's own warnings, with lanes and without;
 #  - lane counts by the members' requests (load_members): a narrow member keeps 1 lane, whole rows take one a beat;
+#  - hbm_vmem_windows (an XRT card: each lane in a bank of its own, moved there by its window): every lane's region
+#    at 0; refused without hbm_clock "kernel";
+#  - mem_read_ids: FOLDSIM_MEM_READ_IDS, the default of the kernel's C_M_AXI_MEM_READ_IDS;
 #  - refused: a lane channel of a direct static port's, an unknown hbm_clock.
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/gen 3 --pool --vport
@@ -112,3 +115,27 @@
 # RUN: python3 %S/Inputs/flow/vport_stub.py 1 %t/c 3 --pool --vport
 # RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/clash.toml --gen %t/c -o %t/c.vh 2>&1 | FileCheck %s --check-prefix=CLASH
 # CLASH: [platform] hbm_vmem [16]: channels of the direct static ports (hbm_direct)
+#
+# An XRT card: the lanes' regions at 0 (each lane's window moves it into its bank), one read id a controller.
+# RUN: sed 's/^hbm_clock = "kernel"/hbm_clock = "kernel"\nhbm_vmem_windows = true\nmem_read_ids = 1/' %t/k.toml > %t/x.toml
+# RUN: cp -r %t/gen %t/x
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/x.toml --gen %t/x -o %t/x/foldsim_kernel.vh 2> /dev/null
+# RUN: FileCheck %s --check-prefix=XVH < %t/x/foldsim_kernel.vh
+# XVH: `define FOLDSIM_MEM_READ_IDS 1
+# XVH: `define FOLDSIM_VMEM_G0_LANE_BASES 4096'({64'h0})
+# XVH: `define FOLDSIM_HBM_KCLK
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/x.toml --gen %t/x --rtl-dir %S/../../shell/rtl -o %t/x/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/x --rtl-dir %S/../../shell/rtl -o %t/x.f
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/x %t/x/foldsim_afu.sv | sed -E 's/^ +//' > %t/x.sv
+# RUN: FileCheck %s --check-prefix=XTOP < %t/x.sv
+# XTOP: parameter C_M_AXI_MEM_READ_IDS = 1,
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/x.f > %t/x.lint 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/x.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# RUN: FileCheck %s --check-prefix=KNOIDS < %t/k/foldsim_kernel.vh
+# KNOIDS-NOT: FOLDSIM_MEM_READ_IDS
+# RUN: sed 's/hbm_clock = "kernel"/hbm_clock = "static"/' %t/x.toml > %t/xs.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/xs.toml --gen %t/x -o %t/xs.vh 2>&1 | FileCheck %s --check-prefix=BADWIN
+# BADWIN: [platform] hbm_vmem_windows needs hbm_clock = "kernel"
+# RUN: sed 's/^mem_read_ids = 1/mem_read_ids = -1/' %t/x.toml > %t/xi.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/xi.toml --gen %t/x -o %t/xi.vh 2>&1 | FileCheck %s --check-prefix=BADIDS
+# BADIDS: [platform] mem_read_ids -1: an integer, 0 or more

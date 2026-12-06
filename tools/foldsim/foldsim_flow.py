@@ -300,6 +300,29 @@ def hbm_kclk(m):
     return c == 'kernel'
 
 
+def hbm_vmem_windows(m):
+    """[platform] hbm_vmem_windows: true for a card whose lanes each reach a bank of their own at its own address
+    (an XRT card's HBM pseudo-channels, gen_platform.py --emit xrt-link --hbm-masters): every lane's region at 0,
+    moved into a buffer in its bank by the lane's window (FOLDSIM_REG_MWIN), which the host sets. Only lanes in the
+    kernel's clock have windows (hbm_clock "kernel"). Default false: the V80's apertures."""
+    w = m.get('platform.hbm_vmem_windows', False)
+    if not isinstance(w, bool):
+        sys.exit(f'foldsim_flow: [platform] hbm_vmem_windows {w!r}: true or false')
+    if w and not hbm_kclk(m):
+        sys.exit('foldsim_flow: [platform] hbm_vmem_windows needs hbm_clock = "kernel" (lanes in hbm_clk have no window)')
+    return w
+
+
+def mem_read_ids(m):
+    """[platform] mem_read_ids: the read ids a virtual memory's controller takes in turn at most (the kernel's
+    C_M_AXI_MEM_READ_IDS; 0, the default: all of the id width's). 1 for a platform whose ports into memory are
+    single-thread, where an AR of another id waits for every read of the last (the U55C's)."""
+    n = m.get('platform.mem_read_ids', 0)
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        sys.exit(f'foldsim_flow: [platform] mem_read_ids {n!r}: an integer, 0 or more')
+    return n
+
+
 def hbm_aperture(k):
     """HBM_AXI_<k>'s half of its pseudo-channel pair's aperture."""
     return HBM_BASE + (k >> 1) * (1 << 30) + (k & 1) * (1 << 29)
@@ -341,6 +364,8 @@ def kernel_vh(a, m):
     lines += [f'`define FOLDSIM_MEM_REPEAT{q}(f,s) {mem_repeat(q, masters)}' for q in range(4)]
     if spec:
         lines.append(f'`define FOLDSIM_MEM_SPEC {spec}')
+    if mem_read_ids(m):
+        lines.append(f'`define FOLDSIM_MEM_READ_IDS {mem_read_ids(m)}')
     vp = vports(a, m)
     if vp:
         # Direct static ports: port p on HBM_AXI_<k>, its region the k's half of the pair's aperture.
@@ -356,11 +381,13 @@ def kernel_vh(a, m):
         hbm = [k for _, k, _ in vp]
         lines.append('`define FOLDSIM_VMEM_DIRECT')
         of = dict(lanes)
+        win = hbm_vmem_windows(m)
         tri = []
         for g in range(int(sim_defines(a)['FOLDSIM_VMEM_GROUPS'])):
             cs = of.get(g, [])
             # (Lane l at bits l*64: the last lane first in the concatenation, zero-extended to 64 lanes.)
-            bases = ', '.join(f"64'h{hbm_aperture(k):x}" for k in reversed(cs)) or "64'h0"
+            # (With windows every lane's region is at 0: its window moves it into its own bank.)
+            bases = ', '.join("64'h0" if win else f"64'h{hbm_aperture(k):x}" for k in reversed(cs)) or "64'h0"
             lines += [f'`define FOLDSIM_VMEM_G{g}_LANES {len(cs)}',
                       f"`define FOLDSIM_VMEM_G{g}_LANE_BASES 4096'({{{bases}}})"]
             for l, k in enumerate(cs):

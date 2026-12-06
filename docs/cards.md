@@ -66,7 +66,17 @@ python3 $FS/foldsim_flow.py kernel-srcs --gen gen --rtl-dir $RTL -o kernel_srcs.
 ```
 
 A manifest for an XRT card must not set `[platform] hbm_direct`: direct
-static ports are the V80's. `package_xo.tcl` refuses such a kernel.
+static ports are the V80's. `package_xo.tcl` refuses such a kernel. For the
+U55C's HBM, also set in `[platform]`
+([hbm_bandwidth.md](hbm_bandwidth.md#lanes-one-controller-over-several-channels)):
+
+```toml
+mem_read_ids = 1                 # the U55C's ports into HBM are single-thread
+# Optional: lanes, each controller of --vmem-controller vport over several pseudo-channels.
+hbm_vmem = [1, 2, 3, 4, 5, 6, 7] # how many channels the lanes may take (the link picks which)
+hbm_clock = "kernel"
+hbm_vmem_windows = true
+```
 
 ### 2. Package the kernel
 
@@ -85,12 +95,15 @@ Count the kernel's masters (`MP` is the manifest's `[platform] mem_ports`),
 then let `gen_platform.py` bind them:
 
 ```sh
-MP=1
-N=$(python3 $FS/flow/v80/vmem_ports.py --sim-vh gen/foldsim_sim.vh --mem-ports $MP --masters)       # all masters
-P=$(python3 $FS/flow/v80/vmem_ports.py --sim-vh gen/foldsim_sim.vh --mem-ports $MP --port-masters)  # the memory ports'
+python3 $FS/foldsim_flow.py cfg --manifest design.toml --gen gen -o masters.cfg   # one sp= line a master
+N=$(grep -c '\.m_axi_mem_' masters.cfg)                                           # the m_axi_mem masters
+P=$(sed -n 's/^`define FOLDSIM_MEM_MASTERS \([0-9]*\)/\1/p' gen/foldsim_kernel.vh)  # the memory ports'
+HM=$(sed -n 's/^`define FOLDSIM_HBM_MASTERS \([0-9]*\)/\1/p' gen/foldsim_kernel.vh); HM=${HM:-0}  # the lanes
 python3 $FS/flow/platform/gen_platform.py --card u55c --emit xrt-link --kernel foldsim_afu \
-    --mem-ports $N --port-masters $P --region-masters $((N - P)) -o link.cfg
+    --mem-ports $N --port-masters $P --region-masters $((N - P)) --hbm-masters $HM -o link.cfg
 ```
+
+(`masters.cfg` is the V80's binding, used here only to count the masters.)
 
 (Subtract one more from `--region-masters` for a simulator built with a
 profile ring: its master is the last.) The result, for one memory-port master
@@ -107,7 +120,8 @@ sp=foldsim_afu_1.m_axi_mem_2:HBM[2]
 The memory ports' masters share the target's memory, so they stay on
 `HBM[0]`. Each region master gets a pseudo-channel of its own (wrapping past
 `HBM[31]`); the host then puts a copy of the region in each of those banks
-(step 6). Without that host support, bind every master to `HBM[0]` instead
+(step 6). Lanes (`m_axi_hbm_<p>`) take the pseudo-channels after the region
+masters', one each. Without that host support, bind every master to `HBM[0]` instead
 (write the `sp=` lines yourself): the kernel then needs nothing from the
 host, at the cost of all traffic on one pseudo-channel.
 
@@ -155,6 +169,11 @@ This repository has no XRT host program; a host follows
    write each master's `MWIN(i)` = its copy's `address()` minus the region's
    before the region is placed ([host_runtime.md](host_runtime.md#the-masters-windows)).
    Clear every copy, then place the region as the protocol says.
+   Lanes (`hbm_vmem_windows`): each `m_axi_hbm_<p>` gets an `xrt::bo` of at
+   least `VMEM_BYTES` in its bank, and its window, `MWIN(i)` with
+   *i* = `FOLDSIM_MWIN_PORTS` + `FOLDSIM_MWIN_REGION` + `FOLDSIM_MWIN_AFTER`
+   + *p* of `MWIN_INFO`, is that buffer's `address()`. A lane zero-fills its
+   own region; its buffer needs no copy.
 4. Load inputs, start, wait and read results exactly as on the V80.
 5. Before loading another xclbin, and at exit, park the kernel: write
    `RST_CTRL` = `FOLDSIM_RST_PARK` and wait for `COUNT` to move with `DONE`

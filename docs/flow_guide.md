@@ -75,6 +75,8 @@ The `[platform]` keys that `foldsim_flow.py` reads:
 | `hbm_mhz` | `vmem_lanes()` | The HBM ports' clock in MHz for the lane count (default 250, the asl12 static region's clock). |
 | `hbm_clock` | `hbm_kclk()` | `"static"` (default): direct masters 256 bits wide in `hbm_clk`, bound `:DIRECT`. `"kernel"`: 512 bits in `ap_clk`, bound as any kernel master; the linker's SmartConnect crosses width and clock (`FOLDSIM_HBM_KCLK`). Use `"kernel"` with a SLASH linker that cannot bind `:DIRECT`. |
 | `hbm_vmem_lanes` | `vmem_lanes()` | At most this many lanes a controller (default: a lane per 512-bit beat of its row). |
+| `hbm_vmem_windows` | `hbm_vmem_windows()` | `true` for an XRT card: every lane's region at 0, moved into its own bank by its window, which the host sets ([hbm_bandwidth.md](hbm_bandwidth.md#lanes-one-controller-over-several-channels)). Needs `hbm_clock = "kernel"`. Default `false`: the V80's apertures. |
+| `mem_read_ids` | `mem_read_ids()` | The read ids a virtual memory's controller takes in turn at most (`FOLDSIM_MEM_READ_IDS`, the default of the kernel's `C_M_AXI_MEM_READ_IDS`). `1` for single-thread ports into memory, such as the U55C's. Default 0: all of the id width's. |
 | `clock_mhz` | `freq()` | The kernel clock in MHz. `--freq` on the command line overrides it. |
 | `device` | `cfg()` | The FPGA part. Default `DEVICE = 'xcv80-lsva4737-2MHP-e-S'`. |
 | `control` | `binding()` | The table that binds the control endpoint's roles to target ports (below). |

@@ -18,6 +18,8 @@ Your design's will differ.
 - [Per-member beats](#per-member-beats)
 - [More controllers: pools and K](#more-controllers-pools-and-k)
 - [XRT cards: one pseudo-channel per master](#xrt-cards-one-pseudo-channel-per-master)
+- [Lanes: one controller over several channels](#lanes-one-controller-over-several-channels)
+- [Read ids on single-thread ports](#read-ids-on-single-thread-ports)
 - [Reading the telemetry](#reading-the-telemetry)
 - [Defaults per card](#defaults-per-card)
 - [Tests](#tests)
@@ -140,6 +142,59 @@ Example (U55C, 16 leaves of the design above, 5 region masters): host
 cycles a target cycle at 16 leaves went from 684 (all masters on `HBM[0]`) to
 267 (each region master on its own pseudo-channel), 24 of 24 runs exact.
 
+## Lanes: one controller over several channels
+
+A master that reaches one pseudo-channel is held to that channel's rate,
+and under load to far less. Reads queue in the memory, and the round trip
+grows with them. One controller on one channel stays latency-bound however
+many reads it keeps in flight. Lanes spread one controller's rows over
+several channels instead.
+
+With `[platform] hbm_vmem` (a list of HBM channels free for them), every
+`foldsim_vport_ctl` controller (`--vmem-controller vport` with
+`--vmem-group`: a pool, or a memory alone) stripes its rows over its own
+direct masters `m_axi_hbm_<p>`, its *lanes*, in place of its `m_axi_mem`
+master. Beat *j* of a row goes to lane *j* mod *N*, each lane on a channel of
+its own, and the answers come back in request order. The flow chooses each
+controller's lane count from the members' requests
+([flow_guide.md](flow_guide.md#inputs-the-manifest)): a narrow member whose requests are
+one beat keeps one lane, and whole rows take up to a lane per beat
+(`hbm_vmem_lanes` caps it).
+
+On an XRT card, the lanes need three more manifest settings and a host step:
+
+- `hbm_clock = "kernel"`: the lanes are 512-bit masters in the kernel's
+  clock, packaged as any master.
+- `hbm_vmem_windows = true`: every lane's region starts at 0, and the lane's
+  window (`MWIN`, numbered after the `m_axi_mem` masters' windows) moves it
+  into a buffer in the lane's own bank. `hbm_vmem` then only says how many
+  channels the lanes may use; the link decides which.
+- The link: `gen_platform.py --emit xrt-link --hbm-masters <lanes>` gives
+  each lane the next pseudo-channel after the region masters'.
+- The host gives each lane a buffer in its bank (at least the region's size,
+  4 KiB aligned) and writes that buffer's address to the lane's window. A
+  lane zero-fills its own region, so the buffer needs no copy
+  ([cards.md](cards.md#6-run)).
+
+Example (U55C, the 16-leaf design above, `pool:4` controllers on 7 lanes,
+`HBM[1]` to `HBM[7]`, one read id): host cycles a target cycle went from 267
+to 74 at 16 leaves and from 146 to 59 at 8 leaves, 12 of 12 runs exact. At 1
+leaf it went from 44.7 to 49: a run that small is latency-bound, and a
+striped row waits for its slowest lane.
+
+## Read ids on single-thread ports
+
+A controller can spread its reads over several AXI ids
+(`foldsim_vmem` `READ_IDS`). On the U55C, each kernel port into the HBM
+switch is single-thread: a read on another id waits there for every read of
+the last. Set `[platform] mem_read_ids = 1` for such a platform, so each
+controller's reads go out in one ring on one id. The kernel's
+`C_M_AXI_MEM_READ_IDS` defaults to it.
+
+Example (U55C, the 5-region-master design above): host cycles a target cycle
+at 16 leaves went from 267 to 256 (4 %). That design's bound was each
+channel's round trip under load, which lanes address.
+
 ## Reading the telemetry
 
 Every count below is a register read; [shell.md](shell.md#register-map) has
@@ -176,6 +231,7 @@ host cycles:
 | Counter 6 close to `C`, beats far below `C` | reads in flight against the round trip: latency-bound. More reads in flight or more masters help; a faster memory does not |
 | Counter 5 (no room) large, counter 6 small | the controller's request rate or its FIFOs; a group's members waiting on each other |
 | Several controllers latency-bound on one pseudo-channel (XRT) | the masters share a bank: link them apart (`xrt-link`) |
+| One controller latency-bound alone on its channel | the channel's round trip under load: lanes (`hbm_vmem`) |
 
 Example (U55C, the 5-master design above): the busiest master moved about
 2.4 GB/s against the 12.1 GB/s of one pseudo-channel, with a read on AXI
@@ -189,7 +245,9 @@ nearly every cycle. That run was latency-bound, not bank-bound.
 | Controllers | one per memory, or as `--vmem-group` says | the same |
 | Masters | NoC masters, one per controller up to 32 | the same masters, packaged with 64 transactions in flight |
 | Link | all masters on the NoC window | `xrt-link`: memory ports on `HBM[0]`, each region master on its own pseudo-channel; or all on `HBM[0]` |
-| Windows | unused (zero) | set by the host for the per-channel link |
+| Windows | unused (zero) | set by the host for the per-channel link and for lanes |
+| Lanes | `hbm_vmem`, direct HBM ports | `hbm_vmem` with `hbm_clock = "kernel"`, `hbm_vmem_windows = true`, `xrt-link --hbm-masters` |
+| Read ids | all of the id width's | `mem_read_ids = 1` |
 
 ## Tests
 
@@ -199,4 +257,10 @@ nearly every cycle. That run was latency-bound, not bank-bound.
   with weights, exact with the FIFOs held full.
 - `test/Driver/vmem-group.test`: the driver's pool forms and refusals.
 - `test/Simulation/afu-mwin.test`: the windows on every master's addresses.
-- `test/Driver/flow-xrt-link.test`: the per-channel connectivity.
+- `test/Driver/flow-xrt-link.test`: the per-channel connectivity, lanes
+  included.
+- `test/Simulation/vport-lanes.test`: a controller on 1 to 4 lanes against
+  a reference memory, with stalls and resets in flight.
+- `test/Driver/flow-vmem-lanes.test`: lane counts, the lanes' windows,
+  `hbm_vmem_windows` and `mem_read_ids`.
+- `test/Simulation/vmem-controller.test`: a controller on one read id.
