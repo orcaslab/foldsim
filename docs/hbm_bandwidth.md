@@ -201,7 +201,11 @@ Every count below is a register read; [shell.md](shell.md#register-map) has
 the offsets.
 
 - **H.** `HCYCLES` / `TCYCLES`: host cycles per target cycle. This is the
-  number to lower.
+  number to lower. Compare it only between images at the same kernel clock.
+  HBM's latency is fixed in nanoseconds, so a latency-bound design's H rises
+  with the clock. Across clocks, compare target cycles a second (the clock
+  over H). Example (V80, a 16-SM GPU image): at 53 and 75 MHz, H was 15.0k
+  and 20.5k, but target cycles a second rose only 3 to 4 %.
 - **A controller's counters.** Write the controller's index to
   `VMEM_TEL_SEL`, wait a few cycles, then read `VMEM_TEL(0..6)` (48 bits
   each). Controllers are numbered as `foldsim_kernel.vh` lists them: the
