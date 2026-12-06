@@ -77,8 +77,11 @@ if {[llength $masters] == 0} {
     exit 1
 }
 foreach m $masters {
-    if {[string match "m_axi_hbm_*" $m]} {
-        puts "ERROR: package_xo: $m: static ports bound straight to HBM ([platform] hbm_direct) are the V80's; not packaged here"
+    # Direct HBM masters m_axi_hbm_<p> in the kernel's clock ([platform] hbm_clock "kernel": the virtual memories'
+    # lanes, each bound to a pseudo-channel of its own) are packaged as any master; those in their own clock hbm_clk
+    # (bound straight to the V80's HBM ports) are not.
+    if {[string match "m_axi_hbm_*" $m] && [llength [ipx::get_ports hbm_clk -of_objects $core]] != 0} {
+        puts "ERROR: package_xo: $m: direct HBM ports in their own clock hbm_clk are the V80's; not packaged here"
         exit 1
     }
     ipx::associate_bus_interfaces -busif $m -clock ap_clk $core
