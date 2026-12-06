@@ -7,7 +7,8 @@
 // its B (1 to +hi lane-clock cycles after its last W beat, in order) and a
 // read takes memory's words as its AR is taken (answered 1 to +hi cycles on,
 // in order). With LANE_ASYNC the lanes' AXI side runs in m_clk (half period
-// +mhalf ps against the host clock's 1000; SAME_MCLK: the host clock itself) at
+// +mhalf ps against the host clock's 1000; SAME_MCLK: the host clock itself;
+// LANE_SAME_CLOCK with it: the lanes cross without synchronizers) at
 // 256 bits. Every answer's own
 // beats are checked against a reference RAM (a read and a write of one row
 // in one host cycle by RDW_READ_FIRST). +stall (percent) holds the channels'
@@ -19,12 +20,18 @@
 // after), region lanes keep their rows. +narrow: one-beat requests over all
 // rows; each lane's share of the AR beats is then checked to be at least half
 // an even share (LANE_ROTATE spreads the rows' first beats; without it lane
-// 0 takes them all). Prints PASS or the first mismatches.
+// 0 takes them all).
+// +lat: no random requests; one beat written, read 300 host cycles later
+// (a cold read: memory answers the cycle after its AR), then written again
+// with the same row read the host cycle after (the read waits for the
+// write's B). Prints both reads' host cycles from request to answer;
+// +maxrd=N / +maxwr=N fail a latency above N. Prints PASS or the first
+// mismatches.
 `timescale 1ns/1ps
 module tb;
     parameter IW = 3, AW = 4, DW = 1600, MW = 1, RDW_READ_FIRST = 1, QUEUE = 32, OUTSTANDING = 32,
               KNOWN_ZERO = 1, KZ_SHIFT = 0, WRITES_OUT = 16, CYCLES = 30000, LANES = 2, LANE_ASYNC = 0,
-              LANE_FIXED = 0, RCAP = 64, SAME_MCLK = 0, LANE_ROTATE = 1;
+              LANE_FIXED = 0, RCAP = 64, SAME_MCLK = 0, LANE_ROTATE = 1, LANE_SAME_CLOCK = 0;
     localparam INST = 1 << IW, ROWS = 1 << AW, DB = (DW + 7) / 8 * 8, BYTES = DB / 8;
     localparam RB = (BYTES > 64) ? (1 << $clog2(BYTES)) : 64;
     localparam BEATS = (DB + 511) / 512, LW = $clog2(BEATS + 1);
@@ -77,7 +84,8 @@ module tb;
     foldsim_vport_ctl #(.BYTES(longint'(INST) * ROWS * RB), .IW(IW), .AW(AW), .DW(DW), .MW(MW),
         .RDW_READ_FIRST(RDW_READ_FIRST), .QUEUE(QUEUE), .AXI_ID_W(1), .OUTSTANDING(OUTSTANDING),
         .INSTANCES(INST), .KNOWN_ZERO(KNOWN_ZERO), .ROW_BYTES(RB), .WRITES_OUT(WRITES_OUT), .KZ_SHIFT(KZ_SHIFT),
-        .VAR_LEN(1), .LANES(LANES), .LANE_ROTATE(LANE_ROTATE), .LANE_ASYNC(LANE_ASYNC), .LANE_FIXED(LANE_FIXED), .RCAP(RCAP),
+        .VAR_LEN(1), .LANES(LANES), .LANE_ROTATE(LANE_ROTATE), .LANE_ASYNC(LANE_ASYNC), .LANE_SAME_CLOCK(LANE_SAME_CLOCK),
+        .LANE_FIXED(LANE_FIXED), .RCAP(RCAP),
         .LANE_BASE(LBASE)
     ) dut (
         .clk(clk), .reset(reset), .rd_valid(rd_valid), .rd_inst(rd_inst), .rd_row(rd_row), .rd_len(rd_len),
@@ -98,6 +106,10 @@ module tb;
     reg stop = 0;
     integer hi = 40, stall = 0, errors = 0, reads = 0, answered = 0, writes = 0, pairs = 0, resets = 0, ztoggle = 0;
     integer full = 0, axi_ok = 1;
+    // (+lat) A directed request: 1 a read of row 0, 2 a write of it and the
+    // read the host cycle after; the read's request and answer cycles.
+    integer lat = 0, lat_go = 0, maxrd = 0, maxwr = 0;
+    longint hc = 0, lat_t0 = 0, lat_t1 = 0;
     longint bad_addr = 0;
     longint ar_beats [LANES];
     int     narrow = 0;
@@ -233,8 +245,26 @@ module tb;
                 errors = errors + 1;
             end
             pending[rsp_inst] = 0;
+            lat_t1 = hc;
         end
+        hc <= hc + 1;
         rd_valid <= 0; wr_valid <= 0;
+        if (lat_go == 1) begin
+            rd_valid <= 1; rd_inst <= '0; rd_row <= '0; rd_len <= '0;
+            pending[0] = 1; reads <= reads + 1;
+            expect_beats[0] = 1;
+            expect_row[0] = ram[0][0];
+            lat_t0 = hc;
+            lat_go = 0;
+        end else if (lat_go == 2) begin
+            reg [DB-1:0] d;
+            for (int k = 0; k < DB; k += 32) d[k +: 32] = $urandom;
+            d = DB'(d[DW-1:0]);
+            wr_valid <= 1; wr_inst <= '0; wr_row <= '0; wr_data <= d[DW-1:0]; wr_mask <= '1; wr_len <= '0;
+            ram[0][0] = merge(ram[0][0], d, '1, 1);
+            writes <= writes + 1;
+            lat_go = 1;
+        end
         if (!reset && !stop && free >= 4 && ($urandom % 100) < 80) begin
             reg [IW-1:0] i;
             reg [AW-1:0] r, w;
@@ -286,6 +316,9 @@ module tb;
         if ($test$plusargs("full")) full = 1;
         if ($test$plusargs("narrow")) narrow = 1;
         for (int l = 0; l < LANES; ++l) ar_beats[l] = 0;
+        if ($test$plusargs("lat")) lat = 1;
+        void'($value$plusargs("maxrd=%d", maxrd));
+        void'($value$plusargs("maxwr=%d", maxwr));
         for (int i = 0; i < INST; ++i) begin
             pending[i] = 0;
             for (int r = 0; r < ROWS; ++r) ram[i][r] = '0;
@@ -293,6 +326,37 @@ module tb;
         repeat (4) @(posedge clk);
         reset <= 0;
         wait (free == FW'(QUEUE));
+        if (lat != 0) begin
+            longint l_rd, l_wr;
+            stop = 1; hi = 1;
+            repeat (20) @(negedge clk);
+            lat_go = 2;
+            wait (lat_go == 0 && !pending[0]);
+            repeat (300) @(negedge clk);
+            lat_go = 1;
+            @(negedge clk);
+            wait (!pending[0]);
+            l_rd = lat_t1 - lat_t0;
+            repeat (300) @(negedge clk);
+            lat_go = 2;
+            repeat (2) @(negedge clk);
+            wait (!pending[0]);
+            l_wr = lat_t1 - lat_t0;
+            repeat (300) @(negedge clk);
+            $display("lat: cold read %0d host cycles, read after write %0d", l_rd, l_wr);
+            if (maxrd != 0 && l_rd > longint'(maxrd)) begin
+                $display("FAIL: cold read above %0d host cycles", maxrd);
+                errors = errors + 1;
+            end
+            if (maxwr != 0 && l_wr > longint'(maxwr)) begin
+                $display("FAIL: read after write above %0d host cycles", maxwr);
+                errors = errors + 1;
+            end
+            if (!axi_ok) errors = errors + 1;
+            if (errors == 0) $display("PASS");
+            else $display("FAILED: %0d", errors);
+            $finish;
+        end
         for (int n = 0; n < resets; ++n) begin
             repeat (CYCLES / (resets + ztoggle + 1)) @(posedge clk);
             stop = 1;

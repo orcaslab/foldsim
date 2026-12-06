@@ -10,6 +10,11 @@
 #  - fixed lanes (direct HBM apertures the host never clears, starting as
 #    garbage) whose AXI side runs at 256 bits in their own clock, or in the
 #    host clock itself (SAME_MCLK: hbm_clock "kernel"): zero fill of their own, resets with requests in flight, `zero` taken back and raised;
+#  - the same in the host clock without the crossings' synchronizers
+#    (LANE_SAME_CLOCK, as the AFU sets it for hbm_clock "kernel"), and the
+#    host cycles it saves (+lat: a cold one-beat read from request to answer
+#    23 with the synchronizers, 19 without; a read behind a write of its row
+#    35 and 27): the bounds 19 and 27 fail with the synchronizers;
 #  - 1, 2, 3 and 4 lanes, rows of 16 to 3200 bits, byte and whole-row enables,
 #    write-first, known-zero blocks of 4 beats, the controller without known
 #    zero;
@@ -39,6 +44,15 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=3 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GSAME_MCLK=1 -GDW=1600 -GMW=200 -Mdir %t/k3 %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/k3.log 2>&1
 # RUN: %t/k3/Vtb +verilator+seed+10 +hi=1 | FileCheck %s
 # RUN: %t/k3/Vtb +verilator+seed+11 +hi=200 +stall=25 +resets=2 +ztoggle=2 | FileCheck %s
+# RUN: %t/k3/Vtb +lat | FileCheck %s --check-prefix=LAT0
+# RUN: %t/k3/Vtb +lat +maxrd=19 | FileCheck %s --check-prefix=SLOWRD
+# RUN: %t/k3/Vtb +lat +maxwr=27 | FileCheck %s --check-prefix=SLOWWR
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=3 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GSAME_MCLK=1 -GLANE_SAME_CLOCK=1 -GDW=1600 -GMW=200 -Mdir %t/k3s %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/k3s.log 2>&1
+# RUN: %t/k3s/Vtb +verilator+seed+10 +hi=1 | FileCheck %s
+# RUN: %t/k3s/Vtb +verilator+seed+11 +hi=200 +stall=25 +resets=2 +ztoggle=2 | FileCheck %s
+# RUN: %t/k3s/Vtb +verilator+seed+12 +hi=40 +stall=60 +resets=3 | FileCheck %s
+# RUN: %t/k3s/Vtb +verilator+seed+13 +hi=5 +stall=10 +full +ztoggle=1 | FileCheck %s
+# RUN: %t/k3s/Vtb +lat +maxrd=19 +maxwr=27 | FileCheck %s --check-prefix=LAT1
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=2 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GKNOWN_ZERO=0 -Mdir %t/a2nz %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/a2nz.log 2>&1
 # RUN: %t/a2nz/Vtb +verilator+seed+9 +hi=60 +resets=2 +ztoggle=2 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=3 -GDW=1600 -GMW=200 -Mdir %t/s3m %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/s3m.log 2>&1
@@ -51,8 +65,18 @@
 # RUN: %t/r0/Vtb +verilator+seed+12 +hi=60 +stall=20 +narrow | FileCheck %s --check-prefix=ROT0
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_vport_ctl -GLANES=3 -GLANE_ASYNC=1 -GLANE_FIXED=1 -GDW=1600 -GMW=200 %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/lint.log 2>&1
 # RUN: FileCheck %s --check-prefix=LINT < %t/lint.log
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_vport_ctl -GLANES=3 -GLANE_ASYNC=1 -GLANE_SAME_CLOCK=1 -GLANE_FIXED=1 -GDW=1600 -GMW=200 %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/lints.log 2>&1
+# RUN: FileCheck %s --check-prefix=LINT < %t/lints.log
 # CHECK-NOT: FAIL
 # CHECK: PASS
+# LAT0-NOT: FAIL
+# LAT0: lat: cold read 23 host cycles, read after write 35
+# LAT0: PASS
+# LAT1-NOT: FAIL
+# LAT1: lat: cold read 19 host cycles, read after write 27
+# LAT1: PASS
+# SLOWRD: FAIL: cold read above 19 host cycles
+# SLOWWR: FAIL: read after write above 27 host cycles
 # GUARD: 3 lanes of 16384 bytes pass the image's 32768
 # ROT0: lane AR beats: {{[0-9]+}} 0 0 0 (rotate 0)
 # ROT0: FAIL: lane 1 took 0 of

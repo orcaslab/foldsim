@@ -57,6 +57,8 @@
 // with KNOWN_ZERO at a reset with `zero`, as the one port does); else slices of the placed region, lane l at base + l x the
 // lane's bytes (the host clears them with the region). LANE_ASYNC: the lanes'
 // AXI side in m_clk at 256 bits (foldsim_vport ASYNC), else 512 bits in clk.
+// LANE_SAME_CLOCK (LANE_ASYNC with m_clk tied to clk): the lanes cross without
+// synchronizers (foldsim_vport SAME_CLOCK).
 // LANES 0: the one master m_* (the lanes' ports unused).
 //
 // `moving` is high from `move` until the drain ends; the new base takes
@@ -108,6 +110,7 @@ module foldsim_vport_ctl #(
     // Lanes (above): 0 for the one master m_*.
     parameter LANES          = 0,
     parameter LANE_ASYNC     = 0,
+    parameter LANE_SAME_CLOCK = 0,
     parameter LANE_FIXED     = 0,
     parameter [64*64-1:0] LANE_BASE = '0,
     // (Lanes) Rotate each row's lanes by its index (above); 0: beat b on lane b mod N.
@@ -598,7 +601,7 @@ module foldsim_vport_ctl #(
                 .DW(LDB), .MW(LMW), .TW(1), .OW(LOW), .QUEUE(QUEUE), .OUTSTANDING(OUTSTANDING),
                 .WRITES_OUT(WRITES_OUT), .AXI_RD_OUT(0), .AXI_WR_OUT(0), .MAX_BURST(1),
                 .ZERO_FILL((KNOWN_ZERO != 0 || LANE_FIXED != 0) ? 1 : 0), .HZ(HZL), .KS(LKS), .NEED_IN(1),
-                .ASYNC(LANE_ASYNC), .BASE_ALIGNED(LANE_FIXED), .OWN_FILL(LANE_FIXED), .RESET_FILL(KNOWN_ZERO)
+                .ASYNC(LANE_ASYNC), .SAME_CLOCK(LANE_SAME_CLOCK), .BASE_ALIGNED(LANE_FIXED), .OWN_FILL(LANE_FIXED), .RESET_FILL(KNOWN_ZERO)
             ) port (
                 .clk(clk), .reset(reset),
                 .rd_valid(lr[l]), .rd_addr(roff), .rd_len(rlen), .rd_tag(1'b0), .rd_fence(4'd0),

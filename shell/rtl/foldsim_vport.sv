@@ -97,6 +97,9 @@
 // are read there half a beat at a time (the queue is the clock crossing), the
 // read beats cross in a FIFO, requests in small FIFOs, B's and the queue's
 // release as Gray counters. Without ASYNC the AXI side is 512 bits in clk.
+// SAME_CLOCK (ASYNC with m_clk tied to clk, the 256-bit side in the host's
+// clock): the crossings' pointers and counts are read as they are, a cycle
+// after they change, not through the two synchronizer flops (three).
 // Nothing on the AXI side is reset (a kernel reset carries every AXI
 // transaction to its end); FPGA registers start at zero.
 module foldsim_vport #(
@@ -142,6 +145,9 @@ module foldsim_vport #(
     parameter COPY         = 0,
     // AXI side in m_clk at 256 bits.
     parameter ASYNC        = 0,
+    // (ASYNC) m_clk is clk: the crossings' pointers and counts are taken as
+    // they are, without the two flops.
+    parameter SAME_CLOCK   = 0,
     // `base` is aligned to the region's span (2^(OW+6) bytes): addresses
     // are base's high bits and the offset, no adder.
     parameter BASE_ALIGNED = 0,
@@ -980,7 +986,7 @@ module foldsim_vport #(
         wire               v;
         wire [OW+BLW-1:0]  d;
         wire               take = v && (!m_arvalid || m_arready);
-        foldsim_vport_fifo #(.W(OW + BLW), .LOG(LOGA)) q (
+        foldsim_vport_fifo #(.W(OW + BLW), .LOG(LOGA), .SAME_CLOCK(SAME_CLOCK)) q (
             .w_clk(clk), .w_valid(ar_go), .w_ready(ar_rdy), .w_data({h_addr, h_blen}),
             .r_clk(m_clk), .r_valid(v), .r_ready(take), .r_data(d));
         always @(posedge m_clk) begin
@@ -1014,7 +1020,7 @@ module foldsim_vport #(
                 r_half <= !r_half;
                 if (!r_half) r_lo <= m_rdata[255:0];
             end
-        foldsim_vport_fifo #(.W(513), .LOG(LOGR)) q (
+        foldsim_vport_fifo #(.W(513), .LOG(LOGR), .SAME_CLOCK(SAME_CLOCK)) q (
             .w_clk(m_clk), .w_valid(m_rvalid && r_half), .w_ready(room), .w_data({m_rlast, m_rdata[255:0], r_lo}),
             .r_clk(clk), .r_valid(rb_valid), .r_ready(rb_ready), .r_data({rb_last, rb_data}));
 `ifdef SIMULATION
@@ -1035,7 +1041,7 @@ module foldsim_vport #(
         /* verilator lint_off UNUSEDSIGNAL */
         wire [CRW-1:0] mine;
         /* verilator lint_on UNUSEDSIGNAL */
-        foldsim_vport_gcnt #(.N(CRW)) c (.a_clk(m_clk), .inc(m_bvalid), .a_cnt(mine), .b_clk(clk), .b_cnt(got));
+        foldsim_vport_gcnt #(.N(CRW), .SAME_CLOCK(SAME_CLOCK)) c (.a_clk(m_clk), .inc(m_bvalid), .a_cnt(mine), .b_clk(clk), .b_cnt(got));
         assign b_ev = got != seen;
         always @(posedge clk) if (b_ev) seen <= seen + 1'b1;
 `ifdef SIMULATION
@@ -1066,7 +1072,7 @@ module foldsim_vport #(
     wire              aw_can      = !m_awvalid || m_awready;
     wire              aw_take, s_take;
     if (ASYNC != 0) begin : g_d_async
-        foldsim_vport_fifo #(.W(DFW), .LOG(LOGA)) q (
+        foldsim_vport_fifo #(.W(DFW), .LOG(LOGA), .SAME_CLOCK(SAME_CLOCK)) q (
             .w_clk(clk), .w_valid(d_push), .w_ready(aw_rdy), .w_data(d_data),
             .r_clk(m_clk), .r_valid(dv), .r_ready(d_pop), .r_data(dd));
         assign aw_take = dv && !d_aw && aw_can;
@@ -1226,7 +1232,7 @@ module foldsim_vport #(
         assign cb_d = cb_mem[cb_r[CBL-1:0]];
         wire cb_inc = s_beat_end && s_cp;
         if (ASYNC != 0) begin : g_cba
-            foldsim_vport_gcnt #(.N(CBL + 1)) c (.a_clk(m_clk), .inc(cb_inc), .a_cnt(cb_r), .b_clk(clk), .b_cnt(cb_rc));
+            foldsim_vport_gcnt #(.N(CBL + 1), .SAME_CLOCK(SAME_CLOCK)) c (.a_clk(m_clk), .inc(cb_inc), .a_cnt(cb_r), .b_clk(clk), .b_cnt(cb_rc));
         end else begin : g_cbs
             reg [CBL:0] r;
             always @(posedge clk) r <= r + (CBL+1)'(cb_inc);
@@ -1293,7 +1299,7 @@ module foldsim_vport #(
     // The release pointer (rows read), read in clk.
     if (ASYNC != 0) begin : g_rel_async
         assign rs_inc = 1'b0;
-        foldsim_vport_gcnt #(.N(QW + 1)) c (.a_clk(m_clk), .inc(s_inc), .a_cnt(s_rp), .b_clk(clk), .b_cnt(w_rel));
+        foldsim_vport_gcnt #(.N(QW + 1), .SAME_CLOCK(SAME_CLOCK)) c (.a_clk(m_clk), .inc(s_inc), .a_cnt(s_rp), .b_clk(clk), .b_cnt(w_rel));
     end else begin : g_rel_sync
         reg [QW:0] rp;
         // (RS: a row is released as the streamer takes it into its register;
@@ -1357,9 +1363,15 @@ endmodule
 // A FIFO across two clocks: distributed RAM written in w_clk, read
 // asynchronously into a register in r_clk, Gray pointers through two flops.
 // First-word fall-through. Not reset: both sides start empty at power-up.
+// SAME_CLOCK (r_clk is w_clk): each side reads the other's Gray pointer as it
+// is, not through the flops: a word is at the output the cycle after its
+// push (not three after), a slot free the cycle after its pop. Full and
+// empty are then exact (they compare registers of the one clock); the two
+// sides still meet only in registers (the pointers and the memory).
 module foldsim_vport_fifo #(
-    parameter W   = 32,
-    parameter LOG = 3
+    parameter W          = 32,
+    parameter LOG        = 3,
+    parameter SAME_CLOCK = 0
 ) (
     input  wire          w_clk,
     input  wire          w_valid,
@@ -1373,12 +1385,17 @@ module foldsim_vport_fifo #(
     localparam N = 1 << LOG;
     reg  [W-1:0] mem [N];
     reg  [LOG:0] wp, wg, rp, rg;
+    /* verilator lint_off UNUSEDSIGNAL */
     (* ASYNC_REG = "TRUE" *) reg [LOG:0] wg_r1, wg_r2;
     (* ASYNC_REG = "TRUE" *) reg [LOG:0] rg_w1, rg_w2;
+    /* verilator lint_on UNUSEDSIGNAL */
+    // The other side's pointer, as each side sees it.
+    wire [LOG:0] rg_w = (SAME_CLOCK != 0) ? rg : rg_w2;
+    wire [LOG:0] wg_r = (SAME_CLOCK != 0) ? wg : wg_r2;
     function automatic [LOG:0] gray(input [LOG:0] b);
         gray = b ^ (b >> 1);
     endfunction
-    assign w_ready = !(wg == {~rg_w2[LOG:LOG-1], rg_w2[LOG-2:0]});
+    assign w_ready = !(wg == {~rg_w[LOG:LOG-1], rg_w[LOG-2:0]});
     wire push = w_valid && w_ready;
     always @(posedge w_clk) begin
         if (push) begin
@@ -1386,12 +1403,14 @@ module foldsim_vport_fifo #(
             wp <= wp + 1'b1;
             wg <= gray(wp + 1'b1);
         end
-        rg_w1 <= rg; rg_w2 <= rg_w1;
     end
-    wire empty = (rg == wg_r2);
+    if (SAME_CLOCK == 0) begin : g_sync
+        always @(posedge w_clk) begin rg_w1 <= rg; rg_w2 <= rg_w1; end
+        always @(posedge r_clk) begin wg_r1 <= wg; wg_r2 <= wg_r1; end
+    end
+    wire empty = (rg == wg_r);
     wire load  = !empty && (!r_valid || r_ready);
     always @(posedge r_clk) begin
-        wg_r1 <= wg; wg_r2 <= wg_r1;
         if (load) begin
             r_data  <= mem[rp[LOG-1:0]];
             rp      <= rp + 1'b1;
@@ -1410,25 +1429,32 @@ endmodule
 
 // A counter in a_clk (incremented by `inc`), read in b_clk through a Gray
 // register and two flops. Not reset: both sides start at zero.
+// SAME_CLOCK (b_clk is a_clk): the count itself, the cycle after `inc`.
 module foldsim_vport_gcnt #(
-    parameter N = 6
+    parameter N          = 6,
+    parameter SAME_CLOCK = 0
 ) (
     input  wire          a_clk,
     input  wire          inc,
     output reg  [N-1:0]  a_cnt,
-    input  wire          b_clk,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire          b_clk,                // (unused with SAME_CLOCK)
+    /* verilator lint_on UNUSEDSIGNAL */
     output wire [N-1:0]  b_cnt
 );
+    /* verilator lint_off UNUSEDSIGNAL */
     reg  [N-1:0] g;
     (* ASYNC_REG = "TRUE" *) reg [N-1:0] g1, g2;
+    /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge a_clk)
-        if (inc) begin
-            a_cnt <= a_cnt + 1'b1;
-            g     <= (a_cnt + 1'b1) ^ ((a_cnt + 1'b1) >> 1);
-        end
-    always @(posedge b_clk) begin g1 <= g; g2 <= g1; end
+        if (inc) a_cnt <= a_cnt + 1'b1;
+    if (SAME_CLOCK == 0) begin : g_sync
+        always @(posedge a_clk)
+            if (inc) g <= (a_cnt + 1'b1) ^ ((a_cnt + 1'b1) >> 1);
+        always @(posedge b_clk) begin g1 <= g; g2 <= g1; end
+    end
     for (genvar i = 0; i < N; i++) begin : g_bin
-        assign b_cnt[i] = ^g2[N-1:i];
+        assign b_cnt[i] = (SAME_CLOCK != 0) ? a_cnt[i] : ^g2[N-1:i];
     end
 `ifdef SIMULATION
     initial begin a_cnt = '0; g = '0; g1 = '0; g2 = '0; end

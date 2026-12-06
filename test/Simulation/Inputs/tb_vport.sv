@@ -28,7 +28,8 @@
 // 3 * 2^FS host cycles before, the least distance class 2 covers.
 //
 // Version 2 of the port: ASYNC (the AXI side in its own clock, +sp=/+mp= the
-// two half periods in ps: any ratio, 256-bit beats), bursts (MAX_BURST, with
+// two half periods in ps: any ratio, 256-bit beats; SAME_CLOCK: in the host
+// clock itself, the port's crossings without synchronizers), bursts (MAX_BURST, with
 // AXI_RD_OUT / AXI_WR_OUT transactions in flight: checked never exceeded;
 // +seq=P percent of the requests sweep the instances so that rows follow
 // each other in memory; +merge=1 fails unless fewer ARs than reads reached
@@ -42,7 +43,7 @@
 `timescale 1ps/1ps
 module tb;
     parameter IW = 3, AW = 4, DW = 1040, QUEUE = 16, OUTSTANDING = 16, WRITES_OUT = 8, CYCLES = 30000, FS = 4, HZ = 0;
-    parameter ASYNC = 0, COPY = 0, MAX_BURST = 1, AXI_RD_OUT = 0, AXI_WR_OUT = 0, BASE_ALIGNED = 0, NEED_IN = 0;
+    parameter ASYNC = 0, COPY = 0, MAX_BURST = 1, AXI_RD_OUT = 0, AXI_WR_OUT = 0, BASE_ALIGNED = 0, NEED_IN = 0, SAME_CLOCK = 0;
     localparam INST = 1 << IW, ROWS = 1 << AW, MW = DW / 8;
     localparam BEATS = (DW + 511) / 512, LW = (BEATS > 1) ? $clog2(BEATS) : 1;
     // A row's slot in memory: a power of two beats (rows never cross a 4 KiB page).
@@ -62,7 +63,8 @@ module tb;
     end
     always #(sp) clk = ~clk;
     always #(mp) m_clk = ~m_clk;
-    wire aclk = ASYNC ? m_clk : clk;
+    wire mclk = (SAME_CLOCK != 0) ? clk : m_clk;
+    wire aclk = ASYNC ? mclk : clk;
 
     reg rd_valid = 0, wr_valid = 0, wr_pair = 0, rd_copy = 0, rd_after = 0, rd_new = 0;
     reg [OW-1:0] rd_addr = 0, wr_addr = 0, rd_copy_addr = 0;
@@ -89,14 +91,15 @@ module tb;
 
     foldsim_vport #(.DW(DW), .MW(MW), .TW(TW), .OW(OW), .QUEUE(QUEUE), .OUTSTANDING(OUTSTANDING),
         .WRITES_OUT(WRITES_OUT), .AXI_RD_OUT(AXI_RD_OUT), .AXI_WR_OUT(AXI_WR_OUT), .MAX_BURST(MAX_BURST),
-        .FCLASSES(16), .FS(FS), .HZ(HZ), .COPY(COPY), .ASYNC(ASYNC), .BASE_ALIGNED(BASE_ALIGNED), .NEED_IN(NEED_IN)) dut (
+        .FCLASSES(16), .FS(FS), .HZ(HZ), .COPY(COPY), .ASYNC(ASYNC), .SAME_CLOCK(SAME_CLOCK), .BASE_ALIGNED(BASE_ALIGNED),
+        .NEED_IN(NEED_IN)) dut (
         .clk(clk), .reset(reset),
         .rd_valid(rd_valid), .rd_addr(rd_addr), .rd_len(rd_len), .rd_tag(rd_tag), .rd_fence(rd_fence), .rd_new(rd_new),
         .rd_copy(rd_copy), .rd_copy_addr(rd_copy_addr), .rd_after_copies(rd_after),
         .wr_valid(wr_valid), .wr_addr(wr_addr), .wr_len(wr_len), .wr_pair(wr_pair), .wr_data(wr_data), .wr_mask(wr_mask),
         .rsp_valid(rsp_valid), .rsp_tag(rsp_tag), .rsp_beat(rsp_beat), .rsp_last(rsp_last), .rsp_copied(rsp_copied),
         .rsp_data(rsp_data), .rd_free(rd_free), .wr_free(wr_free), .base(BASE), .bytes(BYTES), .zero(zero),
-        .move(1'b0), .busy(busy), .stat(stat), .rd_need(rd_need), .w_count(w_count), .m_clk(m_clk),
+        .move(1'b0), .busy(busy), .stat(stat), .rd_need(rd_need), .w_count(w_count), .m_clk(mclk),
         .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awaddr(m_awaddr), .m_awlen(m_awlen),
         .m_wvalid(m_wvalid), .m_wready(m_wready), .m_wdata(m_wdata), .m_wstrb(m_wstrb), .m_wlast(m_wlast),
         .m_bvalid(m_bvalid), .m_bready(m_bready), .m_arvalid(m_arvalid), .m_arready(m_arready),

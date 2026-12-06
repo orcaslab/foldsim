@@ -88,10 +88,11 @@ module foldsim_vmem_pool #(
     parameter VPORT          = 0,
     parameter longint BYTES  = 0,
     // (VPORT) The controller's rows striped over LANES masters l_*
-    // (foldsim_vport_ctl LANES, LANE_ASYNC, LANE_FIXED, LANE_BASE, RCAP); 0:
+    // (foldsim_vport_ctl LANES, LANE_ASYNC, LANE_SAME_CLOCK, LANE_FIXED, LANE_BASE, RCAP); 0:
     // the one master m_*.
     parameter LANES          = 0,
     parameter LANE_ASYNC     = 0,
+    parameter LANE_SAME_CLOCK = 0,
     parameter LANE_FIXED     = 0,
     parameter [64*64-1:0] LANE_BASE = '0,
     parameter RCAP           = 64,
@@ -477,6 +478,7 @@ module foldsim_vmem_pool #(
         .VAR_LEN        (1),
         .LANES          (LANES),
         .LANE_ASYNC     (LANE_ASYNC),
+        .LANE_SAME_CLOCK (LANE_SAME_CLOCK),
         .LANE_FIXED     (LANE_FIXED),
         .LANE_BASE      (LANE_BASE),
         .RCAP           (RCAP)

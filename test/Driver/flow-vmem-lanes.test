@@ -61,6 +61,10 @@
 # KTOP: .s_araddr ({fs_axi_hbm_0_araddr[63:12] + mwin_h0[63:12], fs_axi_hbm_0_araddr[11:0]}),
 # KTOP: localparam MWIN_N = DRN_MEM + DRN_VM + DRN_PR + (MWIN_HWIN ? DRN_HBM : 0);
 # KTOP: .LANES (VG0_LN),
+# (One clock on both sides of the lanes: they cross without synchronizers.)
+# RUN: grep -c '^localparam VMEM_LANE_SAME_CLOCK = 1;' %t/k.sv | FileCheck %s --check-prefix=SAMECLK
+# RUN: grep -c '^\.LANE_SAME_CLOCK (VMEM_LANE_SAME_CLOCK),' %t/k.sv | FileCheck %s --check-prefix=SAMECLK
+# SAMECLK: {{^[1-9]}}
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/k.f > %t/k.lint 2>&1
 # RUN: grep -E '^%%(Warning|Error)' %t/k.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
 # LINT: %Warning-DECLFILENAME: Filename 'foldsim_token'
@@ -86,6 +90,7 @@
 # STOP: input wire hbm_clk,
 # STOP: output wire [256-1:0] m_axi_hbm_0_wdata
 # STOP: wire [63:0] mwin_h0 = 64'd0;
+# RUN: grep -c '^localparam VMEM_LANE_SAME_CLOCK = 0;' %t/s.sv | FileCheck %s --check-prefix=SAMECLK
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/s.f > %t/s.lint 2>&1
 # RUN: grep -E '^%%(Warning|Error)' %t/s.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
 #

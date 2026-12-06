@@ -668,8 +668,10 @@ narrow requests spread over the lanes. Each lane is its own
 vector, lane *l* at bits *l*·64) that the lane zero-fills itself after reset.
 `LANE_FIXED` = 0 places lane *l* at `base` + *l*·span in the controller's
 region. `LANE_ASYNC` = 1 puts each lane's AXI side at 256 bits in `m_clk`
-(`hbm_clk`, or `ap_clk` itself with `FOLDSIM_HBM_KCLK`: the crossing logic is
-correct with one clock); otherwise 512 bits in `clk`. The module is card-neutral:
+(`hbm_clk`, or `ap_clk` itself with `FOLDSIM_HBM_KCLK`; the AFU then sets
+`LANE_SAME_CLOCK`, `foldsim_vport`'s `SAME_CLOCK`, and the lane's request and
+beat FIFOs and its B and release counts cross without their two synchronizer
+flops, two host cycles less each); otherwise 512 bits in `clk`. The module is card-neutral:
 the flow binds its masters to channels. `foldsim_vmem_pool` passes lanes
 through.
 

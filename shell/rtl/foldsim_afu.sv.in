@@ -49,16 +49,19 @@
 // bits in ap_clk and no hbm_clk: the linker's interconnect crosses to the HBM
 // port's clock but not its width (the SLASH linker's root SmartConnect is 256
 // bits on both sides; a 512-bit master's 64-byte beats hang the 256-bit port).
-// The masters keep their crossing logic (ASYNC), here with one clock on both
-// sides: correct, a few cycles longer.
+// The masters keep their 256-bit side (ASYNC), here with one clock on both
+// sides: the lanes and the direct static ports then cross without the
+// synchronizers (FOLDSIM_HBM_SAME_CLOCK: foldsim_vport SAME_CLOCK).
 `ifdef FOLDSIM_HBM_KCLK
 `define FOLDSIM_HBM_CLK ap_clk
 `define FOLDSIM_HBM_DW  256
 `define FOLDSIM_HBM_ASYNC 1
+`define FOLDSIM_HBM_SAME_CLOCK 1
 `else
 `define FOLDSIM_HBM_CLK hbm_clk
 `define FOLDSIM_HBM_DW  256
 `define FOLDSIM_HBM_ASYNC 1
+`define FOLDSIM_HBM_SAME_CLOCK 0
 `endif
 // The region the runtime places: the virtual memories', and the static ports'
 // on their masters.
@@ -1199,10 +1202,15 @@ module foldsim_afu #(
 `define FOLDSIM_VMEM_LN(g) (`FOLDSIM_VMEM_G``g``_LANES)
 `define FOLDSIM_VMEM_LB(g) `FOLDSIM_VMEM_G``g``_LANE_BASES
     localparam VMEM_LANE_ASYNC = `FOLDSIM_HBM_ASYNC, VMEM_LANE_FIXED = 1, VMEM_LAXW = `FOLDSIM_HBM_DW;
+`ifdef FOLDSIM_HBM_DIRECT
+    localparam VMEM_LANE_SAME_CLOCK = `FOLDSIM_HBM_SAME_CLOCK;
+`else
+    localparam VMEM_LANE_SAME_CLOCK = 0;
+`endif
 `else
 `define FOLDSIM_VMEM_LN(g) 0
 `define FOLDSIM_VMEM_LB(g) 4096'd0
-    localparam VMEM_LANE_ASYNC = 0, VMEM_LANE_FIXED = 0, VMEM_LAXW = 512;
+    localparam VMEM_LANE_ASYNC = 0, VMEM_LANE_FIXED = 0, VMEM_LAXW = 512, VMEM_LANE_SAME_CLOCK = 0;
 `endif
 `ifdef FOLDSIM_HBM_DIRECT
 `define FOLDSIM_VMEM_LCLK `FOLDSIM_HBM_CLK
@@ -1288,6 +1296,7 @@ module foldsim_afu #(
             .ROW_BYTES      (`FOLDSIM_VMEM_RB(g)), \
             .LANES          (VG``g``_LN), \
             .LANE_ASYNC     (VMEM_LANE_ASYNC), \
+            .LANE_SAME_CLOCK (VMEM_LANE_SAME_CLOCK), \
             .LANE_FIXED     (VMEM_LANE_FIXED), \
             .LANE_BASE      (`FOLDSIM_VMEM_LB(g)), \
             .RCAP           (VMEM_OUTSTANDING) \
@@ -1393,6 +1402,7 @@ module foldsim_afu #(
             .BYTES          (`FOLDSIM_VMEM_GBYTES(g)), \
             .LANES          (VG``g``_LN), \
             .LANE_ASYNC     (VMEM_LANE_ASYNC), \
+            .LANE_SAME_CLOCK (VMEM_LANE_SAME_CLOCK), \
             .LANE_FIXED     (VMEM_LANE_FIXED), \
             .LANE_BASE      (`FOLDSIM_VMEM_LB(g)), \
             .RCAP           (VMEM_OUTSTANDING) \
@@ -1974,6 +1984,7 @@ module foldsim_afu #(
     wire [VPORTS-1:0] vp_busy;
 `ifdef FOLDSIM_VPORT_DIRECT
     localparam VP_ASYNC = `FOLDSIM_HBM_ASYNC, VP_ALIGNED = 1, VP_BURST = 8, VP_RD_OUT = 16, VP_WR_OUT = 16, VP_WRITES = 64, VP_OUT = 128;
+    localparam VP_SAME_CLOCK = `FOLDSIM_HBM_SAME_CLOCK;
 `define FOLDSIM_VP_AXI(p, s) fs_axi_hbm_``p``_``s
 `define FOLDSIM_VP_BASE(p) `FOLDSIM_VPORT``p``_ADDR
 `define FOLDSIM_VP_MCLK `FOLDSIM_HBM_CLK
@@ -1981,6 +1992,7 @@ module foldsim_afu #(
 `else
     localparam VP_ASYNC = 0, VP_ALIGNED = 0, VP_BURST = 1, VP_RD_OUT = 0, VP_WR_OUT = 0, VP_WRITES = VPORT_MEM_OUTSTANDING,
                VP_OUT = VPORT_MEM_OUTSTANDING;
+    localparam VP_SAME_CLOCK = 0;
 `define FOLDSIM_VP_AXI(p, s) vmc_``s[VMEM_MEMS + p]
 `define FOLDSIM_VP_BASE(p) vp``p``_base
 `define FOLDSIM_VP_MCLK ap_clk
@@ -2033,6 +2045,7 @@ module foldsim_afu #(
             .COPY         (`FOLDSIM_VPORT``p``_COPY), \
             .ZERO_FILL    (`FOLDSIM_VPORT``p``_ZERO), \
             .ASYNC        (VP_ASYNC), \
+            .SAME_CLOCK   (VP_SAME_CLOCK), \
             .BASE_ALIGNED (VP_ALIGNED) \
         ) vport``p ( \
             .clk (ap_clk), .reset (reset), \
