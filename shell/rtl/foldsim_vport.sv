@@ -1309,13 +1309,17 @@ module foldsim_vport #(
 `endif
     end
 
-`ifdef SIMULATION
-    // Power-up state (the FPGA's registers start at 0; draining from the start).
+    // Power-up state: the FPGA's registers start at 0 (in simulation, draining
+    // from the start). Given to synthesis too, as the INIT values: a register
+    // Vivado builds with a synchronous set (FDSE: m_awvalid, s_busy) and no
+    // initial value is otherwise INIT 1 -- an AW and a W beat at configuration
+    // that no push owned, whose B wrapped bq_cnt below zero (a U55C lane image
+    // whose drain then never ended).
     initial begin
         rq_head = '0; rq_tail = '0; wq_head = '0; wq_tail = '0;
         w_taken = '0; w_done = '0; w_inflight = '0; r_in = '0; r_done = '0; stale = '0;
-        c_in = '0; c_done = '0; epoch = '0; tick = '0; ring_at = '0; draining = 1'b1; fill_go = 1'b0;
-        clean = 1'b0; z_q = 1'b0; z_fill = 1'b0; base_q = '0; base_hi1 = (64-AL)'(1); fill_at = '0; fill_left = '0;
+        c_in = '0; c_done = '0; epoch = '0; tick = '0; ring_at = '0; draining = 1'b0; fill_go = 1'b0;
+        clean = 1'b0; z_q = 1'b0; z_fill = 1'b0; base_q = '0; base_hi1 = '0; fill_at = '0; fill_left = '0;
         r_end = '0; w_end = '0; w_end_ok = 1'b0;
         p_valid = 1'b0; h_valid = 1'b0; p_ok = 1'b0; h_ok = 1'b0; r_room = 1'b0; of_room = 1'b0;
         pw_valid = 1'b0; g_valid = 1'b0; pw_ok = 1'b0; g_ok = 1'b0; g_okd = 1'b0; w_room = 1'b0;
@@ -1326,7 +1330,11 @@ module foldsim_vport #(
         rd_free = '0; wr_free = '0;
         d_aw = 1'b0; d_w = 1'b0; s_busy = 1'b0; s_left = '0; s_rb = '0; s_half = 1'b0;
         s_fill = 1'b0; s_nostrb = 1'b0; s_cp = 1'b0;
+`ifdef SIMULATION
+        draining = 1'b1; base_hi1 = (64-AL)'(1);
+`endif
     end
+`ifdef SIMULATION
     // Without bursts the in-flight table holds the reads on AXI: the credit fits it.
     initial if (MB == 0 && RDB > OFD) $error("foldsim_vport: %0d reads on AXI, %0d in-flight entries", RDB, OFD);
     // The contract's preconditions.
