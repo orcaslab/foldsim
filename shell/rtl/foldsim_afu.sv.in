@@ -566,14 +566,22 @@ module foldsim_afu #(
     // stride apart, region master j's (window DRN_MEM + j) at
     // FOLDSIM_MEM_WINDOW_FIRST + j strides, so that each master's part of
     // the region is in memory of its own (an HBM pseudo-channel each) under
-    // a host that never writes the windows. Every other master's stays zero.
+    // a host that never writes the windows. Every other master's stays zero,
+    // and so does a region master's whose bit of FOLDSIM_MEM_WINDOW_MASTERS
+    // is clear (bit j: one whose controllers read rows the host cleared).
 `ifdef FOLDSIM_MEM_WINDOW_STRIDE
-    function automatic [64*`FOLDSIM_MWIN_MAX-1:0] mwin_default(input [63:0] first, input [63:0] stride);
+`ifndef FOLDSIM_MEM_WINDOW_MASTERS
+`define FOLDSIM_MEM_WINDOW_MASTERS 32'hffff_ffff
+`endif
+    function automatic [64*`FOLDSIM_MWIN_MAX-1:0] mwin_default(input [63:0] first, input [63:0] stride,
+                                                              input [31:0] on);
         mwin_default = '0;
         for (int j = 0; j < DRN_VM && DRN_MEM + j < `FOLDSIM_MWIN_MAX; ++j)
-            mwin_default[64 * (DRN_MEM + j) +: 64] = first + 64'(j) * stride;
+            if (on[j])
+                mwin_default[64 * (DRN_MEM + j) +: 64] = first + 64'(j) * stride;
     endfunction
-    localparam [64*`FOLDSIM_MWIN_MAX-1:0] MWIN_DEFAULT = mwin_default(`FOLDSIM_MEM_WINDOW_FIRST, `FOLDSIM_MEM_WINDOW_STRIDE);
+    localparam [64*`FOLDSIM_MWIN_MAX-1:0] MWIN_DEFAULT = mwin_default(`FOLDSIM_MEM_WINDOW_FIRST, `FOLDSIM_MEM_WINDOW_STRIDE,
+                                                                     `FOLDSIM_MEM_WINDOW_MASTERS);
 `else
     localparam [64*`FOLDSIM_MWIN_MAX-1:0] MWIN_DEFAULT = '0;
 `endif

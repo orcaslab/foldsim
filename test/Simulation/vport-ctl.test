@@ -20,6 +20,28 @@
 # RUN: %t/narrow/Vtb +verilator+seed+5 +hi=300 +stall=40 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GRDW_READ_FIRST=0 -GDW=600 -GMW=75 -Mdir %t/wf %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/wf.log 2>&1
 # RUN: %t/wf/Vtb +verilator+seed+7 +hi=200 +stall=20 | FileCheck %s
+# Memory the host never cleared (+stale: a line never written reads garbage, as
+# under a window the host knows nothing of): a row's first write is whole, the
+# bytes its mask leaves out zeros, so no answer has a stale byte; rows of three
+# beats with byte enables, of 32 bits in a 64-byte row, write-first, resets (a
+# later one sweeps the bits: the rows written before it are stale again). The
+# controller with the first write's mask passed on as it came answers stale
+# bytes (MUT).
+# RUN: %t/kz/Vtb +verilator+seed+3 +hi=60 +stall=20 +stale | FileCheck %s
+# RUN: %t/kz/Vtb +verilator+seed+23 +hi=600 +stale | FileCheck %s
+# RUN: %t/kz/Vtb +verilator+seed+24 +hi=100 +stall=10 +resets=3 +stale | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GKNOWN_ZERO=1 -GDW=32 -GMW=4 -Mdir %t/kzn %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/kzn.log 2>&1
+# RUN: %t/kzn/Vtb +verilator+seed+25 +hi=300 +stall=40 +stale | FileCheck %s
+# RUN: %t/kzn/Vtb +verilator+seed+26 +hi=60 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GKNOWN_ZERO=1 -GRDW_READ_FIRST=0 -GDW=600 -GMW=75 -Mdir %t/kzw %S/Inputs/tb_vmem_ctl.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/kzw.log 2>&1
+# RUN: %t/kzw/Vtb +verilator+seed+27 +hi=200 +stall=20 +stale | FileCheck %s
+# RUN: %t/kzw/Vtb +verilator+seed+28 +hi=100 +stall=10 +resets=2 +stale | FileCheck %s
+# RUN: sed 's/q2_wmask | {MW{w_whole}}/q2_wmask/' %S/../../shell/rtl/foldsim_vport_ctl.sv > %t/mut_ctl.sv
+# RUN: not cmp -s %t/mut_ctl.sv %S/../../shell/rtl/foldsim_vport_ctl.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GKNOWN_ZERO=1 -GMW=130 -Mdir %t/mut %S/Inputs/tb_vmem_ctl.sv %t/mut_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/mut.log 2>&1
+# RUN: %t/mut/Vtb +verilator+seed+3 +hi=60 +stall=20 | FileCheck %s
+# RUN: %t/mut/Vtb +verilator+seed+3 +hi=60 +stall=20 +stale | FileCheck %s --check-prefix=MUT
+# RUN: %t/mut/Vtb +verilator+seed+24 +hi=100 +stall=10 +resets=3 +stale | FileCheck %s --check-prefix=MUT
 # Resets with requests in flight: known-zero rows read zero after each (the
 # first reset finds the image clean: no fill; later ones fill), without
 # known-zero rows memory keeps them; pre-reset reads are never answered.
@@ -55,3 +77,5 @@
 # CHECK-NOT: %Error
 # CHECK: {{[0-9]+}} reads ({{[0-9]+}} answered), {{[0-9]+}} writes
 # CHECK: PASS
+# MUT: FAIL: instance {{[0-9]+}} answered
+# MUT: FAILED: {{[1-9]}}

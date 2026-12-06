@@ -315,6 +315,7 @@ as on the card, where the host never clears the direct apertures.
 | `FOLDSIM_EMUL_STALL_FROM` | Stress only masters from this index up. |
 | `FOLDSIM_EMUL_SEED` | The stress's random seed (default 1). |
 | `FOLDSIM_EMUL_HBM_ZERO` | 1: direct HBM never written reads as zero instead of garbage. |
+| `FOLDSIM_EMUL_MEM_GARBAGE` | 1: device memory never written reads as garbage instead of zero, for the masters `m_axi_mem_<i>` and the host. Only what the host cleared or the kernel wrote is then defined: the model for masters behind windows the host does not clear. |
 | `FOLDSIM_EMUL_TRACE` | File: which classes finish a thread, one byte per kernel cycle. |
 | `FOLDSIM_EMUL_AXI_TRACE` | File: one line per AXI request and response. |
 | `FOLDSIM_EMUL_REG_TRACE` | File: every register access of the host. |

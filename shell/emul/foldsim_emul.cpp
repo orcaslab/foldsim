@@ -81,7 +81,11 @@ static_assert(FOLDSIM_AXI_PORTS <= 32, "the kernel has at most 32 device-memory 
 
 // Device memory: sparse, zero where never written.
 // (garbage: a byte never written reads as a hash of its address, not zero: HBM
-// that nothing clears, as the direct masters' apertures on the card.)
+// that nothing clears, as the direct masters' apertures on the card; with
+// FOLDSIM_EMUL_MEM_GARBAGE=1 all of device memory, for the masters m_axi_mem_<i>
+// and the host too: only what the host or the kernel wrote is defined, as on a
+// card whose memory holds earlier runs' rows wherever the host did not clear,
+// such as behind a master's window.)
 class memory_t {
 public:
   void write(uint64_t addr, const uint8_t* data, uint64_t size, const uint8_t* strobe = nullptr, bool garbage = false) {
@@ -127,6 +131,7 @@ public:
         jitter_(env_or("FOLDSIM_EMUL_MEM_JITTER", 0)),
         id_serial_(env_or("FOLDSIM_EMUL_ID_SERIAL", 0)),
         max_reads_(env_or("FOLDSIM_EMUL_MAX_READS", 0)),
+        mem_garbage_(env_or("FOLDSIM_EMUL_MEM_GARBAGE", 0) != 0),
         rng_(env_or("FOLDSIM_EMUL_SEED", 1) | 1) {
 #if FOLDSIM_HBM_MASTERS > 0
     // (The same memory as the masters', in time: its latency in hbm_clk cycles.)
@@ -277,13 +282,13 @@ public:
 
   int mem_write(uint64_t addr, const void* data, uint64_t size) {
     std::lock_guard<std::mutex> lock(mutex_);
-    memory_.write(addr, static_cast<const uint8_t*>(data), size);
+    memory_.write(addr, static_cast<const uint8_t*>(data), size, nullptr, mem_garbage_);
     return 0;
   }
 
   int mem_read(uint64_t addr, void* data, uint64_t size) {
     std::lock_guard<std::mutex> lock(mutex_);
-    memory_.read(addr, static_cast<uint8_t*>(data), size);
+    memory_.read(addr, static_cast<uint8_t*>(data), size, mem_garbage_);
     return 0;
   }
 
@@ -618,7 +623,7 @@ private:
         for (uint32_t i = 0; i <= x.arlen; ++i) {
           request_t req;
           req.at = due(k, p.reads.empty() ? 0 : p.reads.back().at);
-          memory_.read(x.araddr + uint64_t(i) * kBeat, req.data.data(), kBeat);
+          memory_.read(x.araddr + uint64_t(i) * kBeat, req.data.data(), kBeat, mem_garbage_);
           req.id = x.arid;
           req.last = (i == x.arlen);
           p.reads.push_back(req);
@@ -647,7 +652,7 @@ private:
         if (stressed(k))
           p.pend.emplace_back(a.addr + uint64_t(a.done) * kBeat, p.w.front());
         else
-          memory_.write(a.addr + uint64_t(a.done) * kBeat, p.w.front().data(), kBeat, p.w.front().data() + kBeat);
+          memory_.write(a.addr + uint64_t(a.done) * kBeat, p.w.front().data(), kBeat, p.w.front().data() + kBeat, mem_garbage_);
         p.w.pop_front();
         if (++a.done == a.beats) {
           p.writes.push_back({due(k, p.writes.empty() ? 0 : p.writes.back().at), a.id, std::move(p.pend)});
@@ -657,7 +662,7 @@ private:
       }
       if (x.b_fire) {
         for (const auto& bt : p.writes.front().beats)
-          memory_.write(bt.first, bt.second.data(), kBeat, bt.second.data() + kBeat);
+          memory_.write(bt.first, bt.second.data(), kBeat, bt.second.data() + kBeat, mem_garbage_);
         p.writes.pop_front();
         p.b_up = false;
       }
@@ -1061,7 +1066,9 @@ private:
   memory_t memory_;
   uint64_t cycle_ = 0;
   uint64_t mem_latency_, mmio_cycles_;
-  uint64_t stall_, stall_from_, jitter_, id_serial_, max_reads_, rng_;
+  uint64_t stall_, stall_from_, jitter_, id_serial_, max_reads_;
+  bool mem_garbage_;
+  uint64_t rng_;
   FILE* trace_ = nullptr;
   FILE* axi_trace_ = nullptr;
   FILE* reg_trace_ = nullptr;

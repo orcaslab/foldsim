@@ -377,7 +377,8 @@ addresses it computes. A kernel built with `[platform] mem_window_stride`
 is configured with its region masters' windows a stride apart instead
 (`foldsim_afu_reset` parameter `MWIN_DEFAULT`, from `FOLDSIM_MEM_WINDOW_FIRST`
 and `FOLDSIM_MEM_WINDOW_STRIDE` in `foldsim_kernel.vh`): region master *j*
-reads `first` + *j* · `stride` until the host writes it
+reads `first` + *j* · `stride` until the host writes it, or 0 when its bit of
+`FOLDSIM_MEM_WINDOW_MASTERS` is clear
 ([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)). A host that uses them writes them before it places
 anything a master reaches (the target's memory, the virtual memories'
 region). The direct masters `m_axi_hbm_<p>` have no window.

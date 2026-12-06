@@ -397,7 +397,9 @@ Each region master adds its window to these addresses. The windows are zero
 unless the host writes them or the kernel was built with default windows
 (`[platform] mem_window_stride`), which put each master's controllers a
 stride from the placed region, in an HBM pseudo-channel of their own. The
-flow allows that only for controllers whose known-zero rows cover every row
+flow gives a master its window only when its controllers' known-zero bits
+cover every row; such a row's first write is whole (the bytes its mask leaves
+out zeros), so the kernel never reads what memory held there
 ([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)).
 
 ## Tests

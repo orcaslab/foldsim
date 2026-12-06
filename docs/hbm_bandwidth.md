@@ -158,7 +158,8 @@ mem_window_first  = 0x4000_0000   # optional, default 0
 ```
 
 `foldsim_flow.py kernel-vh` writes `FOLDSIM_MEM_WINDOW_FIRST` and
-`FOLDSIM_MEM_WINDOW_STRIDE`; `foldsim_afu` gives them to `foldsim_afu_reset`
+`FOLDSIM_MEM_WINDOW_STRIDE` (and `FOLDSIM_MEM_WINDOW_MASTERS` when some
+master keeps window 0, below); `foldsim_afu` gives them to `foldsim_afu_reset`
 (`MWIN_DEFAULT`), whose window registers then hold `first` + *j* · `stride`
 for region master *j* (window `FOLDSIM_MWIN_PORTS` + *j*) from the moment the
 kernel is configured. No reset changes them, `MWIN(i)` reads them back, and a
@@ -169,23 +170,32 @@ Master *j*'s rows are then at `VMEM_BASE` + `first` + *j* · `stride` + the
 controller's offset, where the host neither clears nor looks. That is correct
 only when the kernel never depends on what memory held there:
 
-- Every controller on a region master must answer never-written rows on chip,
-  one bit per row: `known_zero` 1 and `kz_shift` 0 in `foldsim_sim.json`
-  (`--vmem-known-zero-bits` large enough), and `FOLDSIM_VMEM_KNOWN_ZERO` not
-  0. With a bit per block of rows, one written row sends the reads of the
-  block's other rows to memory.
-- A `foldsim_vport_ctl` controller (`--vmem-controller vport`) must write
-  whole rows (`mask_width` 1): it passes a partial write's strobes on, and the
-  rest of a never-written row would stay as memory held it. `foldsim_vmem`
-  makes such a write whole itself.
+- A region master gets its window only when every controller on it answers
+  never-written rows on chip, one bit per row: `known_zero` 1 and `kz_shift`
+  0 in `foldsim_sim.json` (`--vmem-known-zero-bits` large enough). With a bit
+  per block of rows, one written row sends the reads of the block's other
+  rows to memory. A master with a controller that does not keeps window 0:
+  its rows stay in the region the host clears, as without the keys, and the
+  other masters keep their places, `first` + *j* · `stride`.
+  `FOLDSIM_MEM_WINDOW_MASTERS` has a bit per region master with a window,
+  `kernel-vh` names the masters without one, and `MWIN(i)` reads 0 for them.
+- Both controllers make a never-written row's first write whole: the bytes
+  its mask leaves out are written as zeros, so byte-masked memories
+  (`mask_width` above 1) need nothing more. `foldsim_vmem` does it in its
+  write buffer; `foldsim_vport_ctl` (`--vmem-controller vport`, pools and
+  groups included) writes all the beats of the request with every strobe
+  set. A pool member's rows are its own and always of its own beats, so the
+  beats a later read fetches are the ones that first write covered.
+- `FOLDSIM_VMEM_KNOWN_ZERO` must not be 0.
 - Nothing else may be in the region or read it: static ports and fixed
   engines on the region masters and `s28` region controllers have no such
   bits, and a snapshot readout (`--snapshot-port`) has the host read the rows
   back from where it placed the region.
 
-`kernel-vh` refuses the keys with a message naming the first of these it
-finds, a value that is not 4 KiB aligned, a kernel without region masters,
-and a stride smaller than the region when there are several masters.
+`kernel-vh` refuses the keys with a message naming the first of the last two
+it finds, a value that is not 4 KiB aligned, a kernel without region masters
+or with none left that can have a window, and a stride smaller than the
+region when there are several masters.
 
 Two things the flow cannot check are the host's:
 
@@ -339,7 +349,10 @@ nearly every cycle. That run was latency-bound, not bank-bound.
 - `test/Simulation/afu-mwin.test`: the windows on every master's addresses,
   and their defaults.
 - `test/Driver/flow-mem-windows.test`: `mem_window_stride`, what it is
-  refused for, and the generated top's windows and addresses.
+  refused for, masters that keep window 0, and the generated top's windows
+  and addresses.
+- `test/Simulation/vport-ctl.test`, `vmem-pool.test`, `vmem-controller.test`
+  (`+stale`): byte-masked first writes over memory that was never cleared.
 - `test/Driver/flow-xrt-link.test`: the per-channel connectivity, lanes
   included.
 - `test/Simulation/vport-lanes.test`: a controller on 1 to 4 lanes against

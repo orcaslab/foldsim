@@ -7,6 +7,8 @@
 # reference RAM, every AXI address checked to stay in its lane's region.
 #  - region lanes (LANE_FIXED=0: lane l at base + l*span, the host clears) in
 #    the host clock, as a card-neutral pool's N masters;
+#    over garbage the host never cleared too (+stale: a row's first write
+#    whole over its request's beats, each row asked for at one length);
 #  - fixed lanes (direct HBM apertures the host never clears, starting as
 #    garbage) whose AXI side runs at 256 bits in their own clock, or in the
 #    host clock itself (SAME_MCLK: hbm_clock "kernel"): zero fill of their own, resets with requests in flight, `zero` taken back and raised;
@@ -29,6 +31,8 @@
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=2 -GDW=1024 -GMW=128 -Mdir %t/s2r %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/s2r.log 2>&1
 # RUN: %t/s2r/Vtb +verilator+seed+3 +hi=200 +stall=20 +full | FileCheck %s
 # RUN: %t/s2r/Vtb +verilator+seed+4 +hi=50 +resets=3 | FileCheck %s
+# RUN: %t/s2r/Vtb +verilator+seed+14 +hi=60 +stall=20 +stale | FileCheck %s
+# RUN: %t/s2r/Vtb +verilator+seed+15 +hi=50 +resets=2 +stale | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GLANES=2 -GLANE_ASYNC=1 -GLANE_FIXED=1 -Mdir %t/a2 %S/Inputs/tb_vport_lanes.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/a2.log 2>&1
 # RUN: %t/a2/Vtb +verilator+seed+1 +hi=40 | FileCheck %s
 # RUN: %t/a2/Vtb +verilator+seed+2 +hi=300 +stall=20 +mhalf=1250 | FileCheck %s

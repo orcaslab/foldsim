@@ -34,6 +34,14 @@
 // said so) and no write was taken since, as on the reset a runtime gives
 // right after its clear (the port keeps that state for its fill); so is
 // the known-zero bits' sweep.
+// The first write of a never-written row (its block's bit clear, `zero`
+// high) is made whole: every byte of its beats enabled, the bytes its mask
+// leaves out written as zeros, which is what the row holds. Memory's copy of
+// a row is so never read before the controller wrote all of it (a bit a row,
+// KZ_SHIFT 0), whatever memory held: a region the host did not clear, as
+// behind a master's window. With requests of their own beats (VAR_LEN) the
+// write covers its request's beats, so a row's requests must all be of the
+// same beats (foldsim_vmem_pool: a row is one member's).
 //
 // Lanes (LANES >= 1): N masters instead of the one (m_*), a row's beats
 // striped over them so the controller moves up to N beats a host cycle --
@@ -297,21 +305,30 @@ module foldsim_vport_ctl #(
     reg  [OW-1:0]  q2_waddr;
     reg  [DW-1:0]  q2_wdata;
     reg  [MW-1:0]  q2_wmask;
+    reg            kz_wq;                    // the q2 write's block was written before it
     reg  [OW-1:0]  q2_raddr;
     reg  [IT-1:0]  q2_rtag;
     reg  [LW-1:0]  q2_rlen, q2_wlen;
     reg  [KZB:0]   kz_sweep;                 // blocks left to clear (+1: busy)
     wire           sweeping = (KZ != 0) && kz_sweep != 0;
-    // (The bit memory in the plain form of a RAM -- one write port, one
-    // registered read -- so tools take it as one: an array of registers
-    // with a read mux of 2^KZB inputs is not.)
+    // (The bit memory in the plain form of a RAM -- one write port, which
+    // also reads the bit it replaces, and one registered read -- so tools
+    // take it as one: an array of registers with a read mux of 2^KZB inputs
+    // is not.)
     wire           kz_we = (KZ != 0) && (sweeping || q_wr);
     wire [KZB-1:0] kz_wa = sweeping ? KZB'(kz_sweep - 1'b1) : q_wblk;
     reg            kz_rd;
     always @(posedge clk) begin
         if (kz_we)
             kz_bits[kz_wa] <= !sweeping;
+        kz_wq <= kz_bits[kz_wa];
         kz_rd <= kz_bits[q_rblk];
+    end
+    // The q write's data bits its mask enables (a mask bit a row, or a
+    // group of whole bytes).
+    wire [DW-1:0]  q_wkeep;
+    for (genvar i = 0; i < DW; ++i) begin : g_keep
+        assign q_wkeep[i] = q_wmask[(MW == 1) ? 0 : (i / 8) / ((DB / 8) / MW)];
     end
     reg            kz_same;                  // a write-first pair's write of the block
     always @(posedge clk)
@@ -323,7 +340,7 @@ module foldsim_vport_ctl #(
         q2_wr    <= q_wr;
         q2_pair  <= q_pair && (RDW_READ_FIRST != 0);
         q2_waddr <= q_waddr;
-        q2_wdata <= q_wdata;
+        q2_wdata <= (KZ != 0) ? (q_wdata & q_wkeep) : q_wdata;
         q2_wmask <= q_wmask;
         q2_raddr <= q_raddr;
         q2_rtag  <= q_rtag;
@@ -338,6 +355,12 @@ module foldsim_vport_ctl #(
                 kz_sweep <= kz_sweep - 1'b1;
         end
     end
+    // The q2 write is its row's first: made whole. Its data already holds
+    // zeros where its mask is off (q_wkeep above: bytes no strobe selects,
+    // so of no account in any other write), and only the mask is widened
+    // here, a gate before the port.
+    wire           w_whole = (KZ != 0) && !kz_wq && zero;
+    wire [MW-1:0]  q2_wmask_w = q2_wmask | {MW{w_whole}};
     wire           z_ans  = (KZ != 0) && q2_rd && kz_hit && zero;
     wire           p_rd   = q2_rd && !z_ans;     // a read for the port(s)
 
@@ -402,7 +425,7 @@ module foldsim_vport_ctl #(
             .rd_valid(p_rd), .rd_addr(q2_raddr), .rd_len(q2_rlen), .rd_tag(q2_rtag), .rd_fence(4'd0),
             .rd_new(q2_new), .rd_copy(1'b0), .rd_copy_addr({OW{1'b0}}), .rd_after_copies(1'b0),
             .wr_valid(q2_wr), .wr_addr(q2_waddr), .wr_len(q2_wlen), .wr_pair(q2_pair && p_rd),
-            .wr_data(DB'(q2_wdata)), .wr_mask(q2_wmask),
+            .wr_data(DB'(q2_wdata)), .wr_mask(q2_wmask_w),
             .rsp_valid(p_rsp_valid), .rsp_tag(p_rsp_tag), .rsp_beat(p_rsp_beat), .rsp_last(p_rsp_last), .rsp_copied(p_rsp_copied),
             .rsp_data(p_rsp_data),
             .rd_free(rd_free), .wr_free(wr_free),
@@ -527,7 +550,7 @@ module foldsim_vport_ctl #(
             if (MW == 1) begin : g_one_bit
                 assign wbyte[k] = 1'b0;
             end else begin : g_bytes
-                assign wbyte[k] = (k < DB / 8) ? q2_wmask[k / MGRP] : 1'b0;
+                assign wbyte[k] = (k < DB / 8) ? q2_wmask_w[k / MGRP] : 1'b0;
             end
         end
 
@@ -562,7 +585,7 @@ module foldsim_vport_ctl #(
                             ldata[j*512 +: 512] = wpad[(j*NL+u)*512 +: 512];
             end
             if (MW == 1) begin : g_m1
-                always @* lmask = q2_wmask;
+                always @* lmask = q2_wmask_w;
             end else begin : g_mb
                 always @* begin
                     lmask = '0;
@@ -803,6 +826,7 @@ module foldsim_vport_ctl #(
         z_q = 1'b0;
         clean = 1'b0;
         kz_rd = 1'b1;
+        kz_wq = 1'b1;
         kz_same = 1'b0;
         zq_head = '0;
         zq_room = '0;

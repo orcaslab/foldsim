@@ -1,15 +1,20 @@
 // tb_afu_windows: the region masters' default windows in a generated kernel top (foldsim_afu around
 // vport_stub.py's simulator with three virtual memories: m_axi_mem_0 the memory port's master, m_axi_mem_1..3 the
 // region masters), through the host's control port. WIN_FIRST / WIN_STRIDE: the manifest's [platform]
-// mem_window_first / mem_window_stride (0 and 0 for a kernel without them).
+// mem_window_first / mem_window_stride (0 and 0 for a kernel without them); WIN_MASTERS: the region masters with a
+// window (FOLDSIM_MEM_WINDOW_MASTERS; default all).
 //   - MWIN_INFO: 4 windows, 1 memory-port master, 3 region masters;
-//   - configured: the memory port's window 0, region master j's WIN_FIRST + j WIN_STRIDE, read back;
+//   - configured: the memory port's window 0, region master j's WIN_FIRST + j WIN_STRIDE (0 without a window), read
+//     back;
 //   - every master's AW and AR address at the kernel's ports is its controller's address plus its window, the region
 //     placed (VMEM_BASE) or not;
 //   - the host writes a window: it reads back and its master's addresses follow, the others' stay;
 //   - a reset of the kernel (ap_rst_n, as the shell gives at a design load) changes no window.
 // Prints PASS or the failures.
 `timescale 1ns/1ps
+`ifndef WIN_MASTERS
+`define WIN_MASTERS 3'b111
+`endif
 `include "foldsim_regs.vh"
 module tb;
     reg clk = 0, rst_n = 0;
@@ -75,9 +80,10 @@ module tb;
 
     initial begin
         logic [31:0] v;
+        logic [2:0] on = `WIN_MASTERS;
         win[0] = '0;
         for (int j = 0; j < 3; ++j)
-            win[1 + j] = `WIN_FIRST + 64'(j) * `WIN_STRIDE;
+            win[1 + j] = on[j] ? `WIN_FIRST + 64'(j) * `WIN_STRIDE : 64'd0;
         repeat (20) @(posedge clk);
         rst_n = 1;
         repeat (200) @(posedge clk);

@@ -121,11 +121,16 @@ module tb;
     // Memory: AXI words of a lane by (lane, word index from the lane's base);
     // absent words read zero, or (LANE_FIXED: never cleared) garbage.
     reg [AXW-1:0] mem [longint];
+    // (+stale: garbage in the placed region too, never cleared by the host:
+    // the lanes' slices behind a master's window. Not with +ztoggle, which
+    // says the host cleared it.)
+    bit stale = 0;
+    initial stale = $test$plusargs("stale");
     function automatic [AXW-1:0] word(input int l, input longint a);
         longint k;
         k = (longint'(l) << 40) | a;
         if (mem.exists(k)) word = mem[k];
-        else if (LANE_FIXED != 0) begin
+        else if (LANE_FIXED != 0 || stale) begin
             for (int j = 0; j < AXW; j += 32) word[j +: 32] = 32'(k * 2654435761 + j * 40503 + 17);
         end else word = '0;
     endfunction
@@ -279,6 +284,12 @@ module tb;
             if ($urandom % 3 == 0) w = r;
             rn = full ? BEATS : 1 + int'($urandom % BEATS);
             wn = full ? BEATS : (($urandom % 2) ? rn : 1 + int'($urandom % BEATS));
+            // (+stale: a row's requests all of the same beats, as a pool's
+            // member's: the row's first write is whole over its beats.)
+            if (stale && !full) begin
+                rn = 1 + (int'(r) + int'(i)) % BEATS;
+                wn = 1 + (int'(w) + int'(i)) % BEATS;
+            end
             if (narrow) begin rn = 1; wn = 1; end
             if (!pending[i] && (dr || dw)) begin
                 reg [DB-1:0] d;

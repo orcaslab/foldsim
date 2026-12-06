@@ -77,7 +77,7 @@ The `[platform]` keys that `foldsim_flow.py` reads:
 | `hbm_vmem_lanes` | `vmem_lanes()` | At most this many lanes a controller (default: a lane per 512-bit beat of its row). |
 | `hbm_vmem_windows` | `hbm_vmem_windows()` | `true` for an XRT card: every lane's region at 0, moved into its own bank by its window, which the host sets ([hbm_bandwidth.md](hbm_bandwidth.md#lanes-one-controller-over-several-channels)). Needs `hbm_clock = "kernel"`. Default `false`: the V80's apertures. |
 | `mem_read_ids` | `mem_read_ids()` | The read ids a virtual memory's controller takes in turn at most (`FOLDSIM_MEM_READ_IDS`, the default of the kernel's `C_M_AXI_MEM_READ_IDS`). `1` for single-thread ports into memory, such as the U55C's. Default 0: all of the id width's. |
-| `mem_window_stride`, `mem_window_first` | `mem_windows()` | Bytes, 4 KiB aligned, default 0. The region masters' windows when the kernel is configured: region master *j* starts at `mem_window_first` + *j* · `mem_window_stride`, so each virtual-memory master works in memory of its own (1 GiB apart on the V80: an HBM pseudo-channel each) under a host that never writes the windows. Refused unless every controller answers never-written rows on chip ([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)). |
+| `mem_window_stride`, `mem_window_first` | `mem_windows()` | Bytes, 4 KiB aligned, default 0. The region masters' windows when the kernel is configured: region master *j* starts at `mem_window_first` + *j* · `mem_window_stride`, so each virtual-memory master works in memory of its own (1 GiB apart on the V80: an HBM pseudo-channel each) under a host that never writes the windows. A master with a controller that does not answer every never-written row on chip keeps window 0; refused when none can have one ([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)). |
 | `clock_mhz` | `freq()` | The kernel clock in MHz. `--freq` on the command line overrides it. |
 | `device` | `cfg()` | The FPGA part. Default `DEVICE = 'xcv80-lsva4737-2MHP-e-S'`. |
 | `control` | `binding()` | The table that binds the control endpoint's roles to target ports (below). |
@@ -176,7 +176,9 @@ includes. It holds:
   (Verilator accepts at most 40,000 tokens on a line);
 - `FOLDSIM_MEM_SPEC` when `axi_spec` is set;
 - with `mem_window_stride` or `mem_window_first`: `FOLDSIM_MEM_WINDOW_FIRST`
-  and `FOLDSIM_MEM_WINDOW_STRIDE`, the region masters' default windows;
+  and `FOLDSIM_MEM_WINDOW_STRIDE`, the region masters' default windows, and
+  `FOLDSIM_MEM_WINDOW_MASTERS` (a bit per region master) when some keep
+  window 0;
 - with `hbm_direct`: `FOLDSIM_VPORT_DIRECT`, each static port's HBM channel
   (`FOLDSIM_VPORT<p>_HBM`) and aperture address (`FOLDSIM_VPORT<p>_ADDR`);
 - with `hbm_vmem`: `FOLDSIM_VMEM_DIRECT`, each controller's lane count and lane

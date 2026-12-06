@@ -24,6 +24,15 @@
 # RUN: %t/vpb/Vtb +verilator+seed+8 +hi=300 +stall=20 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GDW=1600 -GMW=200 -Mdir %t/vpw %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vpw.log 2>&1
 # RUN: %t/vpw/Vtb +verilator+seed+11 +hi=200 +stall=20 | FileCheck %s
+# Known-zero rows over memory the host never cleared (+stale: a line never written reads garbage): each member's
+# first write of a row whole over its own beats, with byte enables, under either controller.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GKNOWN_ZERO=1 -GDW=1600 -GMW=200 -Mdir %t/vpk %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vpk.log 2>&1
+# RUN: %t/vpk/Vtb +verilator+seed+12 +hi=200 +stall=20 +stale | FileCheck %s
+# RUN: %t/vpk/Vtb +verilator+seed+13 +hi=600 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GKNOWN_ZERO=1 -GDW=512 -GMW=64 -GRDW_READ_FIRST=0 -Mdir %t/vpkb %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vpkb.log 2>&1
+# RUN: %t/vpkb/Vtb +verilator+seed+14 +hi=300 +stall=20 +stale | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GKNOWN_ZERO=1 -GDW=512 -GMW=64 -Mdir %t/kzb %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/kzb.log 2>&1
+# RUN: %t/kzb/Vtb +verilator+seed+15 +hi=60 +stall=20 +stale | FileCheck %s
 # Lint: the pool and the controllers it takes, clean but the controllers' own warnings.
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_vmem_pool -GN=3 %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/lint.log 2>&1
 # RUN: not grep -E '^%%(Warning|Error)[^:]*: [^ ]*foldsim_vmem_pool.sv' %t/lint.log

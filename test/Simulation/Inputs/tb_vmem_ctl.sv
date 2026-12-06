@@ -98,8 +98,17 @@ module tb;
     reg          pending [INST];
     // Memory: 64-byte lines by line address (from the base), zero where absent.
     reg [511:0] mem [longint];
+    // +stale: memory never cleared -- a line never written reads garbage, as
+    // behind a master's window, where the host clears nothing. Only rows the
+    // controller wrote whole, or answers on chip (KNOWN_ZERO, a bit a row),
+    // may then be read.
+    bit stale = 0;
+    initial stale = $test$plusargs("stale");
     function automatic [511:0] line(input longint a);
-        line = mem.exists(a) ? mem[a] : '0;
+        if (mem.exists(a)) line = mem[a];
+        else if (stale) begin
+            for (int j = 0; j < 512; j += 32) line[j +: 32] = 32'(a * 2654435761 + j * 40503 + 17);
+        end else line = '0;
     endfunction
 
     // ---- AXI: writes to memory at their B, reads from memory at their AR ----
