@@ -230,6 +230,22 @@ default windows give the same addresses.
 
 ## Lanes: one controller over several channels
 
+Lanes and everything on direct HBM masters (the `[platform]` keys `hbm_direct`,
+`hbm_vmem`, `hbm_vmem_lanes`, `hbm_mhz`, `hbm_clock`, `hbm_kernel_width`,
+`hbm_vmem_windows`; the same-clock crossing; the SLASH linker's clock-converter
+root, `hbm_port_root=cdc`) are built only with `cmake -DFOLDSIM_HBM_LANES=ON`.
+Without it the flow refuses those keys by name ("... which this foldsim is
+built without (set -DFOLDSIM_HBM_LANES=ON)") and its outputs are the NoC
+path's. Windows, per-member beats, pools, PARK and the stray-answer gate stay
+on in every build: they are faster at every load.
+
+- Turn it on for a design with heavy HBM load: design H (the 4-SM GPU with
+  its state in HBM) runs 2.1x faster on direct lanes at 16 leaves.
+- Leave it off for light load: one leaf (count 1) is about 11 % slower on
+  lanes, whose clock crossing and HBM round trip only bandwidth hides.
+- On the V80 it needs the asl12 shell (the SLASH linker that binds kernel
+  masters to HBM ports).
+
 A master that reaches one pseudo-channel is held to that channel's rate,
 and under load to far less. Reads queue in the memory, and the round trip
 grows with them. One controller on one channel stays latency-bound however

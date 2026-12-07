@@ -1,0 +1,18 @@
+# FOLDSIM_HBM_LANES ON: the flow (a copy beside foldsim_build.json true, so the test runs in any build) takes
+# [platform] hbm_vmem with hbm_clock "kernel": the virtual memories' lanes on direct HBM masters in the kernel's
+# clock (FOLDSIM_HBM_KCLK), and the linker config binds each to its HBM port with the clock-converter root
+# ([user_region] hbm_port_root=cdc). (The lanes' RTL, choice and lint: flow-vmem-lanes.test.)
+# RUN: rm -rf %t && mkdir -p %t/on
+# RUN: cp %foldsim_tools/foldsim_flow.py %foldsim_tools/foldsim_manifest.py %t/on/ && ln -s %foldsim_tools/flow %t/on/flow
+# RUN: echo '{"FOLDSIM_HBM_LANES": true}' > %t/on/foldsim_build.json
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/gen 3 --pool --vport
+# RUN: grep -v hbm_direct %S/Inputs/flow/vport32.toml > %t/plain.toml
+# RUN: python3 %t/on/foldsim_flow.py kernel-vh --manifest %t/plain.toml --set 'platform.hbm_vmem=[17,16,18]' --set 'platform.hbm_clock="kernel"' --gen %t/gen -o %t/gen/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=KVH < %t/gen/foldsim_kernel.vh
+# RUN: python3 %t/on/foldsim_flow.py cfg --manifest %t/plain.toml --set 'platform.hbm_vmem=[17,16,18]' --set 'platform.hbm_clock="kernel"' --gen %t/gen -o %t/k.cfg
+# RUN: FileCheck %s --check-prefix=KCFG < %t/k.cfg
+# KVH: {{^}}`define FOLDSIM_HBM_KCLK{{$}}
+# KCFG: {{^}}sp=foldsim_afu_0.m_axi_hbm_0:HBM{{[0-9]+$}}
+# KCFG-NOT: DIRECT
+# KCFG: [user_region]
+# KCFG-NEXT: hbm_port_root=cdc

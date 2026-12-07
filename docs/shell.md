@@ -663,7 +663,7 @@ choice between them is a compiler option; see
 linker wires it to its HBM channel's `HBM_AXI` port. `foldsim_vport` then
 crosses clocks itself (`ASYNC`).
 
-**Lanes.** With `FOLDSIM_VMEM_DIRECT` (manifest `[platform] hbm_vmem`), a
+**Lanes.** With `FOLDSIM_VMEM_DIRECT` (manifest `[platform] hbm_vmem`, a flow built with `-DFOLDSIM_HBM_LANES=ON`), a
 `foldsim_vport_ctl` controller with `LANES` = *N* > 0 stripes its rows over *N*
 direct masters: beat *j* of row *r* (its index in the image) on lane
 (*j* + *r*) mod *N* (`LANE_ROTATE` = 1, the default; 0: *j* mod *N*), so

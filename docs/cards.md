@@ -68,7 +68,9 @@ python3 $FS/foldsim_flow.py kernel-srcs --gen gen --rtl-dir $RTL -o kernel_srcs.
 A manifest for an XRT card must not set `[platform] hbm_direct`: direct
 static ports are the V80's. `package_xo.tcl` refuses such a kernel. For the
 U55C's HBM, also set in `[platform]`
-([hbm_bandwidth.md](hbm_bandwidth.md#lanes-one-controller-over-several-channels)):
+([hbm_bandwidth.md](hbm_bandwidth.md#lanes-one-controller-over-several-channels);
+the `hbm_*` lane keys need a foldsim built with `-DFOLDSIM_HBM_LANES=ON`, for
+heavy HBM load only):
 
 ```toml
 mem_read_ids = 1                 # the U55C's ports into HBM are single-thread

@@ -42,6 +42,10 @@ if (config.verilator and os.path.isfile(config.verilator) and
 if str(getattr(config, "foldsim_profile", "")).upper() in ("ON", "1", "TRUE", "YES"):
     config.available_features.add("profile")
 
+# FOLDSIM_HBM_LANES (at configuration): the direct-HBM lane flow (the [platform] hbm_* keys).
+if str(getattr(config, "foldsim_hbm_lanes", "")).upper() in ("ON", "1", "TRUE", "YES"):
+    config.available_features.add("hbm-lanes")
+
 # foldsim_degree.py state --exact solves a 0-1 program with scipy (HiGHS):
 # FOLDSIM_PYTHON, a python that has it, else python3 if it has it.
 import subprocess

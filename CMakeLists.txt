@@ -38,6 +38,14 @@ if(FOLDSIM_PROFILE)
   add_compile_definitions(FOLDSIM_PROFILE=1)
 endif()
 
+# FOLDSIM_HBM_LANES: the direct-HBM lane flow, for designs with heavy HBM load
+# (the [platform] hbm_* keys: static ports and virtual memories on direct HBM
+# masters, lanes, the same-clock crossing, the linker's cdc root). Off unless
+# asked for: without it the flow refuses those keys by name and its outputs
+# are the NoC path's (windows, beats, pools stay on). No compiled code
+# depends on it: switching it is a reconfigure, not a rebuild.
+option(FOLDSIM_HBM_LANES "Build the direct-HBM lane flow for designs with heavy HBM load (direct masters, lanes, same-clock crossing, cdc root)" OFF)
+
 # The revision foldsim-opt --version prints, refreshed on every build.
 set(FOLDSIM_VERSION_INC ${PROJECT_BINARY_DIR}/include/foldsim/Version.inc)
 add_custom_target(foldsim-version

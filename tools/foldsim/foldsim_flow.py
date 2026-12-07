@@ -105,6 +105,21 @@ def rtl_dir(a):
     return os.path.abspath(d)
 
 
+# FOLDSIM_HBM_LANES (cmake -DFOLDSIM_HBM_LANES=ON, foldsim_build.json beside this script): the direct-HBM lane flow
+# for designs with heavy HBM load. Its [platform] keys: the static ports and virtual memories on direct HBM masters,
+# their lanes, the masters' clock and width, the lanes' windows. Without it they are refused by name, so the outputs
+# are the NoC path's (windows, beats and pools stay on: they are faster at every load).
+HBM_LANES_KEYS = ('hbm_direct', 'hbm_vmem', 'hbm_vmem_lanes', 'hbm_mhz', 'hbm_clock', 'hbm_kernel_width',
+                  'hbm_vmem_windows')
+
+
+def hbm_lanes_built():
+    try:
+        return json.load(open(os.path.join(HERE, 'foldsim_build.json'))).get('FOLDSIM_HBM_LANES') is True
+    except (OSError, ValueError):
+        return False
+
+
 class Manifest:
     def __init__(self, a):
         self.a = a
@@ -119,11 +134,18 @@ class Manifest:
 
     def get(self, key, default=None):
         if key in self.sets:
-            return self.sets[key]
-        if not self.a.manifest:
+            v = self.sets[key]
+        elif not self.a.manifest:
             return default
-        v = fm.get(self.a.manifest, key, self.a.var)
-        return default if v is None else v
+        else:
+            v = fm.get(self.a.manifest, key, self.a.var)
+        if v is None:
+            return default
+        sec, _, k = key.partition('.')
+        if sec == 'platform' and k in HBM_LANES_KEYS and not hbm_lanes_built():
+            sys.exit(f'foldsim_flow: [platform] {k}: the direct-HBM lane flow, which this foldsim is built without '
+                     '(set -DFOLDSIM_HBM_LANES=ON)')
+        return v
 
 
 def sim_vh(a):
@@ -787,6 +809,8 @@ def main():
     ap.add_argument('-o', '--output', default='-')
     a = ap.parse_args()
     m = Manifest(a)
+    for k in HBM_LANES_KEYS:                         # (refused by name without FOLDSIM_HBM_LANES, whatever the step)
+        m.get('platform.' + k)
     if a.what == 'lift':
         if not (a.srcs and a.out):
             ap.error('lift needs --srcs and --out')

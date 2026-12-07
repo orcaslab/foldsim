@@ -1,4 +1,4 @@
-# REQUIRES: verilator
+# REQUIRES: verilator, hbm-lanes
 # Virtual memories' controllers on direct HBM masters (manifest [platform] hbm_vmem, foldsim_flow.py vmem_lanes):
 # a stand-in simulator with three memories in one foldsim_vport_ctl pool (Inputs/flow/vport_stub.py 0 <dir> 3 --pool
 # --vport). Its controller takes a lane on the first channel of the list (an even one first) and no m_axi_mem master;
@@ -46,7 +46,7 @@
 # KCFG-NOT: DIRECT
 # KCFG: [clock]
 # KCFG: [user_region]
-# KCFG-NEXT: hbm_port_regslice=1
+# KCFG-NEXT: hbm_port_root=cdc
 # RUN: FileCheck %s --check-prefix=KEPT < %t/kcfg.err
 # KEPT: cfg at 100 MHz, the lanes chosen at 200 MHz (kernel-vh --freq): kept
 # RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/k.toml --gen %t/k --rtl-dir %S/../../shell/rtl -o %t/k/foldsim_afu.sv
@@ -82,7 +82,7 @@
 # SCFG: sp=foldsim_afu_0.m_axi_hbm_0:HBM16:DIRECT
 # SCFG-NEXT: clk=foldsim_afu_0.hbm_clk:STATIC
 # SCFG-NOT: user_region
-# SCFG-NOT: regslice
+# SCFG-NOT: hbm_port_root
 # RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/s.toml --gen %t/s --rtl-dir %S/../../shell/rtl -o %t/s/foldsim_afu.sv
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/s --rtl-dir %S/../../shell/rtl -o %t/s.f
 # RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/s %t/s/foldsim_afu.sv | sed -E 's/^ +//' > %t/s.sv
