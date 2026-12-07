@@ -89,6 +89,7 @@ FLOW_KEYS = {('design', 'name'), ('design', 'description'), ('design', 'format')
              ('platform', 'clock_mhz'), ('platform', 'device'), ('platform', 'kernel'),
              ('platform', 'adapter'), ('platform', 'mem_ports'), ('platform', 'mem_id_width'),
              ('platform', 'mem_channel_shift'), ('platform', 'vmem_masters'),
+             ('platform', 'mem_window_stride'), ('platform', 'mem_window_first'),
              ('platform', 'vmem_cache_rows_kernel'), ('platform', 'control')}
 # Options that are paths, resolved against the manifest's directory.
 PATH_DESTS = ('srcs', 'src', 'incdir')

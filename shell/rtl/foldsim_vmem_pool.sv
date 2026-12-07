@@ -36,7 +36,12 @@
 // with that instance. The controller's rows are the widest member's bytes; a
 // member's data is zero-extended to DW bits, and its mask enables its own bytes
 // (all of them with a whole-row enable) and the padding above (written as zeros,
-// never read).
+// never read). With foldsim_vport_ctl (VPORT) a member's request moves only its
+// own beats, ceil(MDW/512) of the row's (its read's burst, and its write's):
+// a pool of narrow and wide members (a 32-bit and a 3200-bit memory) spends
+// on each request its member's beats, not the widest member's -- the beats of
+// a controller's one AXI master are the pool's bandwidth. The beats above a
+// member's own are padding, never read, so not written either.
 //
 // Reset and moves are foldsim_vmem_group's: a reset drains the FIFOs' writes
 // into the controller (their reads dropped) and then resets the controller;
@@ -65,6 +70,8 @@ module foldsim_vmem_pool #(
     parameter QUEUE          = 32,
     parameter AXI_ID_W       = 4,
     parameter OUTSTANDING    = 16,
+    // foldsim_vmem READ_IDS (its controller; a static port reads on id 0).
+    parameter READ_IDS       = 0,
     parameter CACHE_ROWS     = 0,
     parameter KNOWN_ZERO     = 1,
     parameter KZ_SHIFT       = 0,
@@ -80,6 +87,17 @@ module foldsim_vmem_pool #(
     // covering the image's BYTES bytes).
     parameter VPORT          = 0,
     parameter longint BYTES  = 0,
+    // (VPORT) The controller's rows striped over LANES masters l_*
+    // (foldsim_vport_ctl LANES, LANE_ASYNC, LANE_SAME_CLOCK, LANE_FIXED, LANE_BASE, RCAP); 0:
+    // the one master m_*.
+    parameter LANES          = 0,
+    parameter LANE_ASYNC     = 0,
+    parameter LANE_SAME_CLOCK = 0,
+    parameter LANE_FIXED     = 0,
+    parameter [64*64-1:0] LANE_BASE = '0,
+    parameter RCAP           = 64,
+    localparam NL            = (LANES > 0) ? LANES : 1,
+    localparam LAXW          = (LANE_ASYNC != 0) ? 256 : 512,
     localparam GF            = $clog2(2 * FIFO + 1)
 ) (
     input  wire                        clk,
@@ -134,6 +152,31 @@ module foldsim_vmem_pool #(
     input  wire [511:0]                m_rdata,
     input  wire [AXI_ID_W-1:0]         m_rid,
     input  wire                        m_rlast,
+
+    // (LANES) The lanes' masters (foldsim_vport_ctl's l_*), in m_clk where
+    // LANE_ASYNC.
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire                        m_clk,
+    output wire [NL-1:0]               l_awvalid,
+    input  wire [NL-1:0]               l_awready,
+    output wire [NL*64-1:0]            l_awaddr,
+    output wire [NL*8-1:0]             l_awlen,
+    output wire [NL-1:0]               l_wvalid,
+    input  wire [NL-1:0]               l_wready,
+    output wire [NL*LAXW-1:0]          l_wdata,
+    output wire [NL*LAXW/8-1:0]        l_wstrb,
+    output wire [NL-1:0]               l_wlast,
+    input  wire [NL-1:0]               l_bvalid,
+    output wire [NL-1:0]               l_bready,
+    output wire [NL-1:0]               l_arvalid,
+    input  wire [NL-1:0]               l_arready,
+    output wire [NL*64-1:0]            l_araddr,
+    output wire [NL*8-1:0]             l_arlen,
+    input  wire [NL-1:0]               l_rvalid,
+    output wire [NL-1:0]               l_rready,
+    input  wire [NL*LAXW-1:0]          l_rdata,
+    input  wire [NL-1:0]               l_rlast,
+    /* verilator lint_on UNUSEDSIGNAL */
 
     output wire [7*48-1:0]             tel
 );
@@ -190,6 +233,15 @@ module foldsim_vmem_pool #(
         c_reset  = 1'b0;
     end
 `endif
+
+    // A row's beats, and each member's own (VPORT: its requests' bursts).
+    localparam RBEATS = ((DW + 7) / 8 * 8 + 511) / 512;
+    localparam LLW    = $clog2(RBEATS + 1);
+    /* verilator lint_off UNUSEDSIGNAL */
+    function automatic int member_beats(input int m);
+        member_beats = ((MDW[m] + 7) / 8 * 8 + 511) / 512;
+    endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
 
     // ---- The members' FIFOs, their heads in the controller's terms ----
     wire [N-1:0]      push, nonempty, many, grant_pop;
@@ -320,6 +372,7 @@ module foldsim_vmem_pool #(
     reg [AW-1:0]     s_rrow, s_wrow;
     reg [DW-1:0]     s_wdata;
     reg [MW-1:0]     s_wmask;
+    reg [LLW-1:0]    s_len;
     always @(*) begin
         s_rd    = 1'b0;
         s_wr    = 1'b0;
@@ -330,8 +383,10 @@ module foldsim_vmem_pool #(
         s_wrow  = '0;
         s_wdata = '0;
         s_wmask = '0;
+        s_len   = '0;
         for (integer m = 0; m < N; ++m) begin
             if (grant[m]) begin
+                s_len   = s_len   | LLW'(member_beats(m) - 1);
                 s_rd    = s_rd    | h_rd[m];
                 s_wr    = s_wr    | h_wr[m];
                 s_tag   = s_tag   | TW'(m);
@@ -419,18 +474,27 @@ module foldsim_vmem_pool #(
         .TAGW           (CT),
         .WRITES_OUT     (WRITES_OUT),
         .TELEMETRY      (TELEMETRY),
-        .BYTES          (BYTES)
+        .BYTES          (BYTES),
+        .VAR_LEN        (1),
+        .LANES          (LANES),
+        .LANE_ASYNC     (LANE_ASYNC),
+        .LANE_SAME_CLOCK (LANE_SAME_CLOCK),
+        .LANE_FIXED     (LANE_FIXED),
+        .LANE_BASE      (LANE_BASE),
+        .RCAP           (RCAP)
     ) vport (
         .clk       (clk),
         .reset     (c_reset),
         .rd_valid  (c_rd),
         .rd_inst   (c_rinst),
         .rd_row    (c_rrow),
+        .rd_len    (s_len),
         .wr_valid  (c_wr),
         .wr_inst   (c_winst),
         .wr_row    (c_wrow),
         .wr_data   (c_wdata),
         .wr_mask   (c_wmask),
+        .wr_len    (s_len),
         .rsp_valid (c_rsp_valid),
         .rsp_inst  (c_rsp_inst),
         .rsp_data  (rsp_data),
@@ -462,10 +526,25 @@ module foldsim_vmem_pool #(
         .m_rdata   (m_rdata),
         .m_rid     (m_rid),
         .m_rlast   (m_rlast),
+        .m_clk     (m_clk),
+        .l_awvalid (l_awvalid), .l_awready (l_awready), .l_awaddr (l_awaddr), .l_awlen (l_awlen),
+        .l_wvalid  (l_wvalid),  .l_wready  (l_wready),  .l_wdata  (l_wdata),  .l_wstrb (l_wstrb),
+        .l_wlast   (l_wlast),   .l_bvalid  (l_bvalid),  .l_bready (l_bready),
+        .l_arvalid (l_arvalid), .l_arready (l_arready), .l_araddr (l_araddr), .l_arlen (l_arlen),
+        .l_rvalid  (l_rvalid),  .l_rready  (l_rready),  .l_rdata  (l_rdata),  .l_rlast (l_rlast),
         .tel       (tel)
     );
 
     end else begin : g_vmem
+    if (LANES != 0) begin : g_no_lanes
+        $error("foldsim_vmem_pool: lanes need the static-port controller (VPORT)");
+    end
+    assign l_awvalid = '0; assign l_awaddr = '0; assign l_awlen = '0; assign l_wvalid = '0;
+    assign l_wdata = '0; assign l_wstrb = '0; assign l_wlast = '0; assign l_bready = '0;
+    assign l_arvalid = '0; assign l_araddr = '0; assign l_arlen = '0; assign l_rready = '0;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_len = |s_len;      // (foldsim_vmem: whole rows)
+    /* verilator lint_on UNUSEDSIGNAL */
     foldsim_vmem #(
         .IW             (1),
         .AW             (AW),
@@ -475,6 +554,7 @@ module foldsim_vmem_pool #(
         .QUEUE          (QUEUE),
         .AXI_ID_W       (AXI_ID_W),
         .OUTSTANDING    (OUTSTANDING),
+        .READ_IDS       (READ_IDS),
         .INSTANCES      (1),
         .CACHE_ROWS     (CACHE_ROWS),
         .KNOWN_ZERO     (KNOWN_ZERO),

@@ -1,0 +1,27 @@
+# FOLDSIM_HBM_LANES OFF (the default): the flow (a copy beside foldsim_build.json false, so the test runs in any
+# build) refuses each [platform] hbm_* key by name, and for a manifest without them writes the same kernel header
+# and linker config as with the switch ON: the NoC path is unchanged.
+# RUN: rm -rf %t && mkdir -p %t/off %t/on
+# RUN: cp %foldsim_tools/foldsim_flow.py %foldsim_tools/foldsim_manifest.py %t/off/ && ln -s %foldsim_tools/flow %t/off/flow
+# RUN: cp %foldsim_tools/foldsim_flow.py %foldsim_tools/foldsim_manifest.py %t/on/ && ln -s %foldsim_tools/flow %t/on/flow
+# RUN: echo '{"FOLDSIM_HBM_LANES": false}' > %t/off/foldsim_build.json && echo '{"FOLDSIM_HBM_LANES": true}' > %t/on/foldsim_build.json
+# RUN: FileCheck %s --check-prefix=BUILT < %foldsim_tools/foldsim_build.json
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/gen 3 --pool --vport
+# RUN: grep -v hbm_direct %S/Inputs/flow/vport32.toml > %t/plain.toml
+# RUN: cp -r %t/gen %t/goff && cp -r %t/gen %t/gon
+# RUN: python3 %t/off/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/goff -o %t/goff/foldsim_kernel.vh
+# RUN: python3 %t/on/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/gon -o %t/gon/foldsim_kernel.vh
+# RUN: diff %t/goff/foldsim_kernel.vh %t/gon/foldsim_kernel.vh
+# RUN: python3 %t/off/foldsim_flow.py cfg --manifest %t/plain.toml --gen %t/goff --freq 100 -o %t/off.cfg
+# RUN: python3 %t/on/foldsim_flow.py cfg --manifest %t/plain.toml --gen %t/gon --freq 100 -o %t/on.cfg
+# RUN: diff %t/off.cfg %t/on.cfg
+# RUN: FileCheck %s --check-prefix=CFG < %t/off.cfg
+# RUN: not python3 %t/off/foldsim_flow.py kernel-vh --manifest %S/Inputs/flow/vport32.toml --gen %t/goff -o %t/x.vh 2>&1 | FileCheck %s --check-prefix=DIRECT
+# RUN: not python3 %t/off/foldsim_flow.py kernel-vh --manifest %t/plain.toml --set 'platform.hbm_vmem=[17,16,18]' --gen %t/goff -o %t/x.vh 2>&1 | FileCheck %s --check-prefix=VMEM
+# RUN: not python3 %t/off/foldsim_flow.py cfg --manifest %t/plain.toml --set 'platform.hbm_clock="kernel"' --gen %t/goff -o %t/x.cfg 2>&1 | FileCheck %s --check-prefix=CLOCK
+# BUILT: {"FOLDSIM_HBM_LANES": {{true|false}}}
+# CFG-NOT: hbm
+# CFG-NOT: user_region
+# DIRECT: foldsim_flow: [platform] hbm_direct: the direct-HBM lane flow, which this foldsim is built without (set -DFOLDSIM_HBM_LANES=ON)
+# VMEM: foldsim_flow: [platform] hbm_vmem: the direct-HBM lane flow, which this foldsim is built without (set -DFOLDSIM_HBM_LANES=ON)
+# CLOCK: foldsim_flow: [platform] hbm_clock: the direct-HBM lane flow

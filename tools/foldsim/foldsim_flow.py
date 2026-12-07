@@ -10,7 +10,11 @@
                masters (one per port, or one where the simulator folds its
                ports), the masters' repeat macros (8 a line: Verilator takes at
                most 40000 tokens on a line), the AXI speculation depth, then the
-               virtual memories' masters (flow/v80/vmem_ports.py). A simulator
+               virtual memories' masters (flow/v80/vmem_ports.py); with
+               [platform] mem_window_stride, the region masters' windows
+               when the kernel is configured (FOLDSIM_MEM_WINDOW_FIRST,
+               _STRIDE: a master a stride apart, those whose controllers
+               answer every never-written row on chip). A simulator
                with static ports (FOLDSIM_VPORTS in foldsim_sim.vh) binds them
                straight to HBM channels, one a port ([platform] hbm_direct, a
                channel list): their channels, aperture addresses and repeat
@@ -101,6 +105,21 @@ def rtl_dir(a):
     return os.path.abspath(d)
 
 
+# FOLDSIM_HBM_LANES (cmake -DFOLDSIM_HBM_LANES=ON, foldsim_build.json beside this script): the direct-HBM lane flow
+# for designs with heavy HBM load. Its [platform] keys: the static ports and virtual memories on direct HBM masters,
+# their lanes, the masters' clock and width, the lanes' windows. Without it they are refused by name, so the outputs
+# are the NoC path's (windows, beats and pools stay on: they are faster at every load).
+HBM_LANES_KEYS = ('hbm_direct', 'hbm_vmem', 'hbm_vmem_lanes', 'hbm_mhz', 'hbm_clock', 'hbm_kernel_width',
+                  'hbm_vmem_windows')
+
+
+def hbm_lanes_built():
+    try:
+        return json.load(open(os.path.join(HERE, 'foldsim_build.json'))).get('FOLDSIM_HBM_LANES') is True
+    except (OSError, ValueError):
+        return False
+
+
 class Manifest:
     def __init__(self, a):
         self.a = a
@@ -115,11 +134,18 @@ class Manifest:
 
     def get(self, key, default=None):
         if key in self.sets:
-            return self.sets[key]
-        if not self.a.manifest:
+            v = self.sets[key]
+        elif not self.a.manifest:
             return default
-        v = fm.get(self.a.manifest, key, self.a.var)
-        return default if v is None else v
+        else:
+            v = fm.get(self.a.manifest, key, self.a.var)
+        if v is None:
+            return default
+        sec, _, k = key.partition('.')
+        if sec == 'platform' and k in HBM_LANES_KEYS and not hbm_lanes_built():
+            sys.exit(f'foldsim_flow: [platform] {k}: the direct-HBM lane flow, which this foldsim is built without '
+                     '(set -DFOLDSIM_HBM_LANES=ON)')
+        return v
 
 
 def sim_vh(a):
@@ -130,6 +156,8 @@ def vmem_ports(a, ports, *extra):
     cmd = [sys.executable, os.path.join(FLOW, 'v80', 'vmem_ports.py'), '--sim-vh', sim_vh(a), '--mem-ports', str(ports)]
     if getattr(a, 'direct_vports', False):
         cmd.append('--direct-vports')
+    if getattr(a, 'direct_groups', None):
+        cmd.append('--direct-groups=' + ','.join(str(g) for g in a.direct_groups))
     if a.cache_rows:
         cmd += ['--cache-rows', str(a.cache_rows)]
     if a.vmem_masters:
@@ -189,6 +217,258 @@ def vports(a, m):
     return out
 
 
+def vmem_lanes(a, m, static):
+    """The virtual memories' controllers on direct HBM ports ([platform] hbm_vmem, a channel list: those free for
+    them; `static` the direct static ports' channels): [(group, [channel of each lane])], [] without hbm_vmem.
+
+    A controller on lanes stripes its rows' 512-bit beats over N direct masters (foldsim_vport_ctl LANES), N beats
+    a host cycle where each lane moves one: a lane's 256 bits at the HBM ports' clock ([platform] hbm_mhz, default
+    250: the asl12 static region clock) against the kernel's, at most a beat a host cycle (its answers cross as
+    512-bit beats); with hbm_clock "kernel", 256 bits in the kernel's clock: half a beat a host cycle. Only foldsim_vport_ctl controllers take lanes (foldsim --vmem-controller vport, --vmem-group:
+    a pool or a memory alone); others keep their masters m_axi_mem_<i>. Every such controller gets a lane while
+    channels last (the busiest first); the rest go one at a time to the controller of the most host cycles a frame
+    (the larger of its requests a frame, one a host cycle, and a lane's beats a frame over a lane's beats a host
+    cycle: each row's lanes are rotated by its index (foldsim_vport_ctl LANE_ROTATE), so a request of b beats puts
+    b / N on a lane on average; foldsim_sim.json's load_members, each member's requests a frame and beats a request,
+    else load_beats in whole rows), while more lanes shorten it, up to a lane per beat of its row or [platform]
+    hbm_vmem_lanes (a cap a controller); channels still spare then go where more lanes shorten a request's fullest
+    lane (ceil(beats / N) beats: its answer's latency)."""
+    chans = m.get('platform.hbm_vmem')
+    if not chans:
+        return []
+    if not isinstance(chans, list) or any(not isinstance(c, int) or not 0 <= c < 64 for c in chans) \
+            or len(set(chans)) != len(chans):
+        sys.exit(f'foldsim_flow: [platform] hbm_vmem {chans!r}: distinct HBM channels 0-63')
+    clash = sorted(set(chans) & set(static))
+    if clash:
+        sys.exit(f'foldsim_flow: [platform] hbm_vmem {clash}: channels of the direct static ports (hbm_direct)')
+    d = sim_defines(a)
+    if 'FOLDSIM_VMEM_GROUPS' not in d or 'FOLDSIM_VMEM_VPORT' not in d:
+        print('foldsim_flow: [platform] hbm_vmem: the virtual memories stay on their masters (direct lanes need '
+              'foldsim --vmem-controller vport and --vmem-group)', file=sys.stderr)
+        return []
+    num = lambda key, dflt=0: int(str(d.get(key, dflt)).replace("64'h", '0x').replace("64'd", ''), 0)
+    js = os.path.join(a.gen, 'foldsim_sim.json')
+    info = json.load(open(js)).get('vmem_groups', []) if os.path.exists(js) else []
+    ng = num('FOLDSIM_VMEM_GROUPS')
+    # (A lane's 256 bits a cycle of its clock: the HBM ports' ([platform] hbm_mhz), or the kernel's own with
+    # hbm_clock "kernel": half a beat a host cycle; a whole one with hbm_kernel_width 512.)
+    width = hbm_kernel_width(m)                      # (checked here for every lane manifest)
+    rate = (1.0 if width == 512 else 0.5) if hbm_kclk(m) else min(1.0, 256.0 * float(m.get('platform.hbm_mhz', 250)) / (512.0 * freq(a, m)))
+    cap = int(m.get('platform.hbm_vmem_lanes', 64))
+    groups = {}
+    for g in range(ng):
+        if not (num(f'FOLDSIM_VMEM_G{g}_POOL') or num(f'FOLDSIM_VMEM_G{g}_N') == 1):
+            continue
+        beats = max(1, -(-num(f'FOLDSIM_VMEM_G{g}_DW') // 512))
+        ins = num(f'FOLDSIM_VMEM_G{g}_INSTANCES', 1)
+        rows = 1 << num(f'FOLDSIM_VMEM_G{g}_AW')
+        load = float(info[g].get('load_beats', ins * beats)) if g < len(info) else float(ins * beats)
+        # (Its members' requests a frame and beats a request, foldsim_sim.json load_members; else whole rows.)
+        ms = [(float(r), int(b)) for r, b in info[g].get('load_members', [])] if g < len(info) else []
+        ms = ms or [(load / beats, beats)]
+        # (A lane's region: the controller's rows at a lane's row bytes, aligned to its span, in the channel's
+        # 512 MiB half of its pair's aperture.)
+        rb = num(f'FOLDSIM_VMEM_G{g}_ROW_BYTES', 64)
+        groups[g] = dict(beats=beats, load=max(load, 1e-9), ms=ms, lanes=0, cap=min(beats, cap),
+                         span=(rows << max(0, (ins - 1).bit_length())) * rb)
+    order = sorted(groups, key=lambda g: (-groups[g]['load'], g))
+    free = list(chans)
+    for g in order:
+        if free:
+            groups[g]['lanes'] = 1
+            free.pop()
+    # A request's beats go round the lanes from its row's rotation (the row index mod N): over a frame's rows a
+    # lane moves beats / lanes of each request on average, `rate` beats a host cycle; and the controller takes one
+    # request a host cycle. A controller's host cycles a frame: the larger.
+    def cycles(x, n=None):
+        n = n or x['lanes']
+        return max(sum(r for r, _ in x['ms']), sum(r * b for r, b in x['ms']) / n / rate)
+    # (The fewest lanes past its own that shorten it.)
+    more = lambda x: next((k for k in range(x['lanes'] + 1, x['cap'] + 1) if cycles(x, k) < cycles(x)), None)
+    while free:
+        # (The busiest controller that a few more lanes shorten, while none busier is past help: lanes for one
+        # that is not the frame's limit would not shorten it.)
+        busiest = max((cycles(x) for x in groups.values() if x['lanes']), default=0)
+        cand = [g for g in groups if groups[g]['lanes'] and more(groups[g]) and more(groups[g]) - groups[g]['lanes'] <= len(free)]
+        g = max(cand, key=lambda g: (cycles(groups[g]), -g), default=None)
+        if g is None or cycles(groups[g]) < busiest:
+            break
+        for _ in range(more(groups[g]) - groups[g]['lanes']):
+            free.pop()
+        groups[g]['lanes'] = more(groups[g])
+    # Spare channels: a request answers when its fullest lane has (ceil(beats / lanes) beats), so they go to the
+    # controller whose requests' fullest-lane beats a frame a few more lanes shorten, the most first.
+    lat = lambda x, n=None: sum(r * -(-b // (n or x['lanes'])) for r, b in x['ms'])
+    lmore = lambda x: next((k for k in range(x['lanes'] + 1, x['cap'] + 1) if lat(x, k) < lat(x)), None)
+    while free:
+        cand = [g for g in groups if groups[g]['lanes'] and lmore(groups[g])
+                and lmore(groups[g]) - groups[g]['lanes'] <= len(free)]
+        g = max(cand, key=lambda g: (lat(groups[g]), -g), default=None)
+        if g is None:
+            break
+        k = lmore(groups[g])
+        for _ in range(k - groups[g]['lanes']):
+            free.pop()
+        groups[g]['lanes'] = k
+    # (Each controller's lanes on distinct pseudo-channel pairs first: the even channels, then the odd.)
+    pool = sorted(chans, key=lambda c: (c & 1, c))
+    out, at = [], 0
+    for g in sorted(groups):
+        n = groups[g]['lanes']
+        if not n:
+            continue
+        lb = -(-groups[g]['beats'] // n)
+        span = groups[g]['span'] // (64 << max(0, (groups[g]['beats'] - 1).bit_length())) * (64 << max(0, (lb - 1).bit_length()))
+        if span > (1 << 29):
+            sys.exit(f'foldsim_flow: vmem controller {g}: a lane\'s region of {span} bytes passes the 512 MiB of its '
+                     'half of a channel pair')
+        out.append((g, pool[at:at + n]))
+        at += n
+    print('foldsim_flow: vmem lanes (' + f'{rate:g} beats a host cycle a lane): ' + ', '.join(
+        f'g{g} {len(cs)} ({groups[g]["beats"]}-beat rows, {groups[g]["load"]:.0f} beats a frame)' for g, cs in out)
+        + (f'; on masters: {", ".join(f"g{g}" for g in range(ng) if g not in dict(out))}'
+           if len(out) < ng else ''), file=sys.stderr)
+    return out
+
+
+LANES_JSON = 'foldsim_vmem_lanes.json'
+
+
+def hbm_kclk(m):
+    """[platform] hbm_clock: "static" (default: the direct masters 256 bits in hbm_clk, the static region's clock,
+    bound straight to the HBM_AXI ports) or "kernel" (512 bits in the kernel's clock, each bound to its HBM<k> as
+    any kernel master: the SLASH linker's root SmartConnect crosses to the port's clock and width)."""
+    c = m.get('platform.hbm_clock', 'static')
+    if c not in ('static', 'kernel'):
+        sys.exit(f'foldsim_flow: [platform] hbm_clock {c!r}: "static" or "kernel"')
+    return c == 'kernel'
+
+
+def hbm_kernel_width(m):
+    """[platform] hbm_kernel_width: the kernel-clock direct masters' width (hbm_clock "kernel"): 256 (default: the
+    SLASH linker's root SmartConnect, 256 bits on both sides, which converts the clock but not the width) or 512 (an
+    interconnect that converts the width too, as an XRT card's HBM switch does: a whole 512-bit beat a kernel cycle,
+    no crossing logic, a shorter round trip; FOLDSIM_HBM_KCLK_512)."""
+    w = m.get('platform.hbm_kernel_width', 256)
+    if w not in (256, 512) or isinstance(w, bool):
+        sys.exit(f'foldsim_flow: [platform] hbm_kernel_width {w!r}: 256 or 512')
+    if w == 512 and not hbm_kclk(m):
+        sys.exit('foldsim_flow: [platform] hbm_kernel_width needs hbm_clock = "kernel" (masters in hbm_clk are 256 bits)')
+    return w
+
+
+def hbm_vmem_windows(m):
+    """[platform] hbm_vmem_windows: true for a card whose lanes each reach a bank of their own at its own address
+    (an XRT card's HBM pseudo-channels, gen_platform.py --emit xrt-link --hbm-masters): every lane's region at 0,
+    moved into a buffer in its bank by the lane's window (FOLDSIM_REG_MWIN), which the host sets. Only lanes in the
+    kernel's clock have windows (hbm_clock "kernel"). Default false: the V80's apertures."""
+    w = m.get('platform.hbm_vmem_windows', False)
+    if not isinstance(w, bool):
+        sys.exit(f'foldsim_flow: [platform] hbm_vmem_windows {w!r}: true or false')
+    if w and not hbm_kclk(m):
+        sys.exit('foldsim_flow: [platform] hbm_vmem_windows needs hbm_clock = "kernel" (lanes in hbm_clk have no window)')
+    return w
+
+
+def mem_read_ids(m):
+    """[platform] mem_read_ids: the read ids a virtual memory's controller takes in turn at most (the kernel's
+    C_M_AXI_MEM_READ_IDS; 0, the default: all of the id width's). 1 for a platform whose ports into memory are
+    single-thread, where an AR of another id waits for every read of the last (the U55C's)."""
+    n = m.get('platform.mem_read_ids', 0)
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        sys.exit(f'foldsim_flow: [platform] mem_read_ids {n!r}: an integer, 0 or more')
+    return n
+
+
+def mem_windows(a, m, ports, masters, header):
+    """[platform] mem_window_stride and mem_window_first (bytes, 4 KiB aligned; default 0): the virtual memories'
+    region masters' windows (FOLDSIM_REG_MWIN) when the kernel is configured, region master j's at mem_window_first +
+    j x mem_window_stride, so that each master's part of the region is in memory of its own (an HBM pseudo-channel
+    each: 1 GiB apart on the V80) under a host that knows nothing of windows. The kernel header's lines, [] for none
+    (both 0: every window zero until a host writes it). `masters`: the memory ports' masters; `header`: the virtual
+    memories' part of the kernel header (vmem_ports.py).
+
+    Such a host clears [VMEM_BASE, VMEM_BASE + VMEM_BYTES) and nothing where the windows put the masters' rows, so
+    the kernel must never read a row there that it has not written whole. A controller does not where it answers
+    never-written rows on chip, a bit a row (foldsim_sim.json known_zero 1, kz_shift 0: a block's bit would send its
+    other rows' reads to memory once one is written): foldsim_vmem and foldsim_vport_ctl both make such a row's first
+    write whole. A region master with a controller that does not keeps window 0 (its rows in the region the host
+    clears, as without the keys: FOLDSIM_MEM_WINDOW_MASTERS, a bit a region master with a window); the others keep
+    their places, first + j strides. Refused with no such master, and with anything else in the region or reading
+    it: static ports and fixed engines on the masters (no bits: they read what the host cleared), s28 region
+    controllers, a snapshot readout (the host reads the region's rows back from where it placed it)."""
+    val = {}
+    for key in ('mem_window_first', 'mem_window_stride'):
+        v = m.get(f'platform.{key}', 0)
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v < (1 << 64) or v & 4095:
+            sys.exit(f'foldsim_flow: [platform] {key} {v!r}: bytes, 4 KiB aligned')
+        val[key] = v
+    first, stride = val['mem_window_first'], val['mem_window_stride']
+    if not first and not stride:
+        return []
+    no = lambda why: sys.exit(f'foldsim_flow: [platform] mem_window_stride / mem_window_first: {why}')
+    d = sim_defines(a)
+    js = os.path.join(a.gen, 'foldsim_sim.json')
+    info = json.load(open(js)) if os.path.exists(js) else {}
+    ring = int('FOLDSIM_PROF_RING_PORT' in header)
+    region = int(vmem_ports(a, ports, '--masters').strip()) - masters - ring
+    if (not int(d.get('FOLDSIM_VMEM_COUNT', '0'), 0) or region <= 0
+            or re.search(r'^`define FOLDSIM_VMEM_(ON_PORTS|NO_MASTERS)\s*$', header, re.M)):
+        no('the kernel has no region master (virtual memories on masters of their own)')
+    if 'FOLDSIM_S28' in d:
+        no('s28 region controllers have no known-zero rows a row (their rows are read as the host cleared them)')
+    if 'FOLDSIM_VPORTS' in d and not getattr(a, 'direct_vports', False):
+        no('the static ports on the region masters read rows as the host cleared them ([platform] hbm_direct takes '
+           'them off the masters)')
+    if 'FOLDSIM_VENGINES' in d:
+        no('the fixed engines on the region masters read rows as the host cleared them')
+    if 'FOLDSIM_PROF_SNAP' in d:
+        no('the snapshot readout has the host read the region where it placed it (--snapshot-port)')
+    if re.fullmatch(r"(\d*'[dhb])?0+", d.get('FOLDSIM_VMEM_KNOWN_ZERO', '1')) \
+            or re.search(r"^`define FOLDSIM_VMEM_KNOWN_ZERO\s+(\d*'[dhb])?0+\s*$", header, re.M):
+        no('FOLDSIM_VMEM_KNOWN_ZERO 0 turns the known-zero rows off')
+    grouped = 'FOLDSIM_VMEM_GROUPS' in d
+    ctl = info.get('vmem_groups' if grouped else 'vmem')
+    if not ctl:
+        no(f'no virtual memories in {js}')
+    # Each controller's master (FOLDSIM_VMEM_REPEAT and its parts: `f(port, controller); a controller on direct lanes
+    # has none), and the masters whose controllers all answer every never-written row on chip.
+    of = {int(k): int(p) - masters for ln in header.splitlines() if ln.startswith('`define FOLDSIM_VMEM_REPEAT')
+          for p, k in re.findall(r'`f\((\d+), (\d+)\)', ln)}
+    if not of or any(not 0 <= j < region or k >= len(ctl) for k, j in of.items()):
+        no('the kernel header does not give each controller its region master (FOLDSIM_VMEM_REPEAT)')
+    bad = {}
+    for k, j in sorted(of.items()):
+        c = ctl[k]
+        if c.get('known_zero') != 1 or c.get('kz_shift') != 0:
+            bad.setdefault(j, []).append(f'controller {k} ({"group" if grouped else c.get("port", "memory")}: known_zero '
+                                         f'{c.get("known_zero")}, kz_shift {c.get("kz_shift")})')
+    on = [j for j in range(region) if j not in bad]
+    why = '; '.join(f'm_axi_mem_{masters + j}: {", ".join(bad[j])}' for j in sorted(bad))
+    if not on:
+        no('no region master whose controllers answer every never-written row on chip (foldsim_sim.json known_zero 1 '
+           f'and kz_shift 0 needed, foldsim --vmem-known-zero-bits; {why}), and the host clears only the region where '
+           'it placed it')
+    size = int(info.get('vmem_bytes', 0))
+    if stride and stride < size and region > 1:
+        no(f'a stride of {stride} bytes is less than the region ({size} bytes): the masters\' parts would overlap')
+    if first + (region - 1) * stride + size > (1 << 64):
+        no(f'{region} region masters pass the address space')
+    print(f'foldsim_flow: default windows: {len(on)} of {region} region master(s), m_axi_mem_{masters} at 0x{first:x}'
+          + (f', 0x{stride:x} apart' if region > 1 else '')
+          + (f'; window 0 (rows the host must have cleared are read): {why}' if bad else ''), file=sys.stderr)
+    lines = [f"`define FOLDSIM_MEM_WINDOW_FIRST 64'h{first:x}", f"`define FOLDSIM_MEM_WINDOW_STRIDE 64'h{stride:x}"]
+    if bad:
+        lines.append(f"`define FOLDSIM_MEM_WINDOW_MASTERS 32'h{sum(1 << j for j in on):x}")
+    return lines
+
+
+def hbm_aperture(k):
+    """HBM_AXI_<k>'s half of its pseudo-channel pair's aperture."""
+    return HBM_BASE + (k >> 1) * (1 << 30) + (k & 1) * (1 << 29)
+
+
 def mem_ports(m):
     ports = m.get('platform.mem_ports')
     if ports not in (1, 2, 4, 8, 16, 32):
@@ -211,12 +491,22 @@ def kernel_vh(a, m):
     shift = m.get('platform.mem_channel_shift', 0)
     spec = next((v for v in (m.get(f'{s}.axi_spec') for s in ('platform', 'options', 'memory')) if v), 0)
     a.direct_vports = bool(vports(a, m))
+    lanes = vmem_lanes(a, m, [k for _, k, _ in vports(a, m)])
+    # (The lanes as chosen here, for cfg: the same masters whatever clock it is given.)
+    lj = os.path.join(a.gen, LANES_JSON)
+    if lanes:
+        json.dump({'kernel_mhz': freq(a, m), 'lanes': lanes}, open(lj, 'w'))
+    elif os.path.exists(lj):
+        os.remove(lj)
+    a.direct_groups = [g for g, _ in lanes]
     masters = int(vmem_ports(a, ports, '--port-masters').strip())
     lines = [a.banner, f'`define FOLDSIM_MEM_PORTS {ports}', f'`define FOLDSIM_MEM_CH_SHIFT {shift}',
              f'`define FOLDSIM_MEM_ID_W {id_w}', f'`define FOLDSIM_MEM_MASTERS {masters}']
     lines += [f'`define FOLDSIM_MEM_REPEAT{q}(f,s) {mem_repeat(q, masters)}' for q in range(4)]
     if spec:
         lines.append(f'`define FOLDSIM_MEM_SPEC {spec}')
+    if mem_read_ids(m):
+        lines.append(f'`define FOLDSIM_MEM_READ_IDS {mem_read_ids(m)}')
     vp = vports(a, m)
     if vp:
         # Direct static ports: port p on HBM_AXI_<k>, its region the k's half of the pair's aperture.
@@ -226,7 +516,48 @@ def kernel_vh(a, m):
                       f"`define FOLDSIM_VPORT{p}_ADDR 64'h{HBM_BASE + (k >> 1) * (1 << 30) + (k & 1) * (1 << 29):x}"]
         # (8 a line, as the memory ports': at most 64 ports.)
         lines += [f'`define FOLDSIM_VPORT_REPEAT{q}(f,s) {mem_repeat(q, len(vp))}' for q in range(8)]
-    return '\n'.join(lines) + '\n' + vmem_ports(a, ports)
+    if lanes:
+        # The virtual memories' lanes: direct masters after the static ports', lane l of controller g on
+        # m_axi_hbm_<p>, its region its channel's half of the pair's aperture.
+        hbm = [k for _, k, _ in vp]
+        lines.append('`define FOLDSIM_VMEM_DIRECT')
+        of = dict(lanes)
+        win = hbm_vmem_windows(m)
+        tri = []
+        for g in range(int(sim_defines(a)['FOLDSIM_VMEM_GROUPS'])):
+            cs = of.get(g, [])
+            # (Lane l at bits l*64: the last lane first in the concatenation, zero-extended to 64 lanes.)
+            # (With windows every lane's region is at 0: its window moves it into its own bank.)
+            bases = ', '.join("64'h0" if win else f"64'h{hbm_aperture(k):x}" for k in reversed(cs)) or "64'h0"
+            lines += [f'`define FOLDSIM_VMEM_G{g}_LANES {len(cs)}',
+                      f"`define FOLDSIM_VMEM_G{g}_LANE_BASES 4096'({{{bases}}})"]
+            for l, k in enumerate(cs):
+                tri.append(f'`f({g}, {l}, {len(hbm)})')
+                lines.append(f'`define FOLDSIM_HBM{len(hbm)}_CH {k}')
+                hbm.append(k)
+        lines.append('`define FOLDSIM_VMEM_LANE_REPEAT(f,s) ' + ' `s '.join(tri))
+        if len(hbm) > 64:
+            sys.exit(f'foldsim_flow: {len(hbm)} direct HBM masters: at most 64')
+        lines.append('`define FOLDSIM_HBM_DIRECT')
+        lines += [f'`define FOLDSIM_HBM_REPEAT{q}(f,s) {mem_repeat(q, len(hbm))}' for q in range(8)]
+    if lanes:
+        # (The controllers' masters m_axi_mem_<i> left beside the lanes, after the memory ports' and before the
+        # profile ring's: those the emulator serves as the virtual memories', its FOLDSIM_VMEM_MASTERS.)
+        rest = vmem_ports(a, ports)
+        left = int(vmem_ports(a, ports, '--masters').strip()) - masters - int('FOLDSIM_PROF_RING_PORT' in rest)
+        lines.append(f'`define FOLDSIM_VMEM_AXI_MASTERS {left}')
+    if vp or lanes:
+        # (The direct masters, in hbm_clk or, FOLDSIM_HBM_KCLK, the kernel's: the emulator serves them,
+        # foldsim_emul FOLDSIM_HBM_MASTERS.)
+        n = len(vp) + sum(len(cs) for _, cs in lanes)
+        lines += [f'`define FOLDSIM_HBM_MASTERS {n}', f"`define FOLDSIM_HBM_MHZ {m.get('platform.hbm_mhz', 250)}"]
+        if hbm_kclk(m):
+            lines.append('`define FOLDSIM_HBM_KCLK')
+            if hbm_kernel_width(m) == 512:
+                lines.append('`define FOLDSIM_HBM_KCLK_512')
+    header = vmem_ports(a, ports)
+    lines += mem_windows(a, m, ports, masters, header)
+    return '\n'.join(lines) + '\n' + header
 
 
 def binding(m):
@@ -395,13 +726,27 @@ def freq(a, m):
 
 def cfg(a, m):
     a.direct_vports = bool(vports(a, m))
+    lj = os.path.join(a.gen, LANES_JSON)
+    if os.path.exists(lj):
+        # The lanes kernel-vh chose (its kernel clock: the lanes' count follows it).
+        js = json.load(open(lj))
+        lanes = [(g, cs) for g, cs in js['lanes']]
+        if js['kernel_mhz'] != freq(a, m):
+            print(f'foldsim_flow: cfg at {freq(a, m)} MHz, the lanes chosen at {js["kernel_mhz"]} MHz (kernel-vh '
+                  '--freq): kept', file=sys.stderr)
+    else:
+        lanes = vmem_lanes(a, m, [k for _, k, _ in vports(a, m)])
+    a.direct_groups = [g for g, _ in lanes]
     masters = vmem_ports(a, mem_ports(m), '--masters').strip()
     cmd = [sys.executable, os.path.join(FLOW, 'platform', 'gen_platform.py'), '--flow=aved',
            f'--device={m.get("platform.device", DEVICE)}', '--emit=cfg', '--kernel=foldsim_afu', '--no-host',
            f'--mem-ports={masters}', f'--kernel-mhz={freq(a, m)}']
     vp = vports(a, m)
-    if vp:
-        cmd.append('--hbm-direct=' + ','.join(str(k) for _, k, _ in vp))
+    hbm = [k for _, k, _ in vp] + [k for _, cs in lanes for k in cs]
+    if hbm:
+        cmd.append('--hbm-direct=' + ','.join(str(k) for k in hbm))
+        if hbm_kclk(m):
+            cmd.append('--hbm-kclk')
     text = subprocess.run(cmd, check=True, text=True, capture_output=True).stdout
     # The folded endpoint pinned in an SLR of its own ports (foldsim --mem-endpoint-slr): its 4 masters, master k the
     # target memory's PC k, on that SLR's MEM_<SLR>_k (vmem_ports.py --port-masters: 4 through the kernel's PC demux).
@@ -464,6 +809,8 @@ def main():
     ap.add_argument('-o', '--output', default='-')
     a = ap.parse_args()
     m = Manifest(a)
+    for k in HBM_LANES_KEYS:                         # (refused by name without FOLDSIM_HBM_LANES, whatever the step)
+        m.get('platform.' + k)
     if a.what == 'lift':
         if not (a.srcs and a.out):
             ap.error('lift needs --srcs and --out')

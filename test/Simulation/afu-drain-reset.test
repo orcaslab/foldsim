@@ -12,6 +12,8 @@
 #        the gate drops them, DONE and DIRTY. wdog: the watchdog fires past its limit, not before, and clears.
 #        ctldead: the control endpoint stops answering: every host access still ends (reads all ones, status bit 13),
 #        and after it answers again its stale answers are dropped and its values read back.
+#        park: PARK (RST_CTRL bit 2) with traffic running: DONE with the masters isolated, a shell reset (a design
+#        load) while parked reaches no memory, the next GO reopens them (DONE, open) and traffic is checked after.
 # Then the gate with one defect each (Inputs/drain_mutants.py) must fail the run: read beats counted for bursts, B not
 # waited for, answers of every id counted against one, the block applied with an AR offered. (A gate that ignores a
 # burst in progress is not among them: the counters already hold it, an AXI4 slave answers B only after WLAST; and
@@ -31,6 +33,8 @@
 # RUN: %t/s/Vtb +verilator+seed+10 +scenario=stuckr +hi=100 +stall=20 | FileCheck %s
 # RUN: %t/s/Vtb +verilator+seed+11 +scenario=wdog | FileCheck %s
 # RUN: %t/s/Vtb +verilator+seed+12 +scenario=ctldead +stall=30 | FileCheck %s
+# RUN: %t/s/Vtb +verilator+seed+13 +scenario=park +hi=200 +stall=20 +seqs=4 | FileCheck %s
+# RUN: %t/a/Vtb +verilator+seed+14 +scenario=park +hi=600 +stall=30 +jitter=600 +seqs=4 | FileCheck %s
 # RUN: mkdir -p %t/m && cp %S/../../shell/rtl/foldsim_afu_reset.sv %S/../../shell/rtl/foldsim_regs.vh %t/m/
 # RUN: python3 %S/Inputs/drain_mutants.py r_beats %S/../../shell/rtl/foldsim_axi_drain.sv %t/m/foldsim_axi_drain.sv
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -I%t/m --top-module tb -Mdir %t/m1 %S/Inputs/tb_afu_drain.sv %S/Inputs/axi_stress_mem.sv %t/m/foldsim_axi_drain.sv %S/../../shell/rtl/foldsim_drain_rx.sv %t/m/foldsim_afu_reset.sv > %t/m1.log 2>&1

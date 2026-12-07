@@ -21,6 +21,8 @@ descriptor and emits one artifact:
 
   mk          make fragment for hw/syn/xilinx/{xrt,aved}/Makefile
   cfg         slashkit linker config (AVED flow)
+  xrt-link    v++ connectivity config of a foldsim kernel (XRT flow, HBM
+              cards): its region masters each on a pseudo-channel of its own
   firesim-mk  make fragment for hw/syn/firesim and sim/firesim
   scala       the card's FireSim platform config class
   card        the resolved card name
@@ -236,14 +238,20 @@ def emit_mk(c: Card) -> str:
 
 
 def emit_cfg(c: Card, mem_tag: str, host_tag: str, kernel_mhz: int,
-             kernel: str = "vortex_afu", mem_ports: int = 1, hbm_direct=()) -> str:
+             kernel: str = "vortex_afu", mem_ports: int = 1, hbm_direct=(), hbm_kclk=False) -> str:
     """The linker config of `kernel`; one with no host-memory port has no host tag.
     A kernel with several device-memory masters (m_axi_mem_0..mem_ports-1) binds
     each to the memory tag: the linker gives each its own way into it.
     `hbm_direct` lists HBM channels: the kernel's static ports m_axi_hbm_<i>
     (256 bits, their AXI side in the kernel's hbm_clk) wired straight to
     HBM_AXI_<hbm_direct[i]>, one master a channel, and hbm_clk driven by the
-    static region clock (the direct HBM ports' 400 MHz)."""
+    static region clock (the direct HBM ports' 400 MHz). With `hbm_kclk` they are
+    512-bit masters in the kernel's clock instead, each bound to its HBM<k> as
+    any kernel master, no hbm_clk, and `[user_region] hbm_port_root=cdc`: the
+    SLASH linker crosses each single-master HBM port's clock with a clock
+    converter (async FIFOs) rather than a root SmartConnect, a shorter round
+    trip that closes timing at the port's clock without register slices (a
+    linker without the option ignores the key)."""
     if c.flow != "aved":
         raise DescriptorError(f"card '{c.name}' is an {c.flow} card; cfg is for the aved flow")
     if host_tag:
@@ -261,8 +269,8 @@ def emit_cfg(c: Card, mem_tag: str, host_tag: str, kernel_mhz: int,
         f"nk={kernel}:1:{inst}",
     ] + [f"sp={inst}.m_axi_mem_{i}:{mem_tag}" for i in range(mem_ports)
     ] + ([f"sp={inst}.m_axi_host:{host_tag}"] if host_tag else []
-    ) + [f"sp={inst}.m_axi_hbm_{i}:HBM{h}:DIRECT" for i, h in enumerate(hbm_direct)
-    ] + ([f"clk={inst}.hbm_clk:STATIC"] if hbm_direct else []) + [
+    ) + [f"sp={inst}.m_axi_hbm_{i}:HBM{h}" + ("" if hbm_kclk else ":DIRECT") for i, h in enumerate(hbm_direct)
+    ] + ([f"clk={inst}.hbm_clk:STATIC"] if hbm_direct and not hbm_kclk else []) + [
         "",
         "# Kernel clock, in Hz rather than via the linker's --clock-hz flag, whose",
         "# name and help text disagree on the unit.",
@@ -270,7 +278,69 @@ def emit_cfg(c: Card, mem_tag: str, host_tag: str, kernel_mhz: int,
         f"krnl={inst}",
         f"freqhz={kernel_mhz * 1000000}",
         "",
-    ])
+    ] + ([
+        "# The kernel-clock masters cross to their HBM ports through a clock",
+        "# converter (async FIFOs) rather than a root SmartConnect: a shorter round trip.",
+        "[user_region]",
+        "hbm_port_root=cdc",
+        "",
+    ] if hbm_direct and hbm_kclk else []))
+
+
+def _bank_range(c: Card):
+    """A merged memory tag `NAME[lo:hi]` -> (NAME, lo, hi)."""
+    if len(c.mem_tags) != 1 or not c.merged:
+        raise DescriptorError(f"{c.path}: xrt-link needs one merged memory tag NAME[lo:hi]")
+    t = c.mem_tags[0]
+    name, _, rng = t.partition("[")
+    lo, _, hi = rng.rstrip("]").partition(":")
+    if not name or not lo.isdigit() or not hi.isdigit() or int(hi) < int(lo):
+        raise DescriptorError(f"{c.path}: memory tag '{t}' is not NAME[lo:hi]")
+    return name, int(lo), int(hi)
+
+
+def emit_xrt_link(c: Card, kernel: str, masters: int, port_masters: int, region_masters: int,
+                  hbm_masters: int = 0) -> str:
+    """The v++ connectivity of a foldsim kernel (`kernel`, instance <kernel>_1)
+    with `masters` device-memory masters m_axi_mem_<i>: the memory ports'
+    `port_masters` first, the virtual memories' region's `region_masters`
+    next, the rest after them (the profile ring's). Each master of an XRT HBM
+    card reaches the pseudo-channels its tag names, at their own addresses, so
+    the kernel's masters split its traffic only where they are bound apart:
+    the memory ports' masters and the ones after the region's share the first
+    bank (the target's memory, one buffer the runtime fills), and region
+    master j gets bank first + 1 + j (wrapping past the last): its own
+    pseudo-channel, its own bandwidth and queue. The runtime finds each
+    master's bank in the xclbin, puts a copy of the region there and gives the
+    master the window (FOLDSIM_REG_MWIN) that moves its addresses into it.
+    The `hbm_masters` direct masters m_axi_hbm_<p> in the kernel's clock (the
+    virtual memories' lanes, [platform] hbm_clock "kernel") get the banks
+    after the region masters', one each, never shared (refused past the
+    last): a lane is there for a channel of its own. The runtime gives each
+    a buffer in its bank and the window that moves the lane's region there."""
+    if c.flow != "xrt":
+        raise DescriptorError(f"card '{c.name}' is an {c.flow} card; xrt-link is for the xrt flow")
+    if not (0 <= port_masters and 0 <= region_masters and port_masters + region_masters <= masters):
+        raise DescriptorError(f"{masters} masters: {port_masters} memory ports' and {region_masters} region masters")
+    name, lo, hi = _bank_range(c)
+    n = hi - lo + 1
+    if hbm_masters < 0 or (hbm_masters and 1 + region_masters + hbm_masters > n):
+        raise DescriptorError(f"{hbm_masters} direct HBM masters after {region_masters} region masters: "
+                              f"{name}[{lo}..{hi}] has {n} banks, one for the shared masters")
+    inst = f"{kernel}_1"
+    lines = [f"# Generated by gen_platform.py from {os.path.relpath(c.path, PLATFORM_DIR)}. Do not edit.",
+             f"# {masters} masters: {port_masters} memory ports' and {masters - port_masters - region_masters} "
+             f"more on {name}[{lo}], {region_masters} region masters a pseudo-channel each.",
+             "[connectivity]", f"nk={kernel}:1:{inst}"]
+    for i in range(masters):
+        j = i - port_masters
+        bank = lo + 1 + j % (n - 1) if 0 <= j < region_masters and n > 1 else lo
+        lines.append(f"sp={inst}.m_axi_mem_{i}:{name}[{bank}]")
+    if hbm_masters:
+        lines.insert(2, f"# {hbm_masters} direct HBM masters (lanes) a pseudo-channel each, after the region masters'.")
+    for p in range(hbm_masters):
+        lines.append(f"sp={inst}.m_axi_hbm_{p}:{name}[{lo + 1 + region_masters + p}]")
+    return "\n".join(lines) + "\n"
 
 
 # FireSim platform -> the midasexamples config every card on it builds on.
@@ -332,7 +402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--family", default="", help="FPGA family reported by platforminfo (xrt flow)")
     ap.add_argument("--device", default="", help="device part (aved flow)")
     ap.add_argument("--card", default="", help="select a card by name instead of matching")
-    ap.add_argument("--emit", required=True, choices=("mk", "cfg", "firesim-mk", "scala", "card", "family"))
+    ap.add_argument("--emit", required=True, choices=("mk", "cfg", "xrt-link", "firesim-mk", "scala", "card", "family"))
     ap.add_argument("--mem-tag", default="")
     ap.add_argument("--host-tag", default="")
     ap.add_argument("--kernel-mhz", type=int, default=0)
@@ -342,6 +412,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="device-memory masters of the kernel the cfg links (aved flow)")
     ap.add_argument("--hbm-direct", default="",
                     help="comma-separated HBM channels of the kernel's direct static ports m_axi_hbm_<i> (aved flow)")
+    ap.add_argument("--port-masters", type=int, default=1,
+                    help="xrt-link: the memory ports' masters (m_axi_mem_0 on)")
+    ap.add_argument("--region-masters", type=int, default=0,
+                    help="xrt-link: the virtual memories' region masters, after the memory ports'")
+    ap.add_argument("--hbm-masters", type=int, default=0,
+                    help="xrt-link: the kernel's direct HBM masters m_axi_hbm_<p> in its clock (the virtual memories' "
+                         "lanes), a bank each after the region masters'")
+    ap.add_argument("--hbm-kclk", action="store_true",
+                    help="the direct masters are in the kernel's clock (no hbm_clk): each bound to its HBM<k> as any "
+                         "kernel master, the linker's interconnect crossing to the port's clock and width; cfg also asks the "
+                         "SLASH linker for its clock-converter root on each such port ([user_region] hbm_port_root=cdc)")
     ap.add_argument("--platform-dir", default=PLATFORM_DIR)
     ap.add_argument("-o", "--output", default="-")
     a = ap.parse_args(argv)
@@ -362,7 +443,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 out = emit_cfg(c, a.mem_tag or c.mem_tags[0],
                                "" if a.no_host else (a.host_tag or c.host_tag),
                                a.kernel_mhz or c.kernel_mhz, a.kernel, a.mem_ports,
-                               [int(h) for h in a.hbm_direct.split(",") if h.strip()])
+                               [int(h) for h in a.hbm_direct.split(",") if h.strip()], a.hbm_kclk)
+            elif a.emit == "xrt-link":
+                out = emit_xrt_link(c, a.kernel, a.mem_ports, a.port_masters, a.region_masters, a.hbm_masters)
             elif a.emit == "firesim-mk":
                 out = emit_firesim_mk(c)
             elif a.emit == "scala":

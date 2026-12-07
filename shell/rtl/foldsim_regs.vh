@@ -95,7 +95,9 @@
 // free of side effects (a status query never starts, stops or clears
 // anything); only writes of RST_CTRL and RST_WDOG act. The map is fixed: a
 // host (the runtime, a card runner, vrtd) may rely on it.
-//   RST_CTRL    write: [0] start a sequence; [1] clear the watchdog.
+//   RST_CTRL    write: [0] start a sequence; [1] clear the watchdog; [2] PARK:
+//               a sequence that ends with the masters isolated (DONE and
+//               [7]), before a design load; the next [0] reopens them.
 //   RST_STATUS  [0] a sequence runs; [1] DONE: the last one drained, reset
 //               and reopened the kernel; [2] REFUSED: a master did not drain,
 //               nothing was reset and the masters stay quiesced; [3]
@@ -124,6 +126,32 @@
 `define FOLDSIM_REG_RST_BUSY     16'h1014
 `define FOLDSIM_REG_RST_REFUSED  16'h1018
 `define FOLDSIM_REG_RST_CYCLES   16'h101C
+// The device-memory masters' windows (foldsim_afu_reset, beside the gates):
+// master i (m_axi_mem_i) sends every address it is given plus MWIN(i), so
+// that a card whose masters reach separate memory banks (an XRT card's HBM
+// pseudo-channels, a master bound to each) can send each master's traffic to
+// the bank the runtime placed its buffer in. All zero when the kernel is
+// configured (every master at the addresses it computes, as without
+// windows), unless the kernel was built with defaults for the virtual
+// memories' region masters (the flow's [platform] mem_window_stride: region
+// master j at mem_window_first + j strides, read back here as any window);
+// no reset changes them. A runtime that sets them writes them before it
+// places anything a master reaches (target memory, the virtual memories'
+// region).
+// (A kernel without the reset block reads FOLDSIM_ID at RST_ID and has none.)
+//   MWIN_INFO  read only: [7:0] the masters with a window, [15:8] the memory
+//              ports' masters (m_axi_mem_0 on), [23:16] the virtual memories'
+//              region masters (next), [31:24] the masters after them (the
+//              profile ring's). The direct HBM masters in the kernel's
+//              clock (m_axi_hbm_<p>, FOLDSIM_HBM_KCLK: the virtual memories'
+//              lanes) have the windows after those, m_axi_hbm_<p> window
+//              [15:8] + [23:16] + [31:24] + p, where all fit (counted in
+//              [7:0]; none otherwise).
+//   MWIN(i)    master i's offset, low word then high: 4 KiB aligned (bits
+//              [11:0] read zero and are ignored when written).
+`define FOLDSIM_REG_MWIN_INFO    16'h1020
+`define FOLDSIM_REG_MWIN(i)      (16'h1100 + 16'(8 * (i)))
+`define FOLDSIM_MWIN_MAX         32
 
 // The profile stream's registers (foldsim_prof.sv, FOLDSIM_PROFILE): in a
 // kernel whose simulator was built with --profile (foldsim_sim.vh

@@ -49,8 +49,8 @@
 # RUN: grep -o 'hw.instance "g_vmem_master_[0-9]*.share" @foldsim_vmem_share' %t/afu_slr.mlir | wc -l | FileCheck %s --check-prefix=N4
 # RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/nog --engines 4096:1024:3059:26:64:1 --foldsim %foldsim_tools/foldsim
 # RUN: FileCheck %s --check-prefix=NOG < %t/nog/foldsim_sim.vh
-# Engines alone (no memory, no static port): their region alone, one master; and beside direct static ports
-# (hbm_direct): the ports on their HBM channels, the engines on the virtual memories' masters.
+# Engines alone (no memory, no static port): their region alone, one master. (Beside direct static ports:
+# flow-vengine-mem-direct.test, FOLDSIM_HBM_LANES.)
 # RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/alone --engines 4096:1024:3059:26:64 --foldsim %foldsim_tools/foldsim
 # RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/alone -o %t/alone/foldsim_kernel.vh
 # RUN: FileCheck %s --check-prefix=VHA < %t/alone/foldsim_kernel.vh
@@ -60,16 +60,6 @@
 # RUN: FileCheck %s --check-prefix=TOPA < %t/top_alone.sv
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs_alone.f > %t/lint_alone.log 2>&1
 # RUN: grep -E '^%%(Warning|Error)' %t/lint_alone.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
-# RUN: python3 %S/Inputs/flow/vport_stub.py 32 %t/direct --engines 4096:1024:3059:26:64,4096:1024:3059:26:1024 --foldsim %foldsim_tools/foldsim
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %S/Inputs/flow/vport32.toml --gen %t/direct -o %t/direct/foldsim_kernel.vh
-# RUN: FileCheck %s --check-prefix=VHD < %t/direct/foldsim_kernel.vh
-# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %S/Inputs/flow/vport32.toml --gen %t/direct --rtl-dir %S/../../shell/rtl -o %t/direct/foldsim_afu.sv
-# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/direct --rtl-dir %S/../../shell/rtl -o %t/srcs_direct.f
-# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --manifest %S/Inputs/flow/vport32.toml --gen %t/direct -o %t/link_direct.cfg
-# RUN: grep -c ':DIRECT$' %t/link_direct.cfg | FileCheck %s --check-prefix=N32
-# RUN: grep -c 'm_axi_mem_' %t/link_direct.cfg | FileCheck %s --check-prefix=N3
-# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs_direct.f > %t/lint_direct.log 2>&1
-# RUN: grep -E '^%%(Warning|Error)' %t/lint_direct.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
 # SIM: {{^}}`define FOLDSIM_VENGINES 3{{$}}
 # SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_D 4096{{$}}
 # SIM-NEXT: {{^}}`define FOLDSIM_VENGINE0_L 1024{{$}}
@@ -154,10 +144,6 @@
 # TOPA-NEXT: {{^}}localparam [63:0] VMEM_BYTES = VMEM_MEM_BYTES + VMEM_VP_BYTES + 64'h1000;
 # TOPA-NOT: {{foldsim_vmem |foldsim_vport}}
 # TOPA: {{^}}) vengine0 (
-# VHD: {{^}}`define FOLDSIM_VPORT_DIRECT{{$}}
-# VHD: {{^}}`define FOLDSIM_VMEM_MASTERS 2{{$}}
-# VHD-NEXT: {{^}}`define FOLDSIM_VMEM_MASTER_REPEAT(f,s) `f(1, 0) `s `f(2, 1){{$}}
-# VHD: {{^}}`define FOLDSIM_VENGINE_REPEAT0(f,s) `f(0) `s `f(1){{$}}
 # (Only the kernel's own two warnings.)
 # LINT: %Warning-DECLFILENAME: Filename 'foldsim_token'
 # LINT-NEXT: %Warning-UNUSEDSIGNAL: Signal is not used: 'advance'

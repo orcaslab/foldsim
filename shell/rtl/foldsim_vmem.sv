@@ -138,6 +138,13 @@ module foldsim_vmem #(
     // Reads on AXI at once, a power of two: each id (2^AXI_ID_W of them, or
     // fewer) carries OUTSTANDING / ids of them, in order.
     parameter OUTSTANDING    = 16,
+    // The read ids used at most, a power of two (0: as many as AXI_ID_W and
+    // OUTSTANDING allow). 1 where the interconnect keeps one id in flight at
+    // a time (a single-thread port, as the U55C's into HBM: an AR of another
+    // id waits there for every read of the last one, so ids in turn leave
+    // one read in flight); one id's reads are answered in order, all of them
+    // then in one ring of OUTSTANDING.
+    parameter READ_IDS       = 0,
     // The instances the layout spaces rows by.
     parameter INSTANCES      = 1 << IW,
     // Host-cache rows, a power of two up to 2^(AW + clog2(INSTANCES)), a
@@ -252,7 +259,8 @@ module foldsim_vmem #(
     // of several beats reads on one id: its bursts come back whole, in order,
     // each beat straight into the answer's row (no row of beats per id).
     localparam DIRECT = (CACHE_ROWS == 0) && (KNOWN_ZERO == 0) && (FORWARD == 0) && ((DW + 7) / 8 > 64);
-    localparam NID    = DIRECT ? 1 : ((1 << AXI_ID_W) < OUTSTANDING) ? (1 << AXI_ID_W) : OUTSTANDING;
+    localparam NID_AXI = ((1 << AXI_ID_W) < OUTSTANDING) ? (1 << AXI_ID_W) : OUTSTANDING;
+    localparam NID    = DIRECT ? 1 : (READ_IDS > 0 && READ_IDS < NID_AXI) ? READ_IDS : NID_AXI;
     localparam IDW    = (NID > 1) ? $clog2(NID) : 1;
     localparam DEPTH  = OUTSTANDING / NID;
     localparam DPW    = (DEPTH > 1) ? $clog2(DEPTH) : 1;

@@ -239,7 +239,9 @@ A controller per memory is simple but large. `--vmem-group` shares them:
 | `copy` | `foldsim_vmem_group` | A class copy's virtual memories of the same row size and read-during-write order. |
 | `N` | `foldsim_vmem_group` | At most N of them. |
 | `auto[:M]` | `foldsim_vmem_group` | M controllers in all (default 32), spread by expected accesses (`--vmem-weights JSON`, else instances). |
-| `slr[:K]` | `foldsim_vmem_pool` | With `--slr-groups`: one controller (or K) per SLR group, for the memories of every class in it. |
+| `slr[:K]` | `foldsim_vmem_pool` | With `--slr-groups`: one controller (or K) per SLR group and read-during-write order, for the memories of every class in it. |
+| `pool[:K]` | `foldsim_vmem_pool` | The same pools without SLR groups: one (or K) per read-during-write order for every memory. |
+| `slr:K~`, `pool:K~` | `foldsim_vmem_pool` | K pools for the busiest group and order, each other its share of the busiest's load, rounded up. |
 | (absent) | `foldsim_vmem` | A controller per memory. |
 
 In every case the simulator's `vm<k>` ports are unchanged and each memory
@@ -258,6 +260,10 @@ bits `MIW` (the top `MTW` a tag of its own), row bits `MAW`, data bits `MDW`,
 mask bits `MMW` and its block's first row `MBASE`. Member `m`'s row `r` of
 instance `i` is the controller's row `MBASE[m] | (i << MAW[m]) | r`. The
 compiler places the blocks largest first so they are aligned and disjoint.
+With `--vmem-controller vport` a member's request moves only its own beats,
+not the widest member's row. The memories go to pools by load (entries a
+frame x beats x `--vmem-weights`); [hbm_bandwidth.md](hbm_bandwidth.md)
+says how to choose K.
 
 Both carry the controller's reset and move contract to every member: on a
 reset the FIFOs' writes still reach the controller (their reads are
@@ -386,6 +392,15 @@ runtime allocates and places:
 
 The register details are in [shell.md](shell.md#virtual-memory-region-protocol)
 and the host sequence in [host_runtime.md](host_runtime.md).
+
+Each region master adds its window to these addresses. The windows are zero
+unless the host writes them or the kernel was built with default windows
+(`[platform] mem_window_stride`), which put each master's controllers a
+stride from the placed region, in an HBM pseudo-channel of their own. The
+flow gives a master its window only when its controllers' known-zero bits
+cover every row; such a row's first write is whole (the bytes its mask leaves
+out zeros), so the kernel never reads what memory held there
+([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)).
 
 ## Tests
 

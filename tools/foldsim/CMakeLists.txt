@@ -44,6 +44,14 @@ install(PROGRAMS foldsim_manifest.py DESTINATION bin)
 # lifting, the kernel shell's header).
 configure_file(foldsim_flow.py ${CMAKE_BINARY_DIR}/bin/foldsim_flow.py COPYONLY)
 install(PROGRAMS foldsim_flow.py DESTINATION bin)
+# The build's options the flow reads, beside it (FOLDSIM_HBM_LANES); a flow without the file has them OFF.
+if(FOLDSIM_HBM_LANES)
+  set(FOLDSIM_HBM_LANES_JSON true)
+else()
+  set(FOLDSIM_HBM_LANES_JSON false)
+endif()
+file(WRITE ${CMAKE_BINARY_DIR}/bin/foldsim_build.json "{\"FOLDSIM_HBM_LANES\": ${FOLDSIM_HBM_LANES_JSON}}\n")
+install(FILES ${CMAKE_BINARY_DIR}/bin/foldsim_build.json DESTINATION bin)
 # The flow's scripts (flow/: lift_boundaries.py; v80/: vmem_ports.py, package_ip.tcl, the implementation
 # hooks, portfold_gen.sh; platform/: gen_platform.py and the card descriptors) and the kernel shell
 # (shell/rtl, also reached as rtl/kernel: the memory and control endpoints, the virtual-memory controllers,

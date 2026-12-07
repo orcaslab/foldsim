@@ -153,15 +153,27 @@ enum {
 // it reads FOLDSIM_ID at FOLDSIM_REG_RST_ID; the words written here fall on its read-only VERSION and STATUS.
 #define FOLDSIM_RST_ID              0x46525354u
 #define FOLDSIM_REG_RST_ID          0x1000u
-#define FOLDSIM_REG_RST_CTRL        0x1004u  // write: FOLDSIM_RST_GO, FOLDSIM_RST_WDOG_CLEAR
+#define FOLDSIM_REG_RST_CTRL        0x1004u  // write: FOLDSIM_RST_GO, FOLDSIM_RST_WDOG_CLEAR, FOLDSIM_RST_PARK
 #define FOLDSIM_REG_RST_STATUS      0x1008u
 #define FOLDSIM_REG_RST_WDOG        0x100Cu  // [15:0] limit (65,536 host cycles); reads [31:16] the count now
 #define FOLDSIM_REG_RST_GATES       0x1010u
 #define FOLDSIM_REG_RST_BUSY        0x1014u
 #define FOLDSIM_REG_RST_REFUSED     0x1018u
 #define FOLDSIM_REG_RST_CYCLES      0x101Cu
+// The device-memory masters' windows (foldsim_regs.vh): master i adds MWIN(i) (4 KiB aligned) to every address. They
+// read zero when the kernel is configured, or the kernel's defaults for its region masters ([platform]
+// mem_window_stride), until the host writes them.
+#define FOLDSIM_REG_MWIN_INFO       0x1020u
+#define FOLDSIM_REG_MWIN(i)         (0x1100u + 8u * (i))
+#define FOLDSIM_MWIN_MAX            32u
+#define FOLDSIM_MWIN_N(w)           ((w) & 0xffu)          // masters with a window
+#define FOLDSIM_MWIN_PORTS(w)       (((w) >> 8) & 0xffu)   // the memory ports' masters, first
+#define FOLDSIM_MWIN_REGION(w)      (((w) >> 16) & 0xffu)  // the virtual memories' region masters, next
+#define FOLDSIM_MWIN_AFTER(w)       (((w) >> 24) & 0xffu)  // the masters after them (the profile ring's)
+// (The direct HBM masters m_axi_hbm_<p> with windows: window PORTS + REGION + AFTER + p, up to N.)
 #define FOLDSIM_RST_GO              0x1u
 #define FOLDSIM_RST_WDOG_CLEAR      0x2u
+#define FOLDSIM_RST_PARK            0x4u  // a sequence ending with the masters isolated (before a design load)
 #define FOLDSIM_RST_STATUS_BUSY      (1u << 0)
 #define FOLDSIM_RST_STATUS_DONE      (1u << 1)
 #define FOLDSIM_RST_STATUS_REFUSED   (1u << 2)

@@ -85,11 +85,21 @@
 // only drains; the new base takes effect once nothing is in flight, and the
 // port follows `base` from then on (a high word written after the move).
 //
+// A region of its own (OWN_FILL): one the host never clears (a fixed HBM
+// aperture, not the region the runtime places), so `zero` rising says
+// nothing of it. The port keeps it clean itself: clean once its own zero
+// fill is done, until a write is taken; `zero` rising while it is not
+// clean starts a drain and the fill (as a reset with `zero` does), and a
+// reset with `zero` fills unless it is clean.
+//
 // Clocks (ASYNC): the AXI side runs in m_clk at 256 bits (the shell's direct
 // HBM ports: 256 bits at the static region's clock); the write queue's rows
 // are read there half a beat at a time (the queue is the clock crossing), the
 // read beats cross in a FIFO, requests in small FIFOs, B's and the queue's
 // release as Gray counters. Without ASYNC the AXI side is 512 bits in clk.
+// SAME_CLOCK (ASYNC with m_clk tied to clk, the 256-bit side in the host's
+// clock): the crossings' pointers and counts are read as they are, a cycle
+// after they change, not through the two synchronizer flops (three).
 // Nothing on the AXI side is reset (a kernel reset carries every AXI
 // transaction to its end); FPGA registers start at zero.
 module foldsim_vport #(
@@ -135,9 +145,17 @@ module foldsim_vport #(
     parameter COPY         = 0,
     // AXI side in m_clk at 256 bits.
     parameter ASYNC        = 0,
+    // (ASYNC) m_clk is clk: the crossings' pointers and counts are taken as
+    // they are, without the two flops.
+    parameter SAME_CLOCK   = 0,
     // `base` is aligned to the region's span (2^(OW+6) bytes): addresses
     // are base's high bits and the offset, no adder.
     parameter BASE_ALIGNED = 0,
+    // The region is the port's own (see above): it zero-fills it itself.
+    parameter OWN_FILL     = 0,
+    // A reset with `zero` fills (where ZERO_FILL); 0: only `zero` rising
+    // does (OWN_FILL), as the host's clear of a placed region after it.
+    parameter RESET_FILL   = 1,
     localparam BEATS       = (DW + 511) / 512,
     localparam LW          = (BEATS > 1) ? $clog2(BEATS) : 1,
     localparam LRW         = (LMAX > 1) ? $clog2(LMAX) : 1,
@@ -306,6 +324,9 @@ module foldsim_vport #(
     localparam AL = OW + 6;
     reg  [63-AL:0] base_hi1;
     reg            fill_go, clean, z_q;
+    // (OWN_FILL) `zero` rose while the region was not clean: a fill to start
+    // once no drain runs.
+    reg            z_fill;
     // The zero fill: the next burst's beat offset and the beats left.
     reg  [OW-1:0]  fill_at;
     reg  [OW:0]    fill_left;
@@ -844,7 +865,13 @@ module foldsim_vport #(
         if (ZERO_FILL != 0) begin
             z_q <= zero;
             if (take_wr || take_cp) clean <= 1'b0;
-            else if (zero && !z_q) clean <= 1'b1;
+            else if (OWN_FILL == 0 && zero && !z_q) clean <= 1'b1;
+            else if (OWN_FILL != 0 && fill_go && !fill_more && drained) clean <= 1'b1;
+            if (OWN_FILL != 0) begin
+                if ((reset && RESET_FILL != 0 && zero && !clean) || (z_fill && !draining && !reset && !move))
+                    z_fill <= 1'b0;
+                else if (zero && !z_q && !clean) z_fill <= 1'b1;
+            end
         end
         if (take_rd) begin rq_tail <= rq_tail + 1'b1; r_in <= r_in + 1'b1; end
         if (take_cp) c_in <= c_in + 1'b1;
@@ -923,11 +950,19 @@ module foldsim_vport #(
             draining  <= 1'b1;
             fill_go   <= 1'b0;
             fill_at   <= '0;
-            fill_left <= (ZERO_FILL != 0 && zero && !clean) ? bytes[OW+6:6] : '0;
+            fill_left <= (ZERO_FILL != 0 && RESET_FILL != 0 && zero && !clean) ? bytes[OW+6:6] : '0;
             rd_free   <= '0;
             wr_free   <= '0;
         end else if (move) begin
             draining  <= 1'b1;
+        end else if (OWN_FILL != 0 && ZERO_FILL != 0 && z_fill && !draining) begin
+            // (The region's own fill on `zero` rising: a drain, then the fill.)
+            draining  <= 1'b1;
+            fill_go   <= 1'b0;
+            fill_at   <= '0;
+            fill_left <= bytes[OW+6:6];
+            rd_free   <= '0;
+            wr_free   <= '0;
         end
     end
 
@@ -951,7 +986,7 @@ module foldsim_vport #(
         wire               v;
         wire [OW+BLW-1:0]  d;
         wire               take = v && (!m_arvalid || m_arready);
-        foldsim_vport_fifo #(.W(OW + BLW), .LOG(LOGA)) q (
+        foldsim_vport_fifo #(.W(OW + BLW), .LOG(LOGA), .SAME_CLOCK(SAME_CLOCK)) q (
             .w_clk(clk), .w_valid(ar_go), .w_ready(ar_rdy), .w_data({h_addr, h_blen}),
             .r_clk(m_clk), .r_valid(v), .r_ready(take), .r_data(d));
         always @(posedge m_clk) begin
@@ -985,7 +1020,7 @@ module foldsim_vport #(
                 r_half <= !r_half;
                 if (!r_half) r_lo <= m_rdata[255:0];
             end
-        foldsim_vport_fifo #(.W(513), .LOG(LOGR)) q (
+        foldsim_vport_fifo #(.W(513), .LOG(LOGR), .SAME_CLOCK(SAME_CLOCK)) q (
             .w_clk(m_clk), .w_valid(m_rvalid && r_half), .w_ready(room), .w_data({m_rlast, m_rdata[255:0], r_lo}),
             .r_clk(clk), .r_valid(rb_valid), .r_ready(rb_ready), .r_data({rb_last, rb_data}));
 `ifdef SIMULATION
@@ -1006,7 +1041,7 @@ module foldsim_vport #(
         /* verilator lint_off UNUSEDSIGNAL */
         wire [CRW-1:0] mine;
         /* verilator lint_on UNUSEDSIGNAL */
-        foldsim_vport_gcnt #(.N(CRW)) c (.a_clk(m_clk), .inc(m_bvalid), .a_cnt(mine), .b_clk(clk), .b_cnt(got));
+        foldsim_vport_gcnt #(.N(CRW), .SAME_CLOCK(SAME_CLOCK)) c (.a_clk(m_clk), .inc(m_bvalid), .a_cnt(mine), .b_clk(clk), .b_cnt(got));
         assign b_ev = got != seen;
         always @(posedge clk) if (b_ev) seen <= seen + 1'b1;
 `ifdef SIMULATION
@@ -1037,7 +1072,7 @@ module foldsim_vport #(
     wire              aw_can      = !m_awvalid || m_awready;
     wire              aw_take, s_take;
     if (ASYNC != 0) begin : g_d_async
-        foldsim_vport_fifo #(.W(DFW), .LOG(LOGA)) q (
+        foldsim_vport_fifo #(.W(DFW), .LOG(LOGA), .SAME_CLOCK(SAME_CLOCK)) q (
             .w_clk(clk), .w_valid(d_push), .w_ready(aw_rdy), .w_data(d_data),
             .r_clk(m_clk), .r_valid(dv), .r_ready(d_pop), .r_data(dd));
         assign aw_take = dv && !d_aw && aw_can;
@@ -1197,7 +1232,7 @@ module foldsim_vport #(
         assign cb_d = cb_mem[cb_r[CBL-1:0]];
         wire cb_inc = s_beat_end && s_cp;
         if (ASYNC != 0) begin : g_cba
-            foldsim_vport_gcnt #(.N(CBL + 1)) c (.a_clk(m_clk), .inc(cb_inc), .a_cnt(cb_r), .b_clk(clk), .b_cnt(cb_rc));
+            foldsim_vport_gcnt #(.N(CBL + 1), .SAME_CLOCK(SAME_CLOCK)) c (.a_clk(m_clk), .inc(cb_inc), .a_cnt(cb_r), .b_clk(clk), .b_cnt(cb_rc));
         end else begin : g_cbs
             reg [CBL:0] r;
             always @(posedge clk) r <= r + (CBL+1)'(cb_inc);
@@ -1264,7 +1299,7 @@ module foldsim_vport #(
     // The release pointer (rows read), read in clk.
     if (ASYNC != 0) begin : g_rel_async
         assign rs_inc = 1'b0;
-        foldsim_vport_gcnt #(.N(QW + 1)) c (.a_clk(m_clk), .inc(s_inc), .a_cnt(s_rp), .b_clk(clk), .b_cnt(w_rel));
+        foldsim_vport_gcnt #(.N(QW + 1), .SAME_CLOCK(SAME_CLOCK)) c (.a_clk(m_clk), .inc(s_inc), .a_cnt(s_rp), .b_clk(clk), .b_cnt(w_rel));
     end else begin : g_rel_sync
         reg [QW:0] rp;
         // (RS: a row is released as the streamer takes it into its register;
@@ -1280,13 +1315,17 @@ module foldsim_vport #(
 `endif
     end
 
-`ifdef SIMULATION
-    // Power-up state (the FPGA's registers start at 0; draining from the start).
+    // Power-up state: the FPGA's registers start at 0 (in simulation, draining
+    // from the start). Given to synthesis too, as the INIT values: a register
+    // Vivado builds with a synchronous set (FDSE: m_awvalid, s_busy) and no
+    // initial value is otherwise INIT 1 -- an AW and a W beat at configuration
+    // that no push owned, whose B wrapped bq_cnt below zero (a U55C lane image
+    // whose drain then never ended).
     initial begin
         rq_head = '0; rq_tail = '0; wq_head = '0; wq_tail = '0;
         w_taken = '0; w_done = '0; w_inflight = '0; r_in = '0; r_done = '0; stale = '0;
-        c_in = '0; c_done = '0; epoch = '0; tick = '0; ring_at = '0; draining = 1'b1; fill_go = 1'b0;
-        clean = 1'b0; z_q = 1'b0; base_q = '0; base_hi1 = (64-AL)'(1); fill_at = '0; fill_left = '0;
+        c_in = '0; c_done = '0; epoch = '0; tick = '0; ring_at = '0; draining = 1'b0; fill_go = 1'b0;
+        clean = 1'b0; z_q = 1'b0; z_fill = 1'b0; base_q = '0; base_hi1 = '0; fill_at = '0; fill_left = '0;
         r_end = '0; w_end = '0; w_end_ok = 1'b0;
         p_valid = 1'b0; h_valid = 1'b0; p_ok = 1'b0; h_ok = 1'b0; r_room = 1'b0; of_room = 1'b0;
         pw_valid = 1'b0; g_valid = 1'b0; pw_ok = 1'b0; g_ok = 1'b0; g_okd = 1'b0; w_room = 1'b0;
@@ -1297,7 +1336,11 @@ module foldsim_vport #(
         rd_free = '0; wr_free = '0;
         d_aw = 1'b0; d_w = 1'b0; s_busy = 1'b0; s_left = '0; s_rb = '0; s_half = 1'b0;
         s_fill = 1'b0; s_nostrb = 1'b0; s_cp = 1'b0;
+`ifdef SIMULATION
+        draining = 1'b1; base_hi1 = (64-AL)'(1);
+`endif
     end
+`ifdef SIMULATION
     // Without bursts the in-flight table holds the reads on AXI: the credit fits it.
     initial if (MB == 0 && RDB > OFD) $error("foldsim_vport: %0d reads on AXI, %0d in-flight entries", RDB, OFD);
     // The contract's preconditions.
@@ -1320,9 +1363,15 @@ endmodule
 // A FIFO across two clocks: distributed RAM written in w_clk, read
 // asynchronously into a register in r_clk, Gray pointers through two flops.
 // First-word fall-through. Not reset: both sides start empty at power-up.
+// SAME_CLOCK (r_clk is w_clk): each side reads the other's Gray pointer as it
+// is, not through the flops: a word is at the output the cycle after its
+// push (not three after), a slot free the cycle after its pop. Full and
+// empty are then exact (they compare registers of the one clock); the two
+// sides still meet only in registers (the pointers and the memory).
 module foldsim_vport_fifo #(
-    parameter W   = 32,
-    parameter LOG = 3
+    parameter W          = 32,
+    parameter LOG        = 3,
+    parameter SAME_CLOCK = 0
 ) (
     input  wire          w_clk,
     input  wire          w_valid,
@@ -1336,12 +1385,17 @@ module foldsim_vport_fifo #(
     localparam N = 1 << LOG;
     reg  [W-1:0] mem [N];
     reg  [LOG:0] wp, wg, rp, rg;
+    /* verilator lint_off UNUSEDSIGNAL */
     (* ASYNC_REG = "TRUE" *) reg [LOG:0] wg_r1, wg_r2;
     (* ASYNC_REG = "TRUE" *) reg [LOG:0] rg_w1, rg_w2;
+    /* verilator lint_on UNUSEDSIGNAL */
+    // The other side's pointer, as each side sees it.
+    wire [LOG:0] rg_w = (SAME_CLOCK != 0) ? rg : rg_w2;
+    wire [LOG:0] wg_r = (SAME_CLOCK != 0) ? wg : wg_r2;
     function automatic [LOG:0] gray(input [LOG:0] b);
         gray = b ^ (b >> 1);
     endfunction
-    assign w_ready = !(wg == {~rg_w2[LOG:LOG-1], rg_w2[LOG-2:0]});
+    assign w_ready = !(wg == {~rg_w[LOG:LOG-1], rg_w[LOG-2:0]});
     wire push = w_valid && w_ready;
     always @(posedge w_clk) begin
         if (push) begin
@@ -1349,12 +1403,14 @@ module foldsim_vport_fifo #(
             wp <= wp + 1'b1;
             wg <= gray(wp + 1'b1);
         end
-        rg_w1 <= rg; rg_w2 <= rg_w1;
     end
-    wire empty = (rg == wg_r2);
+    if (SAME_CLOCK == 0) begin : g_sync
+        always @(posedge w_clk) begin rg_w1 <= rg; rg_w2 <= rg_w1; end
+        always @(posedge r_clk) begin wg_r1 <= wg; wg_r2 <= wg_r1; end
+    end
+    wire empty = (rg == wg_r);
     wire load  = !empty && (!r_valid || r_ready);
     always @(posedge r_clk) begin
-        wg_r1 <= wg; wg_r2 <= wg_r1;
         if (load) begin
             r_data  <= mem[rp[LOG-1:0]];
             rp      <= rp + 1'b1;
@@ -1373,25 +1429,32 @@ endmodule
 
 // A counter in a_clk (incremented by `inc`), read in b_clk through a Gray
 // register and two flops. Not reset: both sides start at zero.
+// SAME_CLOCK (b_clk is a_clk): the count itself, the cycle after `inc`.
 module foldsim_vport_gcnt #(
-    parameter N = 6
+    parameter N          = 6,
+    parameter SAME_CLOCK = 0
 ) (
     input  wire          a_clk,
     input  wire          inc,
     output reg  [N-1:0]  a_cnt,
-    input  wire          b_clk,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  wire          b_clk,                // (unused with SAME_CLOCK)
+    /* verilator lint_on UNUSEDSIGNAL */
     output wire [N-1:0]  b_cnt
 );
+    /* verilator lint_off UNUSEDSIGNAL */
     reg  [N-1:0] g;
     (* ASYNC_REG = "TRUE" *) reg [N-1:0] g1, g2;
+    /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge a_clk)
-        if (inc) begin
-            a_cnt <= a_cnt + 1'b1;
-            g     <= (a_cnt + 1'b1) ^ ((a_cnt + 1'b1) >> 1);
-        end
-    always @(posedge b_clk) begin g1 <= g; g2 <= g1; end
+        if (inc) a_cnt <= a_cnt + 1'b1;
+    if (SAME_CLOCK == 0) begin : g_sync
+        always @(posedge a_clk)
+            if (inc) g <= (a_cnt + 1'b1) ^ ((a_cnt + 1'b1) >> 1);
+        always @(posedge b_clk) begin g1 <= g; g2 <= g1; end
+    end
     for (genvar i = 0; i < N; i++) begin : g_bin
-        assign b_cnt[i] = ^g2[N-1:i];
+        assign b_cnt[i] = (SAME_CLOCK != 0) ? a_cnt[i] : ^g2[N-1:i];
     end
 `ifdef SIMULATION
     initial begin a_cnt = '0; g = '0; g1 = '0; g2 = '0; end

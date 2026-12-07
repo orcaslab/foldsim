@@ -38,7 +38,8 @@
 //    the gate and dropped (`sunk`): the kernel's AXI side then lost answers,
 //    and only a new image makes it whole again.
 //  - ABSORB (entered only drained): the interconnect side is cut (nothing
-//    offered; R and B taken, though none is owed) and the gate answers the
+//    offered; R and B taken and dropped, though none is owed: a platform
+//    may hand out strays while it loads a design) and the gate answers the
 //    master as a slave would: each AR, one at a time, with its beats (OKAY,
 //    the data undefined), each write with its B, W before its AW or after.
 //    The kernel resets behind it, and whatever its controllers still issue
@@ -215,12 +216,23 @@ module foldsim_axi_drain #(
         drained = 1'b0;
     end
 `endif
+    // Isolated (ABSORB, CLOSE: entered only drained, nothing leaves) nothing
+    // is in flight, and an answer the interconnect gives then is a stray: an
+    // XRT card's platform hands a parked kernel R and B no request asked for
+    // while it loads a design over it. It is taken and dropped; counted, it
+    // would take a count below zero, and the gate, reopened, would stay busy
+    // for good (the next drain REFUSED, the next load hung).
     for (genvar c = 0; c < NC; ++c) begin : g_cnt
         always @(posedge clk) begin
-            rd_n[c] <= rd_n[c] + COUNT_W'(ar_fire && (32'(m_arid[IDC-1:0]) == c))
-                               - COUNT_W'(r_end && (32'(m_rid[IDC-1:0]) == c));
-            wr_n[c] <= wr_n[c] + COUNT_W'(aw_fire && (32'(m_awid[IDC-1:0]) == c))
-                               - COUNT_W'(b_fire && (32'(m_bid[IDC-1:0]) == c));
+            if (iso) begin
+                rd_n[c] <= '0;
+                wr_n[c] <= '0;
+            end else begin
+                rd_n[c] <= rd_n[c] + COUNT_W'(ar_fire && (32'(m_arid[IDC-1:0]) == c))
+                                   - COUNT_W'(r_end && (32'(m_rid[IDC-1:0]) == c));
+                wr_n[c] <= wr_n[c] + COUNT_W'(aw_fire && (32'(m_awid[IDC-1:0]) == c))
+                                   - COUNT_W'(b_fire && (32'(m_bid[IDC-1:0]) == c));
+            end
         end
     end
     reg cnt_zero;
@@ -533,11 +545,15 @@ module foldsim_axi_drain #(
     assign m_bready  = s_bready | sink | iso;
 
 `ifdef SIMULATION
+    reg stray_seen;
+    initial stray_seen = 1'b0;
     always @(posedge clk) begin
         if (mode == ABSORB && mode_q == QUIESCE && !cnt_zero)
             $error("foldsim_axi_drain: absorbing with transactions in flight");
-        if (iso && (m_rvalid || m_bvalid))
-            $error("foldsim_axi_drain: an answer from the interconnect while isolated");
+        if (iso && (m_rvalid || m_bvalid) && !stray_seen) begin
+            $display("foldsim_axi_drain: %m: a stray answer from the interconnect while isolated (dropped)");
+            stray_seen <= 1'b1;
+        end
     end
 `endif
 endmodule

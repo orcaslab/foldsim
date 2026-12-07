@@ -1,7 +1,8 @@
 # Flow guide: from a design to an FPGA image
 
 This guide follows a design from its [manifest](glossary.md#manifest) to an
-image for the AMD Alveo [V80](glossary.md#v80). It names the script behind each
+image for the AMD Alveo [V80](glossary.md#v80). [cards.md](cards.md) says which
+steps are the same on other cards and walks through an XRT card (U55C). It names the script behind each
 step and the checks to run before Vivado is started.
 
 Read [getting_started.md](getting_started.md) first: it builds foldsim and runs
@@ -61,7 +62,12 @@ The example `examples/picorv32-array/pico_v80.toml` is a complete V80
 manifest: four PicoRV32 tiles behind the kernel's control endpoint and one idle
 AXI4 memory port.
 
-The `[platform]` keys that `foldsim_flow.py` reads:
+The `[platform]` keys that `foldsim_flow.py` reads. The `hbm_*` keys are the
+direct-HBM lane flow's: a foldsim built without `-DFOLDSIM_HBM_LANES=ON` (the
+default) refuses each by name. Turn it on for heavy HBM load (2.1x on design H
+at 16 leaves), not for light load (about 11 % slower), and on the V80 only
+with the asl12 shell
+([hbm_bandwidth.md](hbm_bandwidth.md#lanes-one-controller-over-several-channels)).
 
 | Key | Read by | Meaning |
 |---|---|---|
@@ -70,6 +76,14 @@ The `[platform]` keys that `foldsim_flow.py` reads:
 | `mem_channel_shift` | `kernel_vh()` | Channel shift of the memory ports (default 0), written as `FOLDSIM_MEM_CH_SHIFT`. |
 | `axi_spec` | `kernel_vh()` | The memory endpoint's AXI speculation depth, written as `FOLDSIM_MEM_SPEC`. Looked up in `[platform]`, then `[options]`, then `[memory]`. |
 | `hbm_direct` | `vports()` | A list of HBM channels (0 to 63, distinct), one per static port of the simulator (`FOLDSIM_VPORTS` in `foldsim_sim.vh`). Without it the static ports share the virtual-memory masters. |
+| `hbm_vmem` | `vmem_lanes()` | A list of HBM channels (0 to 63, distinct, none of `hbm_direct`'s) free for the virtual memories' controllers. Each `foldsim_vport_ctl` controller (`--vmem-controller vport` with `--vmem-group`: a pool or a memory alone) then stripes its rows over its own direct masters, its *lanes*, in place of its `m_axi_mem` master. Without it, nothing changes. |
+| `hbm_mhz` | `vmem_lanes()` | The HBM ports' clock in MHz for the lane count (default 250, the asl12 static region's clock). |
+| `hbm_clock` | `hbm_kclk()` | `"static"` (default): direct masters 256 bits wide in `hbm_clk`, bound `:DIRECT`. `"kernel"`: 256 bits in `ap_clk`, bound as any kernel master; the linker's SmartConnect crosses the clock only, not the width (`FOLDSIM_HBM_KCLK`). Use `"kernel"` with a SLASH linker that cannot bind `:DIRECT`; its root SmartConnects are 256 bits on both sides (a 512-bit master hangs the port), and `cfg()` also asks for its clock-converter root (`hbm_port_root=cdc`). A lane then moves half a 512-bit beat a kernel cycle. |
+| `hbm_vmem_lanes` | `vmem_lanes()` | At most this many lanes a controller (default: a lane per 512-bit beat of its row). |
+| `hbm_kernel_width` | `hbm_kernel_width()` | With `hbm_clock = "kernel"`: the direct masters' width. `256` (default): for an interconnect that converts the clock only, as the SLASH linker's root SmartConnect. `512`: for one that converts the width too, as an XRT card's HBM switch. The masters are then 512 bits in `ap_clk` with no crossing logic (`FOLDSIM_HBM_KCLK_512`), a lane moves a whole beat a kernel cycle, and the round trip is shorter. Refused with `hbm_clock = "static"`. |
+| `hbm_vmem_windows` | `hbm_vmem_windows()` | `true` for an XRT card: every lane's region at 0, moved into its own bank by its window, which the host sets ([hbm_bandwidth.md](hbm_bandwidth.md#lanes-one-controller-over-several-channels)). Needs `hbm_clock = "kernel"`. Default `false`: the V80's apertures. |
+| `mem_read_ids` | `mem_read_ids()` | The read ids a virtual memory's controller takes in turn at most (`FOLDSIM_MEM_READ_IDS`, the default of the kernel's `C_M_AXI_MEM_READ_IDS`). `1` for single-thread ports into memory, such as the U55C's. Default 0: all of the id width's. |
+| `mem_window_stride`, `mem_window_first` | `mem_windows()` | Bytes, 4 KiB aligned, default 0. The region masters' windows when the kernel is configured: region master *j* starts at `mem_window_first` + *j* · `mem_window_stride`, so each virtual-memory master works in memory of its own (1 GiB apart on the V80: an HBM pseudo-channel each) under a host that never writes the windows. A master with a controller that does not answer every never-written row on chip keeps window 0; refused when none can have one ([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)). |
 | `clock_mhz` | `freq()` | The kernel clock in MHz. `--freq` on the command line overrides it. |
 | `device` | `cfg()` | The FPGA part. Default `DEVICE = 'xcv80-lsva4737-2MHP-e-S'`. |
 | `control` | `binding()` | The table that binds the control endpoint's roles to target ports (below). |
@@ -167,14 +181,39 @@ includes. It holds:
 - `FOLDSIM_MEM_REPEAT0..3(f,s)`: macros that list the masters, 8 per line
   (Verilator accepts at most 40,000 tokens on a line);
 - `FOLDSIM_MEM_SPEC` when `axi_spec` is set;
+- with `mem_window_stride` or `mem_window_first`: `FOLDSIM_MEM_WINDOW_FIRST`
+  and `FOLDSIM_MEM_WINDOW_STRIDE`, the region masters' default windows, and
+  `FOLDSIM_MEM_WINDOW_MASTERS` (a bit per region master) when some keep
+  window 0;
 - with `hbm_direct`: `FOLDSIM_VPORT_DIRECT`, each static port's HBM channel
   (`FOLDSIM_VPORT<p>_HBM`) and aperture address (`FOLDSIM_VPORT<p>_ADDR`);
+- with `hbm_vmem`: `FOLDSIM_VMEM_DIRECT`, each controller's lane count and lane
+  apertures (`FOLDSIM_VMEM_G<g>_LANES`, `FOLDSIM_VMEM_G<g>_LANE_BASES`, lane *l*
+  at bits *l*·64), `FOLDSIM_HBM_MASTERS`, `FOLDSIM_HBM_MHZ`, and
+  `FOLDSIM_HBM_KCLK` for `hbm_clock = "kernel"`;
 - then the virtual memories' part, printed by `flow/v80/vmem_ports.py`
   (below).
 
 A static port's aperture is `HBM_BASE` (0x40_0000_0000) plus the pseudo-channel
 pair's GiB plus 512 MiB for an odd channel (`kernel_vh()`). A port whose region
 does not fit its 512 MiB is refused (`vports()`).
+
+**Lanes.** `vmem_lanes()` chooses each controller's lane count from
+`foldsim_sim.json` (`vmem_groups`: `load_members`, each member's requests a
+frame and 512-bit beats a request). Beat *j* of a request on row *r* goes to
+lane (*j* + *r*) mod *N* (the row's rotation, `foldsim_vport_ctl`
+`LANE_ROTATE`), so a lane carries *b*/*N* beats of a request on average,
+and narrow requests spread over the lanes instead of all starting on lane 0. A lane
+moves `rate` = min(1, 256 · `hbm_mhz` / (512 · kernel MHz)) beats a host cycle
+(0.5 with `hbm_clock = "kernel"`),
+and a controller takes one request a host cycle. A controller's host cycles a
+frame are the larger of its requests and a lane's beats over `rate`.
+Every controller gets one lane, the busiest first; the rest go to the busiest
+controller while more lanes shorten it; channels still spare then go where
+more lanes shorten a request's fullest lane (ceil(*b*/*N*) beats, its answer's
+latency). Channels go even first, then odd.
+`kernel-vh` writes the choice to `foldsim_vmem_lanes.json` in the gen directory,
+and `cfg` reuses it, so both agree even at different `--freq`.
 
 ### 4. afu: the kernel top
 
@@ -254,6 +293,13 @@ returns a SLASH linker configuration (`emit_cfg()` in `gen_platform.py`):
   (the count comes from `vmem_ports.py --masters`);
 - with `hbm_direct`: one `sp=...m_axi_hbm_<i>:HBM<k>:DIRECT` line per static
   port and `clk=...hbm_clk:STATIC`;
+- with `hbm_vmem`: one `sp=...m_axi_hbm_<i>:HBM<k>` line per lane, with
+  `:DIRECT` and the `hbm_clk` line only for `hbm_clock = "static"`;
+- with `hbm_vmem` and `hbm_clock = "kernel"`: `[user_region]`
+  `hbm_port_root=cdc`, the SLASH linker's clock converter (async FIFOs)
+  rather than a root SmartConnect on each single-master HBM port: a shorter
+  round trip that closes timing at the port's clock without register slices
+  (a linker without the option ignores the key);
 - `[clock]` with `freqhz=<MHz x 1,000,000>`.
 
 When the simulator pins its folded memory endpoint to an SLR
@@ -307,9 +353,10 @@ configuration or other artifacts (its module docstring). The script and the
 descriptors are shared with the Vortex project; `gen_config.py` holds the
 small TOML reader they use (`TinyTOML`).
 
-foldsim uses only the V80 descriptor: `foldsim_flow.py cfg` always calls
-`gen_platform.py --flow=aved`, and `emit_cfg()` refuses a card of the `xrt`
-flow. The V80 descriptor (`platforms/v80.toml`) records:
+`foldsim_flow.py cfg` always calls `gen_platform.py --flow=aved`, and
+`emit_cfg()` refuses a card of the `xrt` flow. An XRT card (the U55C) is
+linked with `gen_platform.py --emit xrt-link` instead: see
+[cards.md](cards.md) for that flow. The V80 descriptor (`platforms/v80.toml`) records:
 
 | Section | Facts |
 |---|---|
@@ -458,3 +505,5 @@ Other flow tests: `flow-afu.test` (the control binding and its errors),
   timing or fails routing.
 - [shell.md](shell.md): the kernel shell the flow wraps around the simulator.
 - [v80_bringup.md](v80_bringup.md): running the image on the card.
+- [cards.md](cards.md): the parts shared by every card, and an XRT (U55C) image.
+- [hbm_bandwidth.md](hbm_bandwidth.md): how the virtual memories' traffic reaches HBM, and what limits it.

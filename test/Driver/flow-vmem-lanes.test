@@ -1,0 +1,182 @@
+# REQUIRES: verilator, hbm-lanes
+# Virtual memories' controllers on direct HBM masters (manifest [platform] hbm_vmem, foldsim_flow.py vmem_lanes):
+# a stand-in simulator with three memories in one foldsim_vport_ctl pool (Inputs/flow/vport_stub.py 0 <dir> 3 --pool
+# --vport). Its controller takes a lane on the first channel of the list (an even one first) and no m_axi_mem master;
+# the lane's region is that channel's aperture (FOLDSIM_VMEM_G0_LANE_BASES, lane l at bits l*64).
+#  - hbm_clock "kernel": the lanes 256-bit masters in ap_clk (FOLDSIM_HBM_KCLK), each bound to its HBM<k> as any
+#    kernel master (no :DIRECT, no hbm_clk);
+#  - hbm_clock "static" (default): 256 bits in hbm_clk, bound :DIRECT, hbm_clk on the static clock;
+#  - cfg keeps the lanes kernel-vh chose (foldsim_vmem_lanes.json), whatever clock it is given;
+#  - the lanes' masters in ap_clk take the windows after the device-memory masters' (FOLDSIM_REG_MWIN: an XRT card
+#    binds each to a pseudo-channel and moves its region into a buffer there); those in hbm_clk none;
+#  - lint: only the kernel's own warnings, with lanes and without;
+#  - lane counts by the members' requests (load_members): a narrow member keeps 1 lane, whole rows take one a beat;
+#  - hbm_vmem_windows (an XRT card: each lane in a bank of its own, moved there by its window): every lane's region
+#    at 0; refused without hbm_clock "kernel";
+#  - mem_read_ids: FOLDSIM_MEM_READ_IDS, the default of the kernel's C_M_AXI_MEM_READ_IDS;
+#  - refused: a lane channel of a direct static port's, an unknown hbm_clock.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/flow/vport_stub.py 0 %t/gen 3 --pool --vport
+# RUN: grep -v hbm_direct %S/Inputs/flow/vport32.toml > %t/plain.toml
+# RUN: sed 's/^clock_mhz = 200/clock_mhz = 200\nhbm_vmem = [17, 16, 18]\nhbm_clock = "kernel"/' %t/plain.toml > %t/k.toml
+# RUN: sed 's/^clock_mhz = 200/clock_mhz = 200\nhbm_vmem = [17, 16, 18]/' %t/plain.toml > %t/s.toml
+#
+# RUN: cp -r %t/gen %t/k
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/k.toml --gen %t/k -o %t/k/foldsim_kernel.vh 2> %t/k.err
+# RUN: FileCheck %s --check-prefix=LANES < %t/k.err
+# LANES: foldsim_flow: vmem lanes ({{.*}}): g0 1 (1-beat rows
+# RUN: FileCheck %s --check-prefix=KVH < %t/k/foldsim_kernel.vh
+# KVH: `define FOLDSIM_VMEM_DIRECT
+# KVH: `define FOLDSIM_VMEM_G0_LANES 1
+# KVH: `define FOLDSIM_VMEM_G0_LANE_BASES 4096'({64'h4200000000})
+# KVH: `define FOLDSIM_HBM0_CH 16
+# KVH: `define FOLDSIM_VMEM_LANE_REPEAT(f,s) `f(0, 0, 0)
+# KVH: `define FOLDSIM_HBM_DIRECT
+# KVH: `define FOLDSIM_HBM_REPEAT0(f,s) `f(0)
+# KVH: `define FOLDSIM_VMEM_AXI_MASTERS 0
+# KVH: `define FOLDSIM_HBM_MASTERS 1
+# KVH: `define FOLDSIM_HBM_KCLK
+# KVH: `define FOLDSIM_VMEM_DIRECT_REPEAT(f,s) `f(dg0, 0)
+# KVH: `define FOLDSIM_VMEM_NO_MASTERS
+# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --manifest %t/k.toml --gen %t/k --freq 100 -o %t/k.cfg 2> %t/kcfg.err
+# RUN: FileCheck %s --check-prefix=KCFG < %t/k.cfg
+# KCFG: sp=foldsim_afu_0.m_axi_mem_0:MEM
+# KCFG-NEXT: sp=foldsim_afu_0.m_axi_hbm_0:HBM16{{$}}
+# KCFG-NOT: clk=
+# KCFG-NOT: DIRECT
+# KCFG: [clock]
+# KCFG: [user_region]
+# KCFG-NEXT: hbm_port_root=cdc
+# RUN: FileCheck %s --check-prefix=KEPT < %t/kcfg.err
+# KEPT: cfg at 100 MHz, the lanes chosen at 200 MHz (kernel-vh --freq): kept
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/k.toml --gen %t/k --rtl-dir %S/../../shell/rtl -o %t/k/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/k --rtl-dir %S/../../shell/rtl -o %t/k.f
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/k %t/k/foldsim_afu.sv | sed -E 's/^ +//' > %t/k.sv
+# RUN: FileCheck %s --check-prefix=KTOP < %t/k.sv
+# KTOP-NOT: hbm_clk
+# KTOP: output wire [256-1:0] m_axi_hbm_0_wdata
+# KTOP: localparam MWIN_H0 = DRN_MEM + DRN_VM;
+# KTOP: localparam MWIN_HWIN = (MWIN_H0 + MWIN_HN <= 32) ? 1 : 0;
+# KTOP: wire [63:0] mwin_h0 = (MWIN_HWIN ? mwin[64 * ((MWIN_H0 + 0) % 32) +: 64] : 64'd0);
+# KTOP: .s_araddr ({fs_axi_hbm_0_araddr[63:12] + mwin_h0[63:12], fs_axi_hbm_0_araddr[11:0]}),
+# KTOP: localparam MWIN_N = DRN_MEM + DRN_VM + DRN_PR + (MWIN_HWIN ? DRN_HBM : 0);
+# KTOP: .LANES (VG0_LN),
+# (One clock on both sides of the lanes: they cross without synchronizers.)
+# RUN: grep -c '^localparam VMEM_LANE_SAME_CLOCK = 1;' %t/k.sv | FileCheck %s --check-prefix=SAMECLK
+# RUN: grep -c '^\.LANE_SAME_CLOCK (VMEM_LANE_SAME_CLOCK),' %t/k.sv | FileCheck %s --check-prefix=SAMECLK
+# SAMECLK: {{^[1-9]}}
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/k.f > %t/k.lint 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/k.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# LINT: %Warning-DECLFILENAME: Filename 'foldsim_token'
+# LINT-NEXT: %Warning-UNUSEDSIGNAL: Signal is not used: 'advance'
+# LINT-NEXT: %Warning-UNUSEDPARAM: Parameter is not used: 'VPORT_MEM_OUTSTANDING'
+# LINT-NOT: %
+#
+# RUN: cp -r %t/gen %t/s
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/s.toml --gen %t/s -o %t/s/foldsim_kernel.vh 2> /dev/null
+# RUN: FileCheck %s --check-prefix=SVH < %t/s/foldsim_kernel.vh
+# SVH: `define FOLDSIM_HBM_MASTERS 1
+# SVH-NOT: FOLDSIM_HBM_KCLK
+# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --manifest %t/s.toml --gen %t/s -o %t/s.cfg 2> /dev/null
+# RUN: FileCheck %s --check-prefix=SCFG < %t/s.cfg
+# SCFG: sp=foldsim_afu_0.m_axi_hbm_0:HBM16:DIRECT
+# SCFG-NEXT: clk=foldsim_afu_0.hbm_clk:STATIC
+# SCFG-NOT: user_region
+# SCFG-NOT: hbm_port_root
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/s.toml --gen %t/s --rtl-dir %S/../../shell/rtl -o %t/s/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/s --rtl-dir %S/../../shell/rtl -o %t/s.f
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/s %t/s/foldsim_afu.sv | sed -E 's/^ +//' > %t/s.sv
+# RUN: FileCheck %s --check-prefix=STOP < %t/s.sv
+# STOP: input wire hbm_clk,
+# STOP: output wire [256-1:0] m_axi_hbm_0_wdata
+# STOP: wire [63:0] mwin_h0 = 64'd0;
+# RUN: grep -c '^localparam VMEM_LANE_SAME_CLOCK = 0;' %t/s.sv | FileCheck %s --check-prefix=SAMECLK
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/s.f > %t/s.lint 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/s.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+#
+# Without hbm_vmem: no lanes, the pool on its master, the same lint.
+# RUN: cp -r %t/gen %t/p
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/plain.toml --gen %t/p -o %t/p/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=PVH < %t/p/foldsim_kernel.vh
+# PVH-NOT: FOLDSIM_HBM
+# PVH-NOT: FOLDSIM_VMEM_DIRECT
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/plain.toml --gen %t/p --rtl-dir %S/../../shell/rtl -o %t/p/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/p --rtl-dir %S/../../shell/rtl -o %t/p.f
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/p.f > %t/p.lint 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/p.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+#
+# Lanes by the members' requests (foldsim_sim.json vmem_groups load_members: requests a frame, beats a request), on
+# 7-beat rows with 8 channels: a pool whose only member writes 1-beat slices takes 2 lanes (rows rotate over the
+# lanes, so 2 lanes at half a beat a host cycle each meet its request a host cycle: more would not shorten it);
+# whole-row requests take a lane per beat.
+# RUN: sed 's/^hbm_vmem = .*/hbm_vmem = [16, 17, 18, 19, 20, 21, 22, 23]/' %t/k.toml > %t/w.toml
+# RUN: cp -r %t/gen %t/w1 && sed -i 's/FOLDSIM_VMEM_G0_DW 512/FOLDSIM_VMEM_G0_DW 3584/' %t/w1/foldsim_sim.vh
+# RUN: cp -r %t/w1 %t/w7
+# RUN: python3 -c "import json, sys; p = sys.argv[1]; j = json.load(open(p)); j['vmem_groups'] = [dict(load_beats=1000, load_members=[[1000, 1]])]; json.dump(j, open(p, 'w'))" %t/w1/foldsim_sim.json
+# RUN: python3 -c "import json, sys; p = sys.argv[1]; j = json.load(open(p)); j['vmem_groups'] = [dict(load_beats=700, load_members=[[100, 7]])]; json.dump(j, open(p, 'w'))" %t/w7/foldsim_sim.json
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w1 -o %t/w1/k.vh 2>&1 | FileCheck %s --check-prefix=NARROW
+# NARROW: foldsim_flow: vmem lanes (0.5 beats a host cycle a lane): g0 2 (7-beat rows, 1000 beats a frame)
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/w.toml --gen %t/w7 -o %t/w7/k.vh 2>&1 | FileCheck %s --check-prefix=WIDE
+# WIDE: foldsim_flow: vmem lanes (0.5 beats a host cycle a lane): g0 7 (7-beat rows, 700 beats a frame)
+#
+# RUN: sed 's/hbm_clock = "kernel"/hbm_clock = "fast"/' %t/k.toml > %t/bad.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/bad.toml --gen %t/k -o %t/bad.vh 2>&1 | FileCheck %s --check-prefix=BADCLK
+# BADCLK: [platform] hbm_clock 'fast': "static" or "kernel"
+# RUN: sed 's/^clock_mhz = 200/clock_mhz = 200\nhbm_direct = [16]/' %t/k.toml > %t/clash.toml
+# RUN: python3 %S/Inputs/flow/vport_stub.py 1 %t/c 3 --pool --vport
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/clash.toml --gen %t/c -o %t/c.vh 2>&1 | FileCheck %s --check-prefix=CLASH
+# CLASH: [platform] hbm_vmem [16]: channels of the direct static ports (hbm_direct)
+#
+# An XRT card: the lanes' regions at 0 (each lane's window moves it into its bank), one read id a controller.
+# RUN: sed 's/^hbm_clock = "kernel"/hbm_clock = "kernel"\nhbm_vmem_windows = true\nmem_read_ids = 1/' %t/k.toml > %t/x.toml
+# RUN: cp -r %t/gen %t/x
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/x.toml --gen %t/x -o %t/x/foldsim_kernel.vh 2> /dev/null
+# RUN: FileCheck %s --check-prefix=XVH < %t/x/foldsim_kernel.vh
+# XVH: `define FOLDSIM_MEM_READ_IDS 1
+# XVH: `define FOLDSIM_VMEM_G0_LANE_BASES 4096'({64'h0})
+# XVH: `define FOLDSIM_HBM_KCLK
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/x.toml --gen %t/x --rtl-dir %S/../../shell/rtl -o %t/x/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/x --rtl-dir %S/../../shell/rtl -o %t/x.f
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/x %t/x/foldsim_afu.sv | sed -E 's/^ +//' > %t/x.sv
+# RUN: FileCheck %s --check-prefix=XTOP < %t/x.sv
+# XTOP: parameter C_M_AXI_MEM_READ_IDS = 1,
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/x.f > %t/x.lint 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/x.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# RUN: FileCheck %s --check-prefix=KNOIDS < %t/k/foldsim_kernel.vh
+# KNOIDS-NOT: FOLDSIM_MEM_READ_IDS
+# RUN: sed 's/hbm_clock = "kernel"/hbm_clock = "static"/' %t/x.toml > %t/xs.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/xs.toml --gen %t/x -o %t/xs.vh 2>&1 | FileCheck %s --check-prefix=BADWIN
+# BADWIN: [platform] hbm_vmem_windows needs hbm_clock = "kernel"
+# RUN: sed 's/^mem_read_ids = 1/mem_read_ids = -1/' %t/x.toml > %t/xi.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/xi.toml --gen %t/x -o %t/xi.vh 2>&1 | FileCheck %s --check-prefix=BADIDS
+# BADIDS: [platform] mem_read_ids -1: an integer, 0 or more
+#
+# hbm_kernel_width 512 (an XRT card's HBM switch converts the width): the lanes 512 bits in ap_clk, no crossing
+# logic (LANE_ASYNC 0), a whole beat a host cycle a lane; refused with hbm_clock "static" or another width.
+# RUN: sed 's/^hbm_clock = "kernel"/hbm_clock = "kernel"\nhbm_kernel_width = 512/' %t/x.toml > %t/x5.toml
+# RUN: cp -r %t/gen %t/x5
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/x5.toml --gen %t/x5 -o %t/x5/foldsim_kernel.vh 2> %t/x5.err
+# RUN: FileCheck %s --check-prefix=X5RATE < %t/x5.err
+# X5RATE: foldsim_flow: vmem lanes (1 beats a host cycle a lane)
+# RUN: FileCheck %s --check-prefix=X5VH < %t/x5/foldsim_kernel.vh
+# X5VH: `define FOLDSIM_HBM_KCLK
+# X5VH-NEXT: `define FOLDSIM_HBM_KCLK_512
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %t/x5.toml --gen %t/x5 --rtl-dir %S/../../shell/rtl -o %t/x5/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/x5 --rtl-dir %S/../../shell/rtl -o %t/x5.f
+# RUN: %verilator -E -P -DSIMULATION -I%S/../../shell/rtl -I%t/x5 %t/x5/foldsim_afu.sv | sed -E 's/^ +//' > %t/x5.sv
+# RUN: FileCheck %s --check-prefix=X5TOP < %t/x5.sv
+# X5TOP-NOT: hbm_clk
+# X5TOP: output wire [512-1:0] m_axi_hbm_0_wdata
+# X5TOP: localparam VMEM_LANE_ASYNC = 0, VMEM_LANE_FIXED = 1, VMEM_LAXW = 512;
+# (512 bits in ap_clk: no crossing, so no same-clock mode.)
+# RUN: grep -c '^localparam VMEM_LANE_SAME_CLOCK = 0;' %t/x5.sv | FileCheck %s --check-prefix=SAMECLK
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/x5.f > %t/x5.lint 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/x5.lint | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# RUN: FileCheck %s --check-prefix=XNO512 < %t/x/foldsim_kernel.vh
+# XNO512-NOT: FOLDSIM_HBM_KCLK_512
+# RUN: sed 's/^clock_mhz = 200/clock_mhz = 200\nhbm_kernel_width = 512/' %t/s.toml > %t/s5.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/s5.toml --gen %t/x -o %t/s5.vh 2>&1 | FileCheck %s --check-prefix=BADW
+# BADW: [platform] hbm_kernel_width needs hbm_clock = "kernel"
+# RUN: sed 's/^hbm_kernel_width = 512/hbm_kernel_width = 384/' %t/x5.toml > %t/x3.toml
+# RUN: not python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %t/x3.toml --gen %t/x -o %t/x3.vh 2>&1 | FileCheck %s --check-prefix=BADW3
+# BADW3: [platform] hbm_kernel_width 384: 256 or 512

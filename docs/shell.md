@@ -237,6 +237,7 @@ window are answered beside it:
 | Block | Offsets | Answered by | In a kernel |
 |---|---|---|---|
 | RST | `0x1000`–`0x101F` | `foldsim_afu_reset` (drain-then-reset) | always |
+| MWIN | `0x1020`, `0x1100`–`0x11FF` | `foldsim_afu_reset` (the masters' windows) | always |
 | PROF | `0x2000`–`0x205F` | `foldsim_prof` (profile stream; `foldsim_prof_ring` for the ring) | whose simulator was built with `--profile` (`FOLDSIM_PROF_TICK_BITS`) |
 
 `foldsim_afu_reset` answers RST and forwards the rest; `foldsim_axil_split`
@@ -330,7 +331,7 @@ fixed, so any host may rely on it (`shell/rtl/foldsim_regs.vh`).
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1000` | `RST_ID` | R | `0x46525354` (`FOLDSIM_RST_ID`, "FRST"). |
-| `0x1004` | `RST_CTRL` | W | Bit 0 (`FOLDSIM_RST_GO`): start a sequence. Bit 1 (`FOLDSIM_RST_WDOG_CLEAR`): clear the watchdog. Reads 0. |
+| `0x1004` | `RST_CTRL` | W | Bit 0 (`FOLDSIM_RST_GO`): start a sequence. Bit 1 (`FOLDSIM_RST_WDOG_CLEAR`): clear the watchdog. Bit 2 (`FOLDSIM_RST_PARK`): a sequence that ends after SETTLE with the masters still isolated (`DONE` and `ISOLATED`), before a design load or at the host's exit ([host_runtime.md](host_runtime.md#timeouts-and-recovery)). Reads 0. |
 | `0x1008` | `RST_STATUS` | R | See the next table. |
 | `0x100C` | `RST_WDOG` | R/W | Bits 15:0: the watchdog's limit, in units of 65,536 host cycles without a target cycle (0: off). Reads bits 31:16: that count now. |
 | `0x1010` | `RST_GATES` | R | The number of gated masters. |
@@ -355,6 +356,32 @@ assembled as `status` in `foldsim_afu_reset`):
 | 12 | `ACTIVE` | The kernel still issued requests when the sequence closed. It runs on after its reset; DONE all the same. |
 | 13 | `CTL_LOST` | A host access the control endpoint never answered was answered here (sticky). |
 | 31:16 | `COUNT` | Sequences ended (DONE, REFUSED or UNSETTLED). |
+
+### The masters' windows (MWIN)
+
+`foldsim_afu_reset` also holds a window for each device-memory master
+`m_axi_mem_<i>`. The master sends every address it computes plus its window,
+added at its drain gate. A card whose masters reach separate banks at
+separate addresses, such as an XRT card's HBM pseudo-channels, uses them to
+send each master's traffic to the bank the host put its buffer in
+([hbm_bandwidth.md](hbm_bandwidth.md#xrt-cards-one-pseudo-channel-per-master)).
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1020` | `MWIN_INFO` | R | Bits 7:0: masters with a window. 15:8: the memory ports' masters (`m_axi_mem_0` on). 23:16: the virtual memories' region masters (next). 31:24: the masters after them (the profile ring's). |
+| `0x1100 + 8i` | `MWIN(i)` | R/W | Master `i`'s window, low word then high, 4 KiB aligned: bits 11:0 read zero and are ignored when written. `i` < 32 (`FOLDSIM_MWIN_MAX`). |
+
+The windows are zero when the kernel is configured, and no reset changes them.
+A host that never writes them, such as the V80's, sees every master at the
+addresses it computes. A kernel built with `[platform] mem_window_stride`
+is configured with its region masters' windows a stride apart instead
+(`foldsim_afu_reset` parameter `MWIN_DEFAULT`, from `FOLDSIM_MEM_WINDOW_FIRST`
+and `FOLDSIM_MEM_WINDOW_STRIDE` in `foldsim_kernel.vh`): region master *j*
+reads `first` + *j* · `stride` until the host writes it, or 0 when its bit of
+`FOLDSIM_MEM_WINDOW_MASTERS` is clear
+([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)). A host that uses them writes them before it places
+anything a master reaches (the target's memory, the virtual memories'
+region). The direct masters `m_axi_hbm_<p>` have no window.
 
 **Kernels without the block.** A kernel built before the drain-then-reset has
 no RST block. Its control endpoint decodes only 12 address bits, so offsets
@@ -621,8 +648,8 @@ choice between them is a compiler option; see
 |---|---|---|
 | `foldsim_vmem` | One [virtual memory](glossary.md#vmem) (`--virtual-memories`) | Rows of every instance in device memory behind a 512-bit AXI4 master. Host cache, write buffer, hazard table, known-zero bits. The simulator never waits for it: it issues only when `free` allows, and takes a bubble while a read is pending. |
 | `foldsim_vmem_group` | `--vmem-group copy` or `N` | Several memories of one class copy share one controller. |
-| `foldsim_vmem_pool` | `--vmem-group slr[:K]` | The memories of every class of an SLR group share one controller, with per-member row descriptors. |
-| `foldsim_vport_ctl` | `--vmem-controller vport` | A static port in a controller's place: one AXI id, in order, counter fences, a zero fill after reset instead of known-zero bits. |
+| `foldsim_vmem_pool` | `--vmem-group slr[:K[~]]`, `pool[:K[~]]` | The memories of every class of an SLR group (or of the design) share one controller, with per-member row descriptors. With `VPORT`, a member's request moves only its own beats. |
+| `foldsim_vport_ctl` | `--vmem-controller vport` | A static port in a controller's place: one AXI id, in order, counter fences, a zero fill after reset instead of known-zero bits. With `VAR_LEN`, each request carries its own burst length (`rd_len`, `wr_len`: beats − 1; 0 the whole row). |
 | `foldsim_vport` | Static ports (`--vport-engines`) | One master that carries every request the schedule placed on it, in issue order. |
 | `foldsim_vmem_engine`, `foldsim_vmem_seq` | `--vmem-sir-engine`, `--vmem-link-engine` | A fixed-latency pipe: a read issued at step q lands at step q + L. Sized by the device, never by the instance count. |
 | `foldsim_vmem_share` | `FOLDSIM_VMEM_MASTERS`, `FOLDSIM_VMEM_ON_PORTS` | N controllers on one master; ids pass through and a FIFO per id routes answers back. |
@@ -635,6 +662,24 @@ choice between them is a compiler option; see
 `m_axi_hbm_<p>`, 256 bits wide in `hbm_clk`, the static region's clock. The
 linker wires it to its HBM channel's `HBM_AXI` port. `foldsim_vport` then
 crosses clocks itself (`ASYNC`).
+
+**Lanes.** With `FOLDSIM_VMEM_DIRECT` (manifest `[platform] hbm_vmem`, a flow built with `-DFOLDSIM_HBM_LANES=ON`), a
+`foldsim_vport_ctl` controller with `LANES` = *N* > 0 stripes its rows over *N*
+direct masters: beat *j* of row *r* (its index in the image) on lane
+(*j* + *r*) mod *N* (`LANE_ROTATE` = 1, the default; 0: *j* mod *N*), so
+narrow requests spread over the lanes. Each lane is its own
+`foldsim_vport` (`NEED_IN`, its own write-number table) with a beat FIFO
+(`foldsim_vport_lfifo`), and a combiner returns answers in request order.
+`LANE_FIXED` = 1 gives each lane a fixed aperture (`LANE_BASE`, a packed
+vector, lane *l* at bits *l*·64) that the lane zero-fills itself after reset.
+`LANE_FIXED` = 0 places lane *l* at `base` + *l*·span in the controller's
+region. `LANE_ASYNC` = 1 puts each lane's AXI side at 256 bits in `m_clk`
+(`hbm_clk`, or `ap_clk` itself with `FOLDSIM_HBM_KCLK`; the AFU then sets
+`LANE_SAME_CLOCK`, `foldsim_vport`'s `SAME_CLOCK`, and the lane's request and
+beat FIFOs and its B and release counts cross without their two synchronizer
+flops, two host cycles less each); otherwise 512 bits in `clk`. The module is card-neutral:
+the flow binds its masters to channels. `foldsim_vmem_pool` passes lanes
+through.
 
 **Region layout.** One region holds all of a kernel's device-memory state.
 `foldsim_afu` computes its size, `VMEM_BYTES`, as the virtual memories' bytes,
@@ -742,6 +787,7 @@ stateDiagram-v2
     RESET --> SETTLE: RESET_CYCLES and gates absorbing
     RESET --> IDLE: TIMEOUT, UNSETTLED
     SETTLE --> CLOSE: quiet, or SETTLE_CYCLES (ACTIVE)
+    SETTLE --> IDLE: PARK, quiet or SETTLE_CYCLES, DONE (isolated)
     CLOSE --> REOPEN: gates done
     CLOSE --> IDLE: SETTLE_CYCLES, UNSETTLED (isolated)
     REOPEN --> IDLE: gates passing, DONE
@@ -858,6 +904,7 @@ Verilator.
 | `shell/test/foldsim_mem_xstage/tb.sv` | `foldsim_mem_fold` + `foldsim_mem_xrsp` against `foldsim_mem_par`. Needs a threaded endpoint snapshot, so it is not part of `all`. |
 | `test/Simulation/afu-drain-reset.test` | The drain-then-reset on three masters into stressed memories: DONE, REFUSED, DIRTY (mid-burst and stuck R/B), the watchdog, a dead control endpoint, shell resets at random, a gate in its own clock; and mutated gates that must fail. |
 | `test/Simulation/vmem-reset.test` | The drain-then-reset of a pooled controller (`foldsim_vmem_pool` with `foldsim_vport_ctl`) behind a gate. |
+| `test/Simulation/vport-lanes.test` | `foldsim_vport_ctl` with 1 to 4 lanes, region and fixed apertures, both clockings, against a reference RAM with stalls, resets in flight and zero toggles; the elaboration guard. |
 | `test/Simulation/ctrl-start-busy.test` | `STATUS.BUSY` across a start with target output lag 0 to 4. |
 | `test/Simulation/ctrl-vmem-bytes.test` | `VMEM_BYTES` and `VMEM_BYTES_HI` past 4 GiB. |
 | `test/Simulation/hbm-bridge.test` | `foldsim_hbm_bridge` at several clock ratios with random stalls. |

@@ -202,6 +202,42 @@ to `RST_WDOG` bits 15:0, in units of 65,536 host cycles without a target
 cycle. `RST_STATUS` bit 6 then rises once the target has stalled that long.
 Clear it with `RST_CTRL` bit 1. The watchdog only reports; it never resets.
 
+Before a design load over the kernel, park it instead: write `RST_CTRL` =
+`FOLDSIM_RST_PARK` (bit 2). The same sequence runs but ends after the kernel's
+reset with its masters still isolated (`DONE` and `ISOLATED`, bit 7). The
+load's own reset (`ap_rst_n`) does not drain, and whatever the kernel still
+has in flight then, or issues on its way through that reset (a virtual
+memory's controller reads), reaches an interconnect that is
+being reconfigured and is never answered. On an XRT card the gates and the
+controllers then wait for good; on the V80 a direct HBM port
+(`m_axi_hbm_<p>`) with a cut transaction stays wedged until the card's static
+shell is reset. Parked, the gates answer the kernel through the load. After
+the load, the next `RST_CTRL` GO resets the kernel again behind the gates,
+then closes and reopens them.
+
+A host should therefore:
+
+1. At open, read `RST_STATUS`; if `ISOLATED` is set (the last host parked
+   the kernel, or a sequence ended `UNSETTLED`), run a GO sequence before the
+   first run.
+2. Park the kernel before it loads a new image itself, and at its own exit,
+   in the same process, after the last run (a target that has reported done
+   may still have its controllers' traffic in flight). Wait for `COUNT` to move
+   and check `DONE`; on `REFUSED` (a master did not drain) do not load.
+
+A host that loads the image when it opens the card (the V80's VRT library
+programs the device at open) has no chance to park before that load: parking
+at exit is what keeps the next host's load safe.
+
+Direct HBM masters (`hbm_vmem`) need the park on every load, not only on the
+U55C. A stopped target keeps issuing the same virtual-memory requests until it
+is held in reset, and a reset starts the lanes' zero fill. On the V80, a direct
+port (`HBM_AXI_<k>`, static shell) whose transaction is cut off by the load
+never answers again until the shell is reset: the next image hangs at "the
+region placed" with that master's gate busy. The V80 host programs the image
+when it opens, so it cannot run `--park` before the next load as a separate
+step. It parks at exit instead, in the same process, after its last run.
+
 When to run a drain-then-reset is the runtime's choice. The sequencer's
 design intent is that "a new run or a new image never needs a power cycle"
 (`foldsim_afu_reset.sv`): run one on a timeout, and before loading a new
@@ -209,6 +245,34 @@ image over a kernel that may still have traffic in flight. The shell's own
 reset (`ap_rst_n`, asserted when the kernel clock changes) does not drain;
 see [shell.md](shell.md#why-the-kernel-resets-itself) and
 [v80_bringup.md](v80_bringup.md).
+
+### The masters' windows
+
+The same block holds a window for each device-memory master `m_axi_mem_<i>`
+(`FOLDSIM_REG_MWIN(i)` at `0x1100 + 8 i`, low word then high, 4 KiB
+aligned): the master sends every address it computes plus its window. They
+are zero when the kernel is configured, so a runtime that never writes them
+sees no change, and no reset clears them. `MWIN_INFO` (`0x1020`) says how many
+masters have one and which are which: the memory ports' first, then the
+virtual memories' region masters, then the rest (the profile ring's).
+
+They exist for cards whose masters reach separate banks at separate
+addresses, such as an XRT card's HBM pseudo-channels: bind each region master
+to a channel of its own (`gen_platform.py --emit xrt-link`), put a copy of
+the region in each such bank, and set each region master's window to its
+copy's address minus the region's base, before placing the region. The region
+masters' traffic then stays on their own channels instead of queueing on one.
+The memory ports' masters share the target's memory, so they stay in one bank.
+
+A kernel built with `[platform] mem_window_stride` comes with its region
+masters' windows already set
+([hbm_bandwidth.md](hbm_bandwidth.md#default-windows-one-pseudo-channel-per-master-without-the-host)):
+`MWIN(i)` reads them. A runtime that leaves them alone clears only the region
+it placed; the masters' rows are a window away, and the kernel answers every
+row it has not written on chip. Such a runtime must write `VMEM_BASE_LO`
+before each clear it declares with `VMEM_ZERO`, as step 6 above does, and
+must not read the region back. A runtime that writes the windows itself
+clears every copy as before.
 
 ## The in-process emulator
 
@@ -231,6 +295,14 @@ register is therefore what lets the target run.
 **Memory.** Every AXI4 master of the kernel is served: the memory ports'
 masters, then the virtual memories'. Each request is accepted and answered in
 order on its port after `FOLDSIM_EMUL_MEM_LATENCY` cycles (100 by default).
+The direct HBM masters (`m_axi_hbm_<p>`: direct static ports and virtual
+memories' lanes) are served too: in their own `hbm_clk`, whose edges are
+interleaved by time with the kernel's (`FOLDSIM_HBM_MHZ` against
+`FOLDSIM_KERNEL_MHZ`), or on the kernel's edge with `FOLDSIM_HBM_KCLK`; 256
+bits either way. Their
+latency is the same time as the kernel masters'. A write reaches HBM at its
+B and a read takes it at its AR. A byte of HBM never written reads as garbage,
+as on the card, where the host never clears the direct apertures.
 
 **Environment variables** (all read in `shell/emul/foldsim_emul.cpp`):
 
@@ -242,6 +314,8 @@ order on its port after `FOLDSIM_EMUL_MEM_LATENCY` cycles (100 by default).
 | `FOLDSIM_EMUL_MEM_JITTER` | Stressed memory: each answer up to this many cycles later than the latency (still in order per port). |
 | `FOLDSIM_EMUL_STALL_FROM` | Stress only masters from this index up. |
 | `FOLDSIM_EMUL_SEED` | The stress's random seed (default 1). |
+| `FOLDSIM_EMUL_HBM_ZERO` | 1: direct HBM never written reads as zero instead of garbage. |
+| `FOLDSIM_EMUL_MEM_GARBAGE` | 1: device memory never written reads as garbage instead of zero, for the masters `m_axi_mem_<i>` and the host. Only what the host cleared or the kernel wrote is then defined: the model for masters behind windows the host does not clear. |
 | `FOLDSIM_EMUL_TRACE` | File: which classes finish a thread, one byte per kernel cycle. |
 | `FOLDSIM_EMUL_AXI_TRACE` | File: one line per AXI request and response. |
 | `FOLDSIM_EMUL_REG_TRACE` | File: every register access of the host. |
@@ -257,7 +331,9 @@ stressed-memory runs.
 **Building it.** The emulator includes `Vfoldsim_afu.h`, so it is compiled
 together with the Verilated kernel. It needs `FOLDSIM_MEM_MASTERS` from the
 generated `foldsim_kernel.vh`, and `FOLDSIM_VMEM_COUNT` and
-`FOLDSIM_VMEM_MASTERS` when the kernel has virtual memories, as compile
+`FOLDSIM_VMEM_MASTERS` when the kernel has virtual memories, and
+`FOLDSIM_HBM_MASTERS` with `FOLDSIM_HBM_MHZ` and `FOLDSIM_KERNEL_MHZ` (or
+`FOLDSIM_HBM_KCLK`) when it has direct HBM masters, as compile
 definitions. On exit it prints each virtual memory master's reads and writes.
 
 **Two copies.** `tools/foldsim/flow/emul/foldsim_emul.cpp` and `.h` are an

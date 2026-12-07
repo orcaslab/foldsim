@@ -1,0 +1,24 @@
+# REQUIRES: verilator, hbm-lanes
+# The fixed engines (flow-vengine-mem.test) beside direct static ports ([platform] hbm_direct, FOLDSIM_HBM_LANES):
+# the ports on their HBM channels, the engines on the virtual memories' masters.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %S/Inputs/flow/vport_stub.py 32 %t/direct --engines 4096:1024:3059:26:64,4096:1024:3059:26:1024 --foldsim %foldsim_tools/foldsim
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --manifest %S/Inputs/flow/vport32.toml --gen %t/direct -o %t/direct/foldsim_kernel.vh
+# RUN: FileCheck %s --check-prefix=VHD < %t/direct/foldsim_kernel.vh
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --manifest %S/Inputs/flow/vport32.toml --gen %t/direct --rtl-dir %S/../../shell/rtl -o %t/direct/foldsim_afu.sv
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-srcs --gen %t/direct --rtl-dir %S/../../shell/rtl -o %t/srcs_direct.f
+# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --manifest %S/Inputs/flow/vport32.toml --gen %t/direct -o %t/link_direct.cfg
+# RUN: grep -c ':DIRECT$' %t/link_direct.cfg | FileCheck %s --check-prefix=N32
+# RUN: grep -c 'm_axi_mem_' %t/link_direct.cfg | FileCheck %s --check-prefix=N3
+# RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_afu -f %t/srcs_direct.f > %t/lint_direct.log 2>&1
+# RUN: grep -E '^%%(Warning|Error)' %t/lint_direct.log | sed -E 's#^(%%[A-Za-z-]+): [^ ]+:[0-9]+:[0-9]+: #\1: #' | FileCheck %s --check-prefix=LINT
+# VHD: {{^}}`define FOLDSIM_VPORT_DIRECT{{$}}
+# VHD: {{^}}`define FOLDSIM_VMEM_MASTERS 2{{$}}
+# VHD-NEXT: {{^}}`define FOLDSIM_VMEM_MASTER_REPEAT(f,s) `f(1, 0) `s `f(2, 1){{$}}
+# VHD: {{^}}`define FOLDSIM_VENGINE_REPEAT0(f,s) `f(0) `s `f(1){{$}}
+# (Only the kernel's own two warnings.)
+# LINT: %Warning-DECLFILENAME: Filename 'foldsim_token'
+# LINT-NEXT: %Warning-UNUSEDSIGNAL: Signal is not used: 'advance'
+# LINT-NOT: %
+# N3: {{^}}3{{$}}
+# N32: {{^}}32{{$}}

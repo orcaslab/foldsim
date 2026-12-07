@@ -65,28 +65,55 @@ constexpr uint32_t kBeat = 64;
 #define FOLDSIM_PROF_RING_MASTERS 0
 #endif
 #define FOLDSIM_AXI_PORTS (FOLDSIM_MEM_MASTERS + FOLDSIM_VMEM_MASTERS + FOLDSIM_PROF_RING_MASTERS)
+// The direct HBM masters m_axi_hbm_<p> (FOLDSIM_HBM_MASTERS of the generated foldsim_kernel.vh: the direct
+// static ports' and the virtual memories' lanes), 256 bits in their own clock hbm_clk (FOLDSIM_HBM_MHZ against the
+// kernel's FOLDSIM_KERNEL_MHZ).
+#ifndef FOLDSIM_HBM_MASTERS
+#define FOLDSIM_HBM_MASTERS 0
+#endif
+// FOLDSIM_HBM_KCLK: those masters are in the kernel's clock instead (256 bits, or 512 with FOLDSIM_HBM_KCLK_512).
+#if FOLDSIM_HBM_MASTERS > 0 && !defined(FOLDSIM_HBM_KCLK) && !(defined(FOLDSIM_HBM_MHZ) && defined(FOLDSIM_KERNEL_MHZ))
+#error "direct HBM masters: FOLDSIM_HBM_MHZ and FOLDSIM_KERNEL_MHZ give their clock against the kernel's"
+#endif
+static_assert(FOLDSIM_HBM_MASTERS >= 0 && FOLDSIM_HBM_MASTERS <= 64, "the kernel has at most 64 direct HBM masters");
 static_assert(FOLDSIM_MEM_MASTERS >= 1 && FOLDSIM_MEM_MASTERS <= 32, "the kernel has 1 to 32 memory-port masters");
 static_assert(FOLDSIM_AXI_PORTS <= 32, "the kernel has at most 32 device-memory masters");
 
 // Device memory: sparse, zero where never written.
+// (garbage: a byte never written reads as a hash of its address, not zero: HBM
+// that nothing clears, as the direct masters' apertures on the card; with
+// FOLDSIM_EMUL_MEM_GARBAGE=1 all of device memory, for the masters m_axi_mem_<i>
+// and the host too: only what the host or the kernel wrote is defined, as on a
+// card whose memory holds earlier runs' rows wherever the host did not clear,
+// such as behind a master's window.)
 class memory_t {
 public:
-  void write(uint64_t addr, const uint8_t* data, uint64_t size, const uint8_t* strobe = nullptr) {
+  void write(uint64_t addr, const uint8_t* data, uint64_t size, const uint8_t* strobe = nullptr, bool garbage = false) {
     for (uint64_t i = 0; i < size; ++i) {
       if (strobe == nullptr || strobe[i])
-        page(addr + i)[(addr + i) % kPage] = data[i];
+        page(addr + i, garbage)[(addr + i) % kPage] = data[i];
     }
   }
-  void read(uint64_t addr, uint8_t* data, uint64_t size) {
+  void read(uint64_t addr, uint8_t* data, uint64_t size, bool garbage = false) {
     for (uint64_t i = 0; i < size; ++i) {
       auto it = pages_.find((addr + i) / kPage);
-      data[i] = (it == pages_.end()) ? 0 : it->second[(addr + i) % kPage];
+      data[i] = (it != pages_.end()) ? it->second[(addr + i) % kPage] : garbage ? junk(addr + i) : 0;
     }
   }
 
 private:
-  std::array<uint8_t, kPage>& page(uint64_t addr) {
+  static uint8_t junk(uint64_t a) {
+    a = (a ^ (a >> 31)) * 0x9e3779b97f4a7c15ull;
+    return uint8_t(a >> 56);
+  }
+  std::array<uint8_t, kPage>& page(uint64_t addr, bool garbage) {
+    auto it = pages_.find(addr / kPage);
+    if (it != pages_.end())
+      return it->second;
     auto& p = pages_[addr / kPage];
+    if (garbage)
+      for (uint64_t i = 0; i < kPage; ++i)
+        p[i] = junk(addr / kPage * kPage + i);
     return p;
   }
   std::unordered_map<uint64_t, std::array<uint8_t, kPage>> pages_;
@@ -102,7 +129,23 @@ public:
         stall_(env_or("FOLDSIM_EMUL_STALL", 0)),
         stall_from_(env_or("FOLDSIM_EMUL_STALL_FROM", 0)),
         jitter_(env_or("FOLDSIM_EMUL_MEM_JITTER", 0)),
-        rng_(env_or("FOLDSIM_EMUL_SEED", 1) | 1) {}
+        id_serial_(env_or("FOLDSIM_EMUL_ID_SERIAL", 0)),
+        max_reads_(env_or("FOLDSIM_EMUL_MAX_READS", 0)),
+        mem_garbage_(env_or("FOLDSIM_EMUL_MEM_GARBAGE", 0) != 0),
+        rng_(env_or("FOLDSIM_EMUL_SEED", 1) | 1) {
+#if FOLDSIM_HBM_MASTERS > 0
+    // (The same memory as the masters', in time: its latency in hbm_clk cycles.)
+    hbm_garbage_ = env_or("FOLDSIM_EMUL_HBM_ZERO", 0) == 0;
+#ifdef FOLDSIM_HBM_KCLK
+    hbm_latency_ = env_or("FOLDSIM_EMUL_HBM_LATENCY", mem_latency_);
+#else
+    hbm_latency_ = env_or("FOLDSIM_EMUL_HBM_LATENCY", mem_latency_ * FOLDSIM_HBM_MHZ / FOLDSIM_KERNEL_MHZ);
+    k_period_ = 1000000.0 / FOLDSIM_KERNEL_MHZ;
+    h_period_ = 1000000.0 / FOLDSIM_HBM_MHZ;
+    h_next_ = h_period_ * 0.37;
+#endif
+#endif
+  }
 
   ~Impl() {
     // What the virtual memories' controllers asked of device memory.
@@ -112,6 +155,13 @@ public:
               k - FOLDSIM_MEM_MASTERS, FOLDSIM_VMEM_MASTERS < FOLDSIM_VMEM_COUNT ? " and its sharers" : "", k,
               (unsigned long)p.n_ar, (unsigned long)p.n_aw, (unsigned long)p.n_r, (unsigned long)p.n_w);
     }
+#if FOLDSIM_HBM_MASTERS > 0
+    for (int k = 0; k < FOLDSIM_HBM_MASTERS; ++k) {
+      const auto& p = hports_[k];
+      fprintf(stderr, "[foldsim] hbm master %d: %lu reads, %lu writes; %lu beats read, %lu written (%u bits)\n", k,
+              (unsigned long)p.n_ar, (unsigned long)p.n_aw, (unsigned long)p.n_r, (unsigned long)p.n_w, kHBeat * 8);
+    }
+#endif
 #ifdef VM_TRACE
     if (vcd_)
       vcd_->close();
@@ -141,6 +191,12 @@ public:
     context_ = std::make_unique<VerilatedContext>();
     top_ = std::make_unique<Vfoldsim_afu>(context_.get());
     bind_ports();
+#if FOLDSIM_HBM_MASTERS > 0
+    bind_hbm();
+#ifndef FOLDSIM_HBM_KCLK
+    top_->hbm_clk = 0;
+#endif
+#endif
 #ifdef VM_TRACE
     // FOLDSIM_EMUL_VCD=<file>: a waveform of the kernel, in a build with --trace,
     // from kernel cycle FOLDSIM_EMUL_VCD_FROM on, FOLDSIM_EMUL_VCD_DEPTH levels
@@ -226,13 +282,13 @@ public:
 
   int mem_write(uint64_t addr, const void* data, uint64_t size) {
     std::lock_guard<std::mutex> lock(mutex_);
-    memory_.write(addr, static_cast<const uint8_t*>(data), size);
+    memory_.write(addr, static_cast<const uint8_t*>(data), size, nullptr, mem_garbage_);
     return 0;
   }
 
   int mem_read(uint64_t addr, void* data, uint64_t size) {
     std::lock_guard<std::mutex> lock(mutex_);
-    memory_.read(addr, static_cast<uint8_t*>(data), size);
+    memory_.read(addr, static_cast<uint8_t*>(data), size, mem_garbage_);
     return 0;
   }
 
@@ -277,6 +333,7 @@ private:
     std::deque<response_t> writes;
     uint64_t n_ar = 0, n_aw = 0, n_r = 0, n_w = 0;
     bool r_up = false, b_up = false;   // R / B valid raised and not yet taken
+    uint64_t r_bursts = 0;             // read bursts owed (their last beat not taken)
     // (Stressed memory: the beats of the write burst being received.)
     std::vector<std::pair<uint64_t, std::array<uint8_t, 2 * kBeat>>> pend;
   };
@@ -429,6 +486,15 @@ private:
   // port); a write reaches memory only at its B, a read takes memory as its AR is
   // taken. A design that relies on a memory faster, readier or more eager than
   // AXI promises shows it here.
+  // An interconnect without ids in front of memory (FOLDSIM_EMUL_ID_SERIAL=1:
+  // the U55C's, each master's SmartConnect into an HBM port of id width 0): an
+  // AR of another id than the reads still owed waits until they are answered.
+  // FOLDSIM_EMUL_MAX_READS=<n>: at most n read bursts owed on a port.
+  bool ar_held(int k) const {
+    const auto& p = ports_[k];
+    return (id_serial_ != 0 && !p.reads.empty() && p.reads.back().id != *p.arid)
+        || (max_reads_ != 0 && p.r_bursts >= max_reads_);
+  }
   bool stressed(int k) const { return (stall_ != 0 || jitter_ != 0) && uint64_t(k) >= stall_from_; }
   bool coin(int k) {
     if (!stressed(k) || stall_ == 0)
@@ -449,7 +515,7 @@ private:
       auto& p = ports_[k];
       *p.awready = coin(k);
       *p.wready = coin(k);
-      *p.arready = coin(k);
+      *p.arready = coin(k) && !ar_held(k);
       const bool r = p.r_up || (!p.reads.empty() && p.reads.front().at <= cycle_ && coin(k));
       p.r_up = r;
       *p.rvalid = r;
@@ -478,8 +544,22 @@ private:
   // The rising edge: the handshakes as the kernel saw them before it, then
   // the edge itself.
   void edge() {
+#if FOLDSIM_HBM_MASTERS > 0 && !defined(FOLDSIM_HBM_KCLK)
+    // The hbm_clk edges up to this kernel edge (an edge at the same time first).
+    while (h_next_ <= k_next_) {
+      hbm_edge();
+      h_next_ += h_period_;
+    }
+    k_next_ += k_period_;
+#endif
     drive_memory();
+#if FOLDSIM_HBM_MASTERS > 0 && defined(FOLDSIM_HBM_KCLK)
+    hdrive();
+#endif
     top_->eval();
+#if FOLDSIM_HBM_MASTERS > 0 && defined(FOLDSIM_HBM_KCLK)
+    hsample();
+#endif
     std::array<sample_t, FOLDSIM_AXI_PORTS> smp;
     for (int k = 0; k < FOLDSIM_AXI_PORTS; ++k) {
       auto& p = ports_[k];
@@ -512,6 +592,10 @@ private:
       vcd_->dump(cycle_);
 #endif
     ++cycle_;
+#if FOLDSIM_HBM_MASTERS > 0 && defined(FOLDSIM_HBM_KCLK)
+    ++h_cycle_;
+    hprocess();
+#endif
 
     // Each block of the target's memory belongs to one port, and each
     // virtual memory's region to its controller's, so the order the ports
@@ -535,10 +619,11 @@ private:
       }
       if (x.ar) {
         ++p.n_ar;
+        ++p.r_bursts;
         for (uint32_t i = 0; i <= x.arlen; ++i) {
           request_t req;
           req.at = due(k, p.reads.empty() ? 0 : p.reads.back().at);
-          memory_.read(x.araddr + uint64_t(i) * kBeat, req.data.data(), kBeat);
+          memory_.read(x.araddr + uint64_t(i) * kBeat, req.data.data(), kBeat, mem_garbage_);
           req.id = x.arid;
           req.last = (i == x.arlen);
           p.reads.push_back(req);
@@ -546,6 +631,8 @@ private:
       }
       if (x.r_fire) {
         ++p.n_r;
+        if (p.reads.front().last)
+          --p.r_bursts;
         p.reads.pop_front();
         p.r_up = false;
       }
@@ -565,7 +652,7 @@ private:
         if (stressed(k))
           p.pend.emplace_back(a.addr + uint64_t(a.done) * kBeat, p.w.front());
         else
-          memory_.write(a.addr + uint64_t(a.done) * kBeat, p.w.front().data(), kBeat, p.w.front().data() + kBeat);
+          memory_.write(a.addr + uint64_t(a.done) * kBeat, p.w.front().data(), kBeat, p.w.front().data() + kBeat, mem_garbage_);
         p.w.pop_front();
         if (++a.done == a.beats) {
           p.writes.push_back({due(k, p.writes.empty() ? 0 : p.writes.back().at), a.id, std::move(p.pend)});
@@ -575,12 +662,401 @@ private:
       }
       if (x.b_fire) {
         for (const auto& bt : p.writes.front().beats)
-          memory_.write(bt.first, bt.second.data(), kBeat, bt.second.data() + kBeat);
+          memory_.write(bt.first, bt.second.data(), kBeat, bt.second.data() + kBeat, mem_garbage_);
         p.writes.pop_front();
         p.b_up = false;
       }
     }
   }
+
+#if FOLDSIM_HBM_MASTERS > 0
+  // A direct HBM master (256 or 512 bits, one id): reads and writes in order, a read
+  // taking memory's words as its AR is taken, a write reaching memory only at
+  // its B, each answered hbm_latency_ hbm_clk cycles on (stressed as the
+  // masters: FOLDSIM_EMUL_STALL, FOLDSIM_EMUL_MEM_JITTER). Bytes never written
+  // read as garbage (FOLDSIM_EMUL_HBM_ZERO=1: zero).
+  using hwide_t = std::remove_reference_t<decltype(Vfoldsim_afu::m_axi_hbm_0_wdata)>;
+  using hstrb_t = std::remove_reference_t<decltype(Vfoldsim_afu::m_axi_hbm_0_wstrb)>;
+  // (A beat's bytes: the port's width, 256 bits or, FOLDSIM_HBM_KCLK_512, 512.)
+  static constexpr uint32_t kHBeat = sizeof(hwide_t);
+  static_assert(kHBeat == 32 || kHBeat == 64, "direct HBM masters of 256 or 512 bits");
+  struct hport_t {
+    CData *awvalid, *awready, *wvalid, *wready, *wlast, *arvalid, *arready;
+    CData *rvalid, *rready, *rlast, *rresp, *bvalid, *bready, *bresp;
+    CData *awlen, *arlen;
+    QData *awaddr, *araddr;
+    hstrb_t* wstrb;
+    hwide_t *wdata, *rdata;
+    struct read_t {
+      uint64_t at;
+      std::array<uint8_t, kHBeat> data;
+      bool last;
+    };
+    struct burst_t {
+      uint64_t addr;
+      uint32_t beats, done;
+    };
+    struct write_t {
+      uint64_t at;
+      std::vector<std::pair<uint64_t, std::array<uint8_t, 2 * kHBeat>>> beats;
+    };
+    std::deque<read_t> reads;
+    std::deque<burst_t> aw;
+    std::deque<std::array<uint8_t, 2 * kHBeat>> w;
+    std::deque<write_t> writes;
+    std::vector<std::pair<uint64_t, std::array<uint8_t, 2 * kHBeat>>> pend;
+    uint64_t n_ar = 0, n_aw = 0, n_r = 0, n_w = 0;
+    bool r_up = false, b_up = false;
+  };
+
+#define FOLDSIM_HPORT(i)                                                                     \
+  {                                                                                          \
+    hport_t& p = hports_[i];                                                                 \
+    p.awvalid = &top_->m_axi_hbm_##i##_awvalid; p.awready = &top_->m_axi_hbm_##i##_awready;  \
+    p.wvalid = &top_->m_axi_hbm_##i##_wvalid;   p.wready = &top_->m_axi_hbm_##i##_wready;    \
+    p.wlast = &top_->m_axi_hbm_##i##_wlast;                                                  \
+    p.arvalid = &top_->m_axi_hbm_##i##_arvalid; p.arready = &top_->m_axi_hbm_##i##_arready;  \
+    p.rvalid = &top_->m_axi_hbm_##i##_rvalid;   p.rready = &top_->m_axi_hbm_##i##_rready;    \
+    p.rlast = &top_->m_axi_hbm_##i##_rlast;     p.rresp = &top_->m_axi_hbm_##i##_rresp;      \
+    p.bvalid = &top_->m_axi_hbm_##i##_bvalid;   p.bready = &top_->m_axi_hbm_##i##_bready;    \
+    p.bresp = &top_->m_axi_hbm_##i##_bresp;     p.awaddr = &top_->m_axi_hbm_##i##_awaddr;    \
+    p.araddr = &top_->m_axi_hbm_##i##_araddr;   p.wstrb = &top_->m_axi_hbm_##i##_wstrb;      \
+    p.wdata = &top_->m_axi_hbm_##i##_wdata;     p.rdata = &top_->m_axi_hbm_##i##_rdata;      \
+    p.awlen = &top_->m_axi_hbm_##i##_awlen;     p.arlen = &top_->m_axi_hbm_##i##_arlen;      \
+  }
+  void bind_hbm() {
+#if FOLDSIM_HBM_MASTERS > 0
+    FOLDSIM_HPORT(0)
+#endif
+#if FOLDSIM_HBM_MASTERS > 1
+    FOLDSIM_HPORT(1)
+#endif
+#if FOLDSIM_HBM_MASTERS > 2
+    FOLDSIM_HPORT(2)
+#endif
+#if FOLDSIM_HBM_MASTERS > 3
+    FOLDSIM_HPORT(3)
+#endif
+#if FOLDSIM_HBM_MASTERS > 4
+    FOLDSIM_HPORT(4)
+#endif
+#if FOLDSIM_HBM_MASTERS > 5
+    FOLDSIM_HPORT(5)
+#endif
+#if FOLDSIM_HBM_MASTERS > 6
+    FOLDSIM_HPORT(6)
+#endif
+#if FOLDSIM_HBM_MASTERS > 7
+    FOLDSIM_HPORT(7)
+#endif
+#if FOLDSIM_HBM_MASTERS > 8
+    FOLDSIM_HPORT(8)
+#endif
+#if FOLDSIM_HBM_MASTERS > 9
+    FOLDSIM_HPORT(9)
+#endif
+#if FOLDSIM_HBM_MASTERS > 10
+    FOLDSIM_HPORT(10)
+#endif
+#if FOLDSIM_HBM_MASTERS > 11
+    FOLDSIM_HPORT(11)
+#endif
+#if FOLDSIM_HBM_MASTERS > 12
+    FOLDSIM_HPORT(12)
+#endif
+#if FOLDSIM_HBM_MASTERS > 13
+    FOLDSIM_HPORT(13)
+#endif
+#if FOLDSIM_HBM_MASTERS > 14
+    FOLDSIM_HPORT(14)
+#endif
+#if FOLDSIM_HBM_MASTERS > 15
+    FOLDSIM_HPORT(15)
+#endif
+#if FOLDSIM_HBM_MASTERS > 16
+    FOLDSIM_HPORT(16)
+#endif
+#if FOLDSIM_HBM_MASTERS > 17
+    FOLDSIM_HPORT(17)
+#endif
+#if FOLDSIM_HBM_MASTERS > 18
+    FOLDSIM_HPORT(18)
+#endif
+#if FOLDSIM_HBM_MASTERS > 19
+    FOLDSIM_HPORT(19)
+#endif
+#if FOLDSIM_HBM_MASTERS > 20
+    FOLDSIM_HPORT(20)
+#endif
+#if FOLDSIM_HBM_MASTERS > 21
+    FOLDSIM_HPORT(21)
+#endif
+#if FOLDSIM_HBM_MASTERS > 22
+    FOLDSIM_HPORT(22)
+#endif
+#if FOLDSIM_HBM_MASTERS > 23
+    FOLDSIM_HPORT(23)
+#endif
+#if FOLDSIM_HBM_MASTERS > 24
+    FOLDSIM_HPORT(24)
+#endif
+#if FOLDSIM_HBM_MASTERS > 25
+    FOLDSIM_HPORT(25)
+#endif
+#if FOLDSIM_HBM_MASTERS > 26
+    FOLDSIM_HPORT(26)
+#endif
+#if FOLDSIM_HBM_MASTERS > 27
+    FOLDSIM_HPORT(27)
+#endif
+#if FOLDSIM_HBM_MASTERS > 28
+    FOLDSIM_HPORT(28)
+#endif
+#if FOLDSIM_HBM_MASTERS > 29
+    FOLDSIM_HPORT(29)
+#endif
+#if FOLDSIM_HBM_MASTERS > 30
+    FOLDSIM_HPORT(30)
+#endif
+#if FOLDSIM_HBM_MASTERS > 31
+    FOLDSIM_HPORT(31)
+#endif
+#if FOLDSIM_HBM_MASTERS > 32
+    FOLDSIM_HPORT(32)
+#endif
+#if FOLDSIM_HBM_MASTERS > 33
+    FOLDSIM_HPORT(33)
+#endif
+#if FOLDSIM_HBM_MASTERS > 34
+    FOLDSIM_HPORT(34)
+#endif
+#if FOLDSIM_HBM_MASTERS > 35
+    FOLDSIM_HPORT(35)
+#endif
+#if FOLDSIM_HBM_MASTERS > 36
+    FOLDSIM_HPORT(36)
+#endif
+#if FOLDSIM_HBM_MASTERS > 37
+    FOLDSIM_HPORT(37)
+#endif
+#if FOLDSIM_HBM_MASTERS > 38
+    FOLDSIM_HPORT(38)
+#endif
+#if FOLDSIM_HBM_MASTERS > 39
+    FOLDSIM_HPORT(39)
+#endif
+#if FOLDSIM_HBM_MASTERS > 40
+    FOLDSIM_HPORT(40)
+#endif
+#if FOLDSIM_HBM_MASTERS > 41
+    FOLDSIM_HPORT(41)
+#endif
+#if FOLDSIM_HBM_MASTERS > 42
+    FOLDSIM_HPORT(42)
+#endif
+#if FOLDSIM_HBM_MASTERS > 43
+    FOLDSIM_HPORT(43)
+#endif
+#if FOLDSIM_HBM_MASTERS > 44
+    FOLDSIM_HPORT(44)
+#endif
+#if FOLDSIM_HBM_MASTERS > 45
+    FOLDSIM_HPORT(45)
+#endif
+#if FOLDSIM_HBM_MASTERS > 46
+    FOLDSIM_HPORT(46)
+#endif
+#if FOLDSIM_HBM_MASTERS > 47
+    FOLDSIM_HPORT(47)
+#endif
+#if FOLDSIM_HBM_MASTERS > 48
+    FOLDSIM_HPORT(48)
+#endif
+#if FOLDSIM_HBM_MASTERS > 49
+    FOLDSIM_HPORT(49)
+#endif
+#if FOLDSIM_HBM_MASTERS > 50
+    FOLDSIM_HPORT(50)
+#endif
+#if FOLDSIM_HBM_MASTERS > 51
+    FOLDSIM_HPORT(51)
+#endif
+#if FOLDSIM_HBM_MASTERS > 52
+    FOLDSIM_HPORT(52)
+#endif
+#if FOLDSIM_HBM_MASTERS > 53
+    FOLDSIM_HPORT(53)
+#endif
+#if FOLDSIM_HBM_MASTERS > 54
+    FOLDSIM_HPORT(54)
+#endif
+#if FOLDSIM_HBM_MASTERS > 55
+    FOLDSIM_HPORT(55)
+#endif
+#if FOLDSIM_HBM_MASTERS > 56
+    FOLDSIM_HPORT(56)
+#endif
+#if FOLDSIM_HBM_MASTERS > 57
+    FOLDSIM_HPORT(57)
+#endif
+#if FOLDSIM_HBM_MASTERS > 58
+    FOLDSIM_HPORT(58)
+#endif
+#if FOLDSIM_HBM_MASTERS > 59
+    FOLDSIM_HPORT(59)
+#endif
+#if FOLDSIM_HBM_MASTERS > 60
+    FOLDSIM_HPORT(60)
+#endif
+#if FOLDSIM_HBM_MASTERS > 61
+    FOLDSIM_HPORT(61)
+#endif
+#if FOLDSIM_HBM_MASTERS > 62
+    FOLDSIM_HPORT(62)
+#endif
+#if FOLDSIM_HBM_MASTERS > 63
+    FOLDSIM_HPORT(63)
+#endif
+  }
+#undef FOLDSIM_HPORT
+
+  bool hcoin() {
+    if (stall_ == 0)
+      return true;
+    rng_ ^= rng_ << 13; rng_ ^= rng_ >> 7; rng_ ^= rng_ << 17;
+    return (rng_ % 100) >= stall_;
+  }
+  uint64_t hdue(uint64_t last) {
+    uint64_t at = h_cycle_ + hbm_latency_;
+    if (jitter_ != 0) {
+      rng_ ^= rng_ << 13; rng_ ^= rng_ >> 7; rng_ ^= rng_ << 17;
+      at += rng_ % (jitter_ + 1);
+    }
+    return at < last ? last : at;
+  }
+
+  // The masters' inputs before an edge of their clock.
+  void hdrive() {
+    for (auto& p : hports_) {
+      *p.awready = hcoin();
+      *p.wready = hcoin();
+      *p.arready = hcoin();
+      const bool r = p.r_up || (!p.reads.empty() && p.reads.front().at <= h_cycle_ && hcoin());
+      p.r_up = r;
+      *p.rvalid = r;
+      if (r)
+        std::memcpy(p.rdata->data(), p.reads.front().data.data(), kHBeat);
+      *p.rlast = r ? p.reads.front().last : 1;
+      *p.rresp = 0;
+      const bool b = p.b_up || (!p.writes.empty() && p.writes.front().at <= h_cycle_ && hcoin());
+      p.b_up = b;
+      *p.bvalid = b;
+      *p.bresp = 0;
+    }
+  }
+
+  // The handshakes as the kernel offered them before the edge.
+  struct hsample_t {
+    bool ar, aw, w, r_fire, b_fire;
+    uint64_t araddr, awaddr;
+    uint32_t arlen, awlen;
+    std::array<uint8_t, 2 * kHBeat> wbeat;
+  };
+  void hsample() {
+    for (int k = 0; k < FOLDSIM_HBM_MASTERS; ++k) {
+      auto& p = hports_[k];
+      auto& x = hsmp_[k];
+      x.ar = *p.arvalid && *p.arready;
+      x.araddr = *p.araddr;
+      x.arlen = *p.arlen;
+      x.aw = *p.awvalid && *p.awready;
+      x.awaddr = *p.awaddr;
+      x.awlen = *p.awlen;
+      x.w = *p.wvalid && *p.wready;
+      if (x.w) {
+        std::memcpy(x.wbeat.data(), p.wdata->data(), kHBeat);
+        for (uint32_t i = 0; i < kHBeat; ++i)
+          x.wbeat[kHBeat + i] = (uint64_t(*p.wstrb) >> i) & 1;
+      }
+      x.r_fire = *p.rvalid && *p.rready;
+      x.b_fire = *p.bvalid && *p.bready;
+    }
+  }
+
+  // After the edge: what memory does with them.
+  void hprocess() {
+    for (int k = 0; k < FOLDSIM_HBM_MASTERS; ++k) {
+      auto& p = hports_[k];
+      const auto& x = hsmp_[k];
+      if (axi_trace_ != nullptr) {
+        if (x.ar)
+          fprintf(axi_trace_, "h%lu h%d:AR %lx\n", (unsigned long)h_cycle_, k, (unsigned long)x.araddr);
+        if (x.aw)
+          fprintf(axi_trace_, "h%lu h%d:AW %lx\n", (unsigned long)h_cycle_, k, (unsigned long)x.awaddr);
+      }
+      if (x.ar) {
+        ++p.n_ar;
+        for (uint32_t i = 0; i <= x.arlen; ++i) {
+          hport_t::read_t rd;
+          rd.at = hdue(p.reads.empty() ? 0 : p.reads.back().at);
+          memory_.read(x.araddr + uint64_t(i) * kHBeat, rd.data.data(), kHBeat, hbm_garbage_);
+          rd.last = (i == x.arlen);
+          p.reads.push_back(rd);
+        }
+      }
+      if (x.r_fire) {
+        ++p.n_r;
+        p.reads.pop_front();
+        p.r_up = false;
+      }
+      if (x.aw) {
+        ++p.n_aw;
+        p.aw.push_back({x.awaddr, x.awlen + 1u, 0});
+      }
+      if (x.w) {
+        ++p.n_w;
+        p.w.push_back(x.wbeat);
+      }
+      while (!p.aw.empty() && !p.w.empty()) {
+        auto& a = p.aw.front();
+        p.pend.emplace_back(a.addr + uint64_t(a.done) * kHBeat, p.w.front());
+        p.w.pop_front();
+        if (++a.done == a.beats) {
+          p.writes.push_back({hdue(p.writes.empty() ? 0 : p.writes.back().at), std::move(p.pend)});
+          p.pend.clear();
+          p.aw.pop_front();
+        }
+      }
+      if (x.b_fire) {
+        for (const auto& bt : p.writes.front().beats)
+          memory_.write(bt.first, bt.second.data(), kHBeat, bt.second.data() + kHBeat, hbm_garbage_);
+        p.writes.pop_front();
+        p.b_up = false;
+      }
+    }
+  }
+
+#ifndef FOLDSIM_HBM_KCLK
+  // One rising edge of hbm_clk (ap_clk low).
+  void hbm_edge() {
+    top_->hbm_clk = 0;
+    top_->eval();
+    hdrive();
+    top_->eval();
+    hsample();
+    top_->hbm_clk = 1;
+    top_->eval();
+    ++h_cycle_;
+    hprocess();
+  }
+#endif
+
+  std::array<hsample_t, FOLDSIM_HBM_MASTERS> hsmp_;
+  std::array<hport_t, FOLDSIM_HBM_MASTERS> hports_;
+  uint64_t hbm_latency_ = 0, h_cycle_ = 0;
+  bool hbm_garbage_ = true;
+  double k_period_ = 0, h_period_ = 0, h_next_ = 0, k_next_ = 0;
+#endif
 
   std::unique_ptr<VerilatedContext> context_;
   std::unique_ptr<Vfoldsim_afu> top_;
@@ -592,7 +1068,9 @@ private:
   memory_t memory_;
   uint64_t cycle_ = 0;
   uint64_t mem_latency_, mmio_cycles_;
-  uint64_t stall_, stall_from_, jitter_, rng_;
+  uint64_t stall_, stall_from_, jitter_, id_serial_, max_reads_;
+  bool mem_garbage_;
+  uint64_t rng_;
   FILE* trace_ = nullptr;
   FILE* axi_trace_ = nullptr;
   FILE* reg_trace_ = nullptr;

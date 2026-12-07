@@ -5,7 +5,9 @@
 # cycle (an off-chip page column) -- on tb_vmem_ctl.sv's AXI memory (a write applied at its B, a read taking the rows
 # at AR): every answer at its member and instance, checked against a reference RAM per member. Rows of three beats and
 # whole-row enables; of a beat with byte enables; write-first with forwarding; foldsim_vport_ctl in the controller's
-# place. HBM latency 1 to 600 host cycles, channels stalled at random.
+# place, where each request's burst is its member's own beats (checked per burst by its address's member: the 64- and
+# 40-bit members a beat in the 1040-bit pool's three-beat rows, and in a 1600-bit pool's four). HBM latency 1 to 600
+# host cycles, channels stalled at random.
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -Mdir %t/wide %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/wide.log 2>&1
 # RUN: %t/wide/Vtb +verilator+seed+1 +hi=1 | FileCheck %s
@@ -20,6 +22,17 @@
 # RUN: %t/vp/Vtb +verilator+seed+7 +hi=600 +stall=30 | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GDW=512 -GMW=64 -GRDW_READ_FIRST=0 -Mdir %t/vpb %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vpb.log 2>&1
 # RUN: %t/vpb/Vtb +verilator+seed+8 +hi=300 +stall=20 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GDW=1600 -GMW=200 -Mdir %t/vpw %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vpw.log 2>&1
+# RUN: %t/vpw/Vtb +verilator+seed+11 +hi=200 +stall=20 | FileCheck %s
+# Known-zero rows over memory the host never cleared (+stale: a line never written reads garbage): each member's
+# first write of a row whole over its own beats, with byte enables, under either controller.
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GKNOWN_ZERO=1 -GDW=1600 -GMW=200 -Mdir %t/vpk %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vpk.log 2>&1
+# RUN: %t/vpk/Vtb +verilator+seed+12 +hi=200 +stall=20 +stale | FileCheck %s
+# RUN: %t/vpk/Vtb +verilator+seed+13 +hi=600 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -DVPORT_CTL --top-module tb -GKNOWN_ZERO=1 -GDW=512 -GMW=64 -GRDW_READ_FIRST=0 -Mdir %t/vpkb %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/vpkb.log 2>&1
+# RUN: %t/vpkb/Vtb +verilator+seed+14 +hi=300 +stall=20 +stale | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION --top-module tb -GKNOWN_ZERO=1 -GDW=512 -GMW=64 -Mdir %t/kzb %S/Inputs/tb_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/kzb.log 2>&1
+# RUN: %t/kzb/Vtb +verilator+seed+15 +hi=60 +stall=20 +stale | FileCheck %s
 # Lint: the pool and the controllers it takes, clean but the controllers' own warnings.
 # RUN: %verilator --lint-only -Wall -Wno-fatal -DSIMULATION --top-module foldsim_vmem_pool -GN=3 %S/../../shell/rtl/foldsim_vmem_pool.sv %S/../../shell/rtl/foldsim_vmem.sv %S/../../shell/rtl/foldsim_vport_ctl.sv %S/../../shell/rtl/foldsim_vport.sv > %t/lint.log 2>&1
 # RUN: not grep -E '^%%(Warning|Error)[^:]*: [^ ]*foldsim_vmem_pool.sv' %t/lint.log

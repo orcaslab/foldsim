@@ -6,8 +6,9 @@
 // tb_vmem_ctl.sv's AXI4 memory (a write reaches memory at its B, 1 to +hi host cycles after its last W; a read takes
 // memory's rows at AR); a tagged member writes no row of an instance whose read (any tag) is in flight. Every answer goes to its member with its instance and is checked against a reference RAM per
 // member (a read and a write of one row of one instance in a host cycle by RDW_READ_FIRST). +stall (percent) holds the
-// channels' ready low at random. -DVPORT_CTL: foldsim_vport_ctl in the controller's place. Prints PASS or the first
-// mismatches.
+// channels' ready low at random. -DVPORT_CTL: foldsim_vport_ctl in the controller's place, each request a burst of its
+// member's own beats (a read exactly, a write at most: ceil(MDW/512) of the row's), checked by the address's member.
+// Prints PASS or the first mismatches.
 `timescale 1ns/1ps
 module tb;
     parameter DW = 1040, MW = 1, RDW_READ_FIRST = 1, QUEUE = 16, OUTSTANDING = 16, WRITES_OUT = 8, CYCLES = 30000,
@@ -76,9 +77,54 @@ module tb;
     // is answered).
     int          inflight [N][1 << PIW];
     reg [511:0] mem [longint];
+    // +stale: memory never cleared -- a line never written reads garbage, as
+    // behind a master's window, where the host clears nothing. Only rows the
+    // controller wrote whole, or answers on chip (KNOWN_ZERO, a bit a row),
+    // may then be read.
+    bit stale = 0;
+    initial stale = $test$plusargs("stale");
     function automatic [511:0] line(input longint a);
-        line = mem.exists(a) ? mem[a] : '0;
+        if (mem.exists(a)) line = mem[a];
+        else if (stale) begin
+            for (int j = 0; j < 512; j += 32) line[j +: 32] = 32'(a * 2654435761 + j * 40503 + 17);
+        end else line = '0;
     endfunction
+
+    // ---- Each burst's beats against its member's (VPORT_CTL) ----
+    longint ar_beats = 0, aw_beats = 0;
+    function automatic int member_of(input longint a);
+        longint row;
+        row = (a - 64'h1000_0000) / RB;
+        member_of = 0;
+        for (int m = 0; m < N; ++m)
+            if (row >= MBASE[m] && row < MBASE[m] + (longint'(1) << (MIW[m] - MTW[m] + MAW[m]))) member_of = m;
+    endfunction
+    function automatic int own_beats(input int m);
+        own_beats = ((MDW[m] + 7) / 8 * 8 + 511) / 512;
+    endfunction
+    always @(posedge clk) begin
+        if (m_arvalid & m_arready) begin
+            ar_beats = ar_beats + int'(m_arlen) + 1;
+`ifdef VPORT_CTL
+            if (int'(m_arlen) + 1 != own_beats(member_of(longint'(m_araddr)))) begin
+                $display("FAIL: a read of %0d beats for member %0d (its own %0d)", int'(m_arlen) + 1,
+                         member_of(longint'(m_araddr)), own_beats(member_of(longint'(m_araddr))));
+                errors = errors + 1;
+            end
+`endif
+        end
+        if (m_awvalid & m_awready) begin
+            aw_beats = aw_beats + int'(m_awlen) + 1;
+`ifdef VPORT_CTL
+            // (The zero fill's 4 KiB bursts are past every member's rows' check: only row-sized bursts.)
+            if (int'(m_awlen) < 63 && int'(m_awlen) + 1 > own_beats(member_of(longint'(m_awaddr)))) begin
+                $display("FAIL: a write of %0d beats for member %0d (its own %0d)", int'(m_awlen) + 1,
+                         member_of(longint'(m_awaddr)), own_beats(member_of(longint'(m_awaddr))));
+                errors = errors + 1;
+            end
+`endif
+        end
+    end
 
     // ---- AXI memory (tb_vmem_ctl.sv's) ----
     typedef struct { longint addr; int beats; } burst_t;
@@ -252,6 +298,7 @@ module tb;
                 end
         $display("%0d reads (%0d answered), %0d writes, %0d same-row pairs, %0d split pairs, hi %0d, stall %0d", reads,
                  answered, writes, pairs, split, hi, stall);
+        $display("%0d read beats, %0d write beats on AXI", ar_beats, aw_beats);
         if (errors == 0 && reads > 100) $display("PASS");
         else $display("FAILED: %0d", errors);
         $finish;

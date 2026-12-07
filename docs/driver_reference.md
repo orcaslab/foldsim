@@ -315,7 +315,9 @@ pass option the driver passes them to, documented in
 | `--page P\|MODEL:P,...` or `auto` | paged register state |
 | `--virtual-memories REGEX` | keep these registered-read memories outside the simulator, behind the kernel's [vmem](glossary.md#vmem) controllers in HBM |
 | `--vmem-controller vmem\|vport\|s28` | the kernel's controller for each virtual memory (default `vmem`) |
-| `--vmem-group ...`, `--vmem-cache-rows ...` | grouping of virtual memories per controller, and their host caches |
+| `--vmem-group copy\|N\|auto[:M]\|slr[:K[~]]\|pool[:K[~]]` | which virtual memories share a controller: a copy's, N at a time, M in all, pools per SLR group (`slr`) or for the design (`pool`), K per read-during-write order, with `~` K only for the busiest and the rest by load ([hbm_bandwidth.md](hbm_bandwidth.md)) |
+| `--vmem-weights JSON` | with `--vmem-group auto`, `slr` or `pool`: each memory's expected accesses per instance, by port `vm<k>` or memory name (default 1) |
+| `--vmem-cache-rows ...` | the controllers' host caches |
 | `--retime-memory-reads MIN_BITS` | memories read asynchronously at a register-only address are read through a register instead (exact) |
 | `--memory-registers auto\|off\|REGEX` | memories kept as registers, a register an entry; choice in `<out>/memory_registers.txt` |
 | `--table-roms BITS` | constant tables read at one register index as one block ROM |
