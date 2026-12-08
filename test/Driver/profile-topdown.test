@@ -1,6 +1,7 @@
 # foldsim_profile_topdown.py (FOLDSIM_PROFILE, C8): cycle accounting with user-defined categories over counting events.
 # (The random sweep in profile-table.test also requires a histogram's bins, as categories, to account for every
 # target cycle: unattributed exactly 0.)
+# REQUIRES: toml
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: printf 'config,target_cycle,class,copy,instance,path,label,kind,value\n' > %t/p.csv
 # RUN: printf -- '-,100,Core,0,top/c0,,issue,acc,40\n-,100,Core,0,top/c0,,stall_mem,acc,30\n-,100,Core,0,top/c0,,stall_dep,acc,10\n' >> %t/p.csv

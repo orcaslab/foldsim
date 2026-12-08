@@ -1,0 +1,9 @@
+# REQUIRES: cc, zlib
+# profile-stacks-dwarf-cc.test with zlib-compressed debug sections (-gz=zlib): the tool's inlined chain and
+# locations equal llvm-symbolizer --inlining's at every byte address of the code. The reference symbolizer
+# reads compressed sections only when its LLVM was built with zlib (LLVM_ENABLE_ZLIB).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: cc -O3 -g -gz=zlib -ffreestanding -nostdlib -static -Wl,-e,_start -o %t/gz.elf %S/Inputs/stacks/dwarf/a.c %S/Inputs/stacks/dwarf/b.c
+# RUN: python3 %S/Inputs/stacks/dwarf_check.py %foldsim_tools/foldsim_profile_stacks.py %t/gz.elf | FileCheck %s
+# CHECK-NOT: DIFFERS
+# CHECK: dwarf check: {{[0-9]+}} addresses, {{[1-9][0-9]*}} in inlined code, {{[0-9]+}} agree, 0 differ

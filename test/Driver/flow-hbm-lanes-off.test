@@ -1,6 +1,7 @@
 # FOLDSIM_HBM_LANES OFF (the default): the flow (a copy beside foldsim_build.json false, so the test runs in any
 # build) refuses each [platform] hbm_* key by name, and for a manifest without them writes the same kernel header
 # and linker config as with the switch ON: the NoC path is unchanged.
+# REQUIRES: toml
 # RUN: rm -rf %t && mkdir -p %t/off %t/on
 # RUN: cp %foldsim_tools/foldsim_flow.py %foldsim_tools/foldsim_manifest.py %t/off/ && ln -s %foldsim_tools/flow %t/off/flow
 # RUN: cp %foldsim_tools/foldsim_flow.py %foldsim_tools/foldsim_manifest.py %t/on/ && ln -s %foldsim_tools/flow %t/on/flow

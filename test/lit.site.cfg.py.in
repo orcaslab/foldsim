@@ -7,6 +7,7 @@ config.foldsim_tools_dir = "@CMAKE_BINARY_DIR@/bin"
 config.verilator = "@FOLDSIM_VERILATOR@"
 config.foldsim_profile = "@FOLDSIM_PROFILE@"
 config.foldsim_hbm_lanes = "@FOLDSIM_HBM_LANES@"
+config.llvm_enable_zlib = "@LLVM_ENABLE_ZLIB@"
 
 import lit.llvm
 lit.llvm.initialize(lit_config, config)

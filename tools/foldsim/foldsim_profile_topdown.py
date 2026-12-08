@@ -27,18 +27,23 @@ instance), and with --by-class the same summed over the instances of each class 
 import argparse
 import os
 import sys
-import tomllib
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import foldsim_profile_table as pt  # noqa: E402
+from foldsim_manifest import toml_module  # noqa: E402
 
 UNATTRIBUTED = "unattributed"
 
 
 def read_categories(path):
+    toml = toml_module()
+    if toml is None:
+        raise pt.ProfileError(f"{path}: a TOML categories file needs Python >= 3.11 or the tomli package "
+                              f"(apt install python3-tomli, or pip install tomli); this is Python "
+                              f"{sys.version.split()[0]}")
     with open(path, "rb") as f:
-        cfg = tomllib.load(f)
+        cfg = toml.load(f)
     cats = cfg.get("category", [])
     if not cats:
         raise pt.ProfileError(f"{path}: no [[category]] entries")
@@ -207,7 +212,7 @@ def main(argv=None):
             write_csv(a.csv, rows)
         if a.svg:
             write_svg(a.svg, rows, cats, f"{a.title}: target cycles [{a.t_from}, {t_to})")
-    except (pt.ProfileError, OSError, ValueError, tomllib.TOMLDecodeError) as ex:
+    except (pt.ProfileError, OSError, ValueError) as ex:  # a TOMLDecodeError is a ValueError
         sys.exit(f"foldsim_profile_topdown: {ex}")
     n = len({(r[0], r[1]) for r in rows})
     print(f"foldsim_profile_topdown: {n} rows, {len(cats)} categories, target cycles [{a.t_from}, {t_to})",

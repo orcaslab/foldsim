@@ -5,6 +5,7 @@
 # 4, histogram bins, val, max; 1 to 7 samples at random target cycles; one run and 1, 3, 5
 # runs (configs) that leave instances out; lines shuffled and repeated): the counts in every sample interval
 # equal the simulated ones, the summary holds every last value, both heatmap views draw.
+# REQUIRES: toml
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: python3 %S/Inputs/profile/profile_sweep.py %foldsim_tools %t/sweep --seeds 3 | FileCheck %s --check-prefix=SWEEP
 # SWEEP-NOT: DIFFERS

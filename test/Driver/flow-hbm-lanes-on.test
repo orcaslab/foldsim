@@ -2,6 +2,7 @@
 # [platform] hbm_vmem with hbm_clock "kernel": the virtual memories' lanes on direct HBM masters in the kernel's
 # clock (FOLDSIM_HBM_KCLK), and the linker config binds each to its HBM port with the clock-converter root
 # ([user_region] hbm_port_root=cdc). (The lanes' RTL, choice and lint: flow-vmem-lanes.test.)
+# REQUIRES: toml
 # RUN: rm -rf %t && mkdir -p %t/on
 # RUN: cp %foldsim_tools/foldsim_flow.py %foldsim_tools/foldsim_manifest.py %t/on/ && ln -s %foldsim_tools/flow %t/on/flow
 # RUN: echo '{"FOLDSIM_HBM_LANES": true}' > %t/on/foldsim_build.json
