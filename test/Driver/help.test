@@ -1,7 +1,7 @@
 # The driver's and its tools' --help exit 0 and print the whole option list:
 # argparse formats every help string with %, so a bare % in one (a percentage
 # written as "76 % left") is a TypeError that takes down --help for every
-# option. (foldsim_manifest.py prints its own usage; foldsim_lift.py needs
+# option. (foldsim_manifest.py prints its own usage; foldsim-lift needs
 # pyslang.) COLUMNS keeps each help string on one line whatever the terminal.
 # RUN: env COLUMNS=1000 foldsim --help | FileCheck %s
 # CHECK: usage: foldsim

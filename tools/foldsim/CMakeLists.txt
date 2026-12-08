@@ -147,9 +147,10 @@ install(FILES foldsim_u55c_slr.json DESTINATION bin)
 configure_file(foldsim_v80_asl9_slr.json ${CMAKE_BINARY_DIR}/bin/foldsim_v80_asl9_slr.json COPYONLY)
 install(FILES foldsim_v80_asl9_slr.json DESTINATION bin)
 # Interface boundary lifting: plain-port wrappers that let interface-port units
-# be classes, on a rewritten copy of the sources (needs pyslang).
-configure_file(foldsim_lift.py ${CMAKE_BINARY_DIR}/bin/foldsim-lift COPYONLY)
-install(PROGRAMS foldsim_lift.py DESTINATION bin RENAME foldsim-lift)
+# be classes, on a rewritten copy of the sources (needs pyslang). foldsim-lift is
+# the flow's own lift (flow/lift_boundaries.py), under the name a Makefile calls.
+configure_file(flow/lift_boundaries.py ${CMAKE_BINARY_DIR}/bin/foldsim-lift COPYONLY)
+install(PROGRAMS flow/lift_boundaries.py DESTINATION bin RENAME foldsim-lift)
 # The gate checks beside the tools: the LUT-RAM write-enable control sets of a netlist per SLR group, with
 # its family's calibration (calibrations/ctrl-sets-*.json), and a gate's H against the generation's II and projection.
 foreach(t foldsim_ctrl_check.py foldsim_h_check.py)
