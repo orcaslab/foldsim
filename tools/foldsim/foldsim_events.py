@@ -83,14 +83,16 @@ def valid_kind(kind):
 
 def read(path):
     """The events of the tap file at `path`: a list of dicts, checked."""
-    try:
-        import tomllib
-    except ImportError:  # (Python < 3.11.)
-        fail('reading a tap file needs Python 3.11 (tomllib)')
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from foldsim_manifest import toml_module
+    toml = toml_module()
+    if toml is None:
+        fail(f'{path}: reading a tap file needs Python >= 3.11 or the tomli package '
+             f'(apt install python3-tomli, or pip install tomli); this is Python {sys.version.split()[0]}')
     try:
         with open(path, 'rb') as f:
-            doc = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError) as e:
+            doc = toml.load(f)
+    except (OSError, ValueError) as e:  # a TOMLDecodeError is a ValueError
         fail(f'{path}: {e}')
     tables = {'event', 'trigger', 'trace', 'monitor'}
     if set(doc) - tables:

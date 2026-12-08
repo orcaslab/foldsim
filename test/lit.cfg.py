@@ -62,6 +62,11 @@ if _py and subprocess.run([_py, "-c", "import importlib.util as u, sys; "
                           capture_output=True).returncode == 0:
     config.available_features.add("toml")
 
+# llvm-symbolizer reads zlib-compressed debug sections only when its LLVM was
+# built with zlib (LLVM_ENABLE_ZLIB, from LLVM's CMake package).
+if str(getattr(config, "llvm_enable_zlib", "")).upper() in ("ON", "1", "TRUE", "YES", "FORCE_ON"):
+    config.available_features.add("zlib")
+
 # The Vivado Tcl tests run their script under tclsh with Vivado stubbed.
 if shutil.which("tclsh"):
     config.available_features.add("tclsh")
