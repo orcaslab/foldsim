@@ -46,6 +46,20 @@ if str(getattr(config, "foldsim_profile", "")).upper() in ("ON", "1", "TRUE", "Y
 if str(getattr(config, "foldsim_hbm_lanes", "")).upper() in ("ON", "1", "TRUE", "YES"):
     config.available_features.add("hbm-lanes")
 
+# The CPU backend (foldsim_cpu.py) compiles each class with arcilator, opt and
+# llc from one directory (--circt-bin): CIRCT's, or the LLVM tools' beside it;
+# its engine and testbench build with clang++.
+_cpu_dirs = [d for d in (config.circt_tools_dir, config.llvm_tools_dir) if d]
+for _d in _cpu_dirs:
+    if all(os.path.isfile(os.path.join(_d, t)) for t in ("arcilator", "circt-opt", "opt", "llc")):
+        config.available_features.add("arcilator")
+        config.substitutions.append(("%arcilator_bin", _d))
+        break
+_clangxx = shutil.which("clang++")
+if _clangxx:
+    config.available_features.add("clang")
+    config.substitutions.append(("%clangxx", _clangxx))
+
 # foldsim_degree.py state --exact solves a 0-1 program with scipy (HiGHS):
 # FOLDSIM_PYTHON, a python that has it, else python3 if it has it.
 import subprocess

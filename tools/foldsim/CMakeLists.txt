@@ -86,6 +86,11 @@ endif()
 # A design's simulator gated against its own RTL in Verilator, by its ports.
 configure_file(foldsim_gate.py ${CMAKE_BINARY_DIR}/bin/foldsim_gate.py COPYONLY)
 install(PROGRAMS foldsim_gate.py DESTINATION bin)
+# The CPU backend: a design's classes, as the driver extracts them (--schedule-only),
+# compiled into a C++ simulator engine (arcilator per class, one state per instance)
+# that shell/cpu's host runs behind the foldsim_emul interface.
+configure_file(foldsim_cpu.py ${CMAKE_BINARY_DIR}/bin/foldsim_cpu.py COPYONLY)
+install(PROGRAMS foldsim_cpu.py DESTINATION bin)
 install(PROGRAMS foldsim_degree.py DESTINATION bin)
 install(FILES foldsim_cost.py DESTINATION bin)
 install(PROGRAMS foldsim_storage.py DESTINATION bin)
