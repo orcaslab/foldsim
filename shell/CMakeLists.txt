@@ -1,14 +1,14 @@
 # The FPGA shell a foldsim simulator runs in: its control and memory endpoints
 # (rtl), the host's register map and in-process emulator (include, emul), the
-# normative DRAM bank model the memory endpoint implements (model), and the
-# endpoint's unit tests (test). Staged in the build tree and installed as
+# normative DRAM bank model the memory endpoint implements (model), the CPU
+# backend's host (cpu), and the endpoint's unit tests (test). Staged in the build tree and installed as
 # share/foldsim/shell, beside the driver that builds the simulator.
-set(FOLDSIM_SHELL_DIRS rtl include emul model test)
+set(FOLDSIM_SHELL_DIRS rtl include emul model cpu test)
 set(FOLDSIM_SHELL_STAGE ${CMAKE_BINARY_DIR}/share/foldsim/shell)
 file(GLOB_RECURSE FOLDSIM_SHELL_FILES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/rtl/* ${CMAKE_CURRENT_SOURCE_DIR}/include/*
   ${CMAKE_CURRENT_SOURCE_DIR}/emul/* ${CMAKE_CURRENT_SOURCE_DIR}/model/*
-  ${CMAKE_CURRENT_SOURCE_DIR}/test/*)
+  ${CMAKE_CURRENT_SOURCE_DIR}/cpu/* ${CMAKE_CURRENT_SOURCE_DIR}/test/*)
 set(FOLDSIM_SHELL_STAMP ${CMAKE_CURRENT_BINARY_DIR}/shell.stamp)
 set(FOLDSIM_SHELL_COPY)
 foreach(dir ${FOLDSIM_SHELL_DIRS})
