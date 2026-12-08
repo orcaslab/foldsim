@@ -1,11 +1,11 @@
-# The CPU backend end to end: foldsim extracts the classes (--schedule-only
+# The CPU backend end to end: foldsim extracts the classes (--models-only
 # writes models.mlir), foldsim_cpu.py compiles each class once and every
 # instance gets its own state, and the simulator equals the RTL in Verilator
 # on every cycle. Inc's chain crosses all three of its instances in one cycle,
 # so the clock-low settle needs several rounds of links.
 # REQUIRES: arcilator, clang, verilator
 # RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu
-# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --schedule-only Inc Acc > %t/gen.log 2>&1
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Inc Acc > %t/gen.log 2>&1
 # RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 2>&1 | FileCheck %s --check-prefix=COMPILE
 # RUN: %clangxx -std=c++17 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -o %t/tb
 # RUN: %t/tb | FileCheck %s

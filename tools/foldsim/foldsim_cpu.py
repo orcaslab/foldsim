@@ -16,7 +16,7 @@
 
     foldsim_cpu.py --models <gen>/models.mlir --top <top> --out <dir> [--jobs N]
 
-The input is the models foldsim extracts (foldsim --static --schedule-only
+The input is the models foldsim extracts (foldsim --static --models-only
 writes <gen>/models.mlir): every class a module of its own, instantiated where
 the target has it. Each module is compiled once, whatever its number of
 instances (one copy per class), by arcilator into a function over a state

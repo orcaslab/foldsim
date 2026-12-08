@@ -14,13 +14,13 @@ Files: `tools/foldsim/foldsim_cpu.py` (installed as `bin/foldsim_cpu.py`),
 ## 1. Building a simulator
 
 ```sh
-foldsim --srcs top.f --top Top --out gen --static --schedule-only Inc Acc
+foldsim --srcs top.f --top Top --out gen --static --models-only Inc Acc
 python3 foldsim_cpu.py --models gen/models.mlir --top Top --out cpu
 clang++ -std=c++17 -O2 -Icpu tb.cpp cpu/engine.cpp cpu/units/*/m.o -o tb
 ```
 
-`--schedule-only` stops the driver once the classes are extracted and the
-schedule chosen; it writes `gen/models.mlir`, one module per class,
+`--models-only` stops the driver once the classes are extracted, before any
+schedule; it writes `gen/models.mlir`, one module per class,
 instantiated where the design has it. The classes are the driver's: its
 positional classes, `--class-at`, `--class-auto` or a manifest
 ([driver_reference.md](driver_reference.md)).
