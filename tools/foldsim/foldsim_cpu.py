@@ -341,12 +341,22 @@ def port_text(p):
     return f'out {n if re.fullmatch(r"[A-Za-z_][\w$]*", n) else json.dumps(n)} : {t}'
 
 
+def default_circt_bin():
+    """FOLDSIM_CPU_CIRCT_BIN, else the installation's libexec/foldsim_cpu (the tools of
+    the CIRCT foldsim was built on), else '' (PATH)."""
+    if os.environ.get('FOLDSIM_CPU_CIRCT_BIN'):
+        return os.environ['FOLDSIM_CPU_CIRCT_BIN']
+    own = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                        '..', 'libexec', 'foldsim_cpu'))
+    return own if os.path.isfile(os.path.join(own, 'arcilator')) else ''
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--models', required=True)
     ap.add_argument('--top', required=True)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--circt-bin', default=os.environ.get('FOLDSIM_CPU_CIRCT_BIN', ''))
+    ap.add_argument('--circt-bin', default=default_circt_bin())
     ap.add_argument('--jobs', type=int, default=os.cpu_count())
     ap.add_argument('--opt', default='-O3')
     ap.add_argument('--march', default='native')

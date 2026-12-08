@@ -15,7 +15,7 @@ Files: `tools/foldsim/foldsim_cpu.py` (installed as `bin/foldsim_cpu.py`),
 
 ```sh
 foldsim --srcs top.f --top Top --out gen --static --schedule-only Inc Acc
-python3 foldsim_cpu.py --models gen/models.mlir --top Top --out cpu --circt-bin $CIRCT/bin
+python3 foldsim_cpu.py --models gen/models.mlir --top Top --out cpu
 clang++ -std=c++17 -O2 -Icpu tb.cpp cpu/engine.cpp cpu/units/*/m.o -o tb
 ```
 
@@ -30,7 +30,7 @@ positional classes, `--class-at`, `--class-auto` or a manifest
 | Option | Meaning |
 |---|---|
 | `--models`, `--top`, `--out` | the extraction, its top module and the output directory |
-| `--circt-bin DIR` | the directory with `circt-opt`, `arcilator`, `opt` and `llc` (default `FOLDSIM_CPU_CIRCT_BIN`, else `PATH`) |
+| `--circt-bin DIR` | the directory with `circt-opt`, `arcilator`, `opt` and `llc` (default `FOLDSIM_CPU_CIRCT_BIN`, else the installation's `libexec/foldsim_cpu`, else `PATH`) |
 | `--jobs N` | modules compiled in parallel (default: the CPU count) |
 | `--opt`, `--march` | `opt`'s level (`-O3`) and `llc`'s `-mcpu` (`native`; a module `llc` cannot compile for the host's CPU is retried for `x86-64-v3`) |
 | `--define NAME=VALUE` | a `#define` written into `fscpu_engine.h`, for the host to read |
@@ -69,8 +69,10 @@ Limits today:
 - one clock domain: a module with two clocks, or an instance clocked by
   another signal than its parent's clock, is refused;
 - one thread: the instances are evaluated in turn;
-- `arcilator` must be in the CIRCT build (`--circt-bin`); a CIRCT built
-  without it cannot compile a simulator.
+- the four tools come from the CIRCT foldsim is built on, whose IR the driver
+  writes: the installation carries them in `libexec/foldsim_cpu` when that
+  CIRCT has all four (`arcilator` is built with it by default); otherwise
+  `--circt-bin` names them.
 
 ## 3. The host
 
