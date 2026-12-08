@@ -338,7 +338,8 @@ def port_text(p):
     if d == 'in':
         bare = re.fullmatch(r'[A-Za-z_][\w$.]*', n) is not None
         return f'in {s} : {t}' if (bare and s[1:] == n) else f'in {s} {json.dumps(n)} : {t}'
-    return f'out {n if re.fullmatch(r"[A-Za-z_][\w$]*", n) else json.dumps(n)} : {t}'
+    name = n if re.fullmatch(r'[A-Za-z_][\w$]*', n) else json.dumps(n)
+    return f'out {name} : {t}'
 
 
 def default_circt_bin():
