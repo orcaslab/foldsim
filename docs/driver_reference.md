@@ -115,7 +115,7 @@ See [architecture.md](architecture.md) on hierarchical folding.
 
 Interface ports. A class must have plain ports. A unit with SystemVerilog
 interface ports is lifted first with `foldsim-lift`
-(`tools/foldsim/foldsim_lift.py`); see
+(`tools/foldsim/flow/lift_boundaries.py`); see
 [porting_a_design.md](porting_a_design.md#interface-ports).
 
 ## Copies

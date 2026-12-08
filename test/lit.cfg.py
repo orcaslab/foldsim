@@ -62,6 +62,12 @@ if _py and subprocess.run([_py, "-c", "import importlib.util as u, sys; "
                           capture_output=True).returncode == 0:
     config.available_features.add("toml")
 
+# foldsim-lift elaborates with pyslang: LIFT_PYTHON, a python that has it, else python3 if it has it.
+_lift_py = os.environ.get("LIFT_PYTHON") or _py
+if _lift_py and subprocess.run([_lift_py, "-c", "import pyslang"], capture_output=True).returncode == 0:
+    config.available_features.add("pyslang")
+    config.substitutions.append(("%lift_python", _lift_py))
+
 # The Vivado Tcl tests run their script under tclsh with Vivado stubbed.
 if shutil.which("tclsh"):
     config.available_features.add("tclsh")

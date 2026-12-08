@@ -33,7 +33,7 @@ The repository's `README.md` lists the same versions. It also notes:
   `tools/foldsim/foldsim_manifest.py` (`toml_module`). A `.json` manifest needs
   neither.
 - Some options need more Python packages. `foldsim-lift`
-  (`tools/foldsim/foldsim_lift.py`) imports `pyslang`. The state and SLR
+  (`tools/foldsim/flow/lift_boundaries.py`) imports `pyslang`. The state and SLR
   planners need `numpy` and `scipy`, and the SLR split needs `mtkahypar`. The
   demo needs none of them.
 - Ubuntu 24.04 packages Verilator 5.020. The tests were run with 5.050. If the
@@ -124,7 +124,7 @@ What lands in `build/bin`:
 | `foldsim` | `tools/foldsim/foldsim.py` | the driver: design in, simulator out |
 | `foldsim-opt` | `tools/foldsim-opt/foldsim-opt.cpp` | runs foldsim's passes, Beacon's passes and CIRCT's HW, Comb, Seq, SV and Synth passes |
 | `foldsim_*.py` | `tools/foldsim/` | the helper tools: gate, cost model, fit gate, SLR check, flow steps |
-| `foldsim-lift` | `tools/foldsim/foldsim_lift.py` | interface-port boundary lifting (needs `pyslang`) |
+| `foldsim-lift` | `tools/foldsim/flow/lift_boundaries.py` | interface-port boundary lifting (needs `pyslang`) |
 | `flow/`, `calibrations/`, `rtl/kernel/` | `tools/foldsim/flow`, `tools/foldsim/calibrations`, `shell/rtl` | the image flow's scripts, the area models' calibrations and the kernel [shell](glossary.md#shell) RTL |
 | `beacon`, `beacon-opt` | the Beacon submodule | Beacon's driver and pass runner |
 

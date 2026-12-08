@@ -1,0 +1,16 @@
+# The installed foldsim-lift is the flow's lift (flow/lift_boundaries.py): it
+# takes `sets` and --max-generate-steps, and its wrappers are classes the
+# driver folds. U's two instances share Stage's site and differ in W: one
+# wrapper per set (narrow, wide), ID dropped as a label.
+# REQUIRES: pyslang
+# RUN: rm -rf %t && cd %S/Inputs/lift
+# RUN: %lift_python %foldsim_tools/foldsim-lift --srcs top.f --top Top --out %t/lift \
+# RUN:   --unit 'U:drop=ID;sets' --max-generate-steps 1000 | FileCheck %s --check-prefix=LIFT
+# RUN: foldsim --srcs %t/lift/srcs.f --top Top --out %t/gen U__lift_narrow U__lift_wide
+# RUN: FileCheck %s < %t/gen/foldsim_sim.json
+# LIFT: lift: U: set narrow -> U__lift_narrow: 1 instances
+# LIFT: lift: U: set wide -> U__lift_wide: 1 instances
+# LIFT: lift: U: 2 instances, 2 parameter sets, 1 sites
+# CHECK: "threads": {
+# CHECK-DAG: "U__lift_narrow": 1
+# CHECK-DAG: "U__lift_wide": 1

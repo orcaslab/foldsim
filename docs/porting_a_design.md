@@ -171,7 +171,7 @@ black boxes (their option text in `include/foldsim/Passes.td`).
 
 A class must have plain ports: the compiler threads and wires it port by
 port. A unit with SystemVerilog interface ports gets a plain-port wrapper
-from `foldsim-lift` (`tools/foldsim/foldsim_lift.py`, needs `pyslang`). It
+from `foldsim-lift` (`tools/foldsim/flow/lift_boundaries.py`, needs `pyslang`). It
 rewrites a copy of the sources and leaves the RTL unchanged:
 
 - every elaborated instance of the unit must have the same parameter values,
@@ -186,7 +186,8 @@ Usage, from its docstring:
 
 ```
 foldsim-lift --srcs <srcs.f> --top <top> --out <dir>
-             --unit U[:drop=P1,P2][;port=P3] [--unit ...]
+             --unit U[:drop=P1,P2][;port=P3][;sets] [--unit ...]
+             [--max-generate-steps N]
 ```
 
 In a manifest, the units go in `[lift] units`, and

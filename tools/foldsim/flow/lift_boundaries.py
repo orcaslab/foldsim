@@ -40,6 +40,8 @@ so an invalid promotion cannot go through silently.
 
 usage: lift_boundaries.py --srcs <srcs.f> --top <top> --out <dir>
                           --unit U[:drop=P1,P2][;port=P3][;sets] [--unit ...]
+                          [--max-generate-steps N]
+(installed also as bin/foldsim-lift)
 """
 import argparse
 import collections
