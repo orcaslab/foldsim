@@ -40,7 +40,9 @@ The environment reads and writes the top's ports between the steps
 (fscpu_engine.h): its inputs before 1, its outputs after 1.
 
 Outputs in <dir>: units/<k>/ (each module's cut MLIR, arcilator's state file
-and object), engine.cpp, fscpu_engine.h (the top's ports), engine.json.
+and object; a units/<k> of an earlier run that this one has no module for is
+removed, so units/*/m.o is this engine's objects), engine.cpp, fscpu_engine.h
+(the top's ports), engine.json.
 """
 
 import argparse
@@ -48,6 +50,7 @@ import concurrent.futures as cf
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -405,6 +408,15 @@ def main():
     for u in units:
         counts[u['module']] = counts.get(u['module'], 0) + 1
     print(f'foldsim-cpu: {len(order)} modules compiled, {len(units)} instances, {len(links)} links', flush=True)
+
+    # An earlier run's units this one has no module for: gone, so that the
+    # objects in units/ are the engine's own.
+    udir = os.path.join(a.out, 'units')
+    live = {str(k) for k in uid.values()}
+    if os.path.isdir(udir):
+        for k in os.listdir(udir):
+            if k not in live:
+                shutil.rmtree(os.path.join(udir, k))
 
     # Each module once: cut MLIR -> arcilator -> object.
     def compile_one(n):
