@@ -43,6 +43,7 @@ foldsim? Read [getting_started.md](getting_started.md), then
 |---|---|
 | [v80_bringup.md](v80_bringup.md) | Running an image on the V80: card checks, programming, the stop rules, and recovery with the drain-then-reset. |
 | [host_runtime.md](host_runtime.md) | The host side: the in-process emulator, the DRAM timing model, register access and a runtime's run sequence. |
+| [cpu_backend.md](cpu_backend.md) | The CPU backend: a design's classes compiled into a C++ simulator (one compiled copy per class) and its host behind the emulator's interface. |
 
 ## 5. Results and reference
 

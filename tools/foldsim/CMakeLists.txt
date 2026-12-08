@@ -86,6 +86,30 @@ endif()
 # A design's simulator gated against its own RTL in Verilator, by its ports.
 configure_file(foldsim_gate.py ${CMAKE_BINARY_DIR}/bin/foldsim_gate.py COPYONLY)
 install(PROGRAMS foldsim_gate.py DESTINATION bin)
+# The CPU backend: a design's classes, as the driver extracts them (--schedule-only),
+# compiled into a C++ simulator engine (arcilator per class, one state per instance)
+# that shell/cpu's host runs behind the foldsim_emul interface.
+configure_file(foldsim_cpu.py ${CMAKE_BINARY_DIR}/bin/foldsim_cpu.py COPYONLY)
+install(PROGRAMS foldsim_cpu.py DESTINATION bin)
+# Its CIRCT and LLVM tools (circt-opt, arcilator, opt, llc) come from the CIRCT foldsim
+# is built on, whose IR the driver writes. They are installed in libexec/foldsim_cpu,
+# where foldsim_cpu.py finds them, off PATH, so an installation compiles simulators
+# on its own. A CIRCT without all four installs none: foldsim_cpu.py then needs
+# --circt-bin.
+set(FOLDSIM_CPU_TOOLS ${CIRCT_TOOLS_DIR}/circt-opt ${CIRCT_TOOLS_DIR}/arcilator
+    ${LLVM_TOOLS_BINARY_DIR}/opt ${LLVM_TOOLS_BINARY_DIR}/llc)
+set(FOLDSIM_CPU_TOOLS_FOUND ON)
+foreach(t ${FOLDSIM_CPU_TOOLS})
+  if(NOT EXISTS ${t})
+    set(FOLDSIM_CPU_TOOLS_FOUND OFF)
+  endif()
+endforeach()
+if(FOLDSIM_CPU_TOOLS_FOUND)
+  install(PROGRAMS ${FOLDSIM_CPU_TOOLS} DESTINATION libexec/foldsim_cpu)
+else()
+  message(STATUS "foldsim: the CPU backend's tools are not all in ${CIRCT_TOOLS_DIR} and "
+                 "${LLVM_TOOLS_BINARY_DIR}; the installation leaves them to --circt-bin")
+endif()
 install(PROGRAMS foldsim_degree.py DESTINATION bin)
 install(FILES foldsim_cost.py DESTINATION bin)
 install(PROGRAMS foldsim_storage.py DESTINATION bin)
