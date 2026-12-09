@@ -4975,24 +4975,27 @@ def main():
         os.remove(design + '.moore')
         two_step = True
     elif not two_step:
-        import_design(False)
         # Covers (verification only) left in the design (a cover in a procedure that also assigns registers
-        # keeps that procedure from lowering): imported again in two steps, the covers erased in Moore IR
-        # (foldsim-profile-covers{drop}), so the design folds as it would without them. A design without
-        # covers keeps its one-step import. (C9: asserts, assumes and prints -- $display, $error -- alike.)
-        # (Both passes are FOLDSIM_PROFILE's: a foldsim built without it cannot read what the import leaves of
-        # them, and refuses the design by name.)
-        text = open(design).read()
-        if ('verif.' in text or 'sim.proc.print' in text) and built_without_profile():
-            sys.exit('foldsim: the design has covers, asserts or prints ($display, $error), which only a foldsim '
-                     'built with FOLDSIM_PROFILE folds (cmake -DFOLDSIM_PROFILE=ON); without them, it folds here')
-        if 'verif.' in text or 'sim.proc.print' in text:
+        # keeps that procedure from lowering) are erased in Moore IR (foldsim-profile-covers{drop}), so the
+        # design folds as it would without them (C9: asserts, assumes and prints -- $display, $error --
+        # alike). Both passes are FOLDSIM_PROFILE's: with them, the design is imported once, to Moore IR, and
+        # lowered by foldsim-moore-to-hw (circt-verilog --ir-hw's pipelines and options: without covers, the
+        # same design as its one-step import). A foldsim built without them imports in one step and cannot
+        # read what the import leaves of covers, so it refuses a design that has them, by name.
+        if not built_without_profile():
             import_design(True)
             run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
                  'foldsim-profile-covers{drop=true},'
                  f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}}})', '-o', design])
             os.remove(design + '.moore')
             two_step = True
+        else:
+            import_design(False)
+            text = open(design).read()
+            if 'verif.' in text or 'sim.proc.print' in text:
+                sys.exit('foldsim: the design has covers, asserts or prints ($display, $error), which only a '
+                         'foldsim built with FOLDSIM_PROFILE folds (cmake -DFOLDSIM_PROFILE=ON); without them, '
+                         'it folds here')
     else:
         import_design(True, debuginfo=True)
         # FOLDSIM_PROFILE, C1: imported to Moore IR, a clocked procedure's covers made counters there
