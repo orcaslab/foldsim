@@ -386,13 +386,23 @@ struct ProfileCoversPass
       // (Verification only: what the covers read is dead logic the lowering
       // and foldsim-remove-dead-state take away.)
       // C9: asserts, assumes, $display and the severity tasks alike (an
-      // $error's message is a print; the branch to it is left empty).
+      // $error's message is a print; the branch to it is left empty), and
+      // $fflush, which flushes only what those prints wrote.
       SmallVector<Operation *> covers;
+      // A DPI call that returns nothing and is given text ($sformatf's
+      // string, a format) prints through C: a print as $display is.
+      auto isDpiPrint = [](Operation *op) {
+        auto call = dyn_cast<moore::FuncDPICallOp>(op);
+        return call && call->getNumResults() == 0 &&
+               llvm::any_of(call.getInputs(), [](Value v) {
+                 return isa<moore::StringType, moore::FormatStringType>(v.getType());
+               });
+      };
       getOperation().walk([&](Operation *op) {
         if (isa<moore::CoverOp, verif::ClockedCoverOp, verif::CoverOp, moore::AssertOp,
                 moore::AssumeOp, verif::ClockedAssertOp, verif::ClockedAssumeOp,
                 verif::AssertOp, verif::AssumeOp, moore::SeverityBIOp, moore::DisplayBIOp,
-                moore::FDisplayBIOp>(op))
+                moore::FDisplayBIOp, moore::FFlushBIOp>(op) || isDpiPrint(op))
           covers.push_back(op);
       });
       for (Operation *op : covers)
