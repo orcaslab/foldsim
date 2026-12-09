@@ -192,7 +192,9 @@ foldsim-lift --srcs <srcs.f> --top <top> --out <dir>
 
 In a manifest, the units go in `[lift] units`, and
 `tools/foldsim/foldsim_flow.py lift` runs `tools/foldsim/flow/lift_boundaries.py` on them
-and writes the driver's source list (`<out>/srcs.f`). See
+and writes the driver's source list (`<out>/srcs.f`). A unit with no instance
+in the elaborated design is skipped with a note, so one list serves
+configurations with and without it. See
 [flow_guide.md](flow_guide.md).
 
 ## Choosing the classes

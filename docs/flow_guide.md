@@ -154,7 +154,10 @@ overridden with `--set SEC.KEY=JSON`, for example `--set platform.mem_ports=4`.
 
 `lift()` runs `tools/foldsim/flow/lift_boundaries.py` on the design's sources
 with the units listed in `[lift] units`. Each unit gets a plain-port boundary,
-so that a module with SystemVerilog interface ports can be a class. It writes
+so that a module with SystemVerilog interface ports can be a class. A unit the
+configuration has no instance of (a tensor unit, an L2 cache the build leaves
+out) is skipped with a note on stderr, as a class with no instance is: one
+manifest serves every configuration of the design. It writes
 `<out>/srcs.f`, the driver's source list. It needs a Python with `pyslang`
 (`--python`).
 
