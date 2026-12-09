@@ -92,6 +92,11 @@ Rules the driver enforces (messages from `main`):
 - A fused class is exactly two modules: `a fused class is two modules, A+B`.
 - Both modules of a fused class must have the same parent:
   `A+B: not instantiated by the same module`.
+- A named class whose module the design does not have (a unit this
+  configuration leaves out) is skipped with a note on stderr,
+  `foldsim: class <name>: no module in this design, skipped`, as a
+  `--class-at` glob with no instance is: one class list serves every
+  configuration of a design.
 - Every class must be instantiated under the top:
   `classes not in <top>: <names>`.
 - With no classes at all, the whole target is one model of one thread,

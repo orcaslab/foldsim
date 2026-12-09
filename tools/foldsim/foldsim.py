@@ -4998,6 +4998,14 @@ def main():
     # A class named twice (in the list and by another option's argument) is
     # one class.
     a.classes = list(dict.fromkeys(a.classes))
+    # A class this configuration has no module of is not an error: one class
+    # list serves configurations with and without it, as a --class-at glob
+    # with no instance does (and a lift unit with none).
+    defined = set(re.findall(r'hw\.module (?:private )?@([\w$.]+)\(', open(design).read()))
+    absent = [c for c in a.classes if any(m not in defined for m in c.split('+'))]
+    for c in absent:
+        print(f'foldsim: class {c}: no module in this design, skipped', file=sys.stderr)
+    a.classes = [c for c in a.classes if c not in absent]
     groups = [c.split('+') for c in a.classes if '+' in c]
     if any(len(g) != 2 for g in groups):
         sys.exit('a fused class is two modules, A+B')

@@ -19,7 +19,8 @@ For each unit U:
     parameter values;
   * every instantiation site of U is replaced by glue wires/assigns between
     the parent's interfaces and an instance of U__lift.
-Behaviour is unchanged: the glue is pure wiring.
+Behaviour is unchanged: the glue is pure wiring. A unit with no elaborated
+instance (one the configuration leaves out) is skipped with a note on stderr.
 
 A unit whose instances differ in real parameters (VX_cache_bank: the L2, L1
 data and L1 instruction caches' banks, which share one instantiation site in
@@ -622,14 +623,18 @@ def main():
     # uninstantiated definitions, which must not count.
     for name, insts in find_instances(comp, graph, list(units)).items():
         units[name].insts = insts
+    # A unit this configuration has no instance of is not an error: one unit
+    # list serves configurations with and without it (a manifest's units, as
+    # its class list, where a class with no instance is skipped too).
+    for name in [n for n, u in units.items() if not u.insts]:
+        print(f"lift: {name}: no instance in this design, skipped", file=sys.stderr)
+        del units[name]
 
     edits = collections.defaultdict(list)  # file -> [(start, end, text)]
     wrappers = {}
     uid = 0
     lifted_sites = set()
     for u in units.values():
-        if not u.insts:
-            sys.exit(f"lift: no instance of {u.name}")
         skip = u.drop | set(u.ports)
         groups = collections.Counter(tuple(params_of(i, skip).items()) for i in u.insts)
         if u.sets:
