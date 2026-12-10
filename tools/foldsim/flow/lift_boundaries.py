@@ -730,7 +730,8 @@ def lift_unit(u, sm, am, uid):
                 body = rewrite_site(u, site, shapes[key], uid, wn[key])
                 uid += 1
                 blk = wn[key][len(u.name) + len("__lift_"):]
-                parts.append(f"{head}{' (' + cond + ')' if cond else ''} begin : g_lift_{blk}\n"
+                # named after the instance too: one scope may hold sites of several units
+                parts.append(f"{head}{' (' + cond + ')' if cond else ''} begin : g_{iname}_lift_{blk}\n"
                              f"        {body}\n        ")
             text = ("// lift_boundaries: " + u.name + ", one wrapper per parameter set\n        "
                     + "".join(parts) + "end")
