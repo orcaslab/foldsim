@@ -447,7 +447,7 @@ class Promoter:
         dsyn = rep.definition.syntax
         hdr = dsyn.header
         f = self.sm.getFileName(dsyn.sourceRange.start)
-        text = open(f).read()
+        text = src_text(f)
         default = None
         target = None
         for it in hdr.parameters.declarations:
@@ -497,7 +497,7 @@ class Promoter:
                     continue
                 self.site_conv[k].add(param)
                 f = k[0]
-                text = open(f).read()
+                text = src_text(f)
                 ov_items = {}
                 if site.parameters is not None:
                     for it in site.parameters.parameters:
@@ -536,8 +536,16 @@ def _with_comma(text, a, b):
     return (a, b, "")
 
 
+def src_text(path):
+    """A source file's text, one character per byte: slang locations are byte
+    offsets, so a UTF-8 character before an edit must not shift it."""
+    return open(path, "rb").read().decode("latin-1")
+
+
 def apply_edits(text, edits):
-    """Apply (start, end, repl) edits; overlapping pure deletions are merged."""
+    """Apply (start, end, repl) edits to a src_text() text; overlapping pure
+    deletions are merged. The result is src_text() form: write it as latin-1."""
+    edits = [(s, e, t.encode().decode("latin-1")) for s, e, t in edits]
     edits = sorted(edits, key=lambda e: (e[0], e[1]))
     merged = []
     for s, e, t in edits:
@@ -1221,7 +1229,7 @@ def main():
         dst = os.path.join(a.out, "src", os.path.basename(f))
         key = by_real.get(os.path.realpath(f))
         if key is not None:
-            open(dst, "w").write(apply_edits(open(f).read(), edits[key]))
+            open(dst, "w", encoding="latin-1").write(apply_edits(src_text(f), edits[key]))
             applied += 1
             matched.add(key)
         else:
