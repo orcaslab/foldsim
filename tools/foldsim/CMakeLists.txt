@@ -168,6 +168,9 @@ install(FILES foldsim_v80_slr.json DESTINATION bin)
 # The Alveo U55C's dynamic region per SLR (--slr-groups --slr-region, the SLR check's --region).
 configure_file(foldsim_u55c_slr.json ${CMAKE_BINARY_DIR}/bin/foldsim_u55c_slr.json COPYONLY)
 install(FILES foldsim_u55c_slr.json DESTINATION bin)
+# The KV260 (K26 SOM) programmable logic, one die (--region / --slr-region kv260).
+configure_file(foldsim_kv260.json ${CMAKE_BINARY_DIR}/bin/foldsim_kv260.json COPYONLY)
+install(FILES foldsim_kv260.json DESTINATION bin)
 configure_file(foldsim_v80_asl9_slr.json ${CMAKE_BINARY_DIR}/bin/foldsim_v80_asl9_slr.json COPYONLY)
 install(FILES foldsim_v80_asl9_slr.json DESTINATION bin)
 # Interface boundary lifting: plain-port wrappers that let interface-port units

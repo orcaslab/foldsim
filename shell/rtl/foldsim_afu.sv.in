@@ -159,6 +159,28 @@ module foldsim_afu #(
     input  wire                                    ap_clk,
     input  wire                                    ap_rst_n,
 
+// [platform] axi_cache / axi_prot (foldsim_kernel.vh FOLDSIM_AXI_ATTRS): every
+// device-memory master (the memory ports', the virtual memories' and the
+// profile ring's: each has a drain gate, FOLDSIM_DRAIN_MEM, which drives them)
+// also drives its transactions' memory attributes, AxCACHE and AxPROT,
+// constant, for a platform whose ports take them from the kernel (a Zynq
+// UltraScale+ PS port: without AxPROT a transaction is secure).
+`ifdef FOLDSIM_AXI_ATTRS
+`define FOLDSIM_AXI_MEM_ATTR_PORTS(i) , \
+    output wire [3:0]                              m_axi_mem_``i``_awcache, \
+    output wire [3:0]                              m_axi_mem_``i``_arcache, \
+    output wire [2:0]                              m_axi_mem_``i``_awprot, \
+    output wire [2:0]                              m_axi_mem_``i``_arprot
+`define FOLDSIM_AXI_MEM_ATTR(i) ; \
+    assign m_axi_mem_``i``_awcache = 4'(`FOLDSIM_AXI_CACHE); \
+    assign m_axi_mem_``i``_arcache = 4'(`FOLDSIM_AXI_CACHE); \
+    assign m_axi_mem_``i``_awprot  = 3'(`FOLDSIM_AXI_PROT); \
+    assign m_axi_mem_``i``_arprot  = 3'(`FOLDSIM_AXI_PROT)
+`else
+`define FOLDSIM_AXI_MEM_ATTR_PORTS(i)
+`define FOLDSIM_AXI_MEM_ATTR(i)
+`endif
+
 `define FOLDSIM_AXI_MEM(i) \
     output wire                                    m_axi_mem_``i``_awvalid, \
     input  wire                                    m_axi_mem_``i``_awready, \
@@ -184,7 +206,8 @@ module foldsim_afu #(
     input  wire                                    m_axi_mem_``i``_bvalid, \
     output wire                                    m_axi_mem_``i``_bready, \
     input  wire [1:0]                              m_axi_mem_``i``_bresp, \
-    input  wire [C_M_AXI_MEM_ID_WIDTH-1:0]         m_axi_mem_``i``_bid
+    input  wire [C_M_AXI_MEM_ID_WIDTH-1:0]         m_axi_mem_``i``_bid \
+    `FOLDSIM_AXI_MEM_ATTR_PORTS(i)
 
     // Not every input is used: responses' resp, the memory ports' ids and
     // rlast (their transactions are single beats of id 0), and the control
@@ -422,7 +445,8 @@ module foldsim_afu #(
     assign m_axi_mem_``i``_awid = drn_awid_m``i; \
     assign m_axi_mem_``i``_arid = drn_arid_m``i; \
     assign drn_bid_m``i         = m_axi_mem_``i``_bid; \
-    assign drn_rid_m``i         = m_axi_mem_``i``_rid
+    assign drn_rid_m``i         = m_axi_mem_``i``_rid \
+    `FOLDSIM_AXI_MEM_ATTR(i)
 `define FOLDSIM_DRAIN_MEM2(p, k) `FOLDSIM_DRAIN_MEM(p)
 `define FOLDSIM_DRAIN_AT(i)   & drn_at_m``i
 `define FOLDSIM_DRAIN_ACK(i)  & drn_ack_m``i

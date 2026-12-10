@@ -92,7 +92,19 @@
 # OVRF: "Leaf"
 # OVRJ: "slr_straddle_approved"
 
-# A manifest whose platform is not the V80 has no default region: no check.
+# A manifest's part picks the region Foldsim describes of it (the U55C's: its SLL check, against
+# foldsim_u55c_slr.json); a part no region describes has none: no check.
 # RUN: env FOLDSIM_COST_LEVEL_ARRAY_READS=0 FOLDSIM_COST_LEVEL_SCALE=1 FOLDSIM_COST_MASKED_LUTRAM=0 FOLDSIM_COST_VERSAL_LUTRAM=0 FOLDSIM_COST_BRAM_ASPECT=0 FOLDSIM_COST_ROM_ARRAYS=0 FOLDSIM_COST_SLICED_HOLDS=0 foldsim --manifest %S/Inputs/slr-rule/u55c.toml --out %t/u55c --no-drop-dead-inputs --no-staged-link-direct --copies Leaf:1 Leaf 2>&1 | FileCheck %s --check-prefix=U55C
-# RUN: not test -e %t/u55c/sll
-# U55C-NOT: SLL check
+# RUN: test -e %t/u55c/sll
+# RUN: FileCheck %s --check-prefix=U55CR < %t/u55c/sll/sll.txt
+# The KV260's (foldsim_kv260.json): one die, no boundary; by the part, or by name (--slr-region kv260).
+# RUN: env FOLDSIM_COST_LEVEL_ARRAY_READS=0 FOLDSIM_COST_LEVEL_SCALE=1 FOLDSIM_COST_MASKED_LUTRAM=0 FOLDSIM_COST_VERSAL_LUTRAM=0 FOLDSIM_COST_BRAM_ASPECT=0 FOLDSIM_COST_ROM_ARRAYS=0 FOLDSIM_COST_SLICED_HOLDS=0 foldsim --manifest %S/Inputs/slr-rule/kv260.toml --out %t/kv260 --no-drop-dead-inputs --no-staged-link-direct --copies Leaf:1 Leaf 2>&1 | FileCheck %s --check-prefix=U55C
+# RUN: FileCheck %s --check-prefix=KV260 < %t/kv260/sll/sll.txt
+# RUN: env FOLDSIM_COST_LEVEL_ARRAY_READS=0 FOLDSIM_COST_LEVEL_SCALE=1 FOLDSIM_COST_MASKED_LUTRAM=0 FOLDSIM_COST_VERSAL_LUTRAM=0 FOLDSIM_COST_BRAM_ASPECT=0 FOLDSIM_COST_ROM_ARRAYS=0 FOLDSIM_COST_SLICED_HOLDS=0 foldsim --manifest %S/Inputs/slr-rule/vu9p.toml --slr-region kv260 --out %t/kv260n --no-drop-dead-inputs --no-staged-link-direct --copies Leaf:1 Leaf 2>&1 | FileCheck %s --check-prefix=U55C
+# RUN: FileCheck %s --check-prefix=KV260 < %t/kv260n/sll/sll.txt
+# RUN: env FOLDSIM_COST_LEVEL_ARRAY_READS=0 FOLDSIM_COST_LEVEL_SCALE=1 FOLDSIM_COST_MASKED_LUTRAM=0 FOLDSIM_COST_VERSAL_LUTRAM=0 FOLDSIM_COST_BRAM_ASPECT=0 FOLDSIM_COST_ROM_ARRAYS=0 FOLDSIM_COST_SLICED_HOLDS=0 foldsim --manifest %S/Inputs/slr-rule/vu9p.toml --out %t/vu9p --no-drop-dead-inputs --no-staged-link-direct --copies Leaf:1 Leaf 2>&1 | FileCheck %s --check-prefix=VU9P
+# RUN: not test -e %t/vu9p/sll
+# U55C: SLL check
+# U55CR: sll estimate: 3 SLRs of {{[0-9,]+}} sites
+# KV260: sll estimate: 1 SLRs of {{[0-9]+}} sites
+# VU9P-NOT: SLL check

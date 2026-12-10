@@ -1704,6 +1704,8 @@ def main():
         verdict = f'REFUSE: {failed} does not fit the room the other copies leave in the SLRs'
     elif slls is None:
         verdict = 'OK: an assignment within the SLRs (no placement model in the region: SLLs not projected)'
+    elif not slls:
+        verdict = 'OK: within the region (one SLR: no boundary to cross)'
     else:
         worst = max(sum(x) for x in slls)
         wb = max(range(len(slls)), key=lambda b: sum(slls[b]))

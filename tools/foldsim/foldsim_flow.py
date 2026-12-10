@@ -381,6 +381,21 @@ def mem_read_ids(m):
     return n
 
 
+def axi_attrs(m):
+    """[platform] axi_cache and axi_prot: the memory attributes (AxCACHE, 4 bits; AxPROT, 3 bits) every
+    device-memory master drives, for a platform whose ports take them from the kernel: a Zynq UltraScale+ PS port
+    reads a transaction without AxPROT as secure, and one behind the SMMU as the attributes it carries (the KV260:
+    axi_cache = 3, normal non-cacheable bufferable; axi_prot = 2, non-secure data). Neither given: the masters have
+    no such ports, as an XRT or SLASH kernel's. Returns (cache, prot) or None."""
+    c, p = m.get('platform.axi_cache'), m.get('platform.axi_prot')
+    if c is None and p is None:
+        return None
+    for k, v, hi in (('axi_cache', c, 15), ('axi_prot', p, 7)):
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= hi:
+            sys.exit(f'foldsim_flow: [platform] {k} {v!r}: an integer 0..{hi} (axi_cache and axi_prot go together)')
+    return c, p
+
+
 def mem_windows(a, m, ports, masters, header):
     """[platform] mem_window_stride and mem_window_first (bytes, 4 KiB aligned; default 0): the virtual memories'
     region masters' windows (FOLDSIM_REG_MWIN) when the kernel is configured, region master j's at mem_window_first +
@@ -507,6 +522,9 @@ def kernel_vh(a, m):
         lines.append(f'`define FOLDSIM_MEM_SPEC {spec}')
     if mem_read_ids(m):
         lines.append(f'`define FOLDSIM_MEM_READ_IDS {mem_read_ids(m)}')
+    if axi_attrs(m):
+        lines += ['`define FOLDSIM_AXI_ATTRS', f'`define FOLDSIM_AXI_CACHE {axi_attrs(m)[0]}',
+                  f'`define FOLDSIM_AXI_PROT {axi_attrs(m)[1]}']
     vp = vports(a, m)
     if vp:
         # Direct static ports: port p on HBM_AXI_<k>, its region the k's half of the pair's aperture.

@@ -1,0 +1,82 @@
+{
+ "about": "The AMD Kria K26 SOM's programmable logic (xck26-sfvc784-2LV-c, the KV260 starter kit), one die: the whole PL less the block design around a kernel (Vortex's hw/syn/xilinx/kria/kria_platform.tcl: the PS, a SmartConnect per AXI link -- the control port and one or two HP ports for device memory --, the clock wizard and its resets). Capacities from Vivado 2025.2's routed utilization of a KV260 image (11-27: CLB LUTs 117,120, LUT as memory 57,600, RAMB36 144, URAM 64, DSP48E2 1,248, flip-flops 234,240); the platform's own share measured on that image (kria_vortex_i less afu: 6,032 LUTs with four SmartConnects, no block RAM), so the kernel's region is 112,000 LUTs and 56,000 LUTRAM. One SLR: no SLLs, every copy whole on the die. Device memory is the PS DDR4 (4 GB, shared with Linux) through the SMMU, two 128-bit HP ports; no HBM: a fold's state lives on chip or in DDR. The model terms (sites_per_lut, margin, netlist scales, placed_per_synthesized, placement, kernel, uram_cascade_max) are foldsim_v80_slr.json's, fit on V80 builds (UltraScale+ and Versal CLBs both 8 LUT6 and 16 flip-flops a slice); not refit on K26 builds.",
+ "sites_per_lut": 1.455,
+ "margin": 0.85,
+ "slrs": [
+  {
+   "name": "SLR0",
+   "luts": 112000,
+   "lutram_luts": 56000,
+   "ramb36": 144,
+   "uram": 64
+  }
+ ],
+ "sll_per_boundary": 0,
+ "sll_margin": 0.85,
+ "netlist_lut_scale": 1.0,
+ "netlist_ff_scale": 0.851,
+ "placed_per_synthesized": {
+  "lut": 1.02,
+  "lutram": 0.98,
+  "ff": 0.99
+ },
+ "placement": {
+  "about": "foldsim_sll_check.py's placement model, fit 11-07 on three placed V80 builds (b4e routed, y8r1di post-place phys_opt, b4ct150 post-place; per-copy SLR placement and SLR-crossing nets read from the checkpoints, est_1107/inv). The placer balances the SLRs: whole copies fill each SLR up to `fill` of a resource (0.70), the region as a whole to `region_fill` (0.80: placed builds 66-74 % of its LUTs, r16c failed at 85 %), a cut copy up to the region fill (logic: LUT, LUTRAM, flops; memories whole counts, their primitives placed apart), the copies other than the cut ones up to the region's fill of the whole design plus balance_slack; where no whole assignment exists the largest copies by logic (at most cut_copies) fill their SLR's room and level the next SLRs' fill. Measured: y8r1di's slice copy 11/62/26 % over SLR2/1/0 (model 14/58/28), SLR fills 60/75/59 % (model 60/75/60); b4e's 8/60/32 % (model 8/66/26). A cut copy's own SLLs follow Rent's rule over its smaller side, rent_t x placed LUTs^rent_p (per-copy fit of the crossing nets: t 0.93-1.52 at p 0.75); links: SLLs per link wire bit between the two sides (measured 0.002-0.065: link memories are read a word at a time); other_slls the simulator level and shell; sll_per_vmem_bit the virtual memory ports' wiring to the kernel's controllers (only y8r1di has many: 23,570 bits). Least squares over the 6 boundaries with links 0.01 and other 500 fixed: worst boundary b4e 9,326 vs 10,114 placed (-8 %), y8r1di 15,015 vs 15,631 (-4 %), b4ct150 9,746 vs 8,981 (+9 %); leave one build out: -10 / -29 / +14 % (the vmem term rests on y8r1di alone). Refit 11-07 19:00 with the synthesis-fit scales and links charged to their readers: worst boundary b4e 9,403 vs 10,134 (-7 %), y8r1di 13,953 vs 15,631 (-11 %), b4ct150 9,436 vs 8,981 (+5 %); modelled slice cuts y8r1di 11 / 62 / 26 % (measured 11 / 62 / 26), b4e 24 / 48 / 28 (8 / 60 / 32), b4ct150 24 / 48 / 28 (13 / 70 / 17); b4ct150's own slice crossing nets 4,150 / 6,447 against Rent 4.7k / 5.7k (not in the fit). sll_per_port_bit (11-08 slrsplit): the links counted by their port widths (each link's bits once, the schedule's \"A -> B: n links, m bits\"), SLLs per bit where the two ends sit in different SLRs; fit on the split b4e image C-1 (p0 SLR2, p1 SLR1 pblocks; Vivado Place 30-5425 demanded 20,059 SLLs SLR1-SLR2: 11,822 split crossings + 1,002 + 0.45 x 16,057 port bits). At 1 a bit (full width) b4e straddled projects 36k against 4,700 measured; at 0.01 a link bit C-1 projects 13,385 against 20,059. Refit 11-11 (a32-G0): links counted by port width now from the sll estimate's `wires` lines when the schedule has no `A -> B` lines (no --slr-groups: the term had read 0); sll_per_port_bit 0.45 -> 0.39, least squares (other_slls 500 fixed) over the 6 boundaries of y8r1di, b4e, b4ct150 against their measured crossing nets that are neither a copy's own nor a virtual-memory controller's (est_1107/inv/<b>/crossing.tsv: y8r1di 7,209 / 9,943, b4e 2,387 / 2,913, b4ct150 3,585 / 3,792; model 7,325 / 8,163, 4,037 / 4,076, 4,085 / 4,085: -18 to +69 %, the worst b4e SLR2-SLR1 where the model's slice shares 24/48/28 % miss the placed 8/60/32 %). sll_per_vmem_bit is the flat term of --vmem-engines flat only: by default the virtual-memory wiring is placed (the noc section).",
+  "fill": {
+   "lut": 0.7,
+   "lutram": 0.7,
+   "ff": 0.7,
+   "uram": 0.95,
+   "bram": 0.95
+  },
+  "balance_slack": 0.05,
+  "cut_copies": 2,
+  "rent_t": 1.13,
+  "rent_p": 0.75,
+  "sll_per_link_bit": 0.01,
+  "other_slls": 500,
+  "sll_per_vmem_bit": 0.242,
+  "region_fill": {
+   "lut": 0.8,
+   "lutram": 0.8,
+   "ff": 0.8
+  },
+  "sll_per_port_bit": 0.39
+ },
+ "netlist_lutram_scale": 0.896,
+ "kernel": {
+  "lut": 155000,
+  "ff": 65000,
+  "base_lut": 1850,
+  "mem_fold_lut": 94600,
+  "mem_fold_lut_base": 88500,
+  "mem_fold_lut_per_way": 830,
+  "mem_fold_bram": 72.2,
+  "mem_fold_bram_per_way": 0.83,
+  "about_fold_per_way": "11-14 (a32-S26X-F26 B8, G B6): the folded endpoint by its ways (foldsim_sim.json port_bundles.count), fit on the asl9 images e4b / e8h / g16i1p1 (AFU less sim, synthesized: 95,214 / 98,998 / 105,579 LUT at 4 / 8 / 16 ways; RAMB36 75.5 / 81.5 / 85.5): base_lut 4,200 + 88,500 + 830 a way (+0.8 / +0.3 / +0.4 %), RAMB36 72.2 + 0.83 a way; mem_fold_lut (94,600 flat: -3.6 .. +3.8 %) stays for a fold without a ways count.",
+  "mem_port_lut": 25600,
+  "ctl_lut_scale": {
+   "vmem": 1.6,
+   "vmem_group": 2.44,
+   "engine": 0.77
+  },
+  "ctl_bram_scale": 1.08,
+  "about": "The kernel beside the simulator (11-11, a32-G0, G0/cal/kernel_fit.py): the 5 calibration builds' AFU minus simulator (synthesized, fit_1108/db) split by their hierarchical utilization into the virtual-memory controllers (g_vg<g>, vmem_<k>, g_vmem_master shares) and the rest. Rest = host control (ctrl, env, inst: 3.6-4.9k; base_lut 4,200) + memory endpoints: one folded endpoint (mem_fold, the netlist's memory port bundles folded) 88.5k c2d, 94.2k y8r1di, 101.2k r16c (mem_fold_lut 94,600, -6 .. +7 %), else 30.3-31.5k a m_axi_mem port (b4e: 4 ports 122.6k; mem_port_lut 30,600), none (vD). Controllers, measured per controller against foldsim_storage.ctl_cost (logic + LUTRAM): a vmem of one memory 1.21 (29: b4e, c2d, vD; -29 .. +41 % a controller, 10-90 %), a vmem group of several 2.05 (16: r16c, y8r1di, vD; -28 .. +119 %), a page engine 1.44 (18: c2d, r16c, y8r1di; -22 .. +7 %): ctl_lut_scale by kind; RAMB36 measured / model 1.03-1.11 (ctl_bram_scale 1.08). Kernel = base + endpoints + the netlist's own controllers x scales; against the measured kernel: c2d 164.9k vs 162.5k (+2 %), b4e 137.3k vs 136.9k (0 %), y8r1di 139.6k vs 146.5k (-5 %), r16c 156.9k vs 184.5k (-15 %), vD 184.4k vs 188.6k (-2 %). lut / ff: the 11-07 flat term (its lut held the builds' own controllers), used for a region without the fit; ff stays flat (no controller FF model). The SLL check prints the controllers per die where its placement puts them. Rescaled 11-11 (a32-D1, D1/cal/rescale.py) for the controller RTL of C1 (bb4da1c, 420c3e7: no write-buffer match without forwarding, cache-less rows into the buffer at intake, one AXI id for wide answers): the fit above priced the pre-C1 RTL. The yosys proxy (C1's ys_census, synth_xilinx xcup) of every controller of the 5 calibration builds, pre-C1 (d15893a) vs current: vmem single x1.02, group x0.91, engine x0.48; measured / proxy (pre-C1) 1.15 / 1.02 / 1.03. Carried to the A100-32 netlists (y64g34, y128g33 with host caches off: forward 0, wide engines), whose configurations the calibration builds do not span: scale = their proxy (current RTL) x measured/proxy, over ctl_cost, by kind (sums kept): vmem 1.60, vmem group 2.44, engine 0.77 (was 1.21 / 2.05 / 1.44). y64g34's 114 controllers: 407.8k -> 349.6k (proxy x measured/proxy 349.0k); y128g33: 352.8k (353.6k). Fit on the calibration builds' own configurations alone the scales would be 1.31 / 1.88 / 0.65 (285k on y64g34): ctl_cost's shape (its no-forward factors) does not follow the current RTL across configurations, so the A100-anchored scales are the ones for these netlists.",
+  "about_kv260": "12-09 (kfold): measured on xck26 (Vivado 2025.2 synth_design, out of context, 200 MHz), the default 1-core Vortex with FPU_TYPE_STD and 2 memory ports (std_foldsim_kv260_hw): AFU 169,055 LUT = sim 116,091 + memory endpoints 26,002 / 24,807 (bank model 22,345 / 22,033) + drain gates 190 / 191 + ctrl 1,523 + afu_reset 325. base_lut 1,850 (ctrl + reset), mem_port_lut 25,600 (an endpoint and its drain gate). The other terms (lut, ff, mem_fold_*, ctl_*) are still the V80 fit's."
+ },
+ "netlist_scales": {
+  "about_1114": "Refit 11-14 (a32-S26X-F26 B8, S26X/f26/b8/refit.py) pooled over 4 post-synthesis builds of fitdb/fit.jsonl (a32h8_y8b, a32s26x_e4b, a32s26x_e8h, a32s26x_g16i1p1; was V1's y64g34 alone: copy 0.826 / 0.972 / 0.626, level 1.102 / 0.963 / 0.868): copy logic 0.877 / 0.731 / 0.766 / 0.724, LUTRAM 0.89-0.95, FF 0.68-0.94; level logic 1.65-2.29. Simulator LUT model vs measured: y8b -3.5 %, e8h +1.1 %, e4b +2.0 %, g16i1p1 +1.0 % (V1 scales: -3.6 / +0.5 / +3.4 / -2.4 %). The level (logic 1.9 per counted) holds more of the fold's control since the SLR groups own / env / home.",
+  "about": "foldsim_sll_check.py --resources netlist, by part (a32-UR 11-12): synthesized per counted of the count as it stands after the 11-12 corrections (foldsim_cost.parse(count=True): distributed RAM as Versal builds it, ROM tables, DSP58 products of live widths, synthesized FP cores, block RAM aspect ratios, per-slice holds), what it does not model. Source: a32-V1's OOC synthesis of the A100-32 fold at 64 SMs (G3/gen/y64g34, Vivado 2025.2 xcv80, -flatten_hierarchy none, each class copy its own top + the simulator with the copies black-boxed; a32_1109/V1/out/v1cmp_y64g34.json). copy: the 60 class copies' own modules, logic 519,992 synthesized / 629,693 counted = 0.826 (per class 0.25 fcvt .. 1.68 l2fs_0: Vivado removes dead and constant state the count keeps, e.g. 9 of the slice copy's 30 256 x 504 state RAMs; small stream arbiters' isolated 2:1 selects cost a LUT a bit), LUTRAM + SRL 50,918 / 52,384 = 0.972, flops 606,085 / 968,067 = 0.626 (dead, constant and merged registers, flop chains as SRLs). level: the simulator less its copies (its own logic, array reads, link memories and registers), logic 380,614 / 345,411 = 1.102 (the level's other logic synthesizes at 0.82 of parse's price on this design, 0.73 on the shell-sized profile LEVEL_LOGIC_SYNTH was fit on), LUTRAM + SRL 124,806 / 129,566 = 0.963, flops 829,658 / 955,645 = 0.868. Whole simulator: 1,076,330 synthesized LUTs, 1,157,054 counted, 1,076,459 with these scales (copies 571,044, level 505,415). One design (one point): refit with every new synthesis (foldsim_fitdb.py).",
+  "copy": {
+   "logic": 0.775,
+   "lutram": 0.919,
+   "ff": 0.767
+  },
+  "level": {
+   "logic": 1.888,
+   "lutram": 1.046,
+   "ff": 0.818
+  }
+ },
+ "uram_cascade_max": 8
+}

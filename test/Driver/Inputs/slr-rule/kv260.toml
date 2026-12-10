@@ -1,0 +1,12 @@
+# slr-rule test: a target on the KV260 (its region by the part, foldsim_kv260.json).
+[design]
+top = "Top"
+
+[rtl]
+srcs = "../storage/top.f"
+
+[platform]
+device = "xck26-sfvc784-2LV-c"
+
+[options]
+static = true

@@ -1,4 +1,4 @@
-# slr-rule test: a target whose platform is not the V80 (no default region).
+# slr-rule test: a target on the U55C (its region by the part, foldsim_u55c_slr.json).
 [design]
 top = "Top"
 

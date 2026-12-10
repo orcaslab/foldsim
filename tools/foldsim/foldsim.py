@@ -1518,7 +1518,7 @@ def choose_state(a, foldsim_opt, flat, passes, out, fold):
             over = [f"{c} ({'/'.join(res_of.get(c, []))} past its cap; {last['copies'].get(c, {}).get('total', 0):.0f} LUTs, "
                     f"{last['copies'].get(c, {}).get('uram', 0)} URAM, {last['copies'].get(c, {}).get('bram', 0)} RAMB36 "
                     f"at the schedule's frame)" if c in last['copies'] else c for c in over]
-        sys.exit(f'--state auto: nothing fits the V80 region (II {ii})'
+        sys.exit(f'--state auto: nothing fits the region (II {ii})'
                  + (f" with the links' {links['lutram']:.0f} LUTRAM LUTs, {links['bram']} RAMB36, "
                     f"{links['uram']} URAM288" if links else '') + f' ({policy})'
                  + (f"; past their copy budget: {', '.join(over)}" if over else '') + f'; see {base}')
@@ -2095,9 +2095,24 @@ def v80_region():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'foldsim_v80_slr.json')
 
 
+# The regions this installation describes, by name and by the parts they are on: a card's dynamic region (the
+# shell's share of each SLR), or the whole of a single-die SoC's programmable logic.
+NAMED_REGIONS = {'v80': 'foldsim_v80_slr.json', 'u55c': 'foldsim_u55c_slr.json', 'kv260': 'foldsim_kv260.json'}
+REGION_PARTS = [('xcv80-*', 'v80'), ('xcu55c-*', 'u55c'), ('xck26-*', 'kv260')]
+
+
+def named_region(r):
+    """--region's value as a path: a name of NAMED_REGIONS, else the path itself."""
+    if r in NAMED_REGIONS:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), NAMED_REGIONS[r])
+    return r
+
+
 def check_region(a):
     """The region of the SLR rule (--region): a JSON path, or '' when none
-    applies (no --static, or a manifest device other than the V80's)."""
+    applies (no --static, or a manifest device on a part no region describes).
+    `auto`: --slr-region if given, else the region of the manifest's [platform]
+    device (REGION_PARTS), else the V80's."""
     if not a.static:
         return ''
     r = a.region
@@ -2105,10 +2120,12 @@ def check_region(a):
         r = a.slr_region
     if r in ('', 'auto'):
         device = foldsim_manifest.get(a.manifest, 'platform.device', a.manifest_var) if a.manifest else None
-        if device and not fnmatch.fnmatch(str(device), 'xcv80-*'):
-            return ''
         r = 'v80'
-    return v80_region() if r == 'v80' else r
+        if device:
+            r = next((n for g, n in REGION_PARTS if fnmatch.fnmatch(str(device), g)), '')
+            if not r:
+                return ''
+    return named_region(r)
 
 
 # The SLR check's physical refusals (guide policy: they fail): the design past
@@ -4377,8 +4394,10 @@ def build_parser():
                          'GUIDE warning (--slr-policy guide, the default), the design past the placement fill, the '
                          'memories past the region\'s or SLLs past a boundary fail; --slr-policy strict keeps the '
                          '11-08 hard rule (a straddle fails, foldsim_sim.sv renamed foldsim_sim.sv.slr-refused). '
-                         'Default `auto`: --slr-region if given, else the V80 compute shell\'s region (the static '
-                         'fold\'s target) unless the manifest\'s [platform] device is not an xcv80 part')
+                         'Named regions: `v80`, `u55c` (the card\'s dynamic region), `kv260` (the K26 SOM\'s whole '
+                         'programmable logic). Default `auto`: --slr-region if given, else the region of the '
+                         'manifest\'s [platform] device (xcv80, xcu55c, xck26 parts), else the V80 compute shell\'s '
+                         'region (the static fold\'s target); none for a device on another part')
     ap.add_argument('--allow-slr-straddle', default='', metavar='REASON',
                     help='with --slr-policy strict, the only override of the SLR rule: the compilation finishes with '
                          'a straddling copy, the reason recorded in <out>/SLR_STRADDLE_APPROVED and foldsim_sim.json '
@@ -4773,6 +4792,10 @@ def profile_check(a, foldsim_opt, tool, flat, passes, out):
 def main():
     ap = build_parser()
     a = foldsim_manifest.parse_args(ap)
+    # A named region (NAMED_REGIONS) other than the V80's, given to --slr-region, is its file: the state and copy
+    # policies read --slr-region's file wherever it is not `v80`.
+    if a.slr_region in NAMED_REGIONS and a.slr_region != 'v80':
+        a.slr_region = named_region(a.slr_region)
     if a.vport_copy_queue < 32 or a.vport_copy_queue & (a.vport_copy_queue - 1):
         ap.error(f'--vport-copy-queue {a.vport_copy_queue}: a power of two, 32 or more')
     # (An SLR's name, as the floorplan and the flow take it: a bare number reached the floorplan as

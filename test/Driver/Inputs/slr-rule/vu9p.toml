@@ -1,0 +1,12 @@
+# slr-rule test: a target on a part no Foldsim region describes (no default region).
+[design]
+top = "Top"
+
+[rtl]
+srcs = "../storage/top.f"
+
+[platform]
+device = "xcvu9p-flga2104-2L-e"
+
+[options]
+static = true

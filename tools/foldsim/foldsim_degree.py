@@ -3593,7 +3593,7 @@ def state_main(a):
               f"{storage.MARGIN * storage.REGION['bram']:.0f} RAMB36, "
               f"{storage.MARGIN * storage.REGION['uram']:.0f} URAM288")
     if out is None:
-        print(f'--state auto: nothing fits the V80 region (II {ii})'
+        print(f'--state auto: nothing fits the region (II {ii})'
               + (' with the links\' memories' if links else ''))
         return 1
     print(f'II {ii} (schedule)')
