@@ -190,6 +190,16 @@ foldsim-lift --srcs <srcs.f> --top <top> --out <dir>
              [--max-generate-steps N]
 ```
 
+With `--discover`, `foldsim-lift` picks the classes and the units to lift
+itself, from the elaborated hierarchy, and writes them to
+`<out>/discovery.json` (`classes`, `nest`, `units`, and every group it
+weighed): groups of instances with the same parameters but for labels
+(parameters only messages, assertions or other labels read), each class
+compiled once (fsim's CPU classes, [fsim.md](fsim.md) 2.1, with the
+thresholds `--reuse-min`, `--split-parts`, `--split-min`). `--unit` then sets a
+unit's options in place of the discovered ones, and `--exclude D` keeps a
+definition from being a class.
+
 In a manifest, the units go in `[lift] units`, and
 `tools/foldsim/foldsim_flow.py lift` runs `tools/foldsim/flow/lift_boundaries.py` on them
 and writes the driver's source list (`<out>/srcs.f`). A unit with no instance

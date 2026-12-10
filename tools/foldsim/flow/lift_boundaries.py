@@ -46,6 +46,7 @@ usage: lift_boundaries.py --srcs <srcs.f> --top <top> --out <dir>
 """
 import argparse
 import collections
+import json
 import os
 import re
 import shutil
@@ -56,6 +57,11 @@ from pyslang import ast, analysis
 
 SIG_KINDS = (ast.SymbolKind.Variable, ast.SymbolKind.Net)
 SK = pyslang.syntax.SyntaxKind
+
+
+class LiftError(Exception):
+    """A unit that cannot be lifted as written: fatal for a unit asked for by
+    name, a skipped unit for one discovery chose."""
 
 
 def read_srcs(path):
@@ -211,7 +217,7 @@ def params_of(inst, drop=()):
         elif m.kind == ast.SymbolKind.TypeParameter and not m.isLocalParam:
             t = str(m.targetType.type)
             if not re.match(r"^[A-Za-z_][\w$]*(::[A-Za-z_][\w$]*)*$", t) and not re.match(r"^(logic|bit)( ?\[\d+:\d+\])*$", t):
-                sys.exit(f"lift: type parameter {inst.hierarchicalPath}.{m.name} = '{t}' has no name to pass")
+                raise LiftError(f"lift: type parameter {inst.hierarchicalPath}.{m.name} = '{t}' has no name to pass")
             out[m.name] = t
     return out
 
@@ -238,14 +244,14 @@ def signal_dirs(unit_inst, elem, modport_name, am):
         if m.kind not in SIG_KINDS:
             continue
         if m.type.isUnpackedArray:
-            sys.exit(f"lift: unpacked interface signal {elem.hierarchicalPath}.{m.name} not supported")
+            raise LiftError(f"lift: unpacked interface signal {elem.hierarchicalPath}.{m.name} not supported")
         if mp is not None:
             if m.name not in mp_dirs:
                 continue
             d = mp_dirs[m.name]
         else:
             if unit_inst.canonicalBody is not None:
-                sys.exit(f"lift: {upath} is a cached copy of another instance's body; "
+                raise LiftError(f"lift: {upath} is a cached copy of another instance's body; "
                          f"its drivers are not analyzed")
             drv = am.getDrivers(m)
             inside = any(dv.containingSymbol.hierarchicalPath == upath
@@ -294,7 +300,7 @@ def build_wrapper(u, rep, am, wname=None):
             d = str(p.direction).split(".")[-1].lower()
             d = {"in": "input", "out": "output", "inout": "inout"}.get(d, d)
             if p.type.isUnpackedArray:
-                sys.exit(f"lift: unpacked port {u.name}.{p.name} not supported")
+                raise LiftError(f"lift: unpacked port {u.name}.{p.name} not supported")
             w = p.type.bitWidth
             ports.append(f"    {d} wire {vec(w)}{p.name}")
             inner_conns.append(f"        .{p.name} ({p.name})")
@@ -325,7 +331,7 @@ def elem_expr(e, k, is_array):
         return f"{e}[{k}]"
     if k == 0:
         return e  # a single element bound to a one-element array port
-    sys.exit(f"lift: cannot index connection expression '{e}'")
+    raise LiftError(f"lift: cannot index connection expression '{e}'")
 
 
 def site_connections(u, inst, shape):
@@ -349,10 +355,10 @@ def site_connections(u, inst, shape):
         elif k == SK.WildcardPortConnection:
             wildcard = True
         elif k in (SK.OrderedPortConnection, SK.EmptyPortConnection):
-            sys.exit(f"lift: {u.name} instance {iname}: ports connected by position; "
+            raise LiftError(f"lift: {u.name} instance {iname}: ports connected by position; "
                      f"connect them by name")
         else:
-            sys.exit(f"lift: {u.name} instance {iname}: unsupported port connection {k}")
+            raise LiftError(f"lift: {u.name} instance {iname}: unsupported port connection {k}")
     if wildcard:
         for kind, *rest in shape:
             if kind in ("plain", "iface") and rest[0] not in conns:
@@ -373,7 +379,7 @@ def rewrite_site(u, site_syntax, shape, uid, wname=None):
         if kind == "promoted":
             pp = rest[0]
             if pp not in overrides:
-                sys.exit(f"lift: {u.name} instance {iname}: promoted parameter {pp} is not overridden at the site")
+                raise LiftError(f"lift: {u.name} instance {iname}: promoted parameter {pp} is not overridden at the site")
             pc.append(f"        .{pp} ({overrides[pp]})")
             continue
         if kind == "plain":
@@ -383,7 +389,7 @@ def rewrite_site(u, site_syntax, shape, uid, wname=None):
         name, rng, n, sigs = rest
         e = conns.get(name)
         if e is None:
-            sys.exit(f"lift: {u.name} instance {iname}: interface port {name} not connected by name")
+            raise LiftError(f"lift: {u.name} instance {iname}: interface port {name} not connected by name")
         for s, d, w in sigs:
             wn = f"{pre}_{name}__{s}"
             decl.append(f"wire {('[' + str(n - 1) + ':0]') if rng else ''}{vec(w)}{wn};")
@@ -599,10 +605,532 @@ def site_select(u, site, keys, iname):
         if len({tuple(v[q] for q in chosen) for v in vals}) == len(vals):
             break
     else:
-        sys.exit(f"lift: {u.name} instance {iname}: the parameter sets at one site differ only "
+        raise LiftError(f"lift: {u.name} instance {iname}: the parameter sets at one site differ only "
                  f"in parameters the site does not override")
     lit_of = lambda x: str(x) if isinstance(x, int) else x
     return [" && ".join(f"(({ov[p]}) == {lit_of(v[p])})" for p in chosen) for v in vals]
+
+
+def iface_key(inst):
+    """The interfaces an instance's interface ports connect, with their
+    parameters: they shape the instance's body as its own parameters do."""
+    key = []
+    for c in inst.portConnections:
+        if c.port.kind != ast.SymbolKind.InterfacePort or not c.ifaceConn or c.ifaceConn[0] is None:
+            continue
+        elems, _ = iface_elements(c)
+        key.append((c.port.name + ".", (elems[0].definition.name,) + set_key(params_of(elems[0]))))
+    return tuple(key)
+
+
+def inst_key(inst, skip=()):
+    """An instance's parameter set, but the parameters `skip` names: its
+    parameters' values (as numbers where they are integers) and its interface
+    ports' interfaces. The instances of one set have the same body."""
+    return set_key(params_of(inst, skip)) + iface_key(inst)
+
+
+def representative(insts):
+    """An instance of the set whose body slang elaborated (not a cached copy):
+    the drivers of a bare interface port's signals are analyzed in it."""
+    return next((i for i in insts if i.canonicalBody is None), insts[0])
+
+
+def lift_unit(u, sm, am, uid):
+    """The wrappers of one unit and the rewrites of its instantiation sites.
+    Returns (wrappers {name: text}, edits {file: [(start, end, text)]}, sites,
+    {instance path: wrapper}, uid); raises LiftError if it cannot be lifted."""
+    edits = collections.defaultdict(list)
+    wrappers, lifted_sites, of_inst = {}, set(), {}
+    skip = u.drop | set(u.ports)
+    by_key = collections.OrderedDict()  # one wrapper per parameter set, in hierarchy order
+    for i in u.insts:
+        by_key.setdefault(inst_key(i, skip), []).append(i)
+    if len(by_key) > 1 and not u.sets:
+        keys = [dict(k) for k in by_key]
+        diff = [k for k in keys[0] if len({repr(x.get(k)) for x in keys}) > 1]
+        raise LiftError(f"lift: instances of {u.name} differ in {diff}; drop them if they are labels, "
+                        f"or lift one class per parameter set (sets)")
+    if len(by_key) == 1:
+        text, shape = build_wrapper(u, representative(u.insts), am)
+        wname = u.name + "__lift"
+        wrappers[wname] = text
+        seen = set()
+        for i in u.insts:
+            of_inst[i.hierarchicalPath] = wname
+            site = i.syntax.parent  # HierarchyInstantiationSyntax
+            rng = site.sourceRange
+            key = (sm.getFileName(rng.start), rng.start.offset)
+            if key in seen:
+                continue
+            seen.add(key)
+            lifted_sites.add(key)
+            if len(site.instances) != 1:
+                raise LiftError(f"lift: {u.name}: multi-instance statement at {key}")
+            edits[key[0]].append((rng.start.offset, rng.end.offset, rewrite_site(u, site, shape, uid)))
+            uid += 1
+        print(f"lift: {u.name}: {len(u.insts)} instances, {len(seen)} sites, "
+              f"{sum(1 for s in shape if s[0] == 'iface')} interface ports, "
+              f"{sum(len(s[4]) for s in shape if s[0] == 'iface')} lifted signals")
+        return wrappers, edits, lifted_sites, of_inst, uid
+    sets = list(by_key.items())
+    tags = set_tags(sets)
+    shapes = {}
+    wn = {key: f"{u.name}__lift_{tag}" for (key, _), tag in zip(sets, tags)}
+    for (key, insts), tag in zip(sets, tags):
+        text, shapes[key] = build_wrapper(u, representative(insts), am, wn[key])
+        wrappers[wn[key]] = text
+        for i in insts:
+            of_inst[i.hierarchicalPath] = wn[key]
+        print(f"lift: {u.name}: set {tag} -> {wn[key]}: {len(insts)} instances "
+              f"(first {insts[0].hierarchicalPath})")
+    sites = collections.OrderedDict()  # site key -> (syntax, [set keys])
+    for key, insts in sets:
+        for i in insts:
+            site = i.syntax.parent
+            rng = site.sourceRange
+            sk = (sm.getFileName(rng.start), rng.start.offset)
+            ent = sites.setdefault(sk, (site, []))
+            if key not in ent[1]:
+                ent[1].append(key)
+    for sk, (site, keys) in sites.items():
+        lifted_sites.add(sk)
+        if len(site.instances) != 1:
+            raise LiftError(f"lift: {u.name}: multi-instance statement at {sk}")
+        rng = site.sourceRange
+        if len(keys) == 1:
+            text = rewrite_site(u, site, shapes[keys[0]], uid, wn[keys[0]])
+            uid += 1
+        else:
+            iname = str(site.instances[0].decl.name).strip()
+            conds = site_select(u, site, keys, iname)
+            parts = []
+            for n, (key, cond) in enumerate(zip(keys, conds)):
+                head = "if" if n == 0 else "end else if"
+                if n == len(keys) - 1:
+                    head, cond = "end else", None
+                body = rewrite_site(u, site, shapes[key], uid, wn[key])
+                uid += 1
+                blk = wn[key][len(u.name) + len("__lift_"):]
+                parts.append(f"{head}{' (' + cond + ')' if cond else ''} begin : g_lift_{blk}\n"
+                             f"        {body}\n        ")
+            text = ("// lift_boundaries: " + u.name + ", one wrapper per parameter set\n        "
+                    + "".join(parts) + "end")
+        edits[sk[0]].append((rng.start.offset, rng.end.offset, text))
+    print(f"lift: {u.name}: {len(u.insts)} instances, {len(sets)} parameter sets, "
+          f"{len(sites)} sites")
+    return wrappers, edits, lifted_sites, of_inst, uid
+
+
+# ---------------------------------------------------------------- discovery
+#
+# --discover: the lift picks the design's classes, and the units it must lift
+# for them, from the elaborated hierarchy, so that no list names them.
+#
+# 1. Every instance is grouped by its definition and its parameter set, the
+#    parameters that are labels left out. A parameter is a label of its
+#    definition if no use of it can change the elaborated logic: every use is
+#    in a print ($display, $error, ...), in an assertion's condition, in a
+#    parameter of the definition that is itself a label, or in a child's
+#    parameter that is a label of the child's definition (INSTANCE_ID strings
+#    built with $sformatf down the hierarchy; a bank number only in messages).
+#    A parameter some other module reads by a hierarchical name never is. The
+#    instances of a group therefore have the same logic: they can share one
+#    compiled class.
+# 2. A group is a class if it pays (choose()): its instances share one
+#    compilation, or a single large instance compiles beside the rest.
+# 3. A class's definition is lifted when its instances differ in labels
+#    (drop=: the wrapper leaves them at their defaults, so one module serves
+#    them all), when the design has several parameter sets of it (sets: one
+#    wrapper, one module name, per set) or when it has interface ports (the
+#    lift's plain-port boundary). Otherwise the class is the module itself.
+#    A discovered unit the lift cannot rewrite is skipped with its classes.
+
+PRINT_TASKS = frozenset(
+    f"${t}{s}" for t in ("display", "write", "strobe", "monitor", "fdisplay", "fwrite", "fstrobe", "fmonitor")
+    for s in ("", "b", "h", "o")) | frozenset(("$info", "$warning", "$error", "$fatal"))
+ASSERTIONS = frozenset((SK.ImmediateAssertStatement, SK.ImmediateAssumeStatement, SK.ImmediateCoverStatement,
+                        SK.AssertPropertyStatement, SK.AssumePropertyStatement, SK.CoverPropertyStatement,
+                        SK.CoverSequenceStatement))
+DECLS = frozenset((SK.ModuleDeclaration, SK.InterfaceDeclaration, SK.ProgramDeclaration))
+# A dotted name (`a.b[2].c`): a hierarchical reference, or a member's.
+DOTTED = re.compile(r"[A-Za-z_]\w*(?:\s*\[[^\[\]]*\])*(?:\s*\.\s*[A-Za-z_]\w*(?:\s*\[[^\[\]]*\])*)+")
+
+
+class Labels:
+    """Which parameters of a definition are labels (see above), from the
+    definitions' syntax."""
+
+    def __init__(self, defs, files, inst_names):
+        self.defs = defs   # name -> definition syntax
+        self.idents = {}   # name -> {identifier: [IdentifierName syntax]}
+        self.memo = {}
+        self.inst_names = inst_names  # definition -> the names its instances have
+        # The (scope, member) pairs of every dotted name in the sources: a
+        # parameter P of a module read as `<instance>.P` from elsewhere is not
+        # a label (`u_core.ID`; a struct's field of the same names only makes
+        # this careful). An interface's: any `.P` (its ports have other names).
+        self.dotted, self.members = set(), set()
+        for f in files:
+            for m in DOTTED.finditer(open(f, errors="replace").read()):
+                parts = [x.strip() for x in re.sub(r"\[[^\[\]]*\]", "", m.group(0)).split(".")]
+                self.dotted.update(zip(parts, parts[1:]))
+                self.members.update(parts[1:])
+
+    def read_elsewhere(self, dname, pname):
+        if dname not in self.inst_names:  # an interface
+            return pname in self.members
+        return any((i, pname) in self.dotted for i in self.inst_names[dname])
+
+    def names(self, dname):
+        if dname not in self.idents:
+            found = collections.defaultdict(list)
+
+            def visit(n):
+                if not isinstance(n, pyslang.parsing.Token) and n.kind == SK.IdentifierName:
+                    found[n.identifier.valueText].append(n)
+                return True
+            self.defs[dname].visit(visit)
+            self.idents[dname] = found
+        return self.idents[dname]
+
+    def is_label(self, dname, pname):
+        key = (dname, pname)
+        if key not in self.memo:
+            # (A parameter whose uses lead back to itself is not a label:
+            # the least answer, never a wrong one.)
+            self.memo[key] = False
+            self.memo[key] = (self.defs.get(dname) is not None and not self.read_elsewhere(dname, pname) and
+                              all(self.use_is_label(dname, n) for n in self.names(dname).get(pname, ())))
+        return self.memo[key]
+
+    def use_is_label(self, dname, node):
+        prev, n = node, node.parent
+        while n is not None and n.kind not in DECLS:
+            k = n.kind
+            if k == SK.InvocationExpression:
+                if n.left.kind == SK.SystemName and str(n.left).strip() in PRINT_TASKS:
+                    return True
+            elif k in ASSERTIONS:
+                return prev is not n.action  # the condition, not the action's statements
+            elif k == SK.NamedParamAssignment:
+                inst = n.parent.parent if n.parent is not None else None
+                if inst is None or inst.kind != SK.HierarchyInstantiation:
+                    return False
+                child = inst.type.valueText
+                # An instantiation of a definition the design never
+                # elaborates is in a generate branch no instance takes: it
+                # makes no logic.
+                return child not in self.defs or self.is_label(child, n.name.valueText)
+            elif k == SK.Declarator:
+                decl = n.parent
+                if decl is not None and decl.kind == SK.ParameterDeclaration:
+                    return self.is_label(dname, n.name.valueText)
+                return False
+            prev, n = n, n.parent
+        return False
+
+
+class Node:
+    """One elaborated module instance."""
+    __slots__ = ("sym", "defn", "params", "parent", "kids", "key", "depth")
+
+    def __init__(self, sym, defn, params, parent, depth):
+        self.sym, self.defn, self.params, self.parent, self.depth = sym, defn, params, parent, depth
+        self.kids, self.key = [], None
+
+
+def instance_tree(comp):
+    """The elaborated hierarchy's module instances (interfaces left out):
+    [Node], parents before children, and {definition: syntax} of every
+    definition elaborated, interfaces included."""
+    nodes, defs = [], {}
+
+    def add(sym, parent, depth):
+        dfn = sym.definition
+        defs.setdefault(dfn.name, dfn.syntax)  # (interfaces too: a parameter passed to one is looked up)
+        if dfn.definitionKind != ast.DefinitionKind.Module:
+            return
+        params, kids = [], []
+        body = sym.body
+
+        def members(scope):
+            for m in scope:
+                k = m.kind
+                if k == ast.SymbolKind.Parameter:
+                    if not m.isLocalParam and scope is body:
+                        params.append((m.name, num(lit(m.value))))
+                elif k == ast.SymbolKind.TypeParameter:
+                    if not m.isLocalParam and scope is body:
+                        params.append((m.name, str(m.targetType.type)))
+                elif k == ast.SymbolKind.Instance:
+                    kids.append(m)
+                elif k == ast.SymbolKind.InstanceArray:
+                    stack = [m]
+                    while stack:
+                        for e in stack.pop().elements:
+                            if e.kind == ast.SymbolKind.Instance:
+                                kids.append(e)
+                            elif e.kind == ast.SymbolKind.InstanceArray:
+                                stack.append(e)
+                elif k == ast.SymbolKind.GenerateBlock:
+                    if not m.isUninstantiated:
+                        members(m)
+                elif k == ast.SymbolKind.GenerateBlockArray:
+                    for e in m.entries:
+                        if not e.isUninstantiated:
+                            members(e)
+        members(body)
+        node = Node(sym, dfn.name, tuple(params), parent, depth)
+        nodes.append(node)
+        if parent is not None:
+            parent.kids.append(node)
+        for c in kids:
+            add(c, node, depth + 1)
+    for t in comp.getRoot().topInstances:
+        add(t, None, 0)
+    return nodes, defs
+
+
+def clocked(pb):
+    """Whether a procedural block is clocked: always_ff, or always on an edge."""
+    k = pb.procedureKind
+    if k == ast.ProceduralBlockKind.AlwaysFF:
+        return True
+    if k != ast.ProceduralBlockKind.Always or pb.body.kind != ast.StatementKind.Timed:
+        return False
+    t = pb.body.timing
+    events = [t] if t.kind == ast.TimingControlKind.SignalEvent else \
+        list(t.events) if t.kind == ast.TimingControlKind.EventList else []
+    return any(e.kind == ast.TimingControlKind.SignalEvent and e.edge != ast.EdgeKind.None_ for e in events)
+
+
+def body_stats(body):
+    """A body's elaborated nodes (symbols, statements, expressions), its
+    instances' bodies left out (the size of the logic it adds), and whether
+    it has clocked state of its own."""
+    n, state = 0, False
+
+    def visit(x):
+        nonlocal n, state
+        n += 1
+        k = getattr(x, "kind", None)
+        if x is not body and k in (ast.SymbolKind.Instance, ast.SymbolKind.InstanceArray):
+            return ast.VisitAction.Skip
+        if k == ast.SymbolKind.ProceduralBlock and not state and clocked(x):
+            state = True
+        return ast.VisitAction.Advance
+    body.visit(visit)
+    return n, state
+
+
+def interface_ports(sym):
+    return any(p.kind == ast.SymbolKind.InterfacePort for p in sym.body.portList)
+
+
+def plain_ports(sym):
+    """Whether every port is an input, an output or an interface port (no
+    inout, ref or multiport): a boundary the engine can copy."""
+    for p in sym.body.portList:
+        if p.kind == ast.SymbolKind.Port:
+            if str(p.direction).split(".")[-1] not in ("In", "Out"):
+                return False
+        elif p.kind != ast.SymbolKind.InterfacePort:
+            return False
+    return True
+
+
+# The policy. On a CPU an instance of a class costs an evaluation and the
+# copies of its links every cycle, and a class's outputs that depend on its
+# inputs in the same cycle (no register between) are settled in level order;
+# what a class buys is its compilation shared by its instances, and its own
+# compilation beside the others'. So:
+#  * Shared classes. A group with state whose instances are at least two per
+#    instance of the class around them (the top's: the design) and each of at
+#    least REUSE_MIN nodes: compiled once instead of once per copy. Groups are
+#    taken outermost first, so a class's parts that it has once per instance
+#    stay in it (they are compiled once with it already).
+#  * Split classes. While a unit (the top's own logic, or a class's own
+#    logic, without the classes inside it) is over SPLIT_PARTS-th of the
+#    design's compiled logic (and over SPLIT_MIN nodes), the subtree of the
+#    largest such unit that cuts it most evenly (with state, and leaving both
+#    parts at least SPLIT_MIN nodes) becomes a class: the backend compiles
+#    the units side by side, so the build takes about its largest unit's time.
+# A group without state never becomes a class: every output of it would be a
+# combinational one, an extra level to settle for nothing it shares.
+REUSE_MIN = 10000
+SPLIT_PARTS = 16
+SPLIT_MIN = 20000
+
+
+class Group:
+    __slots__ = ("defn", "key", "nodes", "size", "state", "reason", "name", "nested", "lift", "eligible")
+
+    def __init__(self, defn, key):
+        self.defn, self.key, self.nodes = defn, key, []
+        self.size = 0
+        self.state = False
+        self.reason = self.name = ""
+        self.nested = self.lift = False
+        self.eligible = True
+
+
+def discover(comp, files, top, exclude=(), reuse_min=REUSE_MIN, split_parts=SPLIT_PARTS, split_min=SPLIT_MIN):
+    """The design's classes and the units to lift for them: (groups chosen,
+    every group, {definition: unit spec}, the design's size)."""
+    nodes, defs = instance_tree(comp)
+    inst_names = collections.defaultdict(set)
+    for n in nodes:
+        inst_names[n.defn].add(n.sym.name)
+    labels = Labels(defs, files, inst_names)
+    by_def = collections.defaultdict(list)
+    for n in nodes:
+        by_def[n.defn].append(n)
+    # 1. Labels: of the parameters whose values differ between a definition's
+    # instances, those that cannot change its logic.
+    dropped = {}
+    for dname, ns in by_def.items():
+        distinct = [dict(x) for x in {n.params for n in ns}]
+        differ = [p for p, _ in ns[0].params if len({repr(x.get(p)) for x in distinct}) > 1]
+        dropped[dname] = [p for p in differ if labels.is_label(dname, p)]
+    has_iface = {d: interface_ports(ns[0].sym) for d, ns in by_def.items()}
+    groups = collections.OrderedDict()
+    for n in nodes:
+        drop = dropped[n.defn]
+        n.key = (n.defn, tuple(x for x in n.params if x[0] not in drop) +
+                 (iface_key(n.sym) if has_iface[n.defn] else ()))
+        g = groups.get(n.key)
+        if g is None:
+            g = groups[n.key] = Group(n.defn, n.key)
+        g.nodes.append(n)
+    group_of = lambda n: groups[n.key]
+    # Sizes and state: a group's instances have one body; its size is its own
+    # logic and that of every instance below it.
+    for n in reversed(nodes):  # children first
+        g = group_of(n)
+        if not g.size:
+            own, state = body_stats(n.sym.body)
+            g.size = own + sum(group_of(c).size for c in n.kids)
+            g.state = state or any(group_of(c).state for c in n.kids)
+    root = nodes[0]
+    total = group_of(root).size
+    for g in groups.values():
+        n0 = g.nodes[0]
+        if n0 is root:
+            g.eligible = False
+        elif g.defn in exclude:
+            g.eligible, g.reason = False, "excluded"
+        elif not g.state:
+            g.eligible = False
+        elif not plain_ports(n0.sym):
+            g.eligible, g.reason = False, "inout or ref ports"
+    chosen = set()
+
+    def enclosing(n):
+        p = n.parent
+        while p is not None and id(group_of(p)) not in chosen:
+            p = p.parent
+        return p
+    # 2a. Shared classes, outermost first.
+    for g in sorted(groups.values(), key=lambda g: min(n.depth for n in g.nodes)):
+        if not g.eligible or len(g.nodes) < 2 or g.size < reuse_min:
+            continue
+        around = {id(enclosing(n)) for n in g.nodes}
+        per = len(g.nodes) / len(around)
+        if per >= 2:
+            chosen.add(id(g))
+            g.reason = f"shared: {len(g.nodes)} instances, {per:g} per enclosing instance"
+
+    # 2b. Split classes: the largest unit cut while it is too large.
+    def unit_parts(rep):
+        """The unit of `rep`'s class (or the top's): its own size, and per
+        node of its own logic the size that node would take out of it."""
+        parts = []
+
+        def walk(n):
+            inner = 0  # sizes of the classes below n
+            for c in n.kids:
+                if id(group_of(c)) in chosen:
+                    inner += group_of(c).size
+                else:
+                    inner += walk(c)
+            if n is not rep:
+                parts.append((group_of(n).size - inner, n))
+            return inner
+        inner = walk(rep)
+        return group_of(rep).size - inner, parts
+
+    while True:
+        units = [(rep,) + unit_parts(rep) for rep in [root] + [g.nodes[0] for g in groups.values()
+                                                                if id(g) in chosen]]
+        limit = max(sum(u for _, u, _ in units) / split_parts, split_min)
+        best = None
+        # The largest unit over the limit that a subtree cuts.
+        for rep, size, parts in sorted(units, key=lambda u: -u[1]):
+            if size <= limit:
+                break
+            for part, n in parts:
+                g = group_of(n)
+                if not g.eligible or id(g) in chosen:
+                    continue
+                cut = min(part, size - part)
+                if cut >= split_min and (best is None or cut > best[0]):
+                    best = (cut, g, part, size, rep)
+            if best is not None:
+                break
+        if best is None:
+            break
+        _, g, part, size, rep = best
+        chosen.add(id(g))
+        g.reason = f"split: {part} of {size} nodes of {group_of(rep).defn}'s unit"
+
+    chosen = [g for g in groups.values() if id(g) in chosen]
+    # 3. The units: a definition with a chosen group is lifted if a plain
+    # module name cannot stand for the group.
+    sets_of = collections.defaultdict(set)
+    full_of = collections.defaultdict(set)
+    for g in groups.values():
+        sets_of[g.defn].add(g.key)
+        for n in g.nodes:
+            full_of[g.defn].add(n.params)
+    units = collections.OrderedDict()
+    for g in chosen:
+        d = g.defn
+        if has_iface[d] or dropped[d] or len(full_of[d]) > 1:
+            g.lift = True
+            if d not in units:
+                opts = []
+                if dropped[d]:
+                    opts.append("drop=" + ",".join(dropped[d]))
+                if len(sets_of[d]) > 1:
+                    opts.append("sets")
+                units[d] = d + (":" + ";".join(opts) if opts else "")
+        else:
+            g.name = d
+    in_class = set()
+    for g in chosen:
+        in_class.update(id(n) for n in g.nodes)
+    for g in chosen:
+        p = g.nodes[0].parent
+        while p is not None and id(p) not in in_class:
+            p = p.parent
+        g.nested = p is not None
+    return chosen, list(groups.values()), units, total
+
+
+def write_discovery(path, chosen, groups, units, total, skipped, classes, nest):
+    rows = []
+    for g in sorted(groups, key=lambda g: -g.size * len(g.nodes)):
+        if g.size * len(g.nodes) < total * 0.002 and not g.reason:
+            continue
+        rows.append({"definition": g.defn, "instances": len(g.nodes), "size": g.size, "state": g.state,
+                     "class": g.name, "reason": g.reason,
+                     "first": g.nodes[0].sym.hierarchicalPath,
+                     "params": {p: (v if isinstance(v, (int, str)) else str(v)) for p, v in g.key[1]
+                                if not p.endswith(".")}})
+    with open(path, "w") as f:
+        json.dump({"design_size": total, "classes": classes, "nest": nest, "units": list(units.values()),
+                   "skipped": skipped, "groups": rows}, f, indent=1)
 
 
 def main():
@@ -610,15 +1138,39 @@ def main():
     ap.add_argument("--srcs", required=True)
     ap.add_argument("--top", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--unit", action="append", required=True)
+    ap.add_argument("--unit", action="append", default=[],
+                    help="U[:drop=P,...][;port=P,...][;sets]: lift U (with --discover: U's options, "
+                         "in place of those discovery finds)")
     ap.add_argument("--max-generate-steps", type=int, default=0,
                     help="slang's generate-loop step limit (0: slang's default)")
+    ap.add_argument("--discover", action="store_true",
+                    help="pick the classes and the units to lift from the hierarchy; writes "
+                         "<out>/discovery.json (its classes, nest, units and why)")
+    ap.add_argument("--exclude", action="append", default=[], metavar="DEFINITION",
+                    help="with --discover: never a class of this definition")
+    ap.add_argument("--reuse-min", type=int, default=REUSE_MIN,
+                    help="with --discover: the size (elaborated nodes) of an instance of a shared class, "
+                         "at least")
+    ap.add_argument("--split-parts", type=int, default=SPLIT_PARTS,
+                    help="with --discover: split the largest unit while it is over this fraction (1/N) "
+                         "of the design's compiled logic")
+    ap.add_argument("--split-min", type=int, default=SPLIT_MIN,
+                    help="with --discover: the size (elaborated nodes) of each part of a split, at least")
     a = ap.parse_args()
+    if not a.unit and not a.discover:
+        ap.error("no --unit and no --discover: nothing to lift")
     a.out = os.path.abspath(a.out)
     defines, incdirs, files = read_srcs(a.srcs)
     d, comp, am, graph = elaborate(defines, incdirs, files, a.top, a.max_generate_steps)
     sm = comp.sourceManager
     units = {u.name: u for u in (Unit(s) for s in a.unit)}
+    explicit = set(units)
+    chosen = []
+    if a.discover:
+        chosen, groups, specs, total = discover(comp, files, a.top, set(a.exclude), a.reuse_min, a.split_parts, a.split_min)
+        for dname, spec in specs.items():
+            if dname not in units:
+                units[dname] = Unit(spec)
     # Only the elaborated hierarchy: slang also builds placeholder instances of
     # uninstantiated definitions, which must not count.
     for name, insts in find_instances(comp, graph, list(units)).items():
@@ -631,88 +1183,25 @@ def main():
         del units[name]
 
     edits = collections.defaultdict(list)  # file -> [(start, end, text)]
-    wrappers = {}
+    wrappers, of_inst, skipped = {}, {}, []
     uid = 0
     lifted_sites = set()
-    for u in units.values():
-        skip = u.drop | set(u.ports)
-        groups = collections.Counter(tuple(params_of(i, skip).items()) for i in u.insts)
-        if u.sets:
-            groups = collections.Counter(set_key(params_of(i, skip)) for i in u.insts)
-        if len(groups) > 1 and not u.sets:
-            keys = list(params_of(u.insts[0], skip).keys())
-            diff = [k for k in keys if len({dict(g)[k] for g in groups}) > 1]
-            sys.exit(f"lift: instances of {u.name} differ in {diff}; drop them if they are labels, "
-                     f"or lift one class per parameter set (sets)")
-        if len(groups) == 1:
-            text, shape = build_wrapper(u, u.insts[0], am)
-            wrappers[u.name + "__lift"] = text
-            seen = set()
-            for i in u.insts:
-                site = i.syntax.parent  # HierarchyInstantiationSyntax
-                rng = site.sourceRange
-                key = (sm.getFileName(rng.start), rng.start.offset)
-                if key in seen:
-                    continue
-                seen.add(key)
-                lifted_sites.add(key)
-                if len(site.instances) != 1:
-                    sys.exit(f"lift: {u.name}: multi-instance statement at {key}")
-                edits[key[0]].append((rng.start.offset, rng.end.offset, rewrite_site(u, site, shape, uid)))
-                uid += 1
-            print(f"lift: {u.name}: {len(u.insts)} instances, {len(seen)} sites, "
-                  f"{sum(1 for s in shape if s[0] == 'iface')} interface ports, "
-                  f"{sum(len(s[4]) for s in shape if s[0] == 'iface')} lifted signals")
+    for u in list(units.values()):
+        try:
+            w, e, s, oi, uid = lift_unit(u, sm, am, uid)
+        except LiftError as err:
+            if u.name in explicit:
+                sys.exit(str(err))
+            # A discovered unit: its classes are left out.
+            print(f"lift: {u.name}: not lifted, no class of it ({err})", file=sys.stderr)
+            skipped.append({"unit": u.name, "why": str(err)})
+            del units[u.name]
             continue
-        # One wrapper per parameter set, in hierarchy order.
-        by_key = collections.OrderedDict()
-        for i in u.insts:
-            by_key.setdefault(set_key(params_of(i, skip)), []).append(i)
-        sets = list(by_key.items())
-        tags = set_tags(sets)
-        shapes = {}
-        for (key, insts), tag in zip(sets, tags):
-            wname = f"{u.name}__lift_{tag}"
-            text, shapes[key] = build_wrapper(u, insts[0], am, wname)
-            wrappers[wname] = text
-            print(f"lift: {u.name}: set {tag} -> {wname}: {len(insts)} instances "
-                  f"(first {insts[0].hierarchicalPath})")
-        wn = {key: f"{u.name}__lift_{tag}" for (key, _), tag in zip(sets, tags)}
-        sites = collections.OrderedDict()  # site key -> (syntax, [set keys])
-        for key, insts in sets:
-            for i in insts:
-                site = i.syntax.parent
-                rng = site.sourceRange
-                sk = (sm.getFileName(rng.start), rng.start.offset)
-                ent = sites.setdefault(sk, (site, []))
-                if key not in ent[1]:
-                    ent[1].append(key)
-        for sk, (site, keys) in sites.items():
-            lifted_sites.add(sk)
-            if len(site.instances) != 1:
-                sys.exit(f"lift: {u.name}: multi-instance statement at {sk}")
-            rng = site.sourceRange
-            if len(keys) == 1:
-                text = rewrite_site(u, site, shapes[keys[0]], uid, wn[keys[0]])
-                uid += 1
-            else:
-                iname = str(site.instances[0].decl.name).strip()
-                conds = site_select(u, site, keys, iname)
-                parts = []
-                for n, (key, cond) in enumerate(zip(keys, conds)):
-                    head = "if" if n == 0 else "end else if"
-                    if n == len(keys) - 1:
-                        head, cond = "end else", None
-                    body = rewrite_site(u, site, shapes[key], uid, wn[key])
-                    uid += 1
-                    blk = wn[key][len(u.name) + len("__lift_"):]
-                    parts.append(f"{head}{' (' + cond + ')' if cond else ''} begin : g_lift_{blk}\n"
-                                 f"        {body}\n        ")
-                text = ("// lift_boundaries: " + u.name + ", one wrapper per parameter set\n        "
-                        + "".join(parts) + "end")
-            edits[sk[0]].append((rng.start.offset, rng.end.offset, text))
-        print(f"lift: {u.name}: {len(u.insts)} instances, {len(sets)} parameter sets, "
-              f"{len(sites)} sites")
+        wrappers.update(w)
+        for f, es in e.items():
+            edits[f].extend(es)
+        lifted_sites |= s
+        of_inst.update(oi)
 
     pr = Promoter(comp, sm, lifted_sites, graph)
     for u in units.values():
@@ -744,6 +1233,23 @@ def main():
         p = os.path.join(a.out, "src", f"{name}.sv")
         open(p, "w").write(text)
         out_files.append(p)
+    if a.discover:
+        # Each chosen group's class: its wrapper where its definition was
+        # lifted, else the module itself.
+        classes = []
+        for g in chosen:
+            if g.lift:
+                g.name = of_inst.get(g.nodes[0].sym.hierarchicalPath, "")
+                if not g.name:
+                    g.reason += " (not lifted)"
+                    continue
+            if g.name not in classes:
+                classes.append(g.name)
+        nest = any(g.nested and g.name for g in chosen)
+        write_discovery(os.path.join(a.out, "discovery.json"), chosen, groups,
+                        {n: u for n, u in specs.items() if n in units}, total, skipped, classes, nest)
+        print(f"lift: discovered {len(classes)} classes ({sum(len(g.nodes) for g in chosen if g.name)} "
+              f"instances{', nested' if nest else ''}): {' '.join(classes)}")
     # Written last: the list is the build's mark of a finished lift.
     with open(os.path.join(a.out, "srcs.f"), "w") as o:
         for x in defines:
