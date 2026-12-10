@@ -773,7 +773,8 @@ ASSERTIONS = frozenset((SK.ImmediateAssertStatement, SK.ImmediateAssumeStatement
                         SK.CoverSequenceStatement))
 DECLS = frozenset((SK.ModuleDeclaration, SK.InterfaceDeclaration, SK.ProgramDeclaration))
 # A dotted name (`a.b[2].c`): a hierarchical reference, or a member's.
-DOTTED = re.compile(r"[A-Za-z_]\w*(?:\s*\[[^\[\]]*\])*(?:\s*\.\s*[A-Za-z_]\w*(?:\s*\[[^\[\]]*\])*)+")
+# The scope a member access `S.` or `S[i].` ends with (the text before the dot).
+SCOPE = re.compile(r"([A-Za-z_]\w*)\s*(?:\[[^\[\]]*\]\s*)*$")
 
 
 class Labels:
@@ -785,21 +786,31 @@ class Labels:
         self.idents = {}   # name -> {identifier: [IdentifierName syntax]}
         self.memo = {}
         self.inst_names = inst_names  # definition -> the names its instances have
-        # The (scope, member) pairs of every dotted name in the sources: a
-        # parameter P of a module read as `<instance>.P` from elsewhere is not
-        # a label (`u_core.ID`; a struct's field of the same names only makes
-        # this careful). An interface's: any `.P` (its ports have other names).
-        self.dotted, self.members = set(), set()
-        for f in files:
-            for m in DOTTED.finditer(open(f, errors="replace").read()):
-                parts = [x.strip() for x in re.sub(r"\[[^\[\]]*\]", "", m.group(0)).split(".")]
-                self.dotted.update(zip(parts, parts[1:]))
-                self.members.update(parts[1:])
+        # The scopes `S` of every dotted name `S.P` in the sources, per member
+        # name P, read on demand: a parameter P of a module read as
+        # `<instance>.P` from elsewhere is not a label (`u_core.ID`; a struct's
+        # field of the same names only makes this careful). An interface's:
+        # any `S.P` (its ports have other names).
+        self.texts = [open(f, errors="replace").read() for f in files]
+        self.scopes = {}
+
+    def scopes_of(self, pname):
+        if pname not in self.scopes:
+            found = set()
+            member = re.compile(r"\.\s*" + re.escape(pname) + r"\b")
+            for text in self.texts:
+                for m in member.finditer(text):
+                    s = SCOPE.search(text, max(0, m.start() - 256), m.start())
+                    if s:
+                        found.add(s.group(1))
+            self.scopes[pname] = found
+        return self.scopes[pname]
 
     def read_elsewhere(self, dname, pname):
+        scopes = self.scopes_of(pname)
         if dname not in self.inst_names:  # an interface
-            return pname in self.members
-        return any((i, pname) in self.dotted for i in self.inst_names[dname])
+            return bool(scopes)
+        return any(i in scopes for i in self.inst_names[dname])
 
     def names(self, dname):
         if dname not in self.idents:
