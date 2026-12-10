@@ -180,9 +180,19 @@ def vec(w):
     return "" if w == 1 else f"[{w - 1}:0] "
 
 
-def lit(v):
-    s = str(v)
-    return s
+def lit(p):
+    """A value parameter's value as SV text. A value that comes from a string
+    literal stays a string literal: an untyped parameter that takes one is
+    implicitly a string where it is passed on to a string parameter, and its
+    integral form (8'd82 for "R") is not."""
+    t = str(p.value)
+    m = re.fullmatch(r"(\d+)'d(\d+)", t)
+    init = p.declaredType.initializer
+    if m and int(m.group(1)) % 8 == 0 and init is not None and init.isImplicitString:
+        data = int(m.group(2)).to_bytes(int(m.group(1)) // 8, "big")
+        return '"' + "".join(chr(c) if 32 <= c < 127 and c not in (34, 92) else f"\\{c:03o}"
+                             for c in data) + '"'
+    return t
 
 
 class Unit:
@@ -213,7 +223,7 @@ def params_of(inst, drop=()):
         if m.name in drop:
             continue
         if m.kind == ast.SymbolKind.Parameter and not m.isLocalParam:
-            out[m.name] = lit(m.value)
+            out[m.name] = lit(m)
         elif m.kind == ast.SymbolKind.TypeParameter and not m.isLocalParam:
             t = str(m.targetType.type)
             if not re.match(r"^[A-Za-z_][\w$]*(::[A-Za-z_][\w$]*)*$", t) and not re.match(r"^(logic|bit)( ?\[\d+:\d+\])*$", t):
@@ -867,7 +877,7 @@ def instance_tree(comp):
                 k = m.kind
                 if k == ast.SymbolKind.Parameter:
                     if not m.isLocalParam and scope is body:
-                        params.append((m.name, num(lit(m.value))))
+                        params.append((m.name, num(lit(m))))
                 elif k == ast.SymbolKind.TypeParameter:
                     if not m.isLocalParam and scope is body:
                         params.append((m.name, str(m.targetType.type)))
