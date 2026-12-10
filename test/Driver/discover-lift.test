@@ -1,0 +1,32 @@
+# Discovery's choices in the elaborated hierarchy (foldsim-lift --discover,
+# Inputs/discover/edge.sv): which parameters that differ between instances
+# are labels (dropped: one class) and which groups never become classes.
+#  - Probe: ID unused: a label.
+#  - Peeked: ID read by a hierarchical name elsewhere: not a label (2 sets).
+#  - Checked: TAG only in an assertion's condition and message: a label.
+#  - Acted: LIMIT in an assertion's action: not a label (2 sets).
+#  - Branchy: NAME only reaches a module in a branch never elaborated: a label.
+#  - Comb: no state: no class. Bidir: an inout port: no class.
+#  - Unpacked: a label to drop, but an unpacked port the lift cannot rewrite:
+#    skipped, not an error.
+#  - --exclude Probe: no class of it.
+# REQUIRES: pyslang
+# RUN: rm -rf %t && cd %S/Inputs/discover
+# RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift --discover --reuse-min 1 \
+# RUN:   --split-min 100000 2>&1 | FileCheck %s --check-prefix=LIFT
+# RUN: FileCheck %s --check-prefix=JSON --input-file %t/lift/discovery.json
+# RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift2 --discover --reuse-min 1 \
+# RUN:   --split-min 100000 --exclude Probe 2>&1 | FileCheck %s --check-prefix=EXCL
+# LIFT-DAG: lift: Unpacked: not lifted, no class of it (lift: unpacked port Unpacked.in not supported)
+# LIFT-DAG: lift: discovered 3 classes (6 instances): Probe__lift Checked__lift Branchy__lift
+# JSON-DAG: "Probe:drop=ID"
+# JSON-DAG: "Checked:drop=TAG"
+# JSON-DAG: "Branchy:drop=NAME"
+# JSON-DAG: "unit": "Unpacked"
+# JSON-DAG: "LIMIT": 0
+# JSON-DAG: "LIMIT": 1
+# JSON-NOT: "Peeked:
+# JSON-NOT: "Acted:
+# JSON-NOT: "Comb
+# JSON-NOT: "Bidir
+# EXCL: lift: discovered 2 classes (4 instances): Checked__lift Branchy__lift
