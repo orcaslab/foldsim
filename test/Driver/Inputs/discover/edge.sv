@@ -57,6 +57,28 @@ module Bidir (input logic clk, inout wire [7:0] bus, output logic [7:0] out);
   always_ff @(posedge clk) out <= bus;
 endmodule
 
+// SetA and SetB: two parameter sets each, both instantiated in Duo, whose
+// one scope then holds two set-selecting sites (their generate blocks must
+// not collide). Duo is excluded in that run so that SetA and SetB are classes.
+module SetA #(parameter int W = 4) (input logic clk, input logic [7:0] in, output logic [7:0] out);
+  logic [W-1:0] r;
+  always_ff @(posedge clk) r <= r + W'(in);
+  assign out = 8'(r);
+endmodule
+
+module SetB #(parameter int W = 4) (input logic clk, input logic [7:0] in, output logic [7:0] out);
+  logic [W-1:0] r;
+  always_ff @(posedge clk) r <= r ^ W'(in);
+  assign out = 8'(r);
+endmodule
+
+module Duo #(parameter int W = 4) (input logic clk, input logic [7:0] in, output logic [7:0] out);
+  logic [7:0] a, b;
+  SetA #(.W(W)) seta (.clk(clk), .in(in), .out(a));
+  SetB #(.W(W)) setb (.clk(clk), .in(in), .out(b));
+  assign out = a ^ b;
+endmodule
+
 module Edge (input logic clk, input logic [7:0] in, output logic [7:0] out [16], inout wire [7:0] bus);
   for (genvar i = 0; i < 2; ++i) begin : g_probe
     Probe #(.ID(i)) probe (.clk(clk), .in(in), .out(out[i]));
@@ -83,6 +105,13 @@ module Edge (input logic clk, input logic [7:0] in, output logic [7:0] out [16],
   for (genvar i = 0; i < 2; ++i) begin : g_bidir
     Bidir bidir (.clk(clk), .bus(bus), .out(out[12 + i]));
   end
-  assign out[14] = '0;
-  assign out[15] = '0;
+  logic [7:0] duo_out [4];
+  for (genvar i = 0; i < 2; ++i) begin : g_duo_n
+    Duo #(.W(4)) duo (.clk(clk), .in(in), .out(duo_out[i]));
+  end
+  for (genvar i = 0; i < 2; ++i) begin : g_duo_w
+    Duo #(.W(8)) duo (.clk(clk), .in(in), .out(duo_out[2 + i]));
+  end
+  assign out[14] = duo_out[0] ^ duo_out[1];
+  assign out[15] = duo_out[2] ^ duo_out[3];
 endmodule

@@ -9,7 +9,11 @@
 #  - Comb: no state: no class. Bidir: an inout port: no class.
 #  - Unpacked: a label to drop, but an unpacked port the lift cannot rewrite:
 #    skipped, not an error.
+#  - Duo: two parameter sets of two instances each: a class per set.
 #  - --exclude Probe: no class of it.
+#  - --exclude Duo: SetA and SetB become the classes, two set-selecting sites in
+#    Duo's one scope; the lifted design elaborates (their generate blocks are
+#    named apart).
 # REQUIRES: pyslang
 # RUN: rm -rf %t && cd %S/Inputs/discover
 # RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift --discover --reuse-min 1 \
@@ -17,8 +21,12 @@
 # RUN: FileCheck %s --check-prefix=JSON --input-file %t/lift/discovery.json
 # RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift2 --discover --reuse-min 1 \
 # RUN:   --split-min 100000 --exclude Probe 2>&1 | FileCheck %s --check-prefix=EXCL
+# RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift3 --discover --reuse-min 1 \
+# RUN:   --split-min 100000 --exclude Duo 2>&1 | FileCheck %s --check-prefix=DUO
+# RUN: cd %t/lift3/src && circt-verilog --ir-hw --top=Edge edge.sv Probe__lift.sv Checked__lift.sv Branchy__lift.sv \
+# RUN:   SetA__lift_g_duo_n.sv SetA__lift_g_duo_w.sv SetB__lift_g_duo_n.sv SetB__lift_g_duo_w.sv -o %t/lift3.mlir
 # LIFT-DAG: lift: Unpacked: not lifted, no class of it (lift: unpacked port Unpacked.in not supported)
-# LIFT-DAG: lift: discovered 3 classes (6 instances): Probe__lift Checked__lift Branchy__lift
+# LIFT-DAG: lift: discovered 5 classes (10 instances): Probe__lift Checked__lift Branchy__lift Duo__lift_g_duo_n Duo__lift_g_duo_w
 # JSON-DAG: "Probe:drop=ID"
 # JSON-DAG: "Checked:drop=TAG"
 # JSON-DAG: "Branchy:drop=NAME"
@@ -29,4 +37,5 @@
 # JSON-NOT: "Acted:
 # JSON-NOT: "Comb
 # JSON-NOT: "Bidir
-# EXCL: lift: discovered 2 classes (4 instances): Checked__lift Branchy__lift
+# EXCL: lift: discovered 4 classes (8 instances): Checked__lift Branchy__lift Duo__lift_g_duo_n Duo__lift_g_duo_w
+# DUO: lift: discovered 7 classes (14 instances): Probe__lift Checked__lift Branchy__lift SetA__lift_g_duo_n SetB__lift_g_duo_n SetA__lift_g_duo_w SetB__lift_g_duo_w
