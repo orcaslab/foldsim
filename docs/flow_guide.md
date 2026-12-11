@@ -118,6 +118,9 @@ Rules, from `binding()` and `afu()`:
 - `csr_addr_width` (default 12) and `csr_data_width` (default 32) set the
   widths. Each bound port must exist in `foldsim_sim.json` with that width.
 - At least one role must be bound.
+- Without `[platform.control]` (no manifest), each role binds the target port
+  of its endpoint port's name where `foldsim_sim.json` has one, and the CSR
+  widths are those ports' widths (`control()`).
 
 The section in `pico_v80.toml`:
 

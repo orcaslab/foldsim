@@ -1,0 +1,123 @@
+{
+ "top": "T",
+ "threads": {
+  "T_model": 1
+ },
+ "ports": [
+  {
+   "dir": "in",
+   "name": "hostClock",
+   "width": 0
+  },
+  {
+   "dir": "in",
+   "name": "hostReset",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "reset_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "reset_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "reset_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "start_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "start_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "start_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "dcr_req_valid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "dcr_req_valid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "dcr_req_valid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "dcr_req_rw_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "dcr_req_rw_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "dcr_req_rw_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "dcr_req_addr_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "dcr_req_addr_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "dcr_req_addr_bits",
+   "width": 16
+  },
+  {
+   "dir": "out",
+   "name": "dcr_req_data_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "dcr_req_data_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "dcr_req_data_bits",
+   "width": 32
+  },
+  {
+   "dir": "in",
+   "name": "busy_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "busy_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "busy_bits",
+   "width": 1
+  }
+ ]
+}

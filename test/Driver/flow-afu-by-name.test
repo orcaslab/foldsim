@@ -1,0 +1,21 @@
+# REQUIRES: toml
+# foldsim_flow.py afu without a manifest: each control role binds the target
+# port of the endpoint's own name where the target has one (reset, start,
+# busy, dcr_req_*, dcr_rsp_*); a role the target lacks is tied off (here the
+# response channels), and the CSR widths are the bound ports' widths (a
+# 16-bit address port).
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --gen %S/Inputs/flow/genafu_names | FileCheck %s
+# CHECK: parameter DCR_ADDR_W                 = 16,
+# CHECK-NEXT: parameter DCR_DATA_W                 = 32
+# CHECK: `FOLDSIM_CH(reset, 1)
+# CHECK-NEXT: `FOLDSIM_CH(dcr_req_valid, 1)
+# CHECK-NEXT: `FOLDSIM_CH(dcr_req_rw, 1)
+# CHECK-NEXT: `FOLDSIM_CH(dcr_req_addr, DCR_ADDR_W)
+# CHECK-NEXT: `FOLDSIM_CH(dcr_req_data, DCR_DATA_W)
+# CHECK-NEXT: `FOLDSIM_CH(start, 1)
+# CHECK-NEXT: `FOLDSIM_CH(foldsim_nc_dcr_rsp_valid, 1)
+# CHECK-NEXT: `FOLDSIM_CH(foldsim_nc_dcr_rsp_data, DCR_DATA_W)
+# CHECK-NEXT: `FOLDSIM_CH(busy, 1)
+# CHECK: `FOLDSIM_IN(reset),
+# CHECK: `FOLDSIM_IN(busy)
+# CHECK-NEXT: );
