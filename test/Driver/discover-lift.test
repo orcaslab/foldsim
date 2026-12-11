@@ -14,6 +14,8 @@
 #  - --exclude Duo: SetA and SetB become the classes, two set-selecting sites in
 #    Duo's one scope; the lifted design elaborates (their generate blocks are
 #    named apart).
+#  - Lanes: a 64-lane loop in an always process weighs 64 copies of its body:
+#    over --reuse-min 500 where Rolled, the body once, is not.
 # REQUIRES: pyslang
 # RUN: rm -rf %t && cd %S/Inputs/discover
 # RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift --discover --reuse-min 1 \
@@ -23,10 +25,12 @@
 # RUN:   --split-min 100000 --exclude Probe 2>&1 | FileCheck %s --check-prefix=EXCL
 # RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift3 --discover --reuse-min 1 \
 # RUN:   --split-min 100000 --exclude Duo 2>&1 | FileCheck %s --check-prefix=DUO
+# RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift4 --discover --reuse-min 500 \
+# RUN:   --split-min 100000 2>&1 | FileCheck %s --check-prefix=LANES
 # RUN: cd %t/lift3/src && circt-verilog --ir-hw --top=Edge edge.sv Probe__lift.sv Checked__lift.sv Branchy__lift.sv \
 # RUN:   SetA__lift_g_duo_n.sv SetA__lift_g_duo_w.sv SetB__lift_g_duo_n.sv SetB__lift_g_duo_w.sv -o %t/lift3.mlir
 # LIFT-DAG: lift: Unpacked: not lifted, no class of it (lift: unpacked port Unpacked.in not supported)
-# LIFT-DAG: lift: discovered 5 classes (10 instances): Probe__lift Checked__lift Branchy__lift Duo__lift_g_duo_n Duo__lift_g_duo_w
+# LIFT-DAG: lift: discovered 7 classes (14 instances): Probe__lift Checked__lift Branchy__lift Duo__lift_g_duo_n Duo__lift_g_duo_w Lanes Rolled
 # JSON-DAG: "Probe:drop=ID"
 # JSON-DAG: "Checked:drop=TAG"
 # JSON-DAG: "Branchy:drop=NAME"
@@ -37,5 +41,6 @@
 # JSON-NOT: "Acted:
 # JSON-NOT: "Comb
 # JSON-NOT: "Bidir
-# EXCL: lift: discovered 4 classes (8 instances): Checked__lift Branchy__lift Duo__lift_g_duo_n Duo__lift_g_duo_w
-# DUO: lift: discovered 7 classes (14 instances): Probe__lift Checked__lift Branchy__lift SetA__lift_g_duo_n SetB__lift_g_duo_n SetA__lift_g_duo_w SetB__lift_g_duo_w
+# EXCL: lift: discovered 6 classes (12 instances): Checked__lift Branchy__lift Duo__lift_g_duo_n Duo__lift_g_duo_w Lanes Rolled
+# DUO: lift: discovered 9 classes (18 instances): Probe__lift Checked__lift Branchy__lift SetA__lift_g_duo_n SetB__lift_g_duo_n SetA__lift_g_duo_w SetB__lift_g_duo_w Lanes Rolled
+# LANES: lift: discovered 1 classes (2 instances): Lanes
