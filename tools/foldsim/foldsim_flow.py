@@ -31,7 +31,10 @@
                csr_req.valid/rw/addr/data) and reads (csr_rsp.valid/data, busy);
                "!name" binds an active-low port; a role left out is tied off
                (a sink for what the endpoint drives, a constant 0 token for what
-               it reads). The endpoint's own names write Vortex's foldsim_afu.sv.
+               it reads). Without [platform.control] (or without a manifest)
+               each role binds the target port of the endpoint's own name
+               (reset, start, busy, dcr_req_*, dcr_rsp_*) where the target has
+               one, the CSR widths those ports' widths.
   kernel-srcs  the kernel's source list: the shell (rtl/kernel, or --rtl-dir),
                the simulator, the generated top (with fixed engines,
                foldsim_vmem_engine); for folded memory ports the
@@ -578,9 +581,39 @@ def kernel_vh(a, m):
     return '\n'.join(lines) + '\n' + header
 
 
-def binding(m):
-    """[(ctrl port, width, drives, channel name, target port or None, active low)]."""
+def sim_ports(a):
+    """The target's ports as the simulator has them: {name_bits: width}."""
+    return {p['name']: p['width'] for p in json.load(open(os.path.join(a.gen, 'foldsim_sim.json')))['ports']}
+
+
+def control(a, m):
+    """The control endpoint's binding: the manifest's [platform.control], else
+    by name: each role bound to the target port of the endpoint's own name
+    (reset, start, busy, dcr_req_*, dcr_rsp_*) where the target has one, the
+    CSR widths those ports' widths."""
     ctl = m.get('platform.control')
+    if ctl is not None:
+        return ctl
+    ports = sim_ports(a)
+    ctl = {}
+    for key, port, _, _ in ROLES:
+        if f'{port}_bits' not in ports:
+            continue
+        sec, _, field = key.partition('.')
+        if field:
+            ctl.setdefault(sec, {})[field] = port
+        else:
+            ctl[sec] = port
+    for key, port in (('csr_addr_width', 'dcr_req_addr'), ('csr_data_width', 'dcr_req_data')):
+        if f'{port}_bits' in ports:
+            ctl[key] = ports[f'{port}_bits']
+    return ctl
+
+
+def binding(m, ctl=None):
+    """[(ctrl port, width, drives, channel name, target port or None, active low)]."""
+    if ctl is None:
+        ctl = m.get('platform.control')
     if not isinstance(ctl, dict):
         sys.exit('afu: the manifest has no [platform.control] binding (the control endpoint\'s target ports)')
     known = {'reset', 'start', 'busy', 'csr_req', 'csr_rsp', 'csr_addr_width', 'csr_data_width'}
@@ -611,11 +644,11 @@ def binding(m):
 def afu(a, m):
     tpl = open(os.path.join(rtl_dir(a), 'foldsim_afu.sv.in')).read()
     tpl = tpl[tpl.index('// Copyright'):]
-    bind = binding(m)
-    ctl = m.get('platform.control')
+    ctl = control(a, m)
+    bind = binding(m, ctl)
     aw, dw = ctl.get('csr_addr_width', 12), ctl.get('csr_data_width', 32)
     # The target's ports as the simulator has them: each bound one's width.
-    ports = {p['name']: p['width'] for p in json.load(open(os.path.join(a.gen, 'foldsim_sim.json')))['ports']}
+    ports = sim_ports(a)
     widths = {'1': 1, 'DCR_ADDR_W': aw, 'DCR_DATA_W': dw}
     chans, ties = [], []
     for port, width, drives, chan, name, low in bind:
