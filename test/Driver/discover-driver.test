@@ -1,0 +1,26 @@
+# foldsim --discover: the driver runs foldsim-lift --discover on --srcs into
+# <out>/lift, folds the classes it finds (nested when one holds another) and
+# imports the lifted sources; no class is named on the command line.
+#  - Inputs/class-at: Pair x2 holds Leaf at two parameter sets (8 x4, 4 x2):
+#    Pair and Leaf__lift_s0 are the classes, nested.
+#  - --discover-exclude Pair: the two Leaf sets are the classes, not nested.
+#  - Without --discover-split (and without --models-only) no class of one
+#    instance is cut: the lift gets --split-parts 0.
+# REQUIRES: pyslang
+# RUN: rm -rf %t && cd %S/Inputs/class-at
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --discover --discover-reuse-min 1 \
+# RUN:   --lift-python %lift_python 2>&1 | FileCheck %s --check-prefix=NEST
+# RUN: FileCheck %s --check-prefix=JSON --input-file %t/nest/lift/discovery.json
+# RUN: foldsim --srcs top.f --top Top --out %t/excl --discover --discover-reuse-min 1 --discover-exclude Pair \
+# RUN:   --lift-python %lift_python 2>&1 | FileCheck %s --check-prefix=EXCL
+# NEST: --discover --split-parts 0 --reuse-min 1
+# NEST: foldsim: discovered 2 classes, nested
+# NEST: foldsim: Leaf__lift_s0 x4, Pair_model x2, Top_model x1
+# JSON: "classes": [
+# JSON-NEXT: "Pair",
+# JSON-NEXT: "Leaf__lift_s0"
+# JSON-NEXT: ],
+# JSON-NEXT: "nest": true,
+# EXCL: --discover --exclude=Pair --split-parts 0 --reuse-min 1
+# EXCL: foldsim: discovered 2 classes (
+# EXCL: foldsim: Leaf__lift_s0 x4, Leaf__lift_l2 x2, Top_model x1
