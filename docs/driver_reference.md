@@ -78,14 +78,28 @@ threaded copy (or several, see [Copies](#copies)) that simulates all its
 instances in turn. Everything outside the classes is flattened into the
 parent's model, one thread.
 
-You name classes in three ways. They can be combined.
+You name classes in four ways. They can be combined.
 
 | Form | Example | Effect | Code |
 |---|---|---|---|
 | A module name, positional | `Unit` | every instance of module `Unit` is a class instance | `main` |
 | A fused pair, positional | `A+B` | two modules with the same parent, instances paired and simulated as one model | `foldsim-fuse-models`, `lib/Transforms/FuseModels.cpp` |
 | An instance-path glob | `--class-at TAG@GLOB` | instances whose path (names joined by `.`) matches `GLOB` become a class named `TAG` (or `TAG_<k>`, one per parameter set) | `class_at` in `tools/foldsim/foldsim.py` |
+| Discovered | `--discover` | `foldsim-lift --discover` runs on `--srcs` into `<out>/lift`: the classes it finds join those named, nested when one holds another, and the lifted sources are imported ([porting_a_design.md](porting_a_design.md)) | `discover_classes` in `tools/foldsim/foldsim.py` |
 | Automatic | `--class-auto N[:OPS[:deep]]` | each group of at least `N` instances a generate loop makes of one module (at least `OPS` operations, default 40) becomes a class `autoK` | `class_auto` in `tools/foldsim/foldsim.py` |
+
+`--discover` takes these options:
+
+| Option | Effect |
+|---|---|
+| `--discover-exclude D` | never a class of definition `D` (repeatable; `foldsim-lift --exclude`) |
+| `--discover-reuse-min NODES` | a shared class's least weight (`foldsim-lift --reuse-min`; default its own) |
+| `--discover-split` / `--no-discover-split` | also cut a unit too large for one compile into classes of one instance (default: only with `--models-only`, where they compile in parallel; a folded image gains nothing from a class of one instance, so otherwise the lift gets `--split-parts 0`) |
+| `--lift-unit U[...]` | unit `U`'s lift options in place of the discovered ones (`foldsim-lift --unit`) |
+| `--lift-python PYTHON` | a Python with pyslang for `foldsim-lift` (default `FOLDSIM_LIFT_PYTHON`, else `LIFT_PYTHON`, else the driver's) |
+
+`<out>/lift/discovery.json` says why each group of instances is or is not a
+class. A manifest's `[lift]` and class list remain an optional override.
 
 Rules the driver enforces (messages from `main`):
 
@@ -421,6 +435,7 @@ The target's reset is an ordinary input channel, like any other target input.
 | `foldsim: <model> xN, ...` | threads per model, from `foldsim_sim.json` |
 | `foldsim: SLL check: ...: OK: ...` (or `WARN`, `REFUSE`) | the SLR check's verdict line, the last such line of `foldsim_sll_check.py`'s output |
 | `foldsim: WARNING: the SLL check refuses this netlist ...` | a refusal that is a warning without `--sll-check` |
+| `foldsim: discovered N classes[, nested] (...)` | the classes `--discover` found |
 | `foldsim: class-auto: ...` | one line per group `--class-auto` found |
 
 ## Exit codes

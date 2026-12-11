@@ -200,6 +200,10 @@ thresholds `--reuse-min`, `--split-parts`, `--split-min`). `--unit` then sets a
 unit's options in place of the discovered ones, and `--exclude D` keeps a
 definition from being a class.
 
+`foldsim --discover` runs this from the driver and folds what it finds, so
+a design needs no class or lift list ([driver_reference.md](driver_reference.md)).
+A design that changes often should use it: the classes follow the RTL.
+
 In a manifest, the units go in `[lift] units`, and
 `tools/foldsim/foldsim_flow.py lift` runs `tools/foldsim/flow/lift_boundaries.py` on them
 and writes the driver's source list (`<out>/srcs.f`). A unit with no instance
@@ -249,8 +253,10 @@ from the design.
 ### A control binding
 
 The control endpoint (`shell/rtl/foldsim_ctrl.sv`) drives and reads a few
-roles. `[platform.control]` in the manifest names the design's ports for
-them. From `examples/picorv32-array/pico_v80.toml`:
+roles. Without a manifest, each role binds the design's port of the
+endpoint's own name (`reset`, `start`, `busy`, `dcr_req_*`, `dcr_rsp_*`) where
+the design has it, with the CSR widths of the bound ports.
+`[platform.control]` in the manifest names other ports for them. From `examples/picorv32-array/pico_v80.toml`:
 
 ```toml
 [platform.control]
@@ -340,7 +346,8 @@ messages go to stderr and exit 1; see
       ([verification_guide.md](verification_guide.md)).
 - [ ] The manifest holds the whole recipe; the command line holds only run
       options.
-- [ ] For an FPGA: `[platform]` and `[platform.control]` are set, the memory
+- [ ] For an FPGA: `[platform]` is set, the control ports carry the endpoint's
+      names or `[platform.control]` binds them, the memory
       masters are named `m_axi_mem_<k>_*`, and the application gate in the
       emulator is EXACT.
 - [ ] Before an image: the fit gate passes ([cost_model.md](cost_model.md))

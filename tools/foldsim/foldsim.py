@@ -386,6 +386,39 @@ def signature(text, module):
     return ports
 
 
+def discover_classes(a, here, out):
+    """--discover: foldsim-lift --discover on --srcs into <out>/lift. Its
+    classes join those of the command line (which are kept: forced), nested
+    when one holds another, and its lifted source list becomes --srcs."""
+    if not a.srcs:
+        sys.exit('foldsim: --discover needs --srcs (the list foldsim-lift elaborates)')
+    lift = os.path.join(here, 'foldsim-lift')
+    if not os.path.exists(lift):
+        lift = os.path.join(here, 'flow', 'lift_boundaries.py')
+    python = a.lift_python or os.environ.get('FOLDSIM_LIFT_PYTHON') or os.environ.get('LIFT_PYTHON') or sys.executable
+    lift_dir = out('lift')
+    if os.path.isdir(lift_dir):
+        shutil.rmtree(lift_dir)
+    split = a.discover_split if a.discover_split is not None else bool(getattr(a, 'models_only', False))
+    cmd = [python, lift, '--srcs', a.srcs, '--top', a.top, '--out', lift_dir, '--discover']
+    cmd += [f'--exclude={d}' for d in a.discover_exclude] + [f'--unit={u}' for u in a.lift_unit]
+    if not split:
+        cmd += ['--split-parts', '0']
+    if a.discover_reuse_min:
+        cmd += ['--reuse-min', str(a.discover_reuse_min)]
+    if a.max_generate_steps:
+        cmd += ['--max-generate-steps', str(a.max_generate_steps)]
+    run(cmd)
+    disc = json.load(open(os.path.join(lift_dir, 'discovery.json')))
+    named = list(a.classes)
+    a.classes = list(dict.fromkeys(disc.get('classes', []) + named))
+    if disc.get('nest'):
+        a.nest = True
+    a.srcs = os.path.join(lift_dir, 'srcs.f')
+    print(f"foldsim: discovered {len(disc.get('classes', []))} classes"
+          f"{', nested' if disc.get('nest') else ''} ({os.path.join(lift_dir, 'discovery.json')})", flush=True)
+
+
 def read_srcs(path, defines, incdirs, files, base=None, seen=()):
     """Adds the `-D`s, `-I`s and source files of the source list `path` to the
     lists. A list holds, separated by whitespace, `+define+<macro>[=<value>]`
@@ -3122,6 +3155,25 @@ def build_parser():
                          'the first match takes an instance; `inner:GLOB` only an instance with no '
                          'match below it; `nest:GLOB` a class whose own instances are searched too '
                          '(a class holding classes). A class `A+B` may name them')
+    ap.add_argument('--discover', action='store_true',
+                    help='the classes and the units to lift found in the design itself (foldsim-lift --discover '
+                         'on --srcs, into <out>/lift): its classes, nested when one holds another, are folded with '
+                         'those named on the command line, and the lifted sources are the ones imported; '
+                         '<out>/lift/discovery.json says why each group is or is not a class')
+    ap.add_argument('--discover-exclude', action='append', default=[], metavar='DEFINITION',
+                    help='with --discover: never a class of this definition (repeatable)')
+    ap.add_argument('--discover-reuse-min', type=int, default=0, metavar='NODES',
+                    help="with --discover: a shared class's least weight, foldsim-lift's --reuse-min "
+                         '(default: its own)')
+    ap.add_argument('--discover-split', action=argparse.BooleanOptionalAction, default=None,
+                    help='with --discover: also cut a unit too large for one compile into classes of one '
+                         'instance (default: with --models-only, where they compile in parallel; a folded '
+                         'image gains nothing from a class of one instance)')
+    ap.add_argument('--lift-unit', action='append', default=[], metavar='U[:drop=P,...][;port=P,...][;sets]',
+                    help="with --discover: unit U's lift options in place of those discovery finds (repeatable)")
+    ap.add_argument('--lift-python', default='', metavar='PYTHON',
+                    help='with --discover: a Python with pyslang for foldsim-lift (default FOLDSIM_LIFT_PYTHON, '
+                         'else LIFT_PYTHON, else this one)')
     ap.add_argument('--class-auto', default='', metavar='N[:OPS[:deep]]',
                     help='the level\'s replicated instances as classes: each group of at least N instances '
                          'a generate loop makes of one module outside every class (paths equal but for their '
@@ -4871,6 +4923,8 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     out = lambda f: os.path.join(a.out, f)
 
+    if a.discover:
+        discover_classes(a, here, out)
     defines, incdirs, files = [], [], []
     if a.srcs:
         read_srcs(a.srcs, defines, incdirs, files)
