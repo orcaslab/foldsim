@@ -1128,7 +1128,7 @@ def discover(comp, files, top, exclude=(), reuse_min=REUSE_MIN, split_parts=SPLI
         inner = walk(rep)
         return group_of(rep).size - inner, parts
 
-    while True:
+    while split_parts > 0:  # (0: no split classes)
         units = [(rep,) + unit_parts(rep) for rep in [root] + [g.nodes[0] for g in groups.values()
                                                                 if id(g) in chosen]]
         limit = max(sum(u for _, u, _ in units) / split_parts, split_min)
@@ -1221,7 +1221,7 @@ def main():
                          "at least")
     ap.add_argument("--split-parts", type=int, default=SPLIT_PARTS,
                     help="with --discover: split the largest unit while it is over this fraction (1/N) "
-                         "of the design's compiled logic")
+                         "of the design's compiled logic (0: no split classes)")
     ap.add_argument("--split-min", type=int, default=SPLIT_MIN,
                     help="with --discover: the size (elaborated nodes) of each part of a split, at least")
     a = ap.parse_args()
