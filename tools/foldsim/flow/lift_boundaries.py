@@ -935,20 +935,58 @@ def clocked(pb):
     return any(e.kind == ast.TimingControlKind.SignalEvent and e.edge != ast.EdgeKind.None_ for e in events)
 
 
+LOOP_TRIPS_MAX = 4096
+STOP_OPS = {"LessThan": lambda i, e: e - i, "LessThanEqual": lambda i, e: e - i + 1,
+            "GreaterThan": lambda i, e: i - e, "GreaterThanEqual": lambda i, e: i - e + 1,
+            "Inequality": lambda i, e: abs(e - i)}
+
+
+def loop_trips(loop, ctx):
+    """A procedural for loop's trip count where its one loop variable starts
+    at a constant, is compared with a constant and steps by one (++, --);
+    else 1. The backend unrolls such a loop: its body is that many copies."""
+    try:
+        if len(loop.loopVars) != 1 or len(loop.steps) != 1 or loop.loopVars[0].initializer is None:
+            return 1
+        var, stop, step = loop.loopVars[0], loop.stopExpr, loop.steps[0]
+        if stop.kind != ast.ExpressionKind.BinaryOp or step.kind != ast.ExpressionKind.UnaryOp:
+            return 1
+        op = str(stop.op).split(".")[-1]
+        if op not in STOP_OPS or getattr(stop.left, "symbol", None) is not var:
+            return 1
+        start, end = int(var.initializer.eval(ctx).value), int(stop.right.eval(ctx).value)
+        up = "increment" in str(step.op).split(".")[-1].lower()
+        if up != op.startswith("Less") and op != "Inequality":
+            return 1
+        return max(1, min(LOOP_TRIPS_MAX, STOP_OPS[op](start, end)))
+    except Exception:  # not constant: counted once
+        return 1
+
+
 def body_stats(body):
     """A body's elaborated nodes (symbols, statements, expressions), its
     instances' bodies left out (the size of the logic it adds), and whether
-    it has clocked state of its own."""
-    n, state = 0, False
+    it has clocked state of its own. The body of a for loop in an always
+    process counts once per trip (loop_trips): elaboration keeps such a loop
+    rolled, the backend's logic has every trip of it."""
+    n, state, ctx, mult, rolled = 0, False, ast.EvalContext(body), [1], [False]
 
     def visit(x):
         nonlocal n, state
-        n += 1
+        n += mult[-1]
         k = getattr(x, "kind", None)
         if x is not body and k in (ast.SymbolKind.Instance, ast.SymbolKind.InstanceArray):
             return ast.VisitAction.Skip
-        if k == ast.SymbolKind.ProceduralBlock and not state and clocked(x):
-            state = True
+        if k == ast.SymbolKind.ProceduralBlock:
+            if not state and clocked(x):
+                state = True
+            # initial and final run once: their loops are not per-cycle logic
+            rolled[0] = x.procedureKind in (ast.ProceduralBlockKind.Initial, ast.ProceduralBlockKind.Final)
+        elif k == ast.StatementKind.ForLoop and not rolled[0]:
+            mult.append(mult[-1] * loop_trips(x, ctx))
+            x.body.visit(visit)
+            mult.pop()
+            return ast.VisitAction.Skip
         return ast.VisitAction.Advance
     body.visit(visit)
     return n, state
