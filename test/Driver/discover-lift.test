@@ -16,6 +16,8 @@
 #    named apart).
 #  - Lanes: a 64-lane loop in an always process weighs 64 copies of its body:
 #    over --reuse-min 500 where Rolled, the body once, is not.
+#  - --split-min 1 cuts Peeked and Acted (one instance per set) into classes
+#    of one instance; --split-parts 0 cuts none.
 # REQUIRES: pyslang
 # RUN: rm -rf %t && cd %S/Inputs/discover
 # RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift --discover --reuse-min 1 \
@@ -29,6 +31,12 @@
 # RUN:   --split-min 100000 2>&1 | FileCheck %s --check-prefix=LANES
 # RUN: cd %t/lift3/src && circt-verilog --ir-hw --top=Edge edge.sv Probe__lift.sv Checked__lift.sv Branchy__lift.sv \
 # RUN:   SetA__lift_g_duo_n.sv SetA__lift_g_duo_w.sv SetB__lift_g_duo_n.sv SetB__lift_g_duo_w.sv -o %t/lift3.mlir
+# RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift5 --discover --reuse-min 1 \
+# RUN:   --split-min 1 2>&1 | FileCheck %s --check-prefix=SPLIT
+# RUN: %lift_python %foldsim_tools/foldsim-lift --srcs edge.f --top Edge --out %t/lift6 --discover --reuse-min 1 \
+# RUN:   --split-min 1 --split-parts 0 2>&1 | FileCheck %s --check-prefix=NOSPLIT
+# SPLIT: lift: discovered 11 classes (18 instances): Probe__lift Peeked__lift_s0 Peeked__lift_s1 Checked__lift Acted__lift_s0 Acted__lift_s1
+# NOSPLIT: lift: discovered 7 classes (14 instances): Probe__lift Checked__lift Branchy__lift
 # LIFT-DAG: lift: Unpacked: not lifted, no class of it (lift: unpacked port Unpacked.in not supported)
 # LIFT-DAG: lift: discovered 7 classes (14 instances): Probe__lift Checked__lift Branchy__lift Duo__lift_g_duo_n Duo__lift_g_duo_w Lanes Rolled
 # JSON-DAG: "Probe:drop=ID"
