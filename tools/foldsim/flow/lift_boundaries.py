@@ -963,12 +963,28 @@ def loop_trips(loop, ctx):
         return 1
 
 
+def const_branch(st, ctx):
+    """The branch an if statement always takes, where its condition is a
+    constant (a parameter's, `RESET_RAM && reset` with RESET_RAM 0): True
+    (the if branch), False (the else branch), else None."""
+    try:
+        conds = list(st.conditions)
+        if len(conds) != 1 or conds[0].pattern is not None:
+            return None
+        v = conds[0].expr.eval(ctx)  # no value (unset) where it is not a constant
+        return True if v.isTrue() else False if v.isFalse() else None
+    except Exception:
+        return None
+
+
 def body_stats(body):
     """A body's elaborated nodes (symbols, statements, expressions), its
     instances' bodies left out (the size of the logic it adds), and whether
     it has clocked state of its own. The body of a for loop in an always
     process counts once per trip (loop_trips): elaboration keeps such a loop
-    rolled, the backend's logic has every trip of it."""
+    rolled, the backend's logic has every trip of it. The branch an if never
+    takes (its condition a constant) does not count: the backend's logic has
+    none of it (a memory's reset loop when the memory is not reset)."""
     n, state, ctx, mult, rolled = 0, False, ast.EvalContext(body), [1], [False]
 
     def visit(x):
@@ -987,6 +1003,13 @@ def body_stats(body):
             x.body.visit(visit)
             mult.pop()
             return ast.VisitAction.Skip
+        elif k == ast.StatementKind.Conditional:
+            take = const_branch(x, ctx)
+            if take is not None:
+                branch = x.ifTrue if take else x.ifFalse
+                if branch is not None:
+                    branch.visit(visit)
+                return ast.VisitAction.Skip
         return ast.VisitAction.Advance
     body.visit(visit)
     return n, state
