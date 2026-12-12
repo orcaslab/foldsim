@@ -3098,7 +3098,9 @@ def MooreToHW : Pass<"foldsim-moore-to-hw", "::mlir::ModuleOp"> {
     The pipelines circt-verilog runs after --ir-moore
     (populateMooreToCorePipeline, populateLlhdToCorePipeline) with the
     options the driver gives circt-verilog, so that an import in two steps
-    with a Moore pass between is the import in one with that pass.
+    with a Moore pass between is the import in one with that pass. hw-dedup,
+    which a newer CIRCT runs at the end of populateLlhdToCorePipeline by
+    default, runs only with dedup=true.
   }];
   let options = [
     Option<"detectMemories", "detect-memories", "bool", "true",
@@ -3107,6 +3109,11 @@ def MooreToHW : Pass<"foldsim-moore-to-hw", "::mlir::ModuleOp"> {
            "circt-verilog --preserve-unpacked-ports">,
     Option<"maxUnrollTripCount", "max-unroll-trip-count", "unsigned", "1024",
            "circt-verilog --max-unroll-trip-count">,
+    Option<"dedup", "dedup", "bool", "false",
+           "circt-verilog --dedup: merge modules equal up to the constants "
+           "only prints and assertions read (hw-dedup, at the end of the "
+           "import). Off by default: a class named by module keeps its "
+           "module. An error with a CIRCT whose import has no hw-dedup">,
     Option<"partsReport", "parts-report", "std::string", "\"\"",
            "State snapshot (C10): a register the import makes of a part of a "
            "signal (an `always` block per bit or element of a vector) is "

@@ -69,6 +69,8 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 #include <map>
+#include <type_traits>
+#include <utility>
 #include <mutex>
 
 namespace foldsim {
@@ -639,6 +641,23 @@ struct ProfileCoversPass
   }
 };
 
+/// Whether the CIRCT Foldsim is built on has hw-dedup at the end of
+/// populateLlhdToCorePipeline (LlhdToCorePipelineOptions::dedup); a CIRCT
+/// without it builds Foldsim too, its import never deduplicating.
+template <typename T, typename = void>
+struct HasDedupOption : std::false_type {};
+template <typename T>
+struct HasDedupOption<T, std::void_t<decltype(std::declval<T &>().dedup)>>
+    : std::true_type {};
+static constexpr bool kImportDedups =
+    HasDedupOption<LlhdToCorePipelineOptions>::value;
+
+template <typename T>
+static void setImportDedup(T &options, bool dedup) {
+  if constexpr (HasDedupOption<T>::value)
+    options.dedup = dedup;
+}
+
 /// foldsim-moore-to-hw: circt-verilog's own lowering after --ir-moore
 /// (populateMooreToCorePipeline, populateLlhdToCorePipeline), so that
 /// `--ir-moore`, a Moore pass, then this is `--ir-hw` with the pass between.
@@ -652,6 +671,9 @@ struct MooreToHWPass : public foldsim::impl::MooreToHWBase<MooreToHWPass> {
     LlhdToCorePipelineOptions options;
     options.detectMemories = detectMemories;
     options.maxUnrollTripCount = maxUnrollTripCount;
+    // (Off unless asked for: a class named by module would lose its name to
+    // the module it merges into.)
+    setImportDedup(options, dedup);
     populateLlhdToCorePipeline(pm, options);
   }
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -660,6 +682,12 @@ struct MooreToHWPass : public foldsim::impl::MooreToHWBase<MooreToHWPass> {
     pm.getDependentDialects(registry);
   }
   void runOnOperation() override {
+    if (dedup && !kImportDedups) {
+      getOperation().emitError(
+          "foldsim-moore-to-hw: dedup=true, but the CIRCT this foldsim-opt "
+          "is built on has no hw-dedup in its import");
+      return signalPassFailure();
+    }
     if (!partsReport.empty())
       return runNamingParts();
     OpPassManager pm("builtin.module");

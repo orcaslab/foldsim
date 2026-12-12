@@ -4952,9 +4952,24 @@ def main():
                          '(cmake -DFOLDSIM_PROFILE=ON)')
             files = foldsim_events.inject(files, foldsim_events.read(a.events), out('events_src'))
     design = out('design.mlir')
+    # hw-dedup (a CIRCT whose import ends with it): modules equal up to the
+    # constants only prints and assertions read merged into one. Off here: a
+    # class is named by its module, which a merge would rename.
+    dedup = False
+
+    def import_dedup_flag():
+        """circt-verilog's --dedup as the import wants it; none from a
+        circt-verilog without the option (whose import never merges)."""
+        r = subprocess.run([tool('circt-verilog'), '--help-hidden'], capture_output=True, text=True)
+        if '--dedup' in r.stdout:
+            return [f'--dedup={"true" if dedup else "false"}']
+        if dedup:
+            sys.exit(f'foldsim: {tool("circt-verilog")} has no hw-dedup (--dedup)')
+        return []
 
     def import_design(moore, debuginfo=False):
         run([tool('circt-verilog'), '--ir-moore' if moore else '--ir-hw', f'--top={a.top}',
+             *([] if moore else import_dedup_flag()),
              '--allow-use-before-declare',
              # (The events' cover labels: read at their source locations.)
              *(['--mlir-print-debuginfo'] if debuginfo else []),
@@ -4964,6 +4979,7 @@ def main():
              *([f'--max-unroll-trip-count={a.max_unroll_trip_count}'] if a.max_unroll_trip_count else []),
              *defines, *incdirs, *files, '-o', design + '.moore' if moore else design])
     trips = f' max-unroll-trip-count={a.max_unroll_trip_count}' if a.max_unroll_trip_count else ''
+    dedup_opt = ' dedup=true' if dedup else ''
     two_step = a.profile_events
     # C10, --snapshot: a register the import makes of a part of a vector (an `always` block per bit) is named after
     # its part, `<signal>__part<lsb>`, not after the vector as its other parts are, and where it is in the vector is
@@ -4977,7 +4993,7 @@ def main():
         import_design(True)
         run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
              'foldsim-profile-covers{drop=true},'
-             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{parts}}})', '-o', design])
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}})', '-o', design])
         os.remove(design + '.moore')
         two_step = True
     elif not two_step:
@@ -4992,7 +5008,7 @@ def main():
             import_design(True)
             run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
                  'foldsim-profile-covers{drop=true},'
-                 f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}}})', '-o', design])
+                 f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}}})', '-o', design])
             os.remove(design + '.moore')
             two_step = True
         else:
@@ -5014,7 +5030,7 @@ def main():
             os.remove(out('profile_prints.json'))  # (an earlier build's)
         run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
              f'foldsim-profile-covers{{width={width}{prints}}},'
-             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{parts}}},'
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}},'
              f'foldsim-profile-events-import{{report={out("profile_taps.json")}}})', '-o', design])
         os.remove(design + '.moore')
     if two_step:
