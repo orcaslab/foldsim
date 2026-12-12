@@ -211,17 +211,56 @@ private:
   /// `staged` keeps its enable and data and lands on the edge itself. A
   /// registered read of a memory whose writes are staged has its `enable` in
   /// the target, without the edge.
+  ///
+  /// Those values are the target's: a register, a memory's read data, a
+  /// folded pipeline's register or output, which the threading replaces and
+  /// erases after the port is recorded, and before the regions are built.
+  /// Until then a port keeps them as the operands of a placeholder of its own
+  /// (`held`), which follow every replacement.
   struct RegionRead {
     seq::FirMemReadOp op;
     Value low;
     bool registered = false;
     Value enable;
+    Operation *held = nullptr;
   };
   struct RegionWrite {
     seq::FirMemWriteOp op;
     Value low, term;
     bool edge, preset, staged = true;
+    Operation *held = nullptr;
   };
+  /// The placeholders of the ports' values.
+  SmallVector<Operation *> portHolders;
+  /// Holds a port's values from now on.
+  void holdPort(ImplicitLocOpBuilder &b, RegionRead &read) {
+    read.held = holdValues(b, {read.low, read.enable});
+  }
+  void holdPort(ImplicitLocOpBuilder &b, RegionWrite &write) {
+    write.held = holdValues(b, {write.low, write.term});
+  }
+  Operation *holdValues(ImplicitLocOpBuilder &b, ArrayRef<Value> values) {
+    SmallVector<Value> present;
+    for (auto value : values)
+      if (value)
+        present.push_back(value);
+    if (present.empty())
+      return nullptr;
+    auto *holder =
+        UnrealizedConversionCastOp::create(b, TypeRange{}, present)
+            .getOperation();
+    portHolders.push_back(holder);
+    return holder;
+  }
+  /// A port's values as they are now.
+  static void takeValues(Operation *held, ArrayRef<Value *> values) {
+    if (!held)
+      return;
+    unsigned i = 0;
+    for (auto *value : values)
+      if (*value)
+        *value = held->getOperand(i++);
+  }
   struct RegionMemory {
     Value memory;
     SmallVector<RegionRead> reads;
@@ -232,6 +271,26 @@ private:
     /// memory it threads.
     std::optional<Location> loc;
   };
+  /// The values of the ports of `state` as they are now.
+  static void takePorts(RegionMemory &state) {
+    for (auto &read : state.reads)
+      takeValues(read.held, {&read.low, &read.enable});
+    for (auto &write : state.writes)
+      takeValues(write.held, {&write.low, &write.term});
+  }
+  /// The values of every port as they are now, no longer held.
+  void releasePorts() {
+    for (auto &state : regionMemories) {
+      takePorts(state);
+      for (auto &read : state.reads)
+        read.held = nullptr;
+      for (auto &write : state.writes)
+        write.held = nullptr;
+    }
+    for (auto *holder : portHolders)
+      holder->erase();
+    portHolders.clear();
+  }
   /// With registered state, a register of a single thread: committed by
   /// select, its `candidate` taken on its enable (`wen` on the edge, and with
   /// `preset` while initialized). Both are registered as soon as the register
@@ -1902,6 +1961,8 @@ void Threader::splitWideMemories(ImplicitLocOpBuilder &b) {
   };
   SmallVector<RegionMemory> split;
   for (auto &state : regionMemories) {
+    // A memory split before this one may have replaced what its ports read.
+    takePorts(state);
     auto memory = state.memory.getDefiningOp<seq::FirMemOp>();
     auto type = memory.getType();
     uint64_t width = type.getWidth();
@@ -1972,9 +2033,11 @@ void Threader::splitWideMemories(ImplicitLocOpBuilder &b) {
               own && i ? copyOf(read.getAddress(), 2) : read.getAddress(),
               read.getClk(),
               own && i ? copyOf(read.getEnable(), 2) : read.getEnable());
-          if (!own)
+          if (!own) {
             p.state.reads.push_back(
                 {port, recorded->low, recorded->registered, recorded->enable});
+            holdPort(b, p.state.reads.back());
+          }
           data.push_back(port);
         }
         std::reverse(data.begin(), data.end());
@@ -2000,10 +2063,12 @@ void Threader::splitWideMemories(ImplicitLocOpBuilder &b) {
             b.createOrFold<comb::ExtractOp>(b.getIntegerType(p.width),
                                             write.getData(), p.low),
             mask);
-        if (!own)
+        if (!own) {
           p.state.writes.push_back({port, recorded->low, recorded->term,
                                     recorded->edge, recorded->preset,
                                     recorded->staged});
+          holdPort(b, p.state.writes.back());
+        }
       }
       write.erase();
     }
@@ -2022,6 +2087,7 @@ void Threader::buildRegions(ImplicitLocOpBuilder &b, Value edge,
                             Value initializing, Value hostReset) {
   if (memoryLoads)
     splitWideMemories(b);
+  releasePorts();
   auto *context = b.getContext();
   auto i1 = b.getI1Type();
   auto idxType = threadIdx.getType();
@@ -3317,9 +3383,11 @@ LogicalResult Threader::run() {
       for (auto *user : memory.getUsers()) {
         if (auto read = dyn_cast<seq::FirMemReadOp>(user))
           state.reads.push_back({read, {}, /*registered=*/false, {}});
-        else if (auto port = dyn_cast<seq::FirMemWriteOp>(user))
+        else if (auto port = dyn_cast<seq::FirMemWriteOp>(user)) {
           state.writes.push_back({port, {}, write.enable, !write.holds,
                                   bool(reg.getPreset()), /*staged=*/true});
+          holdPort(b, state.writes.back());
+        }
       }
     }
     reg.erase();
@@ -3387,12 +3455,13 @@ LogicalResult Threader::run() {
         // to its address reads what the memory's read-under-write says, so
         // such a memory's writes land on the edge.
         bool staged = memory.getReadLatency() == 0 || stagedRamWrites;
-        if (regions)
-          regionMemory(threadedMemory).loc = memory.getLoc();
-        if (regions)
-          regionMemory(threadedMemory)
-              .writes.push_back({port, lastLow, write.getEnable(),
-                                 /*edge=*/true, /*preset=*/false, staged});
+        if (regions) {
+          auto &state = regionMemory(threadedMemory);
+          state.loc = memory.getLoc();
+          state.writes.push_back({port, lastLow, write.getEnable(),
+                                  /*edge=*/true, /*preset=*/false, staged});
+          holdPort(b, state.writes.back());
+        }
         write.erase();
         continue;
       }
@@ -3402,9 +3471,11 @@ LogicalResult Threader::run() {
         auto port = seq::FirMemReadOp::create(b, threadedMemory,
                                               addressOf(read.getAddress()),
                                               hostClock, read.getEnable());
-        if (regions)
-          regionMemory(threadedMemory)
-              .reads.push_back({port, lastLow, /*registered=*/false, {}});
+        if (regions) {
+          auto &state = regionMemory(threadedMemory);
+          state.reads.push_back({port, lastLow, /*registered=*/false, {}});
+          holdPort(b, state.reads.back());
+        }
         data = port;
       } else {
         // A registered read's data is only there on the host cycle after the
@@ -3414,11 +3485,13 @@ LogicalResult Threader::run() {
         auto doutPort = seq::FirMemReadOp::create(
             b, threadedMemory, addressOf(read.getAddress()), targetClock,
             read.getEnable());
-        if (regions)
-          regionMemory(threadedMemory)
-              .reads.push_back({doutPort, lastLow,
-                                /*registered=*/stagedRamWrites,
-                                read.getEnable()});
+        if (regions) {
+          auto &state = regionMemory(threadedMemory);
+          state.reads.push_back({doutPort, lastLow,
+                                 /*registered=*/stagedRamWrites,
+                                 read.getEnable()});
+          holdPort(b, state.reads.back());
+        }
         Value dout = doutPort;
         Value enable = read.getEnable()
                            ? read.getEnable()
