@@ -153,7 +153,7 @@ public:
         pipelineMultipliers(options.pipelineMultipliers),
         pipelineDepth(options.pipelineDepth),
         memoryLoads(options.memoryLoads),
-        readPortDepth(options.readPortDepth),
+        readPortDepth(options.readPortDepth), eagerDepth(options.eagerDepth),
         unreverseAddresses(options.unreverseAddresses),
         compactStaging(options.compactStaging),
         foldPipelines(options.foldPipelines),
@@ -359,6 +359,14 @@ private:
   /// The levels of a registered read's address or enable above which its
   /// cone on registers alone is computed a host cycle ahead, or 0.
   unsigned readPortDepth;
+  /// The estimated levels of an output's next value above which it is not
+  /// fired eagerly, or 0.
+  unsigned eagerDepth;
+  /// The estimated mapped levels of `value` from the leaves of its cone
+  /// (registers, ports, memory reads), memoized; a value on a combinational
+  /// cycle counts from where the cycle was entered.
+  DenseMap<Value, unsigned> mappedLevels;
+  unsigned mappedConeLevels(Value value);
   /// Whether memories addressed by every port as `~x` are addressed by `x`.
   bool unreverseAddresses;
   /// With regions: whether staging takes the location of the state it
@@ -1471,6 +1479,34 @@ Value Threader::pipelinedCone(ImplicitLocOpBuilder &b, Value value) {
       coneLate[result] = late;
   }
   return map.lookup(value);
+}
+
+unsigned Threader::mappedConeLevels(Value value) {
+  if (auto it = mappedLevels.find(value); it != mappedLevels.end())
+    return it->second;
+  // Post-order, operands first; a value is entered at 0 so that a cycle
+  // through it ends there.
+  SmallVector<std::pair<Value, unsigned>> stack = {{value, 0}};
+  mappedLevels[value] = 0;
+  while (!stack.empty()) {
+    auto &[v, next] = stack.back();
+    auto *op = v.getDefiningOp();
+    if (inCone(op) && next < op->getNumOperands()) {
+      auto operand = op->getOperand(next++);
+      if (mappedLevels.try_emplace(operand, 0).second)
+        stack.push_back({operand, 0});
+      continue;
+    }
+    unsigned levels = 0;
+    if (inCone(op)) {
+      for (auto operand : op->getOperands())
+        levels = std::max(levels, mappedLevels.lookup(operand));
+      levels += mappedLevelsOf(op);
+    }
+    mappedLevels[v] = levels;
+    stack.pop_back();
+  }
+  return mappedLevels.lookup(value);
 }
 
 unsigned Threader::mappedLevelsOf(Operation *op) {
@@ -3300,6 +3336,13 @@ LogicalResult Threader::run() {
                     !dependsOnMemory(channel.current);
     if (channel.eager)
       channel.next = getNext(channel.current, b);
+    // A next value too deep is offered on the host cycle after the edge,
+    // from the registers, rather than computed across them on the edge's.
+    if (channel.eager && eagerDepth &&
+        mappedConeLevels(channel.next) > eagerDepth) {
+      channel.eager = false;
+      channel.next = {};
+    }
     LLVM_DEBUG({
       llvm::dbgs() << "foldsim-deps " << name << " " << channel.name.getValue()
                    << (channel.eager ? " eager" : "") << " <-";
@@ -4002,6 +4045,7 @@ void FAME5Pass::runOnOperation() {
                                        idleSlots,           pipelineDepth};
   threadOptions.memoryLoads = memoryLoads;
   threadOptions.readPortDepth = readPortDepth;
+  threadOptions.eagerDepth = eagerDepth;
   threadOptions.unreverseAddresses = unreverseAddresses;
   if (failed(Threader(model, threads, name, gate, slices, channelFields,
                       clockChannel, threadIndex, /*tickFromFirst=*/false,

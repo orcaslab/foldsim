@@ -231,6 +231,10 @@ def Compose : Pass<"foldsim-compose", "::mlir::ModuleOp"> {
            "Thread each model with its memories' deep registered-read "
            "addresses and enables computed partly a host cycle ahead, as "
            "`foldsim-fame5`'s `read-port-depth`">,
+    Option<"eagerDepth", "eager-depth", "unsigned", "0",
+           "Thread each model with only the outputs whose next value is at "
+           "most this many estimated logic levels deep fired eagerly, as "
+           "`foldsim-fame5`'s `eager-depth`">,
     Option<"memoryLoads", "memory-loads", "unsigned", "0",
            "Split a token memory of more than this many loads (bits read and "
            "written, times its depth in 32-entry LUTs) by bits into memories "
@@ -2267,6 +2271,14 @@ def FAME5 : Pass<"foldsim-fame5", "::mlir::ModuleOp"> {
            "read ahead): the port sees the same values on the same host "
            "cycles, and its own host cycle computes only the rest, from the "
            "inputs and other values it reads. 0 does not">,
+    Option<"eagerDepth", "eager-depth", "unsigned", "0",
+           "An output that depends on no input fires eagerly, with its next "
+           "value once its thread has finished, only if that value is at most "
+           "this many estimated logic levels deep (0: every such output): it "
+           "is computed from the registers' next values, the next-state logic "
+           "and the output's own in one path across a target register. A "
+           "deeper one is offered on the host cycle after the edge, from the "
+           "registers">,
     Option<"memoryLoads", "memory-loads", "unsigned", "0",
            "With `region-loads`: split a memory or thread state of more than "
            "this many loads (bits, times its depth in 32-entry LUTs) by bits "

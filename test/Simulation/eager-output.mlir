@@ -10,6 +10,12 @@
 // RUN: firtool --format=mlir %t/p/sim.mlir -o %t/p/sim.sv
 // RUN: %verilator --binary --timing -Wno-fatal --top-module tb -Mdir %t/p/obj %S/Inputs/tb_eager.sv %t/p/sim.sv > %t/p/build.log 2>&1
 // RUN: %t/p/obj/Vtb | FileCheck %s
+// Not fired eagerly (`eager-depth` below its next value's levels), `y` waits
+// for the host cycle after each edge: the tokens are the same.
+// RUN: mkdir -p %t/l && foldsim-opt %s --foldsim-fame5="module=M threads=1 clock-enable eager-depth=1" -o %t/l/sim.mlir
+// RUN: firtool --format=mlir %t/l/sim.mlir -o %t/l/sim.sv
+// RUN: %verilator --binary --timing -Wno-fatal --top-module tb -Mdir %t/l/obj %S/Inputs/tb_eager.sv %t/l/sim.sv > %t/l/build.log 2>&1
+// RUN: %t/l/obj/Vtb | FileCheck %s
 
 // `y` fires eagerly, ahead of `z`, which waits for `m`; both are `acc`. The
 // target clock does not tick on the first finish after reset, so `y`'s second

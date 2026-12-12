@@ -430,7 +430,7 @@ Exactly one of the next two passes runs. `--static` selects
   | `copies` | — | `<model>:<count>`: several threaded copies, each a contiguous range of instances. |
   | `nest`, `nest-skew`, `nest-control`, `nest-offsets` | off | Nested folding: a thread and its parent's are current together; `nest-control` is `local`, `wired` or `counters`. |
   | `domains` | false | Emit a tree of modules, one per class, nested as the class tree. |
-  | `region-loads`, `registered-state`, `commit-select`, `state-stages`, `staged-ram-writes`, `pipeline-multipliers`, `compact-staging`, `fold-pipelines`, `idle-slots`, `pipeline-depth`, `unreverse-addresses`, `read-port-depth`, `memory-loads` | — | Passed to the threading of each model; see [`foldsim-fame5`](#foldsim-fame5). |
+  | `region-loads`, `registered-state`, `commit-select`, `state-stages`, `staged-ram-writes`, `pipeline-multipliers`, `compact-staging`, `fold-pipelines`, `idle-slots`, `pipeline-depth`, `unreverse-addresses`, `read-port-depth`, `eager-depth`, `memory-loads` | — | Passed to the threading of each model; see [`foldsim-fame5`](#foldsim-fame5). |
   | `commit-enable`, `block-state-depth` | — | One-thread models commit by clock enable; deep thread state asks for block RAM. |
 
 - **Driver:** the driver options of the same names (`--schedule ready|in-turn`
@@ -765,6 +765,7 @@ check it matches, with and without stalls (for example
   | `pipeline-depth` | 0 | Split deep state cones over two host cycles. |
   | `unreverse-addresses` | false | Address `[0:N-1]` arrays by index rather than reversed. |
   | `read-port-depth` | 0 | Compute deep registered-read addresses partly a host cycle ahead. |
+  | `eager-depth` | 0 | Fire an output eagerly only if its next value (next-state logic and the output's own) is at most this many estimated levels deep. |
   | `memory-loads` | 0 | Split memories and thread state of more than this many loads by bits. |
 
 - **Tests:** `test/Transforms/fame5.mlir` and the other

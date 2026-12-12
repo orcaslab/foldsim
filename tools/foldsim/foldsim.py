@@ -3133,6 +3133,12 @@ def build_parser():
                     help='with --registered-state and --state-stages 2: split state cones '
                          'deeper than this many logic levels over two host cycles '
                          '(foldsim-fame5)')
+    ap.add_argument('--eager-depth', type=int, default=20,
+                    help='fire an output eagerly (its next value once its thread has '
+                         'finished) only if that value, the next-state logic and the '
+                         "output's own across a target register, is at most this many "
+                         'estimated logic levels deep (20, about 11 mapped LUT levels); '
+                         '0: every output that depends on no input (foldsim-fame5)')
     ap.add_argument('--memory-loads', type=int, default=0,
                     help='split token memories of more than this many loads by bits, '
                          'each piece with write registers of its own (foldsim-compose)')
@@ -5262,6 +5268,8 @@ def main():
         compose += ' idle-slots'
     if a.pipeline_depth:
         compose += f' pipeline-depth={a.pipeline_depth}'
+    if a.eager_depth:
+        compose += f' eager-depth={a.eager_depth}'
     if a.memory_loads:
         compose += f' memory-loads={a.memory_loads}'
     if a.channel_depth != 2:

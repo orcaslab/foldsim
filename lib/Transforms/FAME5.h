@@ -60,6 +60,12 @@ struct ThreadOptions {
   /// only part of a registered read's address or enable is computed a host
   /// cycle ahead and registered (0: never).
   unsigned readPortDepth = 0;
+  /// The estimated logic levels of an output's next value above which the
+  /// output does not fire eagerly (0: every output that may does). An eager
+  /// output's next value is the output computed from the registers' next
+  /// values: the next-state logic and the output's own, one path across a
+  /// target register.
+  unsigned eagerDepth = 0;
   /// Memories addressed by `x` rather than `~x` where every port takes
   /// `~x` (or a constant): rows reversed, which no port can tell.
   bool unreverseAddresses = false;

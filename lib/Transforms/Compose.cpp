@@ -2619,6 +2619,7 @@ void ComposePass::runOnOperation() {
                                        commitEnable};
   threadOptions.memoryLoads = memoryLoads;
   threadOptions.readPortDepth = readPortDepth;
+  threadOptions.eagerDepth = eagerDepth;
   threadOptions.unreverseAddresses = unreverseAddresses;
   if (channelDepth < 2 || !llvm::isPowerOf2_32(channelDepth)) {
     top.emitError("a channel's depth is a power of two, at least two");

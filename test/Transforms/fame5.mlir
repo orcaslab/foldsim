@@ -1,4 +1,12 @@
 // RUN: foldsim-opt %s --foldsim-fame5="module=Model threads=4" | FileCheck %s
+// RUN: foldsim-opt %s --foldsim-fame5="module=Model threads=4 eager-depth=3" | FileCheck %s --check-prefix=EAGER
+// RUN: foldsim-opt %s --foldsim-fame5="module=Model threads=4 eager-depth=2" | FileCheck %s --check-prefix=LATE
+
+// `y`'s next value, the register's next value, is an estimated 3 levels deep
+// (an 8-bit adder and the reset's mux): with `eager-depth` below that, `y` is
+// offered on the host cycle after the edge, from the register, like `z`.
+// EAGER: foldsim.eager_channels = ["y"]
+// LATE: foldsim.eager_channels = []
 
 // The clock gate the platform provides.
 // CHECK: hw.module.extern @ClockGate(in %I : !seq.clock, in %CE : i1, out O : !seq.clock)
