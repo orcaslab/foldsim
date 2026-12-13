@@ -35,7 +35,7 @@ the GPU foldsim folds.
 | `lib/Transforms` | the passes: `foldsim-extract-models`, `foldsim-fuse-models`, `foldsim-fame5`, `foldsim-compose`, `foldsim-fold-static`, ... |
 | `third_party/beacon` | Beacon: `beacon-map`, `beacon-estimate-timing` and `beacon-estimate-area` (logic levels and area before synthesis), its `beacon` driver and `beacon-opt` |
 | `tools/foldsim-opt` | runs them, with Beacon's passes and CIRCT's HW, Comb, Seq, SV and Synth passes |
-| `tools/foldsim` | the driver: design in, simulator out; `foldsim-lift`, plain-port boundaries for interface-port units; the fold-degree search, priced by `beacon-estimate-area` |
+| `tools/foldsim` | the driver: design in, simulator out; class discovery on the imported design (`foldsim_discover.py`); `foldsim-lift`, plain-port wrappers of named units; the fold-degree search, priced by `beacon-estimate-area` |
 | `shell/rtl` | the FPGA shell around a simulator: the control endpoint (target reset, start, register writes, busy), a memory endpoint per AXI4 port with its DRAM bank timing model, and the token plumbing |
 | `shell/include`, `shell/emul` | the shell's register map for a host runtime, and the shell simulated in-process with Verilator |
 | `shell/model` | the normative DRAM bank model the memory endpoint implements, in C++ |
@@ -69,8 +69,8 @@ sudo apt-get install -y git cmake ninja-build clang lld python3 ccache curl \
   `LINKER=gold` in step 3.
 - **Python:** 3.10 or newer for the `foldsim` driver. A TOML manifest is read
   with `tomllib` (3.11+) or, on 3.10 (Ubuntu 22.04), `tomli`
-  (`sudo apt-get install -y python3-tomli`). Some options need more packages: `foldsim-lift` needs
-  `pyslang`, and the state and SLR planners need `numpy` and `scipy`, plus
+  (`sudo apt-get install -y python3-tomli`). Some options need more packages: `foldsim-lift` (`--lift-unit`, a manifest's
+  `[lift]` units; discovery does not use it) needs `pyslang`, and the state and SLR planners need `numpy` and `scipy`, plus
   `mtkahypar` for the SLR split. The demo needs none of them.
 - **Verilator 5:** used by the `check-foldsim` simulation tests and the demo.
   Ubuntu 24.04 packages 5.020; the tests were run with 5.050. If the packaged

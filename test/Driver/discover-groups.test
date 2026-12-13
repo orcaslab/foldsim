@@ -1,0 +1,56 @@
+# Discovery's groups on the imported design (Inputs/discover/edge.sv), imported
+# as the driver imports it (foldsim-profile-covers{drop=true}, then
+# foldsim-moore-to-hw with hw-dedup): a module per group of instances of the
+# same logic, then foldsim_discover.py.
+#  - Probe: ID unused: one module.
+#  - Peeked: ID in a message and read by a hierarchical name from Edge, which
+#    the import resolves there: one module.
+#  - Checked: TAG only in an assertion's condition and message: one module.
+#  - Acted: LIMIT in an assertion's action, which assigns state: two modules
+#    (LIMIT 0 leaves no state), of one instance each: no class.
+#  - Branchy: NAME only reaches a module in a branch never elaborated: one.
+#  - Comb: no state: no class. Bidir: its inout port only read, an input.
+#  - Unpacked: an unpacked port, an array port: a class (no lift to fail).
+#  - Duo: two parameter sets of two instances each: a class per set.
+#  - --exclude Probe: no class of it.
+#  - --exclude Duo: SetA and SetB at each of their two sets become the classes.
+#  - Lanes: a 64-lane loop the import unrolls weighs 64 copies of its body:
+#    over --reuse-min 100 where Rolled, the body once, is not.
+#  - --split-min 1 cuts Acted's one instance with state into a
+#    class of its own; --split-parts 0 cuts none.
+# Imported without dropping prints (circt-verilog --ir-hw): Peeked's ID, read
+# by its message, becomes hw-dedup's dedup_const input, each instance passing
+# its own; the stats leave that debug input out of the module's inputs.
+# REQUIRES: profile
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/discover
+# RUN: circt-verilog --ir-moore --top=Edge --allow-hierarchical-const edge.sv -o %t/edge.moore 2> /dev/null
+# RUN: foldsim-opt %t/edge.moore -o %t/edge.mlir --pass-pipeline='builtin.module(foldsim-profile-covers{drop=true},foldsim-moore-to-hw{dedup=true},foldsim-discovery-stats{report=%t/stats.json})'
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d.json --reuse-min 1 \
+# RUN:   --split-min 100000 | FileCheck %s --check-prefix=ALL
+# RUN: FileCheck %s --check-prefix=JSON --input-file %t/d.json
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d2.json --reuse-min 1 \
+# RUN:   --split-min 100000 --exclude Probe | FileCheck %s --check-prefix=EXCL
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d3.json --reuse-min 1 \
+# RUN:   --split-min 100000 --exclude Duo | FileCheck %s --check-prefix=DUO
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d4.json --reuse-min 100 \
+# RUN:   --split-min 100000 | FileCheck %s --check-prefix=LANES
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d5.json --reuse-min 1 \
+# RUN:   --split-min 1 | FileCheck %s --check-prefix=SPLIT
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d6.json --reuse-min 1 \
+# RUN:   --split-min 1 --split-parts 0 | FileCheck %s --check-prefix=ALL
+# RUN: circt-verilog --ir-hw --top=Edge --allow-hierarchical-const edge.sv -o %t/prints.mlir 2> /dev/null
+# RUN: FileCheck %s --check-prefix=PRINTS --input-file %t/prints.mlir
+# RUN: foldsim-opt %t/prints.mlir -o /dev/null --pass-pipeline='builtin.module(foldsim-discovery-stats{report=%t/prints.json})'
+# RUN: FileCheck %s --check-prefix=PSTATS --input-file %t/prints.json
+# ALL: discover: 10 classes: Probe Peeked Checked Branchy Unpacked Bidir Duo Duo_{{[0-9]+}} Lanes Rolled
+# JSON-DAG: "module": "Acted_{{[0-9]+}}",
+# JSON-DAG: "module": "Comb",
+# JSON-NOT: "class": "Comb"
+# JSON-NOT: "class": "Acted
+# EXCL: discover: 9 classes: Peeked Checked Branchy Unpacked Bidir Duo Duo_{{[0-9]+}} Lanes Rolled
+# DUO: discover: 12 classes: Probe Peeked Checked Branchy Unpacked Bidir SetA SetB SetA_{{[0-9]+}} SetB_{{[0-9]+}} Lanes Rolled
+# LANES: discover: 1 classes: Lanes
+# SPLIT: discover: 11 classes: Probe Peeked Checked Acted_{{[0-9]+}} Branchy Unpacked Bidir Duo Duo_{{[0-9]+}} Lanes Rolled
+# PRINTS: hw.module private @Peeked({{.*}}in %dedup_const : i32
+# PSTATS: "Peeked": {
+# PSTATS: "ins": 2,

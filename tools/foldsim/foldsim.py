@@ -386,12 +386,15 @@ def signature(text, module):
     return ports
 
 
-def discover_classes(a, here, out):
-    """--discover: foldsim-lift --discover on --srcs into <out>/lift. Its
-    classes join those of the command line (which are kept: forced), nested
-    when one holds another, and its lifted source list becomes --srcs."""
+def lift_units(a, here, out):
+    """--lift-unit: the units given plain-port boundaries before the import
+    (foldsim-lift on --srcs, into <out>/lift, pyslang): its lifted source list
+    becomes --srcs. Discovery needs none (the import flattens interface ports
+    and hw-dedup merges what label parameters split); a unit's `port=`
+    promotion (a functional instance ID made an input, so its instances share
+    a class) is the lift's alone."""
     if not a.srcs:
-        sys.exit('foldsim: --discover needs --srcs (the list foldsim-lift elaborates)')
+        sys.exit('foldsim: --lift-unit needs --srcs (the list foldsim-lift elaborates)')
     lift = os.path.join(here, 'foldsim-lift')
     if not os.path.exists(lift):
         lift = os.path.join(here, 'flow', 'lift_boundaries.py')
@@ -399,24 +402,39 @@ def discover_classes(a, here, out):
     lift_dir = out('lift')
     if os.path.isdir(lift_dir):
         shutil.rmtree(lift_dir)
-    split = a.discover_split if a.discover_split is not None else bool(getattr(a, 'models_only', False))
-    cmd = [python, lift, '--srcs', a.srcs, '--top', a.top, '--out', lift_dir, '--discover']
-    cmd += [f'--exclude={d}' for d in a.discover_exclude] + [f'--unit={u}' for u in a.lift_unit]
-    if not split:
-        cmd += ['--split-parts', '0']
-    if a.discover_reuse_min:
-        cmd += ['--reuse-min', str(a.discover_reuse_min)]
+    cmd = [python, lift, '--srcs', a.srcs, '--top', a.top, '--out', lift_dir] + [f'--unit={u}' for u in a.lift_unit]
     if a.max_generate_steps:
         cmd += ['--max-generate-steps', str(a.max_generate_steps)]
     run(cmd)
-    disc = json.load(open(os.path.join(lift_dir, 'discovery.json')))
-    named = list(a.classes)
-    a.classes = list(dict.fromkeys(disc.get('classes', []) + named))
-    if disc.get('nest'):
-        a.nest = True
     a.srcs = os.path.join(lift_dir, 'srcs.f')
-    print(f"foldsim: discovered {len(disc.get('classes', []))} classes"
-          f"{', nested' if disc.get('nest') else ''} ({os.path.join(lift_dir, 'discovery.json')})", flush=True)
+
+
+def discover_classes(a, here, out, stats):
+    """--discover: the classes chosen from the imported design (its modules
+    deduplicated by hw-dedup: a module per group of instances of the same
+    logic) by foldsim_discover.py, from foldsim-discovery-stats' report.
+    They join those of the command line (forced: a name that is no module is
+    a definition, each of its modules a class), nested when one holds
+    another; <out>/discovery.json says why each group is or is not a class."""
+    sys.path.insert(0, here)
+    import foldsim_discover
+    split = a.discover_split if a.discover_split is not None else bool(getattr(a, 'models_only', False))
+    kw = {'exclude': a.discover_exclude, 'split_parts': a.discover_split_parts if split else 0}
+    if a.discover_reuse_min:
+        kw['reuse_min'] = a.discover_reuse_min
+    if a.discover_split_min:
+        kw['split_min'] = a.discover_split_min
+    path = out('discovery.json')
+    classes, nest, design = foldsim_discover.run(stats, a.top, path, **kw)
+    named = []
+    for c in a.classes:
+        named += ['+'.join(design.modules_of(m)[0] if design.modules_of(m) else m for m in c.split('+'))] \
+            if '+' in c else (design.modules_of(c) or [c])
+    a.classes = list(dict.fromkeys(classes + named))
+    if nest:
+        a.nest = True
+    print(f"foldsim: discovered {len(classes)} classes{', nested' if nest else ''}"
+          f"{': ' + ' '.join(classes) if classes else ''} ({path})", flush=True)
 
 
 def read_srcs(path, defines, incdirs, files, base=None, seen=()):
@@ -3162,23 +3180,30 @@ def build_parser():
                          'match below it; `nest:GLOB` a class whose own instances are searched too '
                          '(a class holding classes). A class `A+B` may name them')
     ap.add_argument('--discover', action='store_true',
-                    help='the classes and the units to lift found in the design itself (foldsim-lift --discover '
-                         'on --srcs, into <out>/lift): its classes, nested when one holds another, are folded with '
-                         'those named on the command line, and the lifted sources are the ones imported; '
-                         '<out>/lift/discovery.json says why each group is or is not a class')
+                    help='the classes found in the design itself: the import merges modules equal up to the '
+                         'constants only prints and assertions read (hw-dedup), each module is a group of '
+                         'instances, and foldsim_discover.py chooses the classes among them '
+                         '(foldsim-discovery-stats: sizes, state, boundaries); they are folded with those named '
+                         'on the command line (a name that is no module: each module of that definition), '
+                         'nested when one holds another; <out>/discovery.json says why each group is or is '
+                         'not a class')
     ap.add_argument('--discover-exclude', action='append', default=[], metavar='DEFINITION',
-                    help='with --discover: never a class of this definition (repeatable)')
-    ap.add_argument('--discover-reuse-min', type=int, default=0, metavar='NODES',
-                    help="with --discover: a shared class's least weight, foldsim-lift's --reuse-min "
-                         '(default: its own)')
+                    help='with --discover: never a class of this definition (or module; repeatable)')
+    ap.add_argument('--discover-reuse-min', type=int, default=0, metavar='OPS',
+                    help="with --discover: a shared class's least size (ops; default foldsim_discover.py's)")
     ap.add_argument('--discover-split', action=argparse.BooleanOptionalAction, default=None,
                     help='with --discover: also cut a unit too large for one compile into classes of one '
                          'instance (default: with --models-only, where they compile in parallel; a folded '
                          'image gains nothing from a class of one instance)')
+    ap.add_argument('--discover-split-parts', type=int, default=16, metavar='N',
+                    help='with --discover: a unit\'s bound, 1/N of the design (default 16; 0: no split classes)')
+    ap.add_argument('--discover-split-min', type=int, default=0, metavar='OPS',
+                    help="with --discover: the bound's floor (ops; default foldsim_discover.py's)")
     ap.add_argument('--lift-unit', action='append', default=[], metavar='U[:drop=P,...][;port=P,...][;sets]',
-                    help="with --discover: unit U's lift options in place of those discovery finds (repeatable)")
+                    help='unit U given plain-port boundaries before the import (foldsim-lift, pyslang; '
+                         'repeatable): for a `port=` promotion, which nothing else makes; discovery needs none')
     ap.add_argument('--lift-python', default='', metavar='PYTHON',
-                    help='with --discover: a Python with pyslang for foldsim-lift (default FOLDSIM_LIFT_PYTHON, '
+                    help='with --lift-unit: a Python with pyslang for foldsim-lift (default FOLDSIM_LIFT_PYTHON, '
                          'else LIFT_PYTHON, else this one)')
     ap.add_argument('--class-auto', default='', metavar='N[:OPS[:deep]]',
                     help='the level\'s replicated instances as classes: each group of at least N instances '
@@ -4929,8 +4954,8 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     out = lambda f: os.path.join(a.out, f)
 
-    if a.discover:
-        discover_classes(a, here, out)
+    if a.lift_unit:
+        lift_units(a, here, out)
     defines, incdirs, files = [], [], []
     if a.srcs:
         read_srcs(a.srcs, defines, incdirs, files)
@@ -4953,9 +4978,16 @@ def main():
             files = foldsim_events.inject(files, foldsim_events.read(a.events), out('events_src'))
     design = out('design.mlir')
     # hw-dedup (a CIRCT whose import ends with it): modules equal up to the
-    # constants only prints and assertions read merged into one. Off here: a
-    # class is named by its module, which a merge would rename.
-    dedup = False
+    # constants only prints and assertions read merged into one, each a
+    # group discovery chooses from. Only with --discover: a class named by
+    # its module keeps its module otherwise. Not with --profile-prints,
+    # whose records keep each instance's message (a merged module would
+    # take its messages as string inputs, which the fold does not thread).
+    dedup = a.discover and not getattr(a, 'profile_prints', False)
+    stats = out('discovery_stats.json')
+    stats_pass = f',foldsim-discovery-stats{{report={stats}}}' if a.discover else ''
+    if os.path.exists(stats):
+        os.remove(stats)  # (an earlier build's)
 
     def import_dedup_flag():
         """circt-verilog's --dedup as the import wants it; none from a
@@ -4993,7 +5025,7 @@ def main():
         import_design(True)
         run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
              'foldsim-profile-covers{drop=true},'
-             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}})', '-o', design])
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}}{stats_pass})', '-o', design])
         os.remove(design + '.moore')
         two_step = True
     elif not two_step:
@@ -5008,7 +5040,7 @@ def main():
             import_design(True)
             run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
                  'foldsim-profile-covers{drop=true},'
-                 f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}}})', '-o', design])
+                 f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}}}{stats_pass})', '-o', design])
             os.remove(design + '.moore')
             two_step = True
         else:
@@ -5030,7 +5062,7 @@ def main():
             os.remove(out('profile_prints.json'))  # (an earlier build's)
         run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
              f'foldsim-profile-covers{{width={width}{prints}}},'
-             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}},'
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}}{stats_pass},'
              f'foldsim-profile-events-import{{report={out("profile_taps.json")}}})', '-o', design])
         os.remove(design + '.moore')
     if two_step:
@@ -5039,6 +5071,14 @@ def main():
         if text.endswith('\n\n'):
             with open(design, 'w') as f:
                 f.write(text.rstrip('\n') + '\n')
+
+    if a.discover:
+        # (The one-step import has no pass of foldsim's in it: the report from the design as written, without
+        # the definitions' source locations, which the module names then stand for.)
+        if not os.path.exists(stats):
+            run([foldsim_opt, design, f'--pass-pipeline=builtin.module(foldsim-discovery-stats{{report={stats}}})',
+                 '-o', os.devnull])
+        discover_classes(a, here, out, stats)
 
     # A module declared a black box (a core the synthesis flow provides) stays
     # an instance through flattening; foldsim-fame5 folds it by its contract.

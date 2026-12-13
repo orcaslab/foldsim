@@ -1,26 +1,34 @@
-# foldsim --discover: the driver runs foldsim-lift --discover on --srcs into
-# <out>/lift, folds the classes it finds (nested when one holds another) and
-# imports the lifted sources; no class is named on the command line.
-#  - Inputs/class-at: Pair x2 holds Leaf at two parameter sets (8 x4, 4 x2):
-#    Pair and Leaf__lift_s0 are the classes, nested.
-#  - --discover-exclude Pair: the two Leaf sets are the classes, not nested.
+# foldsim --discover: the import merges the modules equal up to debug
+# constants (hw-dedup), foldsim-discovery-stats reports each module and
+# foldsim_discover.py picks the classes among them, nested when one holds
+# another; no class is named on the command line, and nothing is lifted.
+#  - Inputs/class-at: Pair x2 holds Leaf at two parameter sets (8 x4, 4 x2),
+#    two modules: Pair and Leaf (W=8) are the classes, nested.
+#  - --discover-exclude Pair: the two Leaf modules are the classes, not nested.
 #  - Without --discover-split (and without --models-only) no class of one
-#    instance is cut: the lift gets --split-parts 0.
-# REQUIRES: pyslang
+#    instance is cut.
+#  - A class named on the command line by its definition stands for each of
+#    its modules (here both Leaf sets, forced beside the discovered Pair).
 # RUN: rm -rf %t && cd %S/Inputs/class-at
-# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --discover --discover-reuse-min 1 \
-# RUN:   --lift-python %lift_python 2>&1 | FileCheck %s --check-prefix=NEST
-# RUN: FileCheck %s --check-prefix=JSON --input-file %t/nest/lift/discovery.json
-# RUN: foldsim --srcs top.f --top Top --out %t/excl --discover --discover-reuse-min 1 --discover-exclude Pair \
-# RUN:   --lift-python %lift_python 2>&1 | FileCheck %s --check-prefix=EXCL
-# NEST: --discover --split-parts 0 --reuse-min 1
-# NEST: foldsim: discovered 2 classes, nested
-# NEST: foldsim: Leaf__lift_s0 x4, Pair_model x2, Top_model x1
+# RUN: foldsim --srcs top.f --top Top --out %t/nest --static --discover --discover-reuse-min 1 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NEST
+# RUN: FileCheck %s --check-prefix=JSON --input-file %t/nest/discovery.json
+# RUN: FileCheck %s --check-prefix=STATS --input-file %t/nest/discovery_stats.json
+# RUN: foldsim --srcs top.f --top Top --out %t/excl --discover --discover-reuse-min 1 --discover-exclude Pair 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=EXCL
+# RUN: foldsim --srcs top.f --top Top --out %t/forced --discover --discover-reuse-min 1000 Pair Leaf 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=FORCED
+# RUN: not ls %t/nest/lift
+# NEST: foldsim: discovered 2 classes, nested: Pair Leaf (
+# NEST: foldsim: Leaf x4, Pair_model x2, Top_model x1
 # JSON: "classes": [
 # JSON-NEXT: "Pair",
-# JSON-NEXT: "Leaf__lift_s0"
+# JSON-NEXT: "Leaf"
 # JSON-NEXT: ],
 # JSON-NEXT: "nest": true,
-# EXCL: --discover --exclude=Pair --split-parts 0 --reuse-min 1
-# EXCL: foldsim: discovered 2 classes (
-# EXCL: foldsim: Leaf__lift_s0 x4, Leaf__lift_l2 x2, Top_model x1
+# STATS-DAG: "Leaf": {
+# STATS-DAG: "Leaf_{{[0-9]+}}": {
+# EXCL: foldsim: discovered 2 classes: Leaf Leaf_{{[0-9]+}} (
+# EXCL: foldsim: Leaf x4, Leaf_{{[0-9]+}} x2, Top_model x1
+# FORCED: foldsim: discovered 0 classes (
+# FORCED: foldsim: Leaf x4, Leaf_{{[0-9]+}} x2, Pair_model x2, Top_model x1

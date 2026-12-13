@@ -2308,6 +2308,28 @@ def BlackBoxes : Pass<"foldsim-black-boxes", "::mlir::ModuleOp"> {
   let dependentDialects = ["circt::hw::HWDialect"];
 }
 
+def DiscoveryStats : Pass<"foldsim-discovery-stats", "::mlir::ModuleOp"> {
+  let summary = "What class discovery chooses from, per module (JSON)";
+  let description = [{
+    Run by the driver's --discover on the import (its modules deduplicated
+    by hw-dedup: a module per group of instances of the same logic), it
+    writes per `hw.module` (and `hw.module.extern`) what
+    foldsim_discover.py chooses the classes from: `insts` (instance name,
+    module), `ops` (its own ops, its instances one each; `consts` of them
+    constants), `dpi` (the DPI calls of its combinational logic:
+    `sim.func.dpi.call` without a clock), `state` (a register, a memory, a
+    clocked call or LLHD left of its own), `ins` and `outs` (ports; hw-dedup's `dedup_const*` debug
+    inputs left out), `mealy` (outputs that follow an input in the same
+    cycle, through its instances' summaries; a memory read of latency 0
+    follows its address), `inout`, `public`, `extern` and `loc` (the
+    definition's source location, where the IR has it). The IR is unchanged.
+  }];
+  let options = [
+    Option<"reportPath", "report", "std::string", "",
+           "Where to write the JSON">,
+  ];
+}
+
 def Sort : Pass<"foldsim-sort"> {
   let summary = "Sort graph regions topologically, in linear time";
   let description = [{

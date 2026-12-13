@@ -1,5 +1,6 @@
 add_mlir_library(FoldsimTransforms
   BlackBoxes.cpp
+  DiscoveryStats.cpp
   ProfileEvents.cpp
   ProfileStructural.cpp
   Compose.cpp

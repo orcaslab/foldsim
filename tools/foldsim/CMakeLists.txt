@@ -37,6 +37,9 @@ if(FOLDSIM_PROFILE)
   install(PROGRAMS foldsim_trace.py DESTINATION bin)
 endif()
 configure_file(foldsim_storage.py ${CMAKE_BINARY_DIR}/bin/foldsim_storage.py COPYONLY)
+# Class discovery on the imported design (--discover): the classes from foldsim-discovery-stats' report.
+configure_file(foldsim_discover.py ${CMAKE_BINARY_DIR}/bin/foldsim_discover.py COPYONLY)
+install(PROGRAMS foldsim_discover.py DESTINATION bin)
 # Target manifests: a design's whole recipe in one file (--manifest).
 configure_file(foldsim_manifest.py ${CMAKE_BINARY_DIR}/bin/foldsim_manifest.py COPYONLY)
 install(PROGRAMS foldsim_manifest.py DESTINATION bin)
@@ -173,9 +176,10 @@ configure_file(foldsim_kv260.json ${CMAKE_BINARY_DIR}/bin/foldsim_kv260.json COP
 install(FILES foldsim_kv260.json DESTINATION bin)
 configure_file(foldsim_v80_asl9_slr.json ${CMAKE_BINARY_DIR}/bin/foldsim_v80_asl9_slr.json COPYONLY)
 install(FILES foldsim_v80_asl9_slr.json DESTINATION bin)
-# Interface boundary lifting: plain-port wrappers that let interface-port units
-# be classes, on a rewritten copy of the sources (needs pyslang). foldsim-lift is
-# the flow's own lift (flow/lift_boundaries.py), under the name a Makefile calls.
+# Interface boundary lifting: plain-port wrappers of named units, on a rewritten
+# copy of the sources (needs pyslang; --lift-unit, a manifest's [lift] units).
+# Discovery needs none. foldsim-lift is the flow's own lift
+# (flow/lift_boundaries.py), under the name a Makefile calls.
 configure_file(flow/lift_boundaries.py ${CMAKE_BINARY_DIR}/bin/foldsim-lift COPYONLY)
 install(PROGRAMS flow/lift_boundaries.py DESTINATION bin RENAME foldsim-lift)
 # The gate checks beside the tools: the LUT-RAM write-enable control sets of a netlist per SLR group, with

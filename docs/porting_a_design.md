@@ -170,15 +170,19 @@ black boxes (their option text in `include/foldsim/Passes.td`).
 ### Interface ports
 
 A class must have plain ports: the compiler threads and wires it port by
-port. A unit with SystemVerilog interface ports gets a plain-port wrapper
-from `foldsim-lift` (`tools/foldsim/flow/lift_boundaries.py`, needs `pyslang`). It
-rewrites a copy of the sources and leaves the RTL unchanged:
+port. The import (circt-verilog) flattens a module's SystemVerilog interface
+ports into plain ports, one per signal, so a unit with interface ports is a
+class as it is: `foldsim --discover` finds such classes with no lift.
+
+`foldsim-lift` (`tools/foldsim/flow/lift_boundaries.py`, needs `pyslang`)
+writes plain-port wrappers into a copy of the sources instead, leaving the
+RTL unchanged, for the cases discovery does not cover:
 
 - every elaborated instance of the unit must have the same parameter values,
   except the ones listed as droppable (`:drop=P1,P2`);
 - a wrapper `U__lift` gets one plain port per interface signal;
 - a parameter that is a functional instance ID can become a 32-bit input port
-  (`;port=P`);
+  (`;port=P`): its instances then share a class, which nothing else makes;
 - a unit whose instances use several real parameter sets gets one wrapper per
   set (`;sets`).
 
@@ -190,19 +194,13 @@ foldsim-lift --srcs <srcs.f> --top <top> --out <dir>
              [--max-generate-steps N]
 ```
 
-With `--discover`, `foldsim-lift` picks the classes and the units to lift
-itself, from the elaborated hierarchy, and writes them to
-`<out>/discovery.json` (`classes`, `nest`, `units`, and every group it
-weighed): groups of instances with the same parameters but for labels
-(parameters only messages, assertions or other labels read), each class
-compiled once (with the
-thresholds `--reuse-min`, `--split-parts`, `--split-min`). `--unit` then sets a
-unit's options in place of the discovered ones, and `--exclude D` keeps a
-definition from being a class.
-
-`foldsim --discover` runs this from the driver and folds what it finds, so
-a design needs no class or lift list ([driver_reference.md](driver_reference.md)).
-A design that changes often should use it: the classes follow the RTL.
+`foldsim --lift-unit U[...]` runs it before the import. Discovery
+(`foldsim --discover`) needs none: the import merges
+the modules that differ only in labels (parameters only messages and
+assertions read, `hw-dedup`), and each remaining module is a group of
+instances of the same logic, so a design needs no class or lift list
+([driver_reference.md](driver_reference.md)). A design that changes often
+should use it: the classes follow the RTL.
 
 In a manifest, the units go in `[lift] units`, and
 `tools/foldsim/foldsim_flow.py lift` runs `tools/foldsim/flow/lift_boundaries.py` on them
@@ -219,8 +217,10 @@ simulates all of them. Rules of thumb, each tied to what the code does:
 - **Same parameters.** The importer specializes a module per parameter set.
   `--class-at` makes one class module per parameter set (`TAG` or
   `TAG_<k>`, `class_at` in `tools/foldsim/foldsim.py`), and `foldsim-lift`
-  needs equal parameters or `;sets`. Instances that differ only in an ID
-  parameter fold best when that parameter becomes a port.
+  needs equal parameters or `;sets`. With `--discover` the import merges the
+  parameter sets that differ only in labels. Instances that differ in an ID
+  parameter that changes their logic fold best when that parameter becomes a
+  port.
 - **Big units first.** The frame is set by the deepest copy: a class of `n`
   instances in one copy needs at least `n` slots. Units with many
   instances and much logic save the most area. `--class-auto N[:OPS]` lists

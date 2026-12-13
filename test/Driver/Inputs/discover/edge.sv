@@ -1,12 +1,13 @@
-// discover-lift.test's design: the cases where a parameter that differs
-// between instances is, or is not, a label, and the groups discovery leaves
-// alone.
+// discover-groups.test's design: the cases where a parameter that differs
+// between instances does, or does not, split their module (hw-dedup merges
+// the modules equal up to constants only prints and assertions read), and
+// the groups discovery leaves alone.
 module Probe #(parameter int ID = 0) (input logic clk, input logic [7:0] in, output logic [7:0] out);
   always_ff @(posedge clk) out <= in + 8'd1;
 endmodule
 
-// ID is only in messages here, but Peek reads it by a hierarchical name:
-// not a label.
+// ID is only in messages here; Edge reads it by a hierarchical name, which
+// the import resolves to a constant there: the two modules merge.
 module Peeked #(parameter int ID = 0) (input logic clk, input logic [7:0] in, output logic [7:0] out);
   always_ff @(posedge clk) begin
     out <= in ^ 8'h3c;
@@ -14,7 +15,8 @@ module Peeked #(parameter int ID = 0) (input logic clk, input logic [7:0] in, ou
   end
 endmodule
 
-// TAG is used only in an assertion's condition and its message: a label.
+// TAG is used only in an assertion's condition and its message: with the
+// assertions dropped (the driver's import), the two modules merge.
 module Checked #(parameter int TAG = 0) (input logic clk, input logic [7:0] in, output logic [7:0] out);
   always_ff @(posedge clk) begin
     out <= in - 8'd1;
@@ -22,13 +24,14 @@ module Checked #(parameter int TAG = 0) (input logic clk, input logic [7:0] in, 
   end
 endmodule
 
-// LIMIT is in an assertion's action, which assigns state: not a label.
+// LIMIT is in an assertion's action, which assigns state: two modules (at
+// LIMIT 0 the register never changes and folds away: no state).
 module Acted #(parameter int LIMIT = 0) (input logic clk, input logic [7:0] in, output logic [7:0] fails);
   always_ff @(posedge clk) assert (in != 8'hee) else fails <= fails + 8'(LIMIT);
 endmodule
 
 // MODE selects a generate branch; in the branch this design never takes,
-// it is passed to a module the design never elaborates: still a label.
+// NAME is passed to a module the design never elaborates: one module.
 module Branchy #(parameter int MODE = 0, parameter string NAME = "") (
   input logic clk, input logic [7:0] in, output logic [7:0] out);
   if (MODE == 1) begin : g_other
@@ -47,12 +50,14 @@ module Comb #(parameter int ID = 0) (input logic [7:0] in, output logic [7:0] ou
   assign out = {in[3:0], in[7:4]} ^ 8'h5a;
 endmodule
 
-// An unpacked port: the lift cannot rewrite it, so its group is skipped.
+// An unpacked port: the import keeps it an array port; a class like any other.
 module Unpacked #(parameter int ID = 0) (input logic clk, input logic [7:0] in [2], output logic [7:0] out);
   always_ff @(posedge clk) out <= in[0] + in[1];
 endmodule
 
-// An inout port: never a class.
+// An inout port: the import resolves the bus in the parent and leaves Bidir
+// a plain input (an inout port left on a module, hw.inout or an LLHD
+// reference, is never a class).
 module Bidir (input logic clk, inout wire [7:0] bus, output logic [7:0] out);
   always_ff @(posedge clk) out <= bus;
 endmodule
@@ -79,9 +84,9 @@ module Duo #(parameter int W = 4) (input logic clk, input logic [7:0] in, output
   assign out = a ^ b;
 endmodule
 
-// Lanes: a lane loop in an always process. Elaboration keeps the loop
-// rolled; the backend's logic has one copy of its body per lane, and so does
-// the size discovery weighs (Rolled: the same body once, no loop).
+// Lanes: a lane loop in an always process. The import unrolls it: the
+// backend's logic, and the size discovery weighs, has one copy of its body
+// per lane (Rolled: the same body once, no loop).
 module Lanes #(parameter int N = 64) (input logic clk, input logic [7:0] in, output logic [7:0] out);
   logic [N-1:0][7:0] r;
   always_ff @(posedge clk) begin

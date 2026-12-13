@@ -85,21 +85,26 @@ You name classes in four ways. They can be combined.
 | A module name, positional | `Unit` | every instance of module `Unit` is a class instance | `main` |
 | A fused pair, positional | `A+B` | two modules with the same parent, instances paired and simulated as one model | `foldsim-fuse-models`, `lib/Transforms/FuseModels.cpp` |
 | An instance-path glob | `--class-at TAG@GLOB` | instances whose path (names joined by `.`) matches `GLOB` become a class named `TAG` (or `TAG_<k>`, one per parameter set) | `class_at` in `tools/foldsim/foldsim.py` |
-| Discovered | `--discover` | `foldsim-lift --discover` runs on `--srcs` into `<out>/lift`: the classes it finds join those named, nested when one holds another, and the lifted sources are imported ([porting_a_design.md](porting_a_design.md)) | `discover_classes` in `tools/foldsim/foldsim.py` |
+| Discovered | `--discover` | the import merges the modules equal up to debug constants (`hw-dedup`), `foldsim-discovery-stats` reports each module's instances, size, state and boundary, and `foldsim_discover.py` picks the classes; they join those named (a name that is no module: every module of that definition), nested when one holds another | `discover_classes` in `tools/foldsim/foldsim.py`, `tools/foldsim/foldsim_discover.py`, `lib/Transforms/DiscoveryStats.cpp` |
 | Automatic | `--class-auto N[:OPS[:deep]]` | each group of at least `N` instances a generate loop makes of one module (at least `OPS` operations, default 40) becomes a class `autoK` | `class_auto` in `tools/foldsim/foldsim.py` |
 
 `--discover` takes these options:
 
 | Option | Effect |
 |---|---|
-| `--discover-exclude D` | never a class of definition `D` (repeatable; `foldsim-lift --exclude`) |
-| `--discover-reuse-min NODES` | a shared class's least weight (`foldsim-lift --reuse-min`; default its own) |
-| `--discover-split` / `--no-discover-split` | also cut a unit too large for one compile into classes of one instance (default: only with `--models-only`, where they compile in parallel; a folded image gains nothing from a class of one instance, so otherwise the lift gets `--split-parts 0`) |
-| `--lift-unit U[...]` | unit `U`'s lift options in place of the discovered ones (`foldsim-lift --unit`) |
-| `--lift-python PYTHON` | a Python with pyslang for `foldsim-lift` (default `FOLDSIM_LIFT_PYTHON`, else `LIFT_PYTHON`, else the driver's) |
+| `--discover-exclude D` | never a class of definition (or module) `D` (repeatable) |
+| `--discover-reuse-min OPS` | a shared class's least size in ops (default `foldsim_discover.py`'s) |
+| `--discover-split` / `--no-discover-split` | also cut a unit too large for one compile into classes of one instance (default: only with `--models-only`, where they compile in parallel; a folded image gains nothing from a class of one instance) |
+| `--discover-split-parts N`, `--discover-split-min OPS` | the split classes' bound (`1/N` of the design, at least `OPS`); the largest unit over it is cut most evenly |
 
-`<out>/lift/discovery.json` says why each group of instances is or is not a
-class. A manifest's `[lift]` and class list remain an optional override.
+`<out>/discovery.json` says why each group of instances is or is not a
+class. A manifest's class list remains an optional override.
+
+`--lift-unit U[:drop=P,...][;port=P,...][;sets]` gives unit `U` plain-port
+boundaries before the import (`foldsim-lift` into `<out>/lift`, pyslang;
+`--lift-python PYTHON`, default `FOLDSIM_LIFT_PYTHON`, else `LIFT_PYTHON`,
+else the driver's). Discovery needs no lift; `port=` (a functional instance ID
+made an input, so the instances share a class) is the lift's alone.
 
 Rules the driver enforces (messages from `main`):
 
@@ -132,10 +137,11 @@ that holds class instances into a netlist, innermost first
 nested classes so that a thread and its parent's thread are current together.
 See [architecture.md](architecture.md) on hierarchical folding.
 
-Interface ports. A class must have plain ports. A unit with SystemVerilog
-interface ports is lifted first with `foldsim-lift`
-(`tools/foldsim/flow/lift_boundaries.py`); see
-[porting_a_design.md](porting_a_design.md#interface-ports).
+Interface ports. A class must have plain ports. The import flattens a
+module's SystemVerilog interface ports into plain ports, one per signal, so
+any module can be a class. `foldsim-lift`
+(`tools/foldsim/flow/lift_boundaries.py`) writes plain-port wrappers into the
+sources themselves; see [porting_a_design.md](porting_a_design.md#interface-ports).
 
 ## Copies
 
