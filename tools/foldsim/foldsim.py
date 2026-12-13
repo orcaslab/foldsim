@@ -4989,9 +4989,17 @@ def main():
     if os.path.exists(stats):
         os.remove(stats)  # (an earlier build's)
 
+    def import_dedup_flag():
+        """circt-verilog's --dedup as the import wants it: it also governs the import's own merging of
+        instance bodies, which --ir-moore performs as well (hw-dedup itself is foldsim-moore-to-hw's
+        dedup). None from a circt-verilog without the option, whose import never merges."""
+        r = subprocess.run([tool('circt-verilog'), '--help-hidden'], capture_output=True, text=True)
+        return [f'--dedup={"true" if dedup else "false"}'] if '--dedup' in r.stdout else []
+
     def import_design(debuginfo=False):
         """circt-verilog --ir-moore into <out>/design.mlir.moore (foldsim-moore-to-hw lowers it)."""
-        run([tool('circt-verilog'), '--ir-moore', f'--top={a.top}', '--allow-use-before-declare',
+        run([tool('circt-verilog'), '--ir-moore', f'--top={a.top}', *import_dedup_flag(),
+             '--allow-use-before-declare',
              # (The events' cover labels: read at their source locations.)
              *(['--mlir-print-debuginfo'] if debuginfo else []),
              '--allow-hierarchical-const', '--ignore-uninstantiated-modules', '--detect-memories',
