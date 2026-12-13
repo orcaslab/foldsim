@@ -1,0 +1,15 @@
+# foldsim --discover counts a module's boundary by its ports as written
+# (foldsim-moore-to-hw{sv-ports} on the Moore IR), in a foldsim built with or
+# without FOLDSIM_PROFILE: without it, the design is imported in the same two
+# steps (without the covers pass), not in one, whose lowered ports would
+# count Unit's interface read-back b_ready_in as a fourth input.
+# RUN: rm -rf %t && cd %S/Inputs/discover_svports
+# RUN: foldsim --srcs top.f --top Top --out %t --static --models-only --discover --discover-reuse-min 1 2>&1 | FileCheck %s
+# RUN: FileCheck %s --check-prefix=STATS --input-file %t/discovery_stats.json
+# RUN: FileCheck %s --check-prefix=IMPORT --input-file %t/design.mlir
+# CHECK: foldsim: discovered 1 classes: Unit (
+# STATS:      "Unit": {
+# STATS:        "ins": 3,
+# STATS:        "mealy": 1,
+# STATS:        "outs": 3,
+# IMPORT: hw.module private @Unit({{.*}}in %b_ready_in : i1{{.*}}out b_ready : i1)

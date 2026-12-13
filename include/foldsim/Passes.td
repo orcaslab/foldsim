@@ -3104,33 +3104,36 @@ def ProfileCovers : Pass<"foldsim-profile-covers", "::mlir::ModuleOp"> {
     from being lowered at all), which foldsim-profile-events names an `acc`
     observer. The label is read from the source at the cover's location
     (`cover_l<line>` without one). A cover in a procedure with another event
-    (an asynchronous reset) or a negedge is refused by name.
+    (an asynchronous reset) or a negedge is refused by name. drop=true (the
+    driver's import without --profile) is in every build: a foldsim without
+    FOLDSIM_PROFILE folds a design with covers, asserts and prints as one
+    with it does.
   }];
   let options = [
     Option<"width", "width", "unsigned", "16", "The counters' bits">,
     Option<"drop", "drop", "bool", "false",
-           "Erase every cover (immediate, deferred, property) instead: a build "
-           "without --profile, whose covers have no effect on the target">,
+           "Erase every cover (immediate, deferred, property), assert, assume "
+           "and print instead: a build without --profile, whose covers have "
+           "no effect on the target (in every build)">,
     Option<"prints", "prints", "bool", "false",
            "C9: each $display / $write / $fwrite in a clocked procedure a "
            "print record (a trace record; --profile-prints); else dropped">,
     Option<"printsReport", "prints-report", "std::string", "",
            "profile_prints.json: each print record's message for the host">,
   ];
-  // (The Moore dialect: declared by the pass itself, built only with
-  // FOLDSIM_PROFILE.)
+  // (The Moore dialect: declared by the pass itself.)
 }
 
 def MooreToHW : Pass<"foldsim-moore-to-hw", "::mlir::ModuleOp"> {
-  let summary = "circt-verilog's lowering from --ir-moore to --ir-hw "
-                "(FOLDSIM_PROFILE)";
+  let summary = "circt-verilog's lowering from --ir-moore to --ir-hw";
   let description = [{
     The pipelines circt-verilog runs after --ir-moore
     (populateMooreToCorePipeline, populateLlhdToCorePipeline) with the
     options the driver gives circt-verilog, so that an import in two steps
     with a Moore pass between is the import in one with that pass. hw-dedup,
     which a newer CIRCT runs at the end of populateLlhdToCorePipeline by
-    default, runs only with dedup=true.
+    default, runs only with dedup=true. In every build (discovery's sv-ports
+    needs the Moore IR); parts-report is FOLDSIM_PROFILE's.
   }];
   let options = [
     Option<"detectMemories", "detect-memories", "bool", "true",
@@ -3155,7 +3158,8 @@ def MooreToHW : Pass<"foldsim-moore-to-hw", "::mlir::ModuleOp"> {
            "signal (an `always` block per bit or element of a vector) is "
            "named `<signal>__part<lsb>`, not `<signal>` which its other parts "
            "share, and where it is in the signal is written here (JSON: per "
-           "module, per register: signal, lsb, bits, signal_bits)">,
+           "module, per register: signal, lsb, bits, signal_bits). "
+           "FOLDSIM_PROFILE's">,
   ];
 }
 

@@ -59,14 +59,13 @@ add_mlir_library(FoldsimTransforms
   MLIRTransforms
 )
 
-# FOLDSIM_PROFILE (foldsim-profile-events-import): what circt-verilog makes of
-# covers, asserts and prints.
-if(FOLDSIM_PROFILE)
-  target_link_libraries(FoldsimTransforms PUBLIC
-    CIRCTLLHD CIRCTLTL CIRCTSim CIRCTVerif MLIRControlFlowDialect
-    # (foldsim-profile-covers, foldsim-moore-to-hw: circt-verilog's lowering.)
-    CIRCTImportVerilog CIRCTMoore CIRCTMooreToCore CIRCTMooreTransforms
-    CIRCTLLHDTransforms CIRCTDebug CIRCTTransforms MLIRArithDialect
-    MLIRFuncDialect MLIRFuncInlinerExtension MLIRLLVMDialect
-    MLIRLLVMIRTransforms MLIRSCFDialect MLIRUBDialect)
-endif()
+# foldsim-moore-to-hw (every build: the import in two steps, discovery's
+# sv-ports) runs circt-verilog's lowering; FOLDSIM_PROFILE's passes
+# (foldsim-profile-covers, foldsim-profile-events-import) read what it makes
+# of covers, asserts and prints.
+target_link_libraries(FoldsimTransforms PUBLIC
+  CIRCTLLHD CIRCTLTL CIRCTSim CIRCTVerif MLIRControlFlowDialect
+  CIRCTImportVerilog CIRCTMoore CIRCTMooreToCore CIRCTMooreTransforms
+  CIRCTLLHDTransforms CIRCTDebug CIRCTTransforms MLIRArithDialect
+  MLIRFuncDialect MLIRFuncInlinerExtension MLIRLLVMDialect
+  MLIRLLVMIRTransforms MLIRSCFDialect MLIRUBDialect)

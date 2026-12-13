@@ -84,6 +84,122 @@ namespace foldsim {
 using namespace mlir;
 using namespace circt;
 
+/// foldsim-profile-covers{drop}, in every build: covers, asserts, assumes,
+/// $display and the severity tasks erased in Moore IR, so the design folds as
+/// it would without them (verification only: what they read is dead logic
+/// the lowering and foldsim-remove-dead-state take away). C9: an $error's
+/// message is a print (the branch to it is left empty); $fflush flushes only
+/// what those prints wrote; a DPI call that returns nothing and is given text
+/// ($sformatf's string, a format) prints through C, as $display does.
+static void dropVerification(ModuleOp module) {
+  SmallVector<Operation *> covers;
+  auto isDpiPrint = [](Operation *op) {
+    auto call = dyn_cast<moore::FuncDPICallOp>(op);
+    return call && call->getNumResults() == 0 &&
+           llvm::any_of(call.getInputs(), [](Value v) {
+             return isa<moore::StringType, moore::FormatStringType>(v.getType());
+           });
+  };
+  module.walk([&](Operation *op) {
+    if (isa<moore::CoverOp, verif::ClockedCoverOp, verif::CoverOp, moore::AssertOp,
+            moore::AssumeOp, verif::ClockedAssertOp, verif::ClockedAssumeOp,
+            verif::AssertOp, verif::AssumeOp, moore::SeverityBIOp, moore::DisplayBIOp,
+            moore::FDisplayBIOp, moore::FFlushBIOp>(op) || isDpiPrint(op))
+      covers.push_back(op);
+  });
+  for (Operation *op : covers)
+    op->erase();
+}
+
+// foldsim-moore-to-hw is in every build: the import in two steps (Moore IR,
+// then circt-verilog's own lowering) with what the lowering loses recorded
+// on the way (sv-ports: discovery's boundaries) is not profiling. Only its
+// parts-report (C10, --snapshot) is FOLDSIM_PROFILE's.
+namespace {
+
+/// Whether the CIRCT Foldsim is built on has hw-dedup at the end of
+/// populateLlhdToCorePipeline (LlhdToCorePipelineOptions::dedup); a CIRCT
+/// without it builds Foldsim too, its import never deduplicating.
+template <typename T, typename = void>
+struct HasDedupOption : std::false_type {};
+template <typename T>
+struct HasDedupOption<T, std::void_t<decltype(std::declval<T &>().dedup)>>
+    : std::true_type {};
+static constexpr bool kImportDedups =
+    HasDedupOption<LlhdToCorePipelineOptions>::value;
+
+template <typename T>
+static void setImportDedup(T &options, bool dedup) {
+  if constexpr (HasDedupOption<T>::value)
+    options.dedup = dedup;
+}
+
+/// foldsim-moore-to-hw: circt-verilog's own lowering after --ir-moore
+/// (populateMooreToCorePipeline, populateLlhdToCorePipeline), so that
+/// `--ir-moore`, a Moore pass, then this is `--ir-hw` with the pass between.
+struct MooreToHWPass : public foldsim::impl::MooreToHWBase<MooreToHWPass> {
+  using MooreToHWBase::MooreToHWBase;
+
+  void build(OpPassManager &pm) const {
+    ConvertMooreToCoreOptions mooreOptions;
+    mooreOptions.preserveUnpackedPorts = preserveUnpackedPorts;
+    populateMooreToCorePipeline(pm, mooreOptions);
+    LlhdToCorePipelineOptions options;
+    options.detectMemories = detectMemories;
+    options.maxUnrollTripCount = maxUnrollTripCount;
+    // (Off unless asked for: a class named by module would lose its name to
+    // the module it merges into.)
+    setImportDedup(options, dedup);
+    populateLlhdToCorePipeline(pm, options);
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    OpPassManager pm("builtin.module");
+    build(pm);
+    pm.getDependentDialects(registry);
+  }
+  void runOnOperation() override {
+    if (dedup && !kImportDedups) {
+      getOperation().emitError(
+          "foldsim-moore-to-hw: dedup=true, but the CIRCT this foldsim-opt "
+          "is built on has no hw-dedup in its import");
+      return signalPassFailure();
+    }
+    if (svPorts)
+      recordPorts();
+    if (!partsReport.empty())
+      return runNamingParts();
+    OpPassManager pm("builtin.module");
+    build(pm);
+    if (failed(runPipeline(pm, getOperation())))
+      signalPassFailure();
+  }
+
+  /// `sv-ports`: each module's ports as written (an interface's signals one
+  /// port each, a struct port one port), before the lowering splits ports
+  /// into fields or parts, as `foldsim.sv_ports` on the top module
+  /// ({module: [names]}) for foldsim-discovery-stats.
+  void recordPorts() {
+    auto *ctx = &getContext();
+    SmallVector<NamedAttribute> mods;
+    for (auto mod : getOperation().getOps<moore::SVModuleOp>()) {
+      SmallVector<Attribute> names;
+      for (auto &port : mod.getModuleType().getPorts())
+        names.push_back(port.name);
+      mods.push_back(
+          NamedAttribute(mod.getSymNameAttr(), ArrayAttr::get(ctx, names)));
+    }
+    getOperation()->setAttr("foldsim.sv_ports", DictionaryAttr::get(ctx, mods));
+  }
+
+  /// `parts-report` (C10): the same pipelines, run by a pass manager of their
+  /// own that names, after each llhd-deseq, a register made of a part of a
+  /// signal after the part. Nothing else differs: a name changes no pass.
+  /// (FOLDSIM_PROFILE's.)
+  void runNamingParts();
+};
+
+} // namespace
+
 #ifdef FOLDSIM_PROFILE
 
 namespace {
@@ -383,30 +499,7 @@ struct ProfileCoversPass
       return signalPassFailure();
     }
     if (drop) {
-      // (Verification only: what the covers read is dead logic the lowering
-      // and foldsim-remove-dead-state take away.)
-      // C9: asserts, assumes, $display and the severity tasks alike (an
-      // $error's message is a print; the branch to it is left empty), and
-      // $fflush, which flushes only what those prints wrote.
-      SmallVector<Operation *> covers;
-      // A DPI call that returns nothing and is given text ($sformatf's
-      // string, a format) prints through C: a print as $display is.
-      auto isDpiPrint = [](Operation *op) {
-        auto call = dyn_cast<moore::FuncDPICallOp>(op);
-        return call && call->getNumResults() == 0 &&
-               llvm::any_of(call.getInputs(), [](Value v) {
-                 return isa<moore::StringType, moore::FormatStringType>(v.getType());
-               });
-      };
-      getOperation().walk([&](Operation *op) {
-        if (isa<moore::CoverOp, verif::ClockedCoverOp, verif::CoverOp, moore::AssertOp,
-                moore::AssumeOp, verif::ClockedAssertOp, verif::ClockedAssumeOp,
-                verif::AssertOp, verif::AssumeOp, moore::SeverityBIOp, moore::DisplayBIOp,
-                moore::FDisplayBIOp, moore::FFlushBIOp>(op) || isDpiPrint(op))
-          covers.push_back(op);
-      });
-      for (Operation *op : covers)
-        op->erase();
+      dropVerification(getOperation());
       return;
     }
     llvm::StringMap<std::string> files;
@@ -651,85 +744,6 @@ struct ProfileCoversPass
   }
 };
 
-/// Whether the CIRCT Foldsim is built on has hw-dedup at the end of
-/// populateLlhdToCorePipeline (LlhdToCorePipelineOptions::dedup); a CIRCT
-/// without it builds Foldsim too, its import never deduplicating.
-template <typename T, typename = void>
-struct HasDedupOption : std::false_type {};
-template <typename T>
-struct HasDedupOption<T, std::void_t<decltype(std::declval<T &>().dedup)>>
-    : std::true_type {};
-static constexpr bool kImportDedups =
-    HasDedupOption<LlhdToCorePipelineOptions>::value;
-
-template <typename T>
-static void setImportDedup(T &options, bool dedup) {
-  if constexpr (HasDedupOption<T>::value)
-    options.dedup = dedup;
-}
-
-/// foldsim-moore-to-hw: circt-verilog's own lowering after --ir-moore
-/// (populateMooreToCorePipeline, populateLlhdToCorePipeline), so that
-/// `--ir-moore`, a Moore pass, then this is `--ir-hw` with the pass between.
-struct MooreToHWPass : public foldsim::impl::MooreToHWBase<MooreToHWPass> {
-  using MooreToHWBase::MooreToHWBase;
-
-  void build(OpPassManager &pm) const {
-    ConvertMooreToCoreOptions mooreOptions;
-    mooreOptions.preserveUnpackedPorts = preserveUnpackedPorts;
-    populateMooreToCorePipeline(pm, mooreOptions);
-    LlhdToCorePipelineOptions options;
-    options.detectMemories = detectMemories;
-    options.maxUnrollTripCount = maxUnrollTripCount;
-    // (Off unless asked for: a class named by module would lose its name to
-    // the module it merges into.)
-    setImportDedup(options, dedup);
-    populateLlhdToCorePipeline(pm, options);
-  }
-  void getDependentDialects(DialectRegistry &registry) const override {
-    OpPassManager pm("builtin.module");
-    build(pm);
-    pm.getDependentDialects(registry);
-  }
-  void runOnOperation() override {
-    if (dedup && !kImportDedups) {
-      getOperation().emitError(
-          "foldsim-moore-to-hw: dedup=true, but the CIRCT this foldsim-opt "
-          "is built on has no hw-dedup in its import");
-      return signalPassFailure();
-    }
-    if (svPorts)
-      recordPorts();
-    if (!partsReport.empty())
-      return runNamingParts();
-    OpPassManager pm("builtin.module");
-    build(pm);
-    if (failed(runPipeline(pm, getOperation())))
-      signalPassFailure();
-  }
-
-  /// `sv-ports`: each module's ports as written (an interface's signals one
-  /// port each, a struct port one port), before the lowering splits ports
-  /// into fields or parts, as `foldsim.sv_ports` on the top module
-  /// ({module: [names]}) for foldsim-discovery-stats.
-  void recordPorts() {
-    auto *ctx = &getContext();
-    SmallVector<NamedAttribute> mods;
-    for (auto mod : getOperation().getOps<moore::SVModuleOp>()) {
-      SmallVector<Attribute> names;
-      for (auto &port : mod.getModuleType().getPorts())
-        names.push_back(port.name);
-      mods.push_back(
-          NamedAttribute(mod.getSymNameAttr(), ArrayAttr::get(ctx, names)));
-    }
-    getOperation()->setAttr("foldsim.sv_ports", DictionaryAttr::get(ctx, mods));
-  }
-
-  /// `parts-report` (C10): the same pipelines, run by a pass manager of their
-  /// own that names, after each llhd-deseq, a register made of a part of a
-  /// signal after the part. Nothing else differs: a name changes no pass.
-  void runNamingParts();
-};
 
 /// A register Deseq made, as the import follows it: of which signal it is
 /// (a part from lsb, or the whole), and, if a later pass of the import
@@ -2284,19 +2298,19 @@ struct ProfileEventsImportPass
 struct ProfileCoversPass
     : public foldsim::impl::ProfileCoversBase<ProfileCoversPass> {
   using ProfileCoversBase::ProfileCoversBase;
-  void runOnOperation() override {
-    getOperation().emitError(
-        "foldsim-profile-covers is FOLDSIM_PROFILE's, which this foldsim is "
-        "built without (cmake -DFOLDSIM_PROFILE=ON)");
-    signalPassFailure();
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<moore::MooreDialect>();
   }
-};
-struct MooreToHWPass : public foldsim::impl::MooreToHWBase<MooreToHWPass> {
-  using MooreToHWBase::MooreToHWBase;
   void runOnOperation() override {
+    // (drop: no profiling, the design folded as without its covers.)
+    if (drop) {
+      dropVerification(getOperation());
+      return;
+    }
     getOperation().emitError(
-        "foldsim-moore-to-hw is FOLDSIM_PROFILE's, which this foldsim is "
-        "built without (cmake -DFOLDSIM_PROFILE=ON)");
+        "foldsim-profile-covers: counters and print records are "
+        "FOLDSIM_PROFILE's, which this foldsim is built without (cmake "
+        "-DFOLDSIM_PROFILE=ON); only drop=true is in every build");
     signalPassFailure();
   }
 };
@@ -2311,5 +2325,12 @@ struct ProfileEventsPass
   }
 };
 } // namespace
+
+void MooreToHWPass::runNamingParts() {
+  getOperation().emitError(
+      "foldsim-moore-to-hw: parts-report is FOLDSIM_PROFILE's, which this "
+      "foldsim is built without (cmake -DFOLDSIM_PROFILE=ON)");
+  signalPassFailure();
+}
 
 #endif // FOLDSIM_PROFILE

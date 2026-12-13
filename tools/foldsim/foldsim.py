@@ -4989,71 +4989,43 @@ def main():
     if os.path.exists(stats):
         os.remove(stats)  # (an earlier build's)
 
-    def import_dedup_flag():
-        """circt-verilog's --dedup as the import wants it; none from a
-        circt-verilog without the option (whose import never merges)."""
-        r = subprocess.run([tool('circt-verilog'), '--help-hidden'], capture_output=True, text=True)
-        if '--dedup' in r.stdout:
-            return [f'--dedup={"true" if dedup else "false"}']
-        if dedup:
-            sys.exit(f'foldsim: {tool("circt-verilog")} has no hw-dedup (--dedup)')
-        return []
-
-    def import_design(moore, debuginfo=False):
-        run([tool('circt-verilog'), '--ir-moore' if moore else '--ir-hw', f'--top={a.top}',
-             *([] if moore else import_dedup_flag()),
-             '--allow-use-before-declare',
+    def import_design(debuginfo=False):
+        """circt-verilog --ir-moore into <out>/design.mlir.moore (foldsim-moore-to-hw lowers it)."""
+        run([tool('circt-verilog'), '--ir-moore', f'--top={a.top}', '--allow-use-before-declare',
              # (The events' cover labels: read at their source locations.)
              *(['--mlir-print-debuginfo'] if debuginfo else []),
              '--allow-hierarchical-const', '--ignore-uninstantiated-modules', '--detect-memories',
              '--preserve-unpacked-ports',
              *([f'-Xslang=--max-generate-steps={a.max_generate_steps}'] if a.max_generate_steps else []),
              *([f'--max-unroll-trip-count={a.max_unroll_trip_count}'] if a.max_unroll_trip_count else []),
-             *defines, *incdirs, *files, '-o', design + '.moore' if moore else design])
+             *defines, *incdirs, *files, '-o', design + '.moore'])
     trips = f' max-unroll-trip-count={a.max_unroll_trip_count}' if a.max_unroll_trip_count else ''
     dedup_opt = ' dedup=true' if dedup else ''
     # (Discovery counts a module's boundary by its ports as written: sv-ports.)
     dedup_opt += ' sv-ports=true' if a.discover else ''
-    two_step = a.profile_events
     # C10, --snapshot: a register the import makes of a part of a vector (an `always` block per bit) is named after
     # its part, `<signal>__part<lsb>`, not after the vector as its other parts are, and where it is in the vector is
-    # in <out>/snapshot_parts.json (foldsim-moore-to-hw{parts-report}): so the import is in two steps.
+    # in <out>/snapshot_parts.json (foldsim-moore-to-hw{parts-report}).
     snapshot = getattr(a, 'snapshot', False) or getattr(a, 'snapshot_port', False) \
                or getattr(a, 'snapshot_restore', False)
     parts = f' parts-report={out("snapshot_parts.json")}' if snapshot else ''
     if not snapshot and os.path.exists(out('snapshot_parts.json')):
         os.remove(out('snapshot_parts.json'))  # (an earlier build's)
-    if not two_step and snapshot:
-        import_design(True)
-        run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
-             'foldsim-profile-covers{drop=true},'
-             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}}{stats_pass})', '-o', design])
-        os.remove(design + '.moore')
-        two_step = True
-    elif not two_step:
+    if not a.profile_events:
         # Covers (verification only) left in the design (a cover in a procedure that also assigns registers
         # keeps that procedure from lowering) are erased in Moore IR (foldsim-profile-covers{drop}), so the
         # design folds as it would without them (C9: asserts, assumes and prints -- $display, $error --
-        # alike). Both passes are FOLDSIM_PROFILE's: with them, the design is imported once, to Moore IR, and
-        # lowered by foldsim-moore-to-hw (circt-verilog --ir-hw's pipelines and options: without covers, the
-        # same design as its one-step import). A foldsim built without them imports in one step and cannot
-        # read what the import leaves of covers, so it refuses a design that has them, by name.
-        if not built_without_profile():
-            import_design(True)
-            run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
-                 'foldsim-profile-covers{drop=true},'
-                 f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}}}{stats_pass})', '-o', design])
-            os.remove(design + '.moore')
-            two_step = True
-        else:
-            import_design(False)
-            text = open(design).read()
-            if 'verif.' in text or 'sim.proc.print' in text:
-                sys.exit('foldsim: the design has covers, asserts or prints ($display, $error), which only a '
-                         'foldsim built with FOLDSIM_PROFILE folds (cmake -DFOLDSIM_PROFILE=ON); without them, '
-                         'it folds here')
+        # alike): the design is imported once, to Moore IR, and lowered by foldsim-moore-to-hw (circt-verilog
+        # --ir-hw's pipelines and options: without covers, the same design as its one-step import), which
+        # also records the ports as written that discovery counts (sv-ports). Both passes are in every build:
+        # a foldsim with or without FOLDSIM_PROFILE folds, and discovers on, the same design.
+        import_design()
+        run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
+             'foldsim-profile-covers{drop=true},'
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}}'
+             f'{stats_pass})', '-o', design])
     else:
-        import_design(True, debuginfo=True)
+        import_design(debuginfo=True)
         # FOLDSIM_PROFILE, C1: imported to Moore IR, a clocked procedure's covers made counters there
         # (foldsim-profile-covers), lowered as circt-verilog --ir-hw lowers (foldsim-moore-to-hw: the same
         # pipelines and options), then the events made taps (foldsim-profile-events-import); the design
@@ -5066,20 +5038,18 @@ def main():
              f'foldsim-profile-covers{{width={width}{prints}}},'
              f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}}{stats_pass},'
              f'foldsim-profile-events-import{{report={out("profile_taps.json")}}})', '-o', design])
-        os.remove(design + '.moore')
-    if two_step:
-        # (foldsim-opt ends the file with an empty line, circt-verilog does not: the same design, the same text.)
-        text = open(design).read()
-        if text.endswith('\n\n'):
-            with open(design, 'w') as f:
-                f.write(text.rstrip('\n') + '\n')
+    os.remove(design + '.moore')
+    # (foldsim-opt ends the file with an empty line, circt-verilog does not: the same design, the same text.)
+    text = open(design).read()
+    if text.endswith('\n\n'):
+        with open(design, 'w') as f:
+            f.write(text.rstrip('\n') + '\n')
 
     if a.discover:
-        # (The one-step import has no pass of foldsim's in it: the report from the design as written, without
-        # the definitions' source locations, which the module names then stand for.)
+        # (The import wrote the report: foldsim-discovery-stats after foldsim-moore-to-hw{sv-ports}, in every
+        # path that discovers.)
         if not os.path.exists(stats):
-            run([foldsim_opt, design, f'--pass-pipeline=builtin.module(foldsim-discovery-stats{{report={stats}}})',
-                 '-o', os.devnull])
+            sys.exit(f'foldsim: --discover: the import wrote no discovery report ({stats})')
         discover_classes(a, here, out, stats)
 
     # A module declared a black box (a core the synthesis flow provides) stays
