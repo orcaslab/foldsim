@@ -207,8 +207,9 @@ itself: a hung one needs the card power-cycled.
   (`[platform] mem_ports`, checked in `tools/foldsim/foldsim_flow.py`), and the shell's capability register allows up to 32
   (`FOLDSIM_MEM_CAPS_PORTS` in `shell/include/foldsim_regs.h`).
 - **One clock per class.** A class's model must be flat with one clock
-  input (`def FAME5` in `include/foldsim/Passes.td`); asynchronous resets
-  are turned into synchronous ones first (`foldsim-sync-async-resets`).
+  input (`def FAME5` in `include/foldsim/Passes.td`); clock gates are
+  turned into enables (`foldsim-clock-gates`) and asynchronous resets into
+  synchronous ones (`foldsim-sync-async-resets`) first.
   See [porting_a_design.md](porting_a_design.md).
 - **Logic depth is screened, not enforced.** No foldsim tool refuses a
   netlist for its logic depth. The rule that 12 levels or more is a finding

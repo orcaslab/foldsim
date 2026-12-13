@@ -389,10 +389,7 @@ flowchart TD
   C -- yes --> D[foldsim-black-boxes]
   C -- no --> E
   D --> E[class-at and class-auto options: class modules]
-  E --> F{async reset?}
-  F -- yes --> G[foldsim-sync-async-resets]
-  F -- no --> H
-  G --> H[circt-opt: flatten all but the classes, then foldsim-localize-read-addresses, then seq-retime-firmem-reads: flat.mlir]
+  E --> H[circt-opt: flatten all but the classes, then foldsim-clock-gates, foldsim-sync-async-resets, foldsim-localize-read-addresses, then seq-retime-firmem-reads: flat.mlir]
   H --> I[foldsim-lane-scan, foldsim-outline-scopes, if asked]
   I --> J[foldsim-extract-models per module with classes and foldsim-fuse-models for A+B]
   J --> K{static option?}

@@ -2562,6 +2562,33 @@ def LocalizeReadAddresses : Pass<"foldsim-localize-read-addresses", "::mlir::Mod
   let dependentDialects = ["circt::comb::CombDialect", "circt::seq::SeqDialect"];
 }
 
+def ClockGates : Pass<"foldsim-clock-gates", "::mlir::ModuleOp"> {
+  let summary = "Gated clocks as enables of the state they clock";
+  let description = [{
+    A simulator with one clock steps every register on it each target cycle.
+    A register on a gated clock takes a new value only at the edges the gate
+    lets through: it is a register on the gate's source clock that holds its
+    value in the cycles the gate is closed. Each `seq.clock_gate`, and each
+    latch-based integrated clock gate (`seq.to_clock` of the clock ANDed with
+    a latch transparent while the clock is low, as an ICG cell's model
+    imports), becomes that: the registers, memory ports, clocked DPI calls
+    and clock gates it clocks move to its source clock with its enable (a
+    register's next value selected by the enable, a synchronous reset ANDed
+    with it, an asynchronous one unchanged; a memory port's or a call's
+    enable ANDed with it; a read of latency 0 is left enabled). A module
+    input clock that an instance feeds with a gated clock gets an input
+    `<clock>_foldsim_enable` beside it, which the gate's enable feeds (true
+    at the other instances), and is gated by it inside the module. Gates of
+    gates AND their enables. The latch-based gate's enable is the latch's
+    input as it is while the clock is low, sampled at the rising edge as
+    the cell does. A gated clock used otherwise (as a value, or out of a
+    module) is refused. Run it before asynchronous resets are made
+    synchronous (foldsim-sync-async-resets), which it tells apart.
+  }];
+  let dependentDialects = ["circt::comb::CombDialect", "circt::seq::SeqDialect",
+                           "circt::hw::HWDialect"];
+}
+
 def SyncAsyncResets : Pass<"foldsim-sync-async-resets", "::circt::hw::HWModuleOp"> {
   let summary = "Simulate registers with an asynchronous reset cycle by cycle";
   let description = [{

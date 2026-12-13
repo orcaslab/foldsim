@@ -39,17 +39,16 @@ struct SyncAsyncResetsPass
       if (reg.getIsAsync())
         regs.push_back(reg);
     });
+    // The register itself made synchronous, in place (its name, location and
+    // attributes kept: --snapshot follows it through this pass by its op),
+    // and read through the select everywhere it was read.
     for (auto reg : regs) {
+      reg.setIsAsync(false);
       OpBuilder b(reg);
-      auto sync = seq::FirRegOp::create(
-          b, reg.getLoc(), reg.getNext(), reg.getClk(), reg.getNameAttr(),
-          reg.getReset(), reg.getResetValue(), reg.getInnerSymAttr(),
-          /*isAsync=*/false, reg.getPresetAttr());
-      b.setInsertionPointAfter(sync);
+      b.setInsertionPointAfter(reg);
       auto value = comb::MuxOp::create(b, reg.getLoc(), reg.getReset(),
-                                       reg.getResetValue(), sync);
-      reg.getResult().replaceAllUsesWith(value.getResult());
-      reg.erase();
+                                       reg.getResetValue(), reg.getResult());
+      reg.getResult().replaceAllUsesExcept(value.getResult(), value);
     }
   }
 };

@@ -73,6 +73,14 @@ on that clock. These are checked in `lib/Transforms/FAME5.cpp`
 | `clock used other than by a register or memory` / `a clock used as a bit in a folded model` | the clock drives logic, not only registers |
 | `clock of a model not from a parent input` | a class's clock is generated inside the design |
 
+Clock gates are not other clocks: `foldsim-clock-gates`
+(`lib/Transforms/ClockGates.cpp`) turns each `seq.clock_gate`, and each
+latch-based integrated clock gate as an ICG cell's behavioural model
+imports, into enables of the registers, memory ports and DPI calls it
+clocks, on the gate's source clock; a class clocked by a gate gets an
+enable input `<clock>_foldsim_enable`. A clock made otherwise (a divider, a
+plain AND of the clock without a latch) is still refused.
+
 The target clock is not a port of the simulator. The design gate names it with
 `--clock` (`foldsim_gate.py tb`), and the manifest keeps it as `[flow] clock`.
 
@@ -81,8 +89,8 @@ The target clock is not a port of the simulator. The design gate names it with
 The target's reset is an ordinary input. The simulator receives it as a
 token, like any other input.
 
-Registers with an asynchronous reset are converted automatically. When the
-import contains `reset async`, `main` runs `foldsim-sync-async-resets`
+Registers with an asynchronous reset are converted automatically: on the
+flat design, after `foldsim-clock-gates`, `main` runs `foldsim-sync-async-resets`
 (`lib/Transforms/PrepareNetlist.cpp`, declared in `include/foldsim/Passes.td`
 as `SyncAsyncResets`). The pass description explains why this is exact: a
 simulator steps the target one cycle at a time with the reset as one of the

@@ -62,9 +62,9 @@ repeats them.
 ```mermaid
 flowchart TD
   A["SystemVerilog sources<br/>(--srcs / manifest [rtl])"] -->|circt-verilog --ir-hw| B["design.mlir<br/>HW, Comb, Seq dialects"]
-  B -->|foldsim-black-boxes,<br/>--class-at / --class-auto,<br/>foldsim-sync-async-resets| C["design with classes marked"]
+  B -->|foldsim-black-boxes,<br/>--class-at / --class-auto| C["design with classes marked"]
   C -->|circt-opt --hw-flatten-modules<br/>classes kept as instances| D["flat.mlir"]
-  D -->|foldsim-localize-read-addresses,<br/>seq-retime-firmem-reads,<br/>foldsim-lane-scan, foldsim-outline-scopes| E["flat design, final classes"]
+  D -->|foldsim-clock-gates,<br/>foldsim-sync-async-resets,<br/>foldsim-localize-read-addresses,<br/>seq-retime-firmem-reads,<br/>foldsim-lane-scan, foldsim-outline-scopes| E["flat design, final classes"]
   E -->|foldsim-extract-models,<br/>foldsim-fuse-models<br/>innermost class first| F["netlist of models"]
   F -->|per-model rewrites and OPTIMIZE| G["optimized models"]
   G -->|"--static: foldsim-fold-static<br/>else: foldsim-compose"| H["foldsim_sim.mlir"]
@@ -126,8 +126,9 @@ A model must be flat, have one clock, and have no asynchronous resets.
 `threadModel()` in `lib/Transforms/FAME5.cpp` rejects a model with an
 asynchronous reset ("asynchronous reset in a threaded model"), a register on
 another clock, or an initialized memory. The driver runs
-`foldsim-sync-async-resets` first, which turns asynchronous resets into
-synchronous ones with the same value in every cycle
+`foldsim-clock-gates` first, which turns clock gates into enables on their
+source clock, then `foldsim-sync-async-resets`, which turns asynchronous
+resets into synchronous ones with the same value in every cycle
 (`lib/Transforms/PrepareNetlist.cpp`). [porting_a_design.md](porting_a_design.md)
 lists the rules a design must follow.
 

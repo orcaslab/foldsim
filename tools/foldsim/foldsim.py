@@ -5110,12 +5110,6 @@ def main():
         sys.exit('a fused class is two modules, A+B')
     modules = [m for c in a.classes for m in c.split('+')]
 
-    # Registers reset asynchronously are stepped a target cycle at a time.
-    if 'reset async' in open(design).read():
-        run([foldsim_opt, design, '--pass-pipeline=builtin.module(hw.module(foldsim-sync-async-resets))',
-             '-o', design + '.tmp'])
-        os.replace(design + '.tmp', design)
-
     # Flat but for the classes.
     flat = out('flat.mlir')
     with open(flat + '.in', 'w') as f:
@@ -5137,8 +5131,14 @@ def main():
         os.remove(flat + '.in')
     loc_mode = ' mode=auto' if a.localize_read_addresses == 'auto' and a.retime_memory_reads is not None else ''
     loc_bits = f' min-bits={a.retime_memory_reads}' if a.retime_memory_reads is not None else ''
+    # One clock: a gated clock's registers, memories and calls on its source clock, enabled by the gate
+    # (foldsim-clock-gates; a clock gate is local to its module once the module is flat). Then registers
+    # reset asynchronously are stepped a target cycle at a time (the gates first: a gate's enable acts on
+    # a synchronous reset, not on an asynchronous one).
+    prepare = 'foldsim-clock-gates,hw.module(foldsim-sync-async-resets)'
     run([foldsim_opt, flat + '.pre',
-         f'--pass-pipeline=builtin.module(foldsim-localize-read-addresses{{{loc_mode}{loc_bits} verbose}})',
+         f'--pass-pipeline=builtin.module({prepare},'
+         f'foldsim-localize-read-addresses{{{loc_mode}{loc_bits} verbose}})',
          '-o', flat + '.loc'])
     os.remove(flat + '.pre')
     retime = f' mode=auto min-bits={a.retime_memory_reads}' if a.retime_memory_reads is not None else ''
@@ -5147,6 +5147,7 @@ def main():
     os.remove(flat + '.loc')
     # (--snapshot: the same steps, for snapshot_bits to follow each register through them.)
     flat_passes = ['symbol-dce', 'hw-flatten-modules', 'symbol-dce', 'canonicalize', 'cse',
+                   'foldsim-clock-gates', 'hw.module(foldsim-sync-async-resets)',
                    f'foldsim-localize-read-addresses{{{loc_mode}{loc_bits}}}',
                    f'seq-retime-firmem-reads{{report={out("snapshot_memories.rpt")}{retime}}}', 'canonicalize', 'cse']
     if a.profile_events:

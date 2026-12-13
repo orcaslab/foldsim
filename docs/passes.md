@@ -44,8 +44,8 @@ step in *italics* is a CIRCT tool or pass, not a Foldsim pass.
 | 1 | *`circt-verilog --ir-hw`* | always | `--srcs`, `--src`, `--define`, `--incdir` |
 | 2 | [`foldsim-black-boxes`](#foldsim-black-boxes) | the design has a `black_box` attribute | — |
 | 3 | class marking (driver code, not a pass) | `--class-at`, `--class-auto` | `--class-at`, `--class-auto` |
-| 4 | [`foldsim-sync-async-resets`](#foldsim-sync-async-resets) | the design has an asynchronous reset | — |
-| 5 | *`circt-opt --hw-flatten-modules`* | always; classes stay instances | — |
+| 4 | *`circt-opt --hw-flatten-modules`* | always; classes stay instances | — |
+| 5 | [`foldsim-clock-gates`](#foldsim-clock-gates), then [`foldsim-sync-async-resets`](#foldsim-sync-async-resets) | always (each a no-op without clock gates or asynchronous resets) | — |
 | 6 | [`foldsim-localize-read-addresses`](#foldsim-localize-read-addresses) | always | `--localize-read-addresses`, `--retime-memory-reads` |
 | 7 | *`circt-opt --seq-retime-firmem-reads`* | always | `--retime-memory-reads` |
 | 8 | [`foldsim-lane-scan`](#foldsim-lane-scan) | asked | `--lane-scan` |
@@ -132,8 +132,36 @@ flowchart LR
   steps one target cycle at a time, with the reset one of the cycle's inputs.
 - **Why:** `foldsim::threadModel()` (`lib/Transforms/FAME5.cpp`) refuses
   "asynchronous reset in a threaded model".
-- **Driver:** run when the design text contains `reset async`.
+- **Driver:** run on the flat design, after `foldsim-clock-gates` (which
+  tells a gated synchronous reset from an asynchronous one), in the same
+  `foldsim-opt` run as `foldsim-localize-read-addresses`. The register is
+  changed in place, so `--snapshot` follows it through the pass.
 - **Tests:** no lit test runs this pass by name.
+
+### foldsim-clock-gates
+
+- **File:** `lib/Transforms/ClockGates.cpp`. Scope: the whole module.
+- **In:** `seq.clock_gate` ops, and latch-based integrated clock gates as an
+  ICG cell's behavioural model imports: `seq.to_clock` of the clock ANDed
+  with an `llhd.sig` driven only by `llhd.assign ... if ~clk` (a latch
+  transparent while the clock is low).
+- **Out:** every register, memory port, clocked DPI call and clock gate a
+  gate clocks moves to the gate's source clock with the gate's enable: a
+  register's next value selected by it, a synchronous reset ANDed with it
+  (an asynchronous one unchanged), a memory port's or a call's enable ANDed
+  with it (a read of latency 0 is combinational and left as it is). A module
+  clock input that an instance feeds with a gated clock gets an input
+  `<clock>_foldsim_enable`, fed by the gate's enable (true at ungated
+  instances), and is gated by it inside. The latch's enable is its input as
+  it is while the clock is low: what the cell samples at the rising edge.
+- **Why:** a folded simulator has one clock; `foldsim-extract-models`
+  refuses "clock of a model not from a parent input". A clock gate opens or
+  closes the clock for a whole cycle, so it is exactly an enable on that
+  clock.
+- **Driver:** always, on the flat design (a gate is local to its module
+  once the module is flat), before `foldsim-sync-async-resets`.
+- **Refuses:** a gated clock used as a value or leaving its module.
+- **Tests:** `test/Transforms/clock-gates.mlir`.
 
 ### foldsim-localize-read-addresses
 
