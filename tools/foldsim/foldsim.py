@@ -5012,6 +5012,8 @@ def main():
              *defines, *incdirs, *files, '-o', design + '.moore' if moore else design])
     trips = f' max-unroll-trip-count={a.max_unroll_trip_count}' if a.max_unroll_trip_count else ''
     dedup_opt = ' dedup=true' if dedup else ''
+    # (Discovery counts a module's boundary by its ports as written: sv-ports.)
+    dedup_opt += ' sv-ports=true' if a.discover else ''
     two_step = a.profile_events
     # C10, --snapshot: a register the import makes of a part of a vector (an `always` block per bit) is named after
     # its part, `<signal>__part<lsb>`, not after the vector as its other parts are, and where it is in the vector is

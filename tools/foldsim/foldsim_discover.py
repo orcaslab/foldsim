@@ -44,7 +44,10 @@ import sys
 # (6000, 12000); on Vortex (c1, c4, a100) a
 # group's ops are OPS_PER_NODE of its nodes (medians 0.115 to 0.13 by
 # configuration, 0.10 to 0.14 for the groups that were classes), so these are
-# those thresholds in ops.
+# those thresholds in ops. The ratio is the logic's: wide datapaths hold more
+# ops per node (a command processor's DMA and register file, 0.2 to 0.28), so
+# a group near a threshold may be a class where the node count left it
+# out; ops are what the backend compiles.
 OPS_PER_NODE = 0.12
 REUSE_MIN = int(6000 * OPS_PER_NODE)
 SPLIT_PARTS = 16

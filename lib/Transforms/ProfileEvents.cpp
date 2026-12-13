@@ -688,12 +688,31 @@ struct MooreToHWPass : public foldsim::impl::MooreToHWBase<MooreToHWPass> {
           "is built on has no hw-dedup in its import");
       return signalPassFailure();
     }
+    if (svPorts)
+      recordPorts();
     if (!partsReport.empty())
       return runNamingParts();
     OpPassManager pm("builtin.module");
     build(pm);
     if (failed(runPipeline(pm, getOperation())))
       signalPassFailure();
+  }
+
+  /// `sv-ports`: each module's ports as written (an interface's signals one
+  /// port each, a struct port one port), before the lowering splits ports
+  /// into fields or parts, as `foldsim.sv_ports` on the top module
+  /// ({module: [names]}) for foldsim-discovery-stats.
+  void recordPorts() {
+    auto *ctx = &getContext();
+    SmallVector<NamedAttribute> mods;
+    for (auto mod : getOperation().getOps<moore::SVModuleOp>()) {
+      SmallVector<Attribute> names;
+      for (auto &port : mod.getModuleType().getPorts())
+        names.push_back(port.name);
+      mods.push_back(
+          NamedAttribute(mod.getSymNameAttr(), ArrayAttr::get(ctx, names)));
+    }
+    getOperation()->setAttr("foldsim.sv_ports", DictionaryAttr::get(ctx, mods));
   }
 
   /// `parts-report` (C10): the same pipelines, run by a pass manager of their

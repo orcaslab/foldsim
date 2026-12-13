@@ -25,6 +25,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -254,12 +255,36 @@ const Summary &DiscoveryStatsPass::summarize(Operation *op) {
 }
 
 void DiscoveryStatsPass::runOnOperation() {
-  markAllAnalysesPreserved();
   auto top = getOperation();
   for (auto &op : *top.getBody())
     if (auto m = dyn_cast<hw::HWModuleLike>(&op))
       if (isa<hw::HWModuleOp, hw::HWModuleExternOp>(&op))
         modules[m.getModuleName()] = &op;
+
+  // The ports as written, where foldsim-moore-to-hw{sv-ports} recorded them:
+  // the lowering may split a port (a struct into its fields, a vector driven
+  // by parts into its parts, `<port>_<suffix>`) or add an input for an
+  // output it reads back (`<port>_in`); each counts as the port it came from.
+  auto svPorts = top->getAttrOfType<DictionaryAttr>("foldsim.sv_ports");
+  if (svPorts)
+    top->removeAttr("foldsim.sv_ports");
+  auto signalOf = [&](StringRef module, StringRef port) -> StringRef {
+    auto names = svPorts ? svPorts.getAs<ArrayAttr>(module) : ArrayAttr();
+    if (!names)
+      return port;
+    StringRef best = port;
+    size_t bestLen = 0;
+    for (auto name : names.getAsValueRange<StringAttr>()) {
+      if (name == port)
+        return name;
+      if (name.size() > bestLen && port.size() > name.size() + 1 &&
+          port.starts_with(name) && port[name.size()] == '_') {
+        best = name;
+        bestLen = name.size();
+      }
+    }
+    return best;
+  };
 
   llvm::json::Object all;
   for (auto &op : *top.getBody()) {
@@ -271,28 +296,54 @@ void DiscoveryStatsPass::runOnOperation() {
       o["loc"] = llvm::formatv("{0}:{1}:{2}", file.getFilename().getValue(),
                                file.getLine(), file.getColumn())
                      .str();
-    unsigned ins = 0, outs = 0;
+    // Per port as written: whether a port of it is an output (it is an
+    // output then, else an input).
+    llvm::StringMap<bool> isOut;
+    SmallVector<StringRef> outSignal, inSignal;
     bool inout = false;
     for (auto &port : m.getPortList()) {
       // (An inout port: hw.inout, or the reference the import leaves of one.)
       if (isa<hw::InOutType>(port.type) ||
           port.type.getDialect().getNamespace() == "llhd")
         inout = true;
-      if (port.isOutput())
-        ++outs;
-      else if (!isDebugConstPort(port.getName()))
-        ++ins;
+      StringRef signal = signalOf(m.getModuleName(), port.getName());
+      if (port.isOutput()) {
+        isOut[signal] = true;
+        outSignal.push_back(signal);
+      } else {
+        inSignal.push_back(signal);
+        if (!isDebugConstPort(port.getName()))
+          isOut.try_emplace(signal, false);
+      }
     }
-    o["ins"] = ins;
+    int64_t outs = llvm::count_if(isOut, [](auto &e) { return e.second; });
+    o["ins"] = static_cast<int64_t>(isOut.size()) - outs;
     o["outs"] = outs;
+    // Mealy outputs: those that follow an input in the same cycle. An input
+    // of an output's port as written is the lowering's read-back of that
+    // output (`<port>_in`, which the parent ties to it): an output that
+    // follows it is Mealy only if that output is.
+    const Summary &s = summarize(&op);
+    llvm::StringSet<> mealySignals;
+    auto readBack = [&](unsigned i) {
+      return i < inSignal.size() && isOut.lookup(inSignal[i]);
+    };
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (auto [k, deps] : llvm::enumerate(s.outDeps)) {
+        if (k >= outSignal.size() || mealySignals.contains(outSignal[k]))
+          continue;
+        for (unsigned i : deps.set_bits())
+          if (!readBack(i) || mealySignals.contains(inSignal[i])) {
+            mealySignals.insert(outSignal[k]);
+            changed = true;
+            break;
+          }
+      }
+    }
     o["inout"] = inout;
     o["public"] = cast<SymbolOpInterface>(&op).isPublic();
-    const Summary &s = summarize(&op);
-    // Mealy outputs: those that follow an input in the same cycle.
-    unsigned mealy = 0;
-    for (auto &d : s.outDeps)
-      mealy += d.any();
-    o["mealy"] = mealy;
+    o["mealy"] = static_cast<int64_t>(mealySignals.size());
     // An external module, or a black box (a core the synthesis flow
     // provides: foldsim-black-boxes makes it external): no logic to share.
     if (isa<hw::HWModuleExternOp>(&op) || foldsim::isBlackBox(&op)) {

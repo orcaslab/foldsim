@@ -2318,11 +2318,19 @@ def DiscoveryStats : Pass<"foldsim-discovery-stats", "::mlir::ModuleOp"> {
     module), `ops` (its own ops, its instances one each; `consts` of them
     constants), `dpi` (the DPI calls of its combinational logic:
     `sim.func.dpi.call` without a clock), `state` (a register, a memory, a
-    clocked call or LLHD left of its own), `ins` and `outs` (ports; hw-dedup's `dedup_const*` debug
-    inputs left out), `mealy` (outputs that follow an input in the same
-    cycle, through its instances' summaries; a memory read of latency 0
-    follows its address), `inout`, `public`, `extern` and `loc` (the
-    definition's source location, where the IR has it). The IR is unchanged.
+    clocked call or LLHD left of its own), `ins` and `outs` (ports;
+    hw-dedup's `dedup_const*` debug inputs left out; where
+    foldsim-moore-to-hw{sv-ports} recorded the ports as written, the ports
+    the lowering made of one, its fields or parts `<port>_<suffix>` or the
+    `<port>_in` of an output read back, count once, as an output if one of
+    them is), `mealy` (outputs that
+    follow an input in the same cycle, through its instances' summaries; a
+    memory read of latency 0 follows its address; counted as `outs` are;
+    one that follows the `<port>_in` read-back of an output only is Mealy
+    if that output is),
+    `inout`, `public`, `extern` and `loc` (the definition's source location,
+    where the IR has it). The IR is unchanged but for the removal of
+    `foldsim.sv_ports`.
   }];
   let options = [
     Option<"reportPath", "report", "std::string", "",
@@ -3136,6 +3144,12 @@ def MooreToHW : Pass<"foldsim-moore-to-hw", "::mlir::ModuleOp"> {
            "only prints and assertions read (hw-dedup, at the end of the "
            "import). Off by default: a class named by module keeps its "
            "module. An error with a CIRCT whose import has no hw-dedup">,
+    Option<"svPorts", "sv-ports", "bool", "false",
+           "Record each module's ports as written (an interface's signals "
+           "one port each, a struct port one port), before the lowering "
+           "splits ports into fields or parts, on the top module "
+           "(foldsim.sv_ports), where foldsim-discovery-stats counts a "
+           "module's boundary by them and removes them">,
     Option<"partsReport", "parts-report", "std::string", "\"\"",
            "State snapshot (C10): a register the import makes of a part of a "
            "signal (an `always` block per bit or element of a vector) is "
