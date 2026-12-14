@@ -122,6 +122,21 @@ class Unsupported(Exception):
     pass
 
 
+class Transient(Unsupported):
+    """A failure the machine decided, not the class: a compiler or the check
+    killed, out of time or out of memory. A build's result that depends on
+    one is not a function of its inputs: build() marks it batch.nocache, and
+    a class cache does not keep it."""
+
+
+def transient(r):
+    """A tool's exit (a CompletedProcess) that the machine's load decided:
+    killed by a signal, timeout(1)'s 124 (137 after its -k), a shell's
+    128 + SIGKILL, SIGTERM or SIGXCPU, or out of memory."""
+    return r.returncode < 0 or r.returncode in (124, 137, 143, 152) or \
+        re.search(r'out of memory|Cannot allocate memory|std::bad_alloc', r.stderr or '') is not None
+
+
 # ---------------------------------------------------------------------------
 # Types and parsing
 
@@ -2027,7 +2042,7 @@ def compile_and_check(u, name, unit, lanes, instances, unit_dir, state, opt, mar
              '-fPIC', '-fno-strict-aliasing', '-Wno-unused-variable']
     r = subprocess.run([cxx()] + flags + ['-c', cpp, '-o', obj], capture_output=True, text=True)
     if r.returncode != 0:
-        raise Unsupported('compile: ' + r.stderr[-2000:])
+        raise (Transient if transient(r) else Unsupported)('compile: ' + r.stderr[-2000:])
     csrc = os.path.join(unit_dir, f'batch{tag}_check.cpp')
     exe = os.path.join(unit_dir, f'batch{tag}_check')
     cycles = os.environ.get('FOLDSIM_CPU_BATCH_CHECK', '2000')
@@ -2035,11 +2050,12 @@ def compile_and_check(u, name, unit, lanes, instances, unit_dir, state, opt, mar
     r = subprocess.run([cxx(), '-std=c++17', '-O1', '-fno-strict-aliasing', csrc, obj,
                         os.path.join(unit_dir, 'm.o'), '-o', exe], capture_output=True, text=True)
     if r.returncode != 0:
-        raise Unsupported('check compile: ' + r.stderr[-2000:])
+        raise (Transient if transient(r) else Unsupported)('check compile: ' + r.stderr[-2000:])
     r = subprocess.run([exe, cycles, os.environ.get('FOLDSIM_CPU_BATCH_TIME', '0')],
                        capture_output=True, text=True, timeout=600)
     if r.returncode != 0 or 'EXACT' not in r.stdout:
-        raise Unsupported('lockstep test against arcilator failed:\n' + r.stdout[-3000:] + r.stderr[-1000:])
+        raise (Transient if transient(r) else Unsupported)('lockstep test against arcilator failed:\n'
+                                                           + r.stdout[-3000:] + r.stderr[-1000:])
     t = {m[0]: tuple(float(x) for x in m[1:]) for m in
          re.findall(r'(busy|idle) ns per instance: tick arcilator (\S+) batched (\S+), comb arcilator (\S+) batched (\S+)', r.stdout)}
     return g, obj, t or None, r.stdout.strip()
@@ -2117,7 +2133,9 @@ def text_bytes(path, skip=()):
 def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt='-O3', march='native',
           lanes_max=None):
     """Compiles class `name` (unit k) into units/<k>/batch.o and batch.json;
-    True, or False if declined (the reason in units/<k>/batch.log).
+    True, or False if declined (the reason in units/<k>/batch.log). An
+    outcome a Transient failure decided (the machine's load, not the class)
+    is marked by units/<k>/batch.nocache.
 
     A class of several instances is tried in two forms, vector blocks of up to
     LANES instances and scalar code per instance (which computes a register's
@@ -2129,7 +2147,8 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
     a thread of its own); a cap of 1 leaves the scalar form alone."""
     log = os.path.join(unit_dir, 'batch.log')
     t0 = time.time()
-    for f in ('batch.json', 'batch.o'):
+    load = False   # a form failed for the machine's load (Transient): the outcome is marked batch.nocache
+    for f in ('batch.json', 'batch.o', 'batch.nocache'):
         p = os.path.join(unit_dir, f)
         if os.path.exists(p):
             os.remove(p)
@@ -2163,6 +2182,7 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
             for r, e in ex.map(form, forms):
                 if e is not None:
                     err = err or e
+                    load = load or isinstance(e, Transient)
                     continue
                 tmps.append(r[1])
                 tried.append(r)
@@ -2230,9 +2250,13 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
         open(log, 'w').write(f'{name}: batched, {g.lanes} lanes a block, {len(u.ops)} ops, {len(u.regs)} registers, '
                              f'{len(u.mems)} memories, {g.rows} state rows; lockstep tests EXACT; '
                              f'{notes} ({time.time() - t0:.1f} s)\n')
+        if load:
+            open(os.path.join(unit_dir, 'batch.nocache'), 'w').write(f'{err}\n')
         return True
     except (Unsupported, subprocess.TimeoutExpired, KeyError, ValueError, AttributeError) as e:
         open(log, 'w').write(f'{name}: declined: {type(e).__name__}: {e}\n')
+        if load or isinstance(e, (Transient, subprocess.TimeoutExpired)):
+            open(os.path.join(unit_dir, 'batch.nocache'), 'w').write(f'{type(e).__name__}: {e}\n'[:4000])
         return False
     finally:
         for p in tmps:

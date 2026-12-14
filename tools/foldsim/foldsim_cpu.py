@@ -1548,7 +1548,7 @@ def batch_setup(a, order, uid, counts):
         if n == order[-1]:
             sys.exit(f'foldsim-cpu: --batch {n}: the top is not batched')
     for n in order:
-        for f in ('batch.json', 'batch.o', 'batch_mt.o'):
+        for f in ('batch.json', 'batch.o', 'batch_mt.o', 'batch.nocache'):
             path = os.path.join(a.out, 'units', str(uid[n]), f)
             if os.path.exists(path):
                 os.remove(path)

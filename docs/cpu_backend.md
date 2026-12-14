@@ -307,7 +307,10 @@ the tile class in one block of 4 lanes on one thread, 31 % faster than per
 instance; on 4 threads, per instance, as fast as before.
 
 It returns False to decline (the class stays per instance), or True after
-writing `<unit_dir>/batch.json` and `<unit_dir>/batch.o`. The simulator links
+writing `<unit_dir>/batch.json` and `<unit_dir>/batch.o`. A result that
+depends on more than its inputs (a compile or check killed, out of time or
+out of memory: the machine's load decided) is marked by
+`<unit_dir>/batch.nocache`; the class cache does not keep it. The simulator links
 `units/*/*.o` (arcilator's `m.o` stays: a backend may call
 `fscpu_u<k>_eval`). `batch.o` defines, for the class's unit number `k`:
 
