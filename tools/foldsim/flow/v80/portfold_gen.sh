@@ -44,7 +44,7 @@ done
 C1="$CIRCT_BIN/circt-verilog --ir-hw --top=foldsim_mem --allow-use-before-declare --detect-memories --max-unroll-trip-count=100000 src/foldsim_token.sv src/foldsim_mem_bmap.sv src/foldsim_mem_bank.sv src/foldsim_mem.sv -o design.mlir"
 C2="$CIRCT_BIN/circt-opt design.mlir --symbol-dce --hw-flatten-modules --symbol-dce --canonicalize --cse --seq-retime-firmem-reads=report=memories.rpt --canonicalize --cse -o flat.mlir"
 C3="$FOLDSIM_OPT flat.mlir '--pass-pipeline=builtin.module(foldsim-fame5{module=foldsim_mem threads=$N thread-index=true clock-enable=true$FAME5_OPTS})' -o threaded.mlir"
-C4="$CIRCT_BIN/firtool --format=mlir threaded.mlir --add-vivado-ram-address-conflict-synthesis-bug-workaround -o foldsim_mem_threaded.sv"
+C4="$CIRCT_BIN/firtool --format=mlir threaded.mlir --lowering-options=svVarDeclStyle=reg --add-vivado-ram-address-conflict-synthesis-bug-workaround -o foldsim_mem_threaded.sv"
 eval "$C1"; [ $(grep -cE 'llhd\.(process|combinational|coroutine)|func\.func' design.mlir) = 0 ] || { echo "portfold_gen: unlowered ops in the import"; exit 1; }
 eval "$C2"; eval "$C3"; eval "$C4"
 # Every module but the top named after it: firtool names helper modules by shape (mem_32x1, ...), and a generated

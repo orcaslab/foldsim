@@ -5424,7 +5424,10 @@ def main():
         state_budget_check(a, sim, out)
     # A RAM with a registered read states its read-under-write behavior to
     # Vivado, which otherwise leaves a read colliding with a write undefined.
-    run([tool('firtool'), '--format=mlir', sim,
+    # Variables (memories, registers) are declared `reg`, as before CIRCT
+    # moved them from sv.reg to sv.var: the netlist the FPGA flows and the
+    # tools reading it take stays the same.
+    run([tool('firtool'), '--format=mlir', sim, '--lowering-options=svVarDeclStyle=reg',
          '--add-vivado-ram-address-conflict-synthesis-bug-workaround', '-o', out('foldsim_sim.sv')])
 
     if a.sll_check and not region:
