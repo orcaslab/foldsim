@@ -195,11 +195,14 @@ struct SplitFalseLoopsPass
       auto cyclic = opsOnCycles(body);
       if (cyclic.empty())
         break;
+      // In the block's order, not the set's (its order is the ops' addresses):
+      // the ops a push creates and their order in the output depend on it.
       SmallVector<comb::ExtractOp> extracts;
-      for (Operation *op : cyclic)
-        if (auto e = dyn_cast<comb::ExtractOp>(op))
-          if (Operation *d = e.getInput().getDefiningOp(); d && cyclic.count(d))
-            extracts.push_back(e);
+      for (Operation &op : *body)
+        if (cyclic.count(&op))
+          if (auto e = dyn_cast<comb::ExtractOp>(&op))
+            if (Operation *d = e.getInput().getDefiningOp(); d && cyclic.count(d))
+              extracts.push_back(e);
       bool changed = false;
       for (auto e : extracts)
         if (Value v = pushExtract(e)) {
