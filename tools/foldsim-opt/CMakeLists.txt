@@ -7,8 +7,10 @@ target_link_libraries(foldsim-opt PRIVATE
   CIRCTCombToSynth
   CIRCTCombTransforms
   CIRCTDatapath
+  CIRCTEmit
   CIRCTHW
   CIRCTHWTransforms
+  CIRCTOM
   CIRCTSeq
   CIRCTSeqTransforms
   CIRCTSV

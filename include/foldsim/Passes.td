@@ -2308,6 +2308,25 @@ def BlackBoxes : Pass<"foldsim-black-boxes", "::mlir::ModuleOp"> {
   let dependentDialects = ["circt::hw::HWDialect"];
 }
 
+def FirrtlToHW : Pass<"foldsim-firrtl-to-hw", "::mlir::ModuleOp"> {
+  let summary = "The FIRRTL import: firtool's core IR as the Verilog import's";
+  let description = [{
+    Run by the driver on `firtool --ir-hw --lower-to-core` (a design given as
+    FIRRTL: Chisel's output), so that the rest of the flow sees what the
+    Verilog import gives it: hw, comb and seq, the hierarchy as firtool keeps
+    it (its modules deduplicated by FIRRTL's own dedup), memories as
+    `seq.firmem`. As the Verilog import drops prints, assertions and covers
+    (foldsim-profile-covers{drop}), this erases what firtool makes of
+    `printf`, `assert`, `assume`, `cover` and `stop`: every verif op, every
+    `sim.triggered` with what it triggers, every print and termination, then
+    the formats, streams and clock conversions only those read. It also
+    erases the metadata that only emission reads: the OM classes
+    (`strip-om`'s) and the Emit dialect's ops (`strip-emit`'s). DPI functions
+    and their calls stay. Nothing else changes.
+  }];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::sim::SimDialect"];
+}
+
 def DiscoveryStats : Pass<"foldsim-discovery-stats", "::mlir::ModuleOp"> {
   let summary = "What class discovery chooses from, per module (JSON)";
   let description = [{

@@ -1,0 +1,29 @@
+# foldsim on a FIRRTL circuit (Chisel's output, Inputs/firrtl/top.fir), lowered
+# by firtool: Stage and StageB, the same logic under two names, are one module
+# after FIRRTL's dedup, and discovery alone makes it the one class, of four
+# instances, chained through a Mealy output within a cycle; registers with and
+# without a reset, a memory with a write mask and read latency 1, one of read
+# latency 0 and a 70-bit port fold with it, and the printf, assert and stop are
+# dropped by the import. The suffix names the format (--format auto); a file of
+# another name is taken with --format firrtl. --top must be the circuit's main
+# module, and the options for SystemVerilog sources are refused.
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/firrtl
+# RUN: foldsim --src top.fir --top Top --out %t/d --static --discover --discover-reuse-min 1 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DISC
+# RUN: FileCheck %s --check-prefix=JSON --input-file %t/d/discovery.json
+# RUN: not grep -E 'sim\.(fmt|proc|print|terminate)|verif\.' %t/d/design.mlir
+# RUN: cp top.fir %t/top.circuit
+# RUN: foldsim --src %t/top.circuit --format firrtl --top Top --out %t/f --static --discover --discover-reuse-min 1 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DISC
+# RUN: not foldsim --src top.fir --top Stage --out %t/bad 2>&1 | FileCheck %s --check-prefix=TOP
+# RUN: not foldsim --src top.fir --top Top --out %t/bad --define X=1 2>&1 | FileCheck %s --check-prefix=DEF
+# RUN: not foldsim --src top.fir --src %t/top.circuit --format firrtl --top Top --out %t/bad 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=TWO
+# DISC: foldsim: discovered 1 class
+# DISC: foldsim: Stage x4, Top_model x1
+# JSON: "classes": [
+# JSON-NEXT: "Stage"
+# JSON-NEXT: ],
+# TOP: foldsim: --top Stage: not the FIRRTL circuit's main module (Top)
+# DEF: foldsim: --define/+define+: for SystemVerilog sources, not a FIRRTL circuit
+# TWO: foldsim: --format firrtl: one FIRRTL circuit, not 2 sources

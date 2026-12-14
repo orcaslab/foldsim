@@ -437,6 +437,32 @@ def discover_classes(a, here, out, stats):
           f"{': ' + ' '.join(classes) if classes else ''} ({path})", flush=True)
 
 
+FIRRTL_SUFFIXES = ('.fir', '.fir.mlir')
+
+
+def source_format(fmt, files):
+    """The sources' language: --format's, or by the suffix of the one source (auto)."""
+    if fmt != 'auto':
+        return fmt
+    fir = [f for f in files if f.endswith(FIRRTL_SUFFIXES)]
+    if fir and len(fir) != len(files):
+        sys.exit(f'foldsim: FIRRTL ({fir[0]}) and other sources together: one FIRRTL circuit, or SystemVerilog')
+    return 'firrtl' if fir else 'sv'
+
+
+def firrtl_refusals(a, files, defines, incdirs):
+    """What a FIRRTL import cannot take: more than one source (firtool lowers one circuit), and the options
+    that work on the Verilog sources or their Moore IR."""
+    if len(files) != 1:
+        sys.exit(f'foldsim: --format firrtl: one FIRRTL circuit, not {len(files)} sources')
+    for opt, on in (('--define/+define+', defines), ('--incdir/+incdir+', incdirs), ('--lift-unit', a.lift_unit),
+                    ('--rewrite', a.rewrite), ('--events/--profile', a.profile_events),
+                    ('--snapshot', getattr(a, 'snapshot', False) or getattr(a, 'snapshot_port', False)
+                     or getattr(a, 'snapshot_restore', False))):
+        if on:
+            sys.exit(f'foldsim: {opt}: for SystemVerilog sources, not a FIRRTL circuit')
+
+
 def read_srcs(path, defines, incdirs, files, base=None, seen=()):
     """Adds the `-D`s, `-I`s and source files of the source list `path` to the
     lists. A list holds, separated by whitespace, `+define+<macro>[=<value>]`
@@ -3070,6 +3096,10 @@ def build_parser():
                     help='a source file after the list\'s')
     ap.add_argument('--incdir', action='append', default=[], metavar='DIR',
                     help='an include directory after the list\'s')
+    ap.add_argument('--format', choices=('auto', 'sv', 'firrtl'), default='auto',
+                    help='the sources\' language: sv (SystemVerilog, imported by circt-verilog), firrtl (one '
+                         'FIRRTL circuit, .fir or FIRRTL dialect .mlir, lowered by firtool: Chisel\'s output), or '
+                         'auto (default): firrtl if the one source ends in .fir or .fir.mlir, else sv')
     ap.add_argument('--define', action='append', default=[], metavar='MACRO[=VALUE]',
                     help='a define after the list\'s')
     ap.add_argument('--rewrite', action='append', default=[], type=json.loads,
@@ -4976,6 +5006,9 @@ def main():
                 sys.exit('foldsim: --events is FOLDSIM_PROFILE\'s, which this foldsim is built without '
                          '(cmake -DFOLDSIM_PROFILE=ON)')
             files = foldsim_events.inject(files, foldsim_events.read(a.events), out('events_src'))
+    fmt = source_format(a.format, files)
+    if fmt == 'firrtl':
+        firrtl_refusals(a, files, defines, incdirs)
     design = out('design.mlir')
     # hw-dedup (a CIRCT whose import ends with it): modules equal up to the
     # constants only prints and assertions read merged into one, each a
@@ -5019,7 +5052,25 @@ def main():
     parts = f' parts-report={out("snapshot_parts.json")}' if snapshot else ''
     if not snapshot and os.path.exists(out('snapshot_parts.json')):
         os.remove(out('snapshot_parts.json'))  # (an earlier build's)
-    if not a.profile_events:
+    if fmt == 'firrtl':
+        # FIRRTL (Chisel's output): firtool lowers the circuit to the core dialects (hw, comb, seq; prints and
+        # assertions as sim and verif ops), its modules kept (no inlining but what the circuit asks for) and
+        # deduplicated by FIRRTL's own dedup, so that each module is a group of instances of one logic as the
+        # Verilog import's hw-dedup makes them; its memories are seq.firmem. foldsim-firrtl-to-hw then erases
+        # what the Verilog import erases (prints, assertions, covers, stops) and emission metadata (OM, Emit),
+        # and discovery reports on the result in the same run, as on the Verilog import's. Annotations firtool
+        # does not know (a generator's own: register maps, SRAM descriptions) are ignored, as chipyard does.
+        # (The input's syntax by its suffix: FIRRTL dialect MLIR for .mlir, else FIRRTL text, whatever the name.)
+        run([tool('firtool'), files[0], f'--format={"mlir" if files[0].endswith(".mlir") else "fir"}',
+             '--ir-hw', '--lower-to-core', '--disable-annotation-unknown',
+             '-o', design + '.firtool'])
+        run([foldsim_opt, design + '.firtool', f'--pass-pipeline=builtin.module(foldsim-firrtl-to-hw{stats_pass})',
+             '-o', design])
+        os.remove(design + '.firtool')
+        if not re.search(r'^  hw\.module @' + re.escape(a.top) + r'\(', open(design).read(), re.M):
+            mains = re.findall(r'^  hw\.module @([\w$.]+)\(', open(design).read(), re.M)
+            sys.exit(f'foldsim: --top {a.top}: not the FIRRTL circuit\'s main module ({", ".join(mains) or "none"})')
+    elif not a.profile_events:
         # Covers (verification only) left in the design (a cover in a procedure that also assigns registers
         # keeps that procedure from lowering) are erased in Moore IR (foldsim-profile-covers{drop}), so the
         # design folds as it would without them (C9: asserts, assumes and prints -- $display, $error --
@@ -5046,7 +5097,8 @@ def main():
              f'foldsim-profile-covers{{width={width}{prints}}},'
              f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}}{stats_pass},'
              f'foldsim-profile-events-import{{report={out("profile_taps.json")}}})', '-o', design])
-    os.remove(design + '.moore')
+    if fmt != 'firrtl':
+        os.remove(design + '.moore')
     # (foldsim-opt ends the file with an empty line, circt-verilog does not: the same design, the same text.)
     text = open(design).read()
     if text.endswith('\n\n'):

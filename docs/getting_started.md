@@ -279,6 +279,18 @@ simulator and `out/gen.log` is the compiler's log.
 compiler's own output is in `out/gen.log`; `gate.sh` prints only its first two
 summary lines.
 
+### A Chisel design
+
+A design written in Chisel needs no SystemVerilog: give the FIRRTL circuit
+Chisel writes (`.fir`) as the one source, and the driver lowers it with the
+`firtool` of the CIRCT you built ([driver_reference.md](driver_reference.md#a-firrtl-circuit)):
+
+```sh
+foldsim --top TestHarness --src TestHarness.fir --out sim --circt-bin $CIRCT/bin --discover
+```
+
+`--top` is the circuit's main module.
+
 ## Where to go next
 
 - Fold your own design: [porting_a_design.md](porting_a_design.md).

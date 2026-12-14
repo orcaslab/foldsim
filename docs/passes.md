@@ -41,7 +41,7 @@ step in *italics* is a CIRCT tool or pass, not a Foldsim pass.
 
 | # | Step | Runs when | Driver option |
 |---|---|---|---|
-| 1 | *`circt-verilog --ir-hw`* | always | `--srcs`, `--src`, `--define`, `--incdir` |
+| 1 | *`circt-verilog --ir-hw`*, or for a FIRRTL circuit *`firtool --ir-hw --lower-to-core`* then [`foldsim-firrtl-to-hw`](#foldsim-firrtl-to-hw) | always | `--srcs`, `--src`, `--define`, `--incdir`, `--format` |
 | 2 | [`foldsim-black-boxes`](#foldsim-black-boxes) | the design has a `black_box` attribute | — |
 | 3 | class marking (driver code, not a pass) | `--class-at`, `--class-auto` | `--class-at`, `--class-auto` |
 | 4 | *`circt-opt --hw-flatten-modules`* | always; classes stay instances | — |
@@ -104,6 +104,29 @@ flowchart LR
 ---
 
 ## Stage 1: prepare the design
+
+### foldsim-firrtl-to-hw
+
+- **File:** `lib/Transforms/FirrtlImport.cpp`. Scope: the whole module.
+- **In:** `firtool --ir-hw --lower-to-core` of a FIRRTL circuit (Chisel's
+  output): hw, comb and seq, the modules as firtool keeps them (deduplicated
+  by FIRRTL's dedup), memories as `seq.firmem`, prints and assertions as `sim`
+  and `verif` ops, OM classes and Emit ops beside the design.
+- **Out:** the same design without what firtool makes of `printf`, `assert`,
+  `assume`, `cover` and `stop` (every verif op, every `sim.triggered` with
+  its body, prints and terminations, then the formats, streams, clock
+  conversions and logic only they read), and without the OM classes and Emit
+  ops. DPI functions and their calls stay.
+- **Why:** the Verilog import drops prints, assertions and covers
+  (`foldsim-profile-covers{drop}` on its Moore IR); the FIRRTL import leaves
+  the rest of the flow the same kind of design.
+- **Driver:** run on firtool's output when the sources are a FIRRTL circuit
+  (`--format firrtl`, or one `.fir` / `.fir.mlir` source), in the same
+  `foldsim-opt` run as discovery's report.
+  A verification op whose result the design's logic reads is refused.
+- **Tests:** `test/Transforms/firrtl-to-hw.mlir`,
+  `test/Transforms/firrtl-to-hw-errors.mlir`, and end to end
+  `test/Driver/firrtl-driver.test`.
 
 ### foldsim-black-boxes
 

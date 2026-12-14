@@ -45,7 +45,7 @@ Where the tools come from (`main` in `tools/foldsim/foldsim.py`):
 
 | Tool | Found as |
 |---|---|
-| `circt-verilog`, `circt-opt`, `firtool` | in `--circt-bin` if given, else on `PATH` |
+| `circt-verilog`, `circt-opt`, `firtool` | in `--circt-bin` if given, else on `PATH` (`firtool` also imports a FIRRTL circuit) |
 | `foldsim-opt` | in `--foldsim-bin` if given, else beside the driver if a `foldsim-opt` is there, else on `PATH` |
 
 The driver prints every command it runs on stderr, prefixed by `+`
@@ -378,6 +378,31 @@ See [multi_slr.md](multi_slr.md).
 | `--staged-tokens`, `--relay`, `--memory-loads N` | token storage and timing options of `foldsim-compose` |
 | `--registered-state`, `--state-stages N`, `--region-loads N`, `--fold-pipelines`, ... | threading options passed to `foldsim-fame5` |
 
+## A FIRRTL circuit
+
+A design written in Chisel (or any FIRRTL generator) is taken as the FIRRTL
+circuit it compiles to: one `.fir` file (FIRRTL text) or `.fir.mlir` file
+(the FIRRTL dialect), as the only source. `--format firrtl` says so whatever
+the file is named; `--format auto` (the default) takes one source ending in
+`.fir` or `.fir.mlir` as FIRRTL and anything else as SystemVerilog, and
+refuses a FIRRTL file among other sources.
+
+The driver lowers the circuit with `firtool --ir-hw --lower-to-core
+--disable-annotation-unknown` (`firtool` from `--circt-bin`): the core
+dialects, the modules kept as the circuit has them (firtool inlines only
+what the circuit asks it to) and deduplicated by FIRRTL's own dedup, so that
+each module is one group of instances of the same logic, as the Verilog
+import's `hw-dedup` makes them. Memories are `seq.firmem`. An annotation
+firtool does not know (a generator's own: a register map, an SRAM
+description) is ignored, as chipyard's flow does. Then
+`foldsim-firrtl-to-hw` drops prints, assertions, covers and stops, as the
+Verilog import does, and the rest of the flow is the same: discovery,
+classes, extraction, backends.
+
+`--top` must be the circuit's main module. A define, an include directory,
+`--lift-unit`, `--rewrite`, `--events` / `--profile` and `--snapshot` work
+on Verilog sources and are refused with a FIRRTL circuit.
+
 ## What the driver runs
 
 The order, from `main` in `tools/foldsim/foldsim.py`:
@@ -385,7 +410,9 @@ The order, from `main` in `tools/foldsim/foldsim.py`:
 ```mermaid
 flowchart TD
   A[source list, --src, --define, --incdir] --> B[circt-verilog: design.mlir]
+  A2[a FIRRTL circuit, --format firrtl] --> B2[firtool --ir-hw --lower-to-core, foldsim-firrtl-to-hw: design.mlir]
   B --> C{black_box modules?}
+  B2 --> C
   C -- yes --> D[foldsim-black-boxes]
   C -- no --> E
   D --> E[class-at and class-auto options: class modules]
