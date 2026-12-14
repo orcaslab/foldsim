@@ -411,8 +411,9 @@ The order, from `main` in `tools/foldsim/foldsim.py`:
 flowchart TD
   A[source list, --src, --define, --incdir] --> B[circt-verilog: design.mlir]
   A2[a FIRRTL circuit, --format firrtl] --> B2[firtool --ir-hw --lower-to-core, foldsim-firrtl-to-hw: design.mlir]
-  B --> C{black_box modules?}
-  B2 --> C
+  B --> B3[foldsim-forward-clocks]
+  B2 --> B3
+  B3 --> C{black_box modules?}
   C -- yes --> D[foldsim-black-boxes]
   C -- no --> E
   D --> E[class-at and class-auto options: class modules]

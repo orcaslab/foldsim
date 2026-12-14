@@ -5064,7 +5064,7 @@ def main():
         run([tool('firtool'), files[0], f'--format={"mlir" if files[0].endswith(".mlir") else "fir"}',
              '--ir-hw', '--lower-to-core', '--disable-annotation-unknown',
              '-o', design + '.firtool'])
-        run([foldsim_opt, design + '.firtool', f'--pass-pipeline=builtin.module(foldsim-firrtl-to-hw{stats_pass})',
+        run([foldsim_opt, design + '.firtool', f'--pass-pipeline=builtin.module(foldsim-firrtl-to-hw,foldsim-forward-clocks{stats_pass})',
              '-o', design])
         os.remove(design + '.firtool')
         if not re.search(r'^  hw\.module @' + re.escape(a.top) + r'\(', open(design).read(), re.M):
@@ -5081,8 +5081,8 @@ def main():
         import_design()
         run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
              'foldsim-profile-covers{drop=true},'
-             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}}'
-             f'{stats_pass})', '-o', design])
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}},'
+             f'foldsim-forward-clocks{stats_pass})', '-o', design])
     else:
         import_design(debuginfo=True)
         # FOLDSIM_PROFILE, C1: imported to Moore IR, a clocked procedure's covers made counters there
@@ -5095,7 +5095,8 @@ def main():
             os.remove(out('profile_prints.json'))  # (an earlier build's)
         run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
              f'foldsim-profile-covers{{width={width}{prints}}},'
-             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}}{stats_pass},'
+             f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}},'
+             f'foldsim-forward-clocks{stats_pass},'
              f'foldsim-profile-events-import{{report={out("profile_taps.json")}}})', '-o', design])
     if fmt != 'firrtl':
         os.remove(design + '.moore')

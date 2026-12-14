@@ -42,6 +42,7 @@ step in *italics* is a CIRCT tool or pass, not a Foldsim pass.
 | # | Step | Runs when | Driver option |
 |---|---|---|---|
 | 1 | *`circt-verilog --ir-hw`*, or for a FIRRTL circuit *`firtool --ir-hw --lower-to-core`* then [`foldsim-firrtl-to-hw`](#foldsim-firrtl-to-hw) | always | `--srcs`, `--src`, `--define`, `--incdir`, `--format` |
+| 1b | [`foldsim-forward-clocks`](#foldsim-forward-clocks) | always (a no-op without a clock passed through a module) | — |
 | 2 | [`foldsim-black-boxes`](#foldsim-black-boxes) | the design has a `black_box` attribute | — |
 | 3 | class marking (driver code, not a pass) | `--class-at`, `--class-auto` | `--class-at`, `--class-auto` |
 | 4 | *`circt-opt --hw-flatten-modules`* | always; classes stay instances | — |
@@ -122,11 +123,36 @@ flowchart LR
   the rest of the flow the same kind of design.
 - **Driver:** run on firtool's output when the sources are a FIRRTL circuit
   (`--format firrtl`, or one `.fir` / `.fir.mlir` source), in the same
-  `foldsim-opt` run as discovery's report.
+  `foldsim-opt` run as `foldsim-forward-clocks` and discovery's report.
   A verification op whose result the design's logic reads is refused.
 - **Tests:** `test/Transforms/firrtl-to-hw.mlir`,
   `test/Transforms/firrtl-to-hw-errors.mlir`, and end to end
   `test/Driver/firrtl-driver.test`.
+
+### foldsim-forward-clocks
+
+- **File:** `lib/Transforms/ForwardClocks.cpp`. Scope: the whole module.
+- **In:** modules with a clock output that is one of their clock inputs as
+  it is, directly, through wires, or through such an output of an instance
+  below (a clock node passing its clock on: Chisel's diplomacy routes every
+  clock domain's clock through the modules this way).
+- **Out:** every user of such an output of an instance reads the instance's
+  matching clock input instead, and the port is removed (unless the module
+  is public). A clock made by logic (a gate, a mux, a divider) is left as it
+  is. A clock that never rises (`seq.const_clock`, a clock input the harness
+  ties low: chipyard's serial-TL clock, which reaches the chip as bits
+  through an IO cell) is folded: a private module's clock input that every
+  instance ties to the same constant clock (a constant clock made bits and
+  a clock again through passthroughs counts) becomes that constant inside it
+  and the port is removed, a register on a constant clock (without an asynchronous
+  reset) is its initial value (its preset, else zero), and a memory write
+  port on one is erased.
+- **Why:** a folded simulator has one clock, which must reach every register
+  directly; and `foldsim-extract-models` refuses a class output its parent
+  reads that has no bits (a clock), and a class clock that is not one of its
+  parent's inputs.
+- **Driver:** run on the import, Verilog or FIRRTL, before discovery's report.
+- **Tests:** `test/Transforms/forward-clocks.mlir`.
 
 ### foldsim-black-boxes
 

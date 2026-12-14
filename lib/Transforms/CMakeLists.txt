@@ -3,6 +3,7 @@ add_mlir_library(FoldsimTransforms
   ClockGates.cpp
   DiscoveryStats.cpp
   FirrtlImport.cpp
+  ForwardClocks.cpp
   ProfileEvents.cpp
   ProfileStructural.cpp
   Compose.cpp

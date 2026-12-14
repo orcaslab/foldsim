@@ -2327,6 +2327,33 @@ def FirrtlToHW : Pass<"foldsim-firrtl-to-hw", "::mlir::ModuleOp"> {
   let dependentDialects = ["circt::hw::HWDialect", "circt::sim::SimDialect"];
 }
 
+def ForwardClocks : Pass<"foldsim-forward-clocks", "::mlir::ModuleOp"> {
+  let summary = "Read a clock passed through a module at its source";
+  let description = [{
+    A clock output port that is one of the module's clock inputs as it is
+    (a clock node passing its clock on, as Chisel's diplomacy writes clock
+    domains: through wires and through the instances below it, transitively)
+    is read at its source: every user of that output of an instance reads
+    the instance's matching clock input instead, and the port is removed
+    (unless the module is public). Run by the driver on the import (Verilog or FIRRTL): Foldsim's one clock then
+    reaches every register directly, and no class has a clock among the
+    outputs its parent reads (which the extraction refuses: a model's
+    outputs are its bits). A clock output made by logic (a divider, a mux, a
+    gate) is left as it is.
+
+    A clock that never rises (`seq.const_clock`: a clock input a harness
+    ties low) is folded too: a clock input of a private module that every
+    instance ties to the same constant clock is that constant inside the
+    module, and the port is removed (a class's clocks must come from its
+    parent's inputs). A constant clock made bits and a clock again, through
+    an IO cell's passthrough, counts. A register on a constant clock keeps its initial value (its
+    preset, else zero: no edge loads it, nor a synchronous reset), and a
+    memory write port on one never writes. A register with an asynchronous
+    reset on a constant clock is left as it is.
+  }];
+  let dependentDialects = ["circt::hw::HWDialect"];
+}
+
 def DiscoveryStats : Pass<"foldsim-discovery-stats", "::mlir::ModuleOp"> {
   let summary = "What class discovery chooses from, per module (JSON)";
   let description = [{
