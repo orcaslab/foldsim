@@ -3251,6 +3251,9 @@ LogicalResult Threader::run() {
   // those of the host clock it is written on.
   auto targetEdge = backedges.get(i1);
   bool regions = hasRegions();
+  // A region write's term recorded as the result of a register converted
+  // later: the register is erased, so the term is moved to its thread state.
+  DenseMap<Value, SmallVector<std::pair<size_t, size_t>>> pendingTerms;
   for (auto reg : registers) {
     Value next = reg.getNext();
     if (reg.getReset())
@@ -3262,6 +3265,11 @@ LogicalResult Threader::run() {
     Value memory;
     auto value = createThreadState(b, reg.getName(), reg.getType(), memory,
                                    reg.getPresetAttr());
+    if (auto it = pendingTerms.find(reg.getResult()); it != pendingTerms.end()) {
+      for (auto [m, w] : it->second)
+        regionMemories[m].writes[w].term = value;
+      pendingTerms.erase(it);
+    }
     reg.getResult().replaceAllUsesWith(value);
     replaced[reg.getResult()] = value;
     if (auto preset = reg.getPreset()) {
@@ -3317,9 +3325,14 @@ LogicalResult Threader::run() {
       for (auto *user : memory.getUsers()) {
         if (auto read = dyn_cast<seq::FirMemReadOp>(user))
           state.reads.push_back({read, {}, /*registered=*/false, {}});
-        else if (auto port = dyn_cast<seq::FirMemWriteOp>(user))
+        else if (auto port = dyn_cast<seq::FirMemWriteOp>(user)) {
           state.writes.push_back({port, {}, write.enable, !write.holds,
                                   bool(reg.getPreset()), /*staged=*/true});
+          if (write.enable && write.enable.getDefiningOp<seq::FirRegOp>())
+            pendingTerms[write.enable].push_back(
+                {size_t(&state - regionMemories.data()),
+                 state.writes.size() - 1});
+        }
       }
     }
     reg.erase();
