@@ -17,7 +17,7 @@ pipeline stages (`stage-levels-mapped`) and prices a class's area
 (`--degree-estimator beacon-area`).
 
 **Versions.** CIRCT: [orcaslab/circt](https://github.com/orcaslab/circt)
-`main` (`ab733d13d`), which carries the CIRCT changes foldsim needs on top of
+`main` (`a1a895f7e`), which carries the CIRCT changes foldsim needs on top of
 llvm/circt. Beacon: the commit of the `third_party/beacon` submodule.
 
 **Related repositories:** [orcaslab/circt](https://github.com/orcaslab/circt),
