@@ -2953,6 +2953,41 @@ def RemoveDeadState : Pass<"foldsim-remove-dead-state", "::circt::hw::HWModuleOp
   let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect"];
 }
 
+def RemoveDeadPorts : Pass<"foldsim-remove-dead-ports", "::mlir::ModuleOp"> {
+  let summary = "Remove dead state across module boundaries, and the ports only it used";
+  let description = [{
+    foldsim-remove-dead-state across the instance hierarchy: an output port
+    of a module is live when one of its instances' results is live in the
+    parent, an input port when the module's live logic reads it, and an
+    instance's operand when its port is live, to the fixed point. The dead
+    ports go from the modules and their instances, with the logic and state
+    only they kept alive on both sides. foldsim-remove-dead-state, a module
+    at a time, keeps every port: the logic behind a port that the other side
+    ignores stays (a queue entry's fields that a child class stores and hands
+    back on an output its parent never reads), where the flat design loses
+    it. The ports of `top` (or, without it, of the public modules) stay, as
+    do clock inputs and the ports of instances with a symbol. With
+    `keep-memories` every memory is live (the host's to read): a design
+    whose outputs depend on nothing (a test harness that reports through
+    its memory) keeps the logic that writes it.
+  }];
+  let options = [
+    Option<"top", "top", "std::string", "\"\"",
+           "the module whose ports stay (else: the public modules')">,
+    Option<"keepObservers", "keep-observers", "bool", "false",
+           "as foldsim-remove-dead-state's">,
+    Option<"keepMemories", "keep-memories", "bool", "false",
+           "every memory is live, and its writes: the host may read any "
+           "memory by its path (a harness's program "
+           "load and result check), whether or not the design reads it">,
+  ];
+  let statistics = [
+    Statistic<"numRemoved", "removed", "Ops removed">,
+    Statistic<"numPorts", "ports", "Ports removed">,
+  ];
+  let dependentDialects = ["circt::hw::HWDialect", "circt::seq::SeqDialect"];
+}
+
 def Observers : Pass<"foldsim-observers", "::mlir::ModuleOp"> {
   let summary = "Check each module's observers and give it its target cycle";
   let description = [{

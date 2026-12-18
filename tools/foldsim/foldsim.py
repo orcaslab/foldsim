@@ -5178,6 +5178,18 @@ def main():
          '--canonicalize', '--cse', '-o', flat + '.pre'])
     snapshot = getattr(a, 'snapshot', False) or getattr(a, 'snapshot_port', False) \
         or getattr(a, 'snapshot_restore', False)
+    # Dead state across the class boundaries (foldsim-remove-dead-ports): a class's output no instance's
+    # parent reads, an input its live logic does not read, and the logic and state only they kept, on both
+    # sides, to the fixed point. foldsim-remove-dead-state (below and per model) takes a module at a time
+    # and keeps every port, so the logic behind a port the other side ignores stays, where the flat design
+    # loses it. Memories stay, with what writes them: the host may read any by its path (keep-memories).
+    # Not with observers (--profile: read out of band) nor --snapshot (its register map follows these steps).
+    # (FOLDSIM_DEAD_PORTS=0: without it, as before.)
+    if modules and not getattr(a, 'profile', False) and not snapshot \
+            and os.environ.get('FOLDSIM_DEAD_PORTS', '1') != '0':
+        run([foldsim_opt, flat + '.pre', NO_OP_DUMP,
+             f'--pass-pipeline=builtin.module(foldsim-remove-dead-ports{{top={a.top} keep-memories}})', '-o', flat + '.dp'])
+        os.replace(flat + '.dp', flat + '.pre')
     if snapshot:
         os.replace(flat + '.in', out('snapshot_flat.mlir.in'))
     else:
