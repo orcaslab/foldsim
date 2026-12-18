@@ -300,7 +300,7 @@ def _bank_range(c: Card):
 
 
 def emit_xrt_link(c: Card, kernel: str, masters: int, port_masters: int, region_masters: int,
-                  hbm_masters: int = 0, target_bytes: int = 0) -> str:
+                  hbm_masters: int = 0, target_bytes: int = 0, host_tag: str = "") -> str:
     """The v++ connectivity of a foldsim kernel (`kernel`, instance <kernel>_1)
     with `masters` device-memory masters m_axi_mem_<i>: the memory ports'
     `port_masters` first, the virtual memories' region's `region_masters`
@@ -322,7 +322,10 @@ def emit_xrt_link(c: Card, kernel: str, masters: int, port_masters: int, region_
     shared masters are bound to as many consecutive banks as hold it, one
     contiguous range on a merged card (HBM[0:7] for 4 GiB of 512 MB
     pseudo-channels), and the region masters and lanes take the banks after
-    them. 0: one bank, as many targets' memories fit in."""
+    them. 0: one bank, as many targets' memories fit in. `host_tag`, when
+    given, binds the kernel's host-memory master m_axi_host (the target's own
+    host master, behind the shell's host-memory endpoint) to it: the card's
+    host bridge (an XDMA card's HOST[0]), refused where the card refuses it."""
     if c.flow != "xrt":
         raise DescriptorError(f"card '{c.name}' is an {c.flow} card; xrt-link is for the xrt flow")
     if not (0 <= port_masters and 0 <= region_masters and port_masters + region_masters <= masters):
@@ -354,6 +357,9 @@ def emit_xrt_link(c: Card, kernel: str, masters: int, port_masters: int, region_
         lines.insert(2, f"# {hbm_masters} direct HBM masters (lanes) a pseudo-channel each, after the region masters'.")
     for p in range(hbm_masters):
         lines.append(f"sp={inst}.m_axi_hbm_{p}:{name}[{lo + k + region_masters + p}]")
+    if host_tag:
+        check_host_tag(c, host_tag)
+        lines.append(f"sp={inst}.m_axi_host:{host_tag}")
     return "\n".join(lines) + "\n"
 
 
@@ -433,6 +439,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--hbm-masters", type=int, default=0,
                     help="xrt-link: the kernel's direct HBM masters m_axi_hbm_<p> in its clock (the virtual memories' "
                          "lanes), a bank each after the region masters'")
+    ap.add_argument("--host", action="store_true",
+                    help="xrt-link: the kernel has a host-memory master m_axi_host, bound to the card's host tag "
+                         "(or --host-tag)")
     ap.add_argument("--target-bytes", type=int, default=0,
                     help="xrt-link: the target's memory in bytes; the shared masters span the banks that hold it "
                          "(default: one bank)")
@@ -462,8 +471,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                                a.kernel_mhz or c.kernel_mhz, a.kernel, a.mem_ports,
                                [int(h) for h in a.hbm_direct.split(",") if h.strip()], a.hbm_kclk)
             elif a.emit == "xrt-link":
+                if a.host and not (a.host_tag or c.host_tag):
+                    raise DescriptorError(f"card '{c.name}' names no host tag for --host")
                 out = emit_xrt_link(c, a.kernel, a.mem_ports, a.port_masters, a.region_masters, a.hbm_masters,
-                                    a.target_bytes)
+                                    a.target_bytes, (a.host_tag or c.host_tag) if a.host else "")
             elif a.emit == "firesim-mk":
                 out = emit_firesim_mk(c)
             elif a.emit == "scala":

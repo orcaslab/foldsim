@@ -23,6 +23,8 @@ see [state_and_memory.md](state_and_memory.md). For the host side, see
 - [Token endpoints](#token-endpoints)
 - [The control endpoint](#the-control-endpoint)
 - [Register map](#register-map)
+- [The target's control port](#the-targets-control-port)
+- [The host-memory endpoint](#the-host-memory-endpoint)
 - [The memory endpoint](#the-memory-endpoint)
 - [Virtual-memory controllers and static ports](#virtual-memory-controllers-and-static-ports)
 - [The drain-then-reset](#the-drain-then-reset)
@@ -68,6 +70,8 @@ shell as `share/foldsim/shell`.
 | `shell/rtl/foldsim_axi_drain.sv` | `foldsim_axi_drain` | A drain gate on one AXI4 master. |
 | `shell/rtl/foldsim_drain_rx.sv` | `foldsim_drain_rx` | The sequencer's registered receiver of one gate's status. |
 | `shell/rtl/foldsim_afu_reset.sv` | `foldsim_afu_reset` | The drain-then-reset sequencer, the RST register block and the host's control port. |
+| `shell/rtl/foldsim_tctl.sv` | `foldsim_tctl` | The target's own AXI4-Lite control port, behind the window `0x8000`–`0xFFFF`. |
+| `shell/rtl/foldsim_hmem.sv` | `foldsim_hmem` | The host-memory endpoint: the target's AXI4 master to host memory, at a fixed target latency. |
 
 ## How the pieces fit
 
@@ -126,6 +130,7 @@ The generated `foldsim_afu.sv` includes two headers:
 | `s_axi_control_*` | 32-bit data, `C_S_AXI_CONTROL_ADDR_WIDTH` (16) address | The host's AXI4-Lite control port. `rresp` and `bresp` are always `2'b00` (OKAY). |
 | `m_axi_mem_<i>_*` | 512-bit data, 64-bit address | Device-memory masters: one per memory port of the target (or one for folded ports), then the virtual memories' masters. |
 | `hbm_clk`, `m_axi_hbm_<p>_*` | 256-bit data | Only with `FOLDSIM_VPORT_DIRECT`: a static port bound straight to an HBM channel, in the static region's clock. |
+| `m_axi_host_*` | the target's data width, 64-bit address | Only with `FOLDSIM_HOST_PORT`: the host-memory endpoint's master. The card links it to its host tag. |
 
 ### Configuration macros
 
@@ -225,7 +230,7 @@ Writes to `CMD` while the queue is full are dropped. A host waits for
 
 All offsets are byte offsets on `s_axi_control`. Registers are 32-bit words:
 the byte bits of an address and the write strobes are ignored. An offset not
-listed reads zero. `FOLDSIM_REG_VERSION` is 6 at this commit.
+listed reads zero. `FOLDSIM_REG_VERSION` is 7 at this commit (7: the target window TGT).
 
 The window `0x040`–`0x0BF` is empty on purpose. On the V80, the PCIe block's
 MSI-X table sits at that offset of the BAR that the first kernel is mapped at,
@@ -239,6 +244,7 @@ window are answered beside it:
 | RST | `0x1000`–`0x101F` | `foldsim_afu_reset` (drain-then-reset) | always |
 | MWIN | `0x1020`, `0x1100`–`0x11FF` | `foldsim_afu_reset` (the masters' windows) | always |
 | PROF | `0x2000`–`0x205F` | `foldsim_prof` (profile stream; `foldsim_prof_ring` for the ring) | whose simulator was built with `--profile` (`FOLDSIM_PROF_TICK_BITS`) |
+| TGT | `0x8000`–`0xFFFF` (`FOLDSIM_REG_TGT_BASE`) | `foldsim_tctl`: the target's own AXI4-Lite port, at offset minus `0x8000` | whose target has an `axil` binding (`FOLDSIM_TGT_AXIL`) |
 
 `foldsim_afu_reset` answers RST and forwards the rest; `foldsim_axil_split`
 then divides PROF from the control endpoint. A kernel without a block
@@ -251,7 +257,7 @@ in `shell/rtl/foldsim_regs.vh` and `shell/include/foldsim_regs.h`.
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x000` | `ID` | R | `0x464F4C44` (`FOLDSIM_ID`, "FOLD"). |
-| `0x004` | `VERSION` | R | Register map version, `6`. |
+| `0x004` | `VERSION` | R | Register map version, `7`. |
 | `0x008` | `CTRL` | R/W | Bit 0: the target runs (tokens flow). Set at kernel reset. |
 | `0x00C` | `STATUS` | R | Bit 0 `BUSY`, bit 1 `FULL` (command queue full), bit 2 `RSP` (a DCR read has its response), bit 3 `MEM_ERR` (the target made a burst), bit 4 `VMEM_MOVE` (a virtual-memory region move is under way). |
 | `0x010` | `CMD_ADDR` | R/W | DCR address of the next command. |
@@ -573,6 +579,85 @@ The drain still reads one record a host cycle, so a target cycle costs at
 least as many host cycles as it has records. Not done: holding a batch open
 for records yet to come (batches of one when the stream is not the bound),
 and records over 61 payload bits in batches (they keep the full form).
+
+## The target's control port
+
+A target with its own AXI4-Lite slave (a GPU's command processor, say) gets
+it bound to the kernel's control port. The `[platform.control]` key `axil`
+names its prefix; with no control table at all the flow looks for
+`s_axi_ctrl` by name. Its data must be 32 bits wide.
+
+`foldsim_tctl` (`shell/rtl/foldsim_tctl.sv`) sits between
+`foldsim_afu_reset` and the rest of the control path. The kernel's control
+address grows to 16 bits for it (`A_ADDR_W`), and accesses at
+`FOLDSIM_REG_TGT_BASE` (`0x8000`) and above go to the target, at their offset
+in the window. Every other access passes on unchanged to the control
+endpoint, so the shell's own registers and the CSR binding keep working.
+
+- **One access at a time.** The host's port takes one read and one write;
+  the next waits for the answer. This is all a control path needs and it
+  keeps the endpoint small.
+- **Free-running when idle.** With no access in flight the endpoint gives the
+  target's AXI4-Lite channels an idle token each target cycle without
+  holding the target back: the target runs at the rate the other endpoints
+  allow.
+- **Lockstep during an access.** When an access arrives, the endpoint
+  finishes the target cycle it is in, waits until the target's outputs have
+  caught up with its inputs, and then drives the access one target cycle at
+  a time, taking every output token before the next input. AXI's handshakes
+  therefore happen in the same target cycles they would in the real design:
+  VALID is never withdrawn, and READY is seen in the cycle it was given.
+- **Timeout.** A target slave can take many target cycles to answer, so the
+  control port's timeout grows to `1 << 18` host cycles with the window
+  (`CTL_TIMEOUT` of `foldsim_afu_reset`). A target that never answers still
+  gets an OKAY and zero, as every other access does.
+
+From the host (`shell/include/foldsim_regs.h`):
+
+```c
+reg_write(FOLDSIM_REG_TGT(0x1000), value);   // target offset 0x1000
+```
+
+## The host-memory endpoint
+
+A target with an AXI4 master to host memory (a GPU's command processor
+fetching commands and copying buffers) gets it bound to the host-memory
+endpoint. `[platform] host` names the master's prefix (default
+`m_axi_host`); a target without it has none.
+
+`foldsim_hmem` (`shell/rtl/foldsim_hmem.sv`) is an AXI4 slave toward the
+target and an AXI4 master, `m_axi_host`, toward the platform. The two sides
+are decoupled:
+
+- **Target time.** The endpoint answers in target cycles. A read's first
+  beat is due `[platform] host_latency` (default 64) target cycles after its
+  AR; a write's B is due that many cycles after its last W. Bursts of up to
+  `[platform] host_burst` (default 64, 16 to 256) beats are taken. The
+  target sees the same timing on every platform and every run, whatever the
+  real host link does.
+- **Host time.** Requests go out on `m_axi_host` as soon as the endpoint has
+  room for their data: a read is issued only when its whole burst fits in
+  the read buffer (two bursts), a write's data is sent only after its AW.
+  When a due answer has not come back from the host yet, the endpoint holds
+  the target cycle (it gives no output token) until it has; this is a stall
+  of the simulator, not of the target.
+- **Order.** All requests use one id, so answers come back in order; the
+  endpoint answers the target in the order it asked, with the target's ids.
+- **Drain.** `m_axi_host` leaves the kernel through a drain gate like every
+  other master (`DRN_HST`), so the drain-then-reset covers it.
+- **Errors.** A burst longer than the read buffer sets `STATUS`'s memory
+  error, as the memory endpoint does.
+
+The card links `m_axi_host` to its host tag: `foldsim_flow.py cfg` drops
+`--no-host` when the kernel has a host port (the V80's `cfg`), and
+`gen_platform.py --emit xrt-link --host` binds it on an XRT card (the U55C's
+`HOST[0]`, its XDMA slave bridge). The V80 refuses its `HOST` tag (reads
+through its QDMA slave bridge never complete on the compute shell), so a V80
+kernel's host master lands on its staged tag (`HBM8`), and the host runtime
+stages host memory there. In emulation
+(`shell/emul/foldsim_emul.cpp`) the master is served from the process's
+own memory: its addresses are host pointers, as in the native XRT
+emulation.
 
 ## The memory endpoint
 
@@ -905,6 +990,8 @@ Verilator.
 | `test/Simulation/afu-drain-reset.test` | The drain-then-reset on three masters into stressed memories: DONE, REFUSED, DIRTY (mid-burst and stuck R/B), the watchdog, a dead control endpoint, shell resets at random, a gate in its own clock; and mutated gates that must fail. |
 | `test/Simulation/vmem-reset.test` | The drain-then-reset of a pooled controller (`foldsim_vmem_pool` with `foldsim_vport_ctl`) behind a gate. |
 | `test/Simulation/vport-lanes.test` | `foldsim_vport_ctl` with 1 to 4 lanes, region and fixed apertures, both clockings, against a reference RAM with stalls, resets in flight and zero toggles; the elaboration guard. |
+| `test/Simulation/tctl-hmem.test` | `foldsim_tctl` and `foldsim_hmem` around a model target that takes tokens at random and lags its outputs: register reads and writes through the window and past it, write-then-readback bursts of 1 to 16 beats into a stressed memory, at several lags and stalls; a mutant whose R comes early and one without lockstep must fail. |
+| `test/Driver/flow-afu-gpu.test` | `foldsim_flow.py kernel-vh`, `afu` and `cfg` on a GPU-style target (`ap_rst_n`, `s_axi_ctrl`, `m_axi_host`, `interrupt`): the bindings by name, the macros, the sinks, the host master's link. `test/Driver/flow-xrt-link.test` checks `xrt-link --host`. |
 | `test/Simulation/ctrl-start-busy.test` | `STATUS.BUSY` across a start with target output lag 0 to 4. |
 | `test/Simulation/ctrl-vmem-bytes.test` | `VMEM_BYTES` and `VMEM_BYTES_HI` past 4 GiB. |
 | `test/Simulation/hbm-bridge.test` | `foldsim_hbm_bridge` at several clock ratios with random stalls. |

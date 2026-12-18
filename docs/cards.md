@@ -109,6 +109,11 @@ python3 $FS/flow/platform/gen_platform.py --card u55c --emit xrt-link --kernel f
 
 (`masters.cfg` is the V80's binding, used here only to count the masters.)
 
+A kernel whose target has a host-memory master (`FOLDSIM_HOST_PORT` in
+`gen/foldsim_kernel.vh`, see [shell.md](shell.md#the-host-memory-endpoint))
+adds `--host`: `m_axi_host` is then bound to the card's host tag (`HOST[0]`,
+the XDMA slave bridge) after the device-memory masters.
+
 (Subtract one more from `--region-masters` for a simulator built with a
 profile ring: its master is the last.) The result, for one memory-port master
 and two virtual-memory region masters:

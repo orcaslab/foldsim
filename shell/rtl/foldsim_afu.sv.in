@@ -239,6 +239,41 @@ module foldsim_afu #(
     // after every other (foldsim_kernel.vh FOLDSIM_PROF_RING_PORT).
     `FOLDSIM_PROF_RING_PORT(FOLDSIM_AXI_MEM),
 `endif
+`ifdef FOLDSIM_HOST_PORT
+    // The host-memory master (foldsim_hmem): the target's own into host
+    // memory, linked to the card's host tag.
+    output wire                                    m_axi_host_awvalid,
+    input  wire                                    m_axi_host_awready,
+    output wire [C_M_AXI_MEM_ADDR_WIDTH-1:0]       m_axi_host_awaddr,
+    output wire [C_M_AXI_MEM_ID_WIDTH-1:0]         m_axi_host_awid,
+    output wire [7:0]                              m_axi_host_awlen,
+    output wire                                    m_axi_host_wvalid,
+    input  wire                                    m_axi_host_wready,
+    output wire [C_M_AXI_MEM_DATA_WIDTH-1:0]       m_axi_host_wdata,
+    output wire [C_M_AXI_MEM_DATA_WIDTH/8-1:0]     m_axi_host_wstrb,
+    output wire                                    m_axi_host_wlast,
+    output wire                                    m_axi_host_arvalid,
+    input  wire                                    m_axi_host_arready,
+    output wire [C_M_AXI_MEM_ADDR_WIDTH-1:0]       m_axi_host_araddr,
+    output wire [C_M_AXI_MEM_ID_WIDTH-1:0]         m_axi_host_arid,
+    output wire [7:0]                              m_axi_host_arlen,
+    input  wire                                    m_axi_host_rvalid,
+    output wire                                    m_axi_host_rready,
+    input  wire [C_M_AXI_MEM_DATA_WIDTH-1:0]       m_axi_host_rdata,
+    input  wire                                    m_axi_host_rlast,
+    input  wire [C_M_AXI_MEM_ID_WIDTH-1:0]         m_axi_host_rid,
+    input  wire [1:0]                              m_axi_host_rresp,
+    input  wire                                    m_axi_host_bvalid,
+    output wire                                    m_axi_host_bready,
+    input  wire [1:0]                              m_axi_host_bresp,
+    input  wire [C_M_AXI_MEM_ID_WIDTH-1:0]         m_axi_host_bid,
+`ifdef FOLDSIM_AXI_ATTRS
+    output wire [3:0]                              m_axi_host_awcache,
+    output wire [3:0]                              m_axi_host_arcache,
+    output wire [2:0]                              m_axi_host_awprot,
+    output wire [2:0]                              m_axi_host_arprot,
+`endif
+`endif
 `ifdef FOLDSIM_HBM_DIRECT
     // The direct HBM masters' clock (but with FOLDSIM_HBM_KCLK) and masters
     // (FOLDSIM_HBM_DW bits, one AXI id).
@@ -581,11 +616,38 @@ module foldsim_afu #(
     wire [31:0] drn_bm_pr = 32'd0;
     localparam  DRN_PR    = 0;
 `endif
-    wire        drn_at    = drn_at_mem & drn_at_vm & drn_at_hbm & drn_at_pr;
-    wire        drn_ack   = drn_ack_mem & drn_ack_vm & drn_ack_hbm & drn_ack_pr;
-    wire        drn_dirty = drn_dirty_mem | drn_dirty_vm | drn_dirty_hbm | drn_dirty_pr;
-    wire [31:0] drn_busy  = drn_bm_mem | drn_bm_vm | drn_bm_hbm | drn_bm_pr;
-    localparam  DRN_GATES = DRN_MEM + DRN_VM + DRN_HBM + DRN_PR;
+`ifdef FOLDSIM_HOST_PORT
+    // The host-memory master, gated like the rest (no window: the target's
+    // addresses are the host's), its busy bit 31's.
+    wire [63:0] mwin_hs = 64'd0;
+    /* verilator lint_off UNUSEDSIGNAL */
+    `FOLDSIM_DRAIN_GATE(host, hs, ap_clk, C_M_AXI_MEM_ID_WIDTH, C_M_AXI_MEM_DATA_WIDTH, 0, 31, mwin_hs);
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign m_axi_host_awid = drn_awid_hs;
+    assign m_axi_host_arid = drn_arid_hs;
+    assign drn_bid_hs      = m_axi_host_bid;
+    assign drn_rid_hs      = m_axi_host_rid;
+`ifdef FOLDSIM_AXI_ATTRS
+    assign m_axi_host_awcache = 4'(`FOLDSIM_AXI_CACHE);
+    assign m_axi_host_arcache = 4'(`FOLDSIM_AXI_CACHE);
+    assign m_axi_host_awprot  = 3'(`FOLDSIM_AXI_PROT);
+    assign m_axi_host_arprot  = 3'(`FOLDSIM_AXI_PROT);
+`endif
+    wire        drn_at_hst    = drn_at_hs;
+    wire        drn_ack_hst   = drn_ack_hs;
+    wire        drn_dirty_hst = drn_sunk_hs | drn_fill_hs;
+    wire [31:0] drn_bm_hst    = drn_bm_hs;
+    localparam  DRN_HST       = 1;
+`else
+    wire        drn_at_hst = 1'b1, drn_ack_hst = 1'b1, drn_dirty_hst = 1'b0;
+    wire [31:0] drn_bm_hst = 32'd0;
+    localparam  DRN_HST    = 0;
+`endif
+    wire        drn_at    = drn_at_mem & drn_at_vm & drn_at_hbm & drn_at_pr & drn_at_hst;
+    wire        drn_ack   = drn_ack_mem & drn_ack_vm & drn_ack_hbm & drn_ack_pr & drn_ack_hst;
+    wire        drn_dirty = drn_dirty_mem | drn_dirty_vm | drn_dirty_hbm | drn_dirty_pr | drn_dirty_hst;
+    wire [31:0] drn_busy  = drn_bm_mem | drn_bm_vm | drn_bm_hbm | drn_bm_pr | drn_bm_hst;
+    localparam  DRN_GATES = DRN_MEM + DRN_VM + DRN_HBM + DRN_PR + DRN_HST;
     // The device-memory masters (m_axi_mem_<i>): the memory ports', the
     // virtual memories' region's, the profile ring's; a window each; then the
     // direct HBM masters' where they have windows (above).
@@ -680,6 +742,54 @@ module foldsim_afu #(
     wire name``_valid, name``_ready; \
     wire [w-1:0] name``_bits;
 
+`ifdef FOLDSIM_TGT_AXIL
+    // The target's AXI4-Lite control port, on its endpoint (foldsim_tctl).
+    `FOLDSIM_CH(tax_awvalid, 1)
+    `FOLDSIM_CH(tax_awaddr, `FOLDSIM_TGT_AXIL_ADDR_W)
+    `FOLDSIM_CH(tax_wvalid, 1)
+    `FOLDSIM_CH(tax_wdata, 32)
+    `FOLDSIM_CH(tax_wstrb, 4)
+    `FOLDSIM_CH(tax_bready, 1)
+    `FOLDSIM_CH(tax_arvalid, 1)
+    `FOLDSIM_CH(tax_araddr, `FOLDSIM_TGT_AXIL_ADDR_W)
+    `FOLDSIM_CH(tax_rready, 1)
+    `FOLDSIM_CH(tax_awready, 1)
+    `FOLDSIM_CH(tax_wready, 1)
+    `FOLDSIM_CH(tax_bvalid, 1)
+    `FOLDSIM_CH(tax_bresp, 2)
+    `FOLDSIM_CH(tax_arready, 1)
+    `FOLDSIM_CH(tax_rvalid, 1)
+    `FOLDSIM_CH(tax_rdata, 32)
+    `FOLDSIM_CH(tax_rresp, 2)
+`endif
+`ifdef FOLDSIM_HOST_PORT
+    // The target's host-memory master, on its endpoint (foldsim_hmem).
+    `FOLDSIM_CH(hst_awvalid, 1)
+    `FOLDSIM_CH(hst_awaddr, `FOLDSIM_HOST_ADDR_W)
+    `FOLDSIM_CH(hst_awid, `FOLDSIM_HOST_ID_W)
+    `FOLDSIM_CH(hst_awlen, 8)
+    `FOLDSIM_CH(hst_wvalid, 1)
+    `FOLDSIM_CH(hst_wdata, `FOLDSIM_HOST_DATA_W)
+    `FOLDSIM_CH(hst_wstrb, `FOLDSIM_HOST_DATA_W/8)
+    `FOLDSIM_CH(hst_wlast, 1)
+    `FOLDSIM_CH(hst_arvalid, 1)
+    `FOLDSIM_CH(hst_araddr, `FOLDSIM_HOST_ADDR_W)
+    `FOLDSIM_CH(hst_arid, `FOLDSIM_HOST_ID_W)
+    `FOLDSIM_CH(hst_arlen, 8)
+    `FOLDSIM_CH(hst_rready, 1)
+    `FOLDSIM_CH(hst_bready, 1)
+    `FOLDSIM_CH(hst_awready, 1)
+    `FOLDSIM_CH(hst_wready, 1)
+    `FOLDSIM_CH(hst_arready, 1)
+    `FOLDSIM_CH(hst_rvalid, 1)
+    `FOLDSIM_CH(hst_rdata, `FOLDSIM_HOST_DATA_W)
+    `FOLDSIM_CH(hst_rlast, 1)
+    `FOLDSIM_CH(hst_rid, `FOLDSIM_HOST_ID_W)
+    `FOLDSIM_CH(hst_rresp, 2)
+    `FOLDSIM_CH(hst_bvalid, 1)
+    `FOLDSIM_CH(hst_bid, `FOLDSIM_HOST_ID_W)
+    `FOLDSIM_CH(hst_bresp, 2)
+`endif
 @CONTROL_CHANNELS@
 `undef FOLDSIM_CH
 
@@ -2772,9 +2882,27 @@ module foldsim_afu #(
 `endif
     wire [C_ADDR_W-1:0] c_awaddr, c_araddr;
     wire [31:0] c_wdata, c_rdata;
+`ifdef FOLDSIM_TGT_AXIL
+    // (The target's control port, foldsim_tctl below, takes the upper half of
+    // the port, its accesses answered in target cycles; the rest goes on as
+    // c_*.)
+    localparam A_ADDR_W = C_S_AXI_CONTROL_ADDR_WIDTH;
+    wire        a_awvalid, a_awready, a_wvalid, a_wready, a_bvalid, a_bready;
+    wire        a_arvalid, a_arready, a_rvalid, a_rready;
+    wire [A_ADDR_W-1:0] a_awaddr, a_araddr;
+    wire [31:0] a_wdata, a_rdata;
+`define FOLDSIM_RC(s) a_``s
+`else
+    localparam A_ADDR_W = C_ADDR_W;
+`define FOLDSIM_RC(s) c_``s
+`endif
     foldsim_afu_reset #(
         .ADDR_W   (C_S_AXI_CONTROL_ADDR_WIDTH),
-        .C_ADDR_W (C_ADDR_W),
+        .C_ADDR_W (A_ADDR_W),
+`ifdef FOLDSIM_TGT_AXIL
+        // (A target-port access lasts target cycles.)
+        .CTL_TIMEOUT (1 << 18),
+`endif
         .GATES    (DRN_GATES),
         .MWIN     (MWIN_N),
         .MWIN_INFO ({8'(DRN_PR), 8'(DRN_VM), 8'(DRN_MEM), 8'(MWIN_N)}),
@@ -2795,20 +2923,20 @@ module foldsim_afu #(
         .s_rvalid      (s_axi_control_rvalid),
         .s_rready      (s_axi_control_rready),
         .s_rdata       (s_axi_control_rdata),
-        .c_awvalid     (c_awvalid),
-        .c_awready     (c_awready),
-        .c_awaddr      (c_awaddr),
-        .c_wvalid      (c_wvalid),
-        .c_wready      (c_wready),
-        .c_wdata       (c_wdata),
-        .c_bvalid      (c_bvalid),
-        .c_bready      (c_bready),
-        .c_arvalid     (c_arvalid),
-        .c_arready     (c_arready),
-        .c_araddr      (c_araddr),
-        .c_rvalid      (c_rvalid),
-        .c_rready      (c_rready),
-        .c_rdata       (c_rdata),
+        .c_awvalid     (`FOLDSIM_RC(awvalid)),
+        .c_awready     (`FOLDSIM_RC(awready)),
+        .c_awaddr      (`FOLDSIM_RC(awaddr)),
+        .c_wvalid      (`FOLDSIM_RC(wvalid)),
+        .c_wready      (`FOLDSIM_RC(wready)),
+        .c_wdata       (`FOLDSIM_RC(wdata)),
+        .c_bvalid      (`FOLDSIM_RC(bvalid)),
+        .c_bready      (`FOLDSIM_RC(bready)),
+        .c_arvalid     (`FOLDSIM_RC(arvalid)),
+        .c_arready     (`FOLDSIM_RC(arready)),
+        .c_araddr      (`FOLDSIM_RC(araddr)),
+        .c_rvalid      (`FOLDSIM_RC(rvalid)),
+        .c_rready      (`FOLDSIM_RC(rready)),
+        .c_rdata       (`FOLDSIM_RC(rdata)),
         .gate_cmd      (drn_cmd),
         .drain_on      (drn_on),
         .gate_at       (drn_at),
@@ -2821,6 +2949,79 @@ module foldsim_afu #(
         .progress      (mem_reset_valid[0] & mem_reset_ready[0]),
         .mwin          (mwin)
     );
+
+`undef FOLDSIM_RC
+`ifdef FOLDSIM_TGT_AXIL
+    foldsim_tctl #(
+        .ADDR_W   (A_ADDR_W),
+        .M_ADDR_W (C_ADDR_W),
+        .T_ADDR_W (`FOLDSIM_TGT_AXIL_ADDR_W),
+        .T_DATA_W (32)
+    ) tctl (
+        .clk (ap_clk), .reset (reset),
+        .s_awvalid (a_awvalid), .s_awready (a_awready), .s_awaddr (a_awaddr),
+        .s_wvalid  (a_wvalid),  .s_wready  (a_wready),  .s_wdata  (a_wdata),
+        .s_bvalid  (a_bvalid),  .s_bready  (a_bready),
+        .s_arvalid (a_arvalid), .s_arready (a_arready), .s_araddr (a_araddr),
+        .s_rvalid  (a_rvalid),  .s_rready  (a_rready),  .s_rdata  (a_rdata),
+        .m_awvalid (c_awvalid), .m_awready (c_awready), .m_awaddr (c_awaddr),
+        .m_wvalid  (c_wvalid),  .m_wready  (c_wready),  .m_wdata  (c_wdata),
+        .m_bvalid  (c_bvalid),  .m_bready  (c_bready),
+        .m_arvalid (c_arvalid), .m_arready (c_arready), .m_araddr (c_araddr),
+        .m_rvalid  (c_rvalid),  .m_rready  (c_rready),  .m_rdata  (c_rdata),
+`define FOLDSIM_TCH(f) .f``_valid (tax_``f``_valid), .f``_ready (tax_``f``_ready), .f``_bits (tax_``f``_bits)
+        `FOLDSIM_TCH(awvalid), `FOLDSIM_TCH(awaddr), `FOLDSIM_TCH(wvalid), `FOLDSIM_TCH(wdata),
+        `FOLDSIM_TCH(wstrb), `FOLDSIM_TCH(bready), `FOLDSIM_TCH(arvalid), `FOLDSIM_TCH(araddr),
+        `FOLDSIM_TCH(rready), `FOLDSIM_TCH(awready), `FOLDSIM_TCH(wready), `FOLDSIM_TCH(bvalid),
+        `FOLDSIM_TCH(bresp), `FOLDSIM_TCH(arready), `FOLDSIM_TCH(rvalid), `FOLDSIM_TCH(rdata),
+        `FOLDSIM_TCH(rresp)
+`undef FOLDSIM_TCH
+    );
+`endif
+
+    // The target's host-memory master's endpoint: its kernel side on the
+    // host gate's fs_axi_host_*. Its bursts and beats in flight count as the
+    // memory's for STATUS's busy, its error as theirs.
+    wire hst_idle, hst_error;
+`ifdef FOLDSIM_HOST_PORT
+    if (`FOLDSIM_HOST_DATA_W != C_M_AXI_MEM_DATA_WIDTH) begin : g_host_dw
+        $error("foldsim_afu: the target's host master is %0d bits, the kernel's masters %0d",
+               `FOLDSIM_HOST_DATA_W, C_M_AXI_MEM_DATA_WIDTH);
+    end
+    foldsim_hmem #(
+        .ID_W    (`FOLDSIM_HOST_ID_W),
+        .DATA_W  (`FOLDSIM_HOST_DATA_W),
+        .ADDR_W  (`FOLDSIM_HOST_ADDR_W),
+        .M_ID_W  (C_M_AXI_MEM_ID_WIDTH),
+        .LATENCY (`FOLDSIM_HOST_LATENCY),
+        .BURST   (`FOLDSIM_HOST_BURST)
+    ) hmem (
+        .clk (ap_clk), .reset (reset), .error (hst_error), .idle (hst_idle),
+`define FOLDSIM_HCH(f) .f``_valid (hst_``f``_valid), .f``_ready (hst_``f``_ready), .f``_bits (hst_``f``_bits)
+        `FOLDSIM_HCH(awvalid), `FOLDSIM_HCH(awaddr), `FOLDSIM_HCH(awid), `FOLDSIM_HCH(awlen),
+        `FOLDSIM_HCH(wvalid), `FOLDSIM_HCH(wdata), `FOLDSIM_HCH(wstrb), `FOLDSIM_HCH(wlast),
+        `FOLDSIM_HCH(arvalid), `FOLDSIM_HCH(araddr), `FOLDSIM_HCH(arid), `FOLDSIM_HCH(arlen),
+        `FOLDSIM_HCH(rready), `FOLDSIM_HCH(bready), `FOLDSIM_HCH(awready), `FOLDSIM_HCH(wready),
+        `FOLDSIM_HCH(arready), `FOLDSIM_HCH(rvalid), `FOLDSIM_HCH(rdata), `FOLDSIM_HCH(rlast),
+        `FOLDSIM_HCH(rid), `FOLDSIM_HCH(rresp), `FOLDSIM_HCH(bvalid), `FOLDSIM_HCH(bid),
+        `FOLDSIM_HCH(bresp),
+`undef FOLDSIM_HCH
+        .m_awvalid (fs_axi_host_awvalid), .m_awready (fs_axi_host_awready), .m_awaddr (fs_axi_host_awaddr),
+        .m_awid    (fs_axi_host_awid),    .m_awlen   (fs_axi_host_awlen),
+        .m_wvalid  (fs_axi_host_wvalid),  .m_wready  (fs_axi_host_wready),  .m_wdata  (fs_axi_host_wdata),
+        .m_wstrb   (fs_axi_host_wstrb),   .m_wlast   (fs_axi_host_wlast),
+        .m_bvalid  (fs_axi_host_bvalid),  .m_bready  (fs_axi_host_bready),
+        .m_arvalid (fs_axi_host_arvalid), .m_arready (fs_axi_host_arready), .m_araddr (fs_axi_host_araddr),
+        .m_arid    (fs_axi_host_arid),    .m_arlen   (fs_axi_host_arlen),
+        .m_rvalid  (fs_axi_host_rvalid),  .m_rready  (fs_axi_host_rready),  .m_rdata  (fs_axi_host_rdata)
+    );
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire hst_unused = |{fs_axi_host_bid, fs_axi_host_rid, fs_axi_host_rlast};
+    /* verilator lint_on UNUSEDSIGNAL */
+`else
+    assign hst_idle  = 1'b1;
+    assign hst_error = 1'b0;
+`endif
 
     // `zero` held low while a drain-then-reset runs: a controller that finds
     // it high when a reset starts writes zeros over its image after the
@@ -3032,8 +3233,8 @@ module foldsim_afu #(
         .mem_stats         (mem_stats),
         .mem_axi           (mem_axi),
         .mem_dbg           (mem_dbg),
-        .mem_idle          (&mem_idle),
-        .mem_error         (|mem_error),
+        .mem_idle          ((&mem_idle) & hst_idle),
+        .mem_error         ((|mem_error) | hst_error),
         .mem_stall         (|mem_stall),
         .profile_finish    (profile_finish),
         .mem_reset_valid   (mem_reset_valid),
