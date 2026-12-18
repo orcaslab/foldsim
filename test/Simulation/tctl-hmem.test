@@ -1,0 +1,25 @@
+# REQUIRES: verilator
+# The target's AXI4-Lite control port (shell/rtl/foldsim_tctl.sv) and its host-memory master (shell/rtl/foldsim_hmem.sv)
+# against Inputs/tb_tctl_hmem.sv: a model target behind token channels taking them at random, its outputs up to +lag
+# cycles behind its inputs; an AXI4-Lite register file ready and answering at random; an AXI4 master writing bursts of
+# 1 to 16 beats into host memory and reading each back; the kernel's master into a stressed memory. Every window
+# access answered with the register's value, AXI valids held until ready and never repeated, accesses outside the
+# window passed on; every read back what was written, ids and RLAST right, R and B no sooner than LATENCY target
+# cycles. Then two defects must fail the run: a read answered 4 cycles early, and a transaction not in lockstep.
+# RUN: rm -rf %t && mkdir -p %t/m1 %t/m2
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --x-initial unique -DSIMULATION -I%S/../../shell/rtl --top-module tb -Mdir %t/s %S/Inputs/tb_tctl_hmem.sv %S/Inputs/axi_stress_mem.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_tctl.sv %S/../../shell/rtl/foldsim_hmem.sv > %t/s.log 2>&1
+# RUN: %t/s/Vtb +verilator+seed+1 | FileCheck %s
+# RUN: %t/s/Vtb +verilator+seed+2 +lag=0 +tstall=0 | FileCheck %s
+# RUN: %t/s/Vtb +verilator+seed+3 +lag=6 +tstall=50 +ops=60 | FileCheck %s
+# RUN: sed -e 's/rq_due\[rq_t\]  <= tcyc + 32.(LATENCY);/rq_due[rq_t] <= tcyc + 32'"'"'(LATENCY) - 32'"'"'d4;/' %S/../../shell/rtl/foldsim_hmem.sv > %t/m1/foldsim_hmem.sv
+# RUN: grep -q "d4;" %t/m1/foldsim_hmem.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DSIMULATION -I%S/../../shell/rtl --top-module tb -Mdir %t/m1/o %S/Inputs/tb_tctl_hmem.sv %S/Inputs/axi_stress_mem.sv %S/../../shell/rtl/foldsim_token.sv %S/../../shell/rtl/foldsim_tctl.sv %t/m1/foldsim_hmem.sv > %t/m1.log 2>&1
+# RUN: %t/m1/o/Vtb +verilator+seed+1 | FileCheck %s --check-prefix=EARLY
+# RUN: sed -e 's/wire          ok  = act ? (lag == 16.d0) : (~want | mid);/wire ok = act ? 1'"'"'b1 : (~want | mid);/' %S/../../shell/rtl/foldsim_tctl.sv > %t/m2/foldsim_tctl.sv
+# RUN: grep -q "act ? 1'b1" %t/m2/foldsim_tctl.sv
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint -DSIMULATION -I%S/../../shell/rtl --top-module tb -Mdir %t/m2/o %S/Inputs/tb_tctl_hmem.sv %S/Inputs/axi_stress_mem.sv %S/../../shell/rtl/foldsim_token.sv %t/m2/foldsim_tctl.sv %S/../../shell/rtl/foldsim_hmem.sv > %t/m2.log 2>&1
+# RUN: %t/m2/o/Vtb +verilator+seed+1 | FileCheck %s --check-prefix=LOCKSTEP
+# CHECK-NOT: FAIL
+# CHECK: PASS:
+# EARLY: FAIL: R {{[0-9]+}} cycles after AR
+# LOCKSTEP: FAIL: {{AW|W}}VALID withdrawn

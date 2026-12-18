@@ -34,7 +34,16 @@
                it reads). Without [platform.control] (or without a manifest)
                each role binds the target port of the endpoint's own name
                (reset, start, busy, dcr_req_*, dcr_rsp_*) where the target has
-               one, the CSR widths those ports' widths.
+               one (a Vitis kernel's active-low ap_rst_n is its reset), the
+               CSR widths those ports' widths.
+               The target's own AXI4-Lite control port ([platform.control]
+               axil, its prefix; by name: s_axi_ctrl) is driven by the
+               shell's target-control endpoint (foldsim_tctl.sv) from the
+               upper half of the kernel's control port; its AXI4 master into
+               host memory ([platform] host, its prefix; by name: m_axi_host)
+               is answered by the host-memory endpoint (foldsim_hmem.sv) from
+               the kernel's master m_axi_host. The target outputs in
+               [platform] sink (by name: interrupt) are taken and dropped.
   kernel-srcs  the kernel's source list: the shell (rtl/kernel, or --rtl-dir),
                the simulator, the generated top (with fixed engines,
                foldsim_vmem_engine); for folded memory ports the
@@ -576,6 +585,21 @@ def kernel_vh(a, m):
             lines.append('`define FOLDSIM_HBM_KCLK')
             if hbm_kernel_width(m) == 512:
                 lines.append('`define FOLDSIM_HBM_KCLK_512')
+    # The target's control port (foldsim_tctl) and host-memory master (foldsim_hmem): their widths, the host
+    # endpoint's latency (target cycles, [platform] host_latency) and longest read (beats, [platform] host_burst).
+    ax = target_port(a, m, 'axil')
+    if ax:
+        lines += ['`define FOLDSIM_TGT_AXIL', f"`define FOLDSIM_TGT_AXIL_ADDR_W {ax['fields']['awaddr']}"]
+    hp = target_port(a, m, 'host')
+    if hp:
+        lat, burst = m.get('platform.host_latency', HOST_LATENCY), m.get('platform.host_burst', HOST_BURST)
+        if not (isinstance(lat, int) and lat >= 1) or burst not in (16, 32, 64, 128, 256):
+            sys.exit(f'kernel-vh: [platform] host_latency {lat!r} (target cycles, 1 or more), host_burst {burst!r} '
+                     '(beats: 16, 32, 64, 128 or 256)')
+        lines += ['`define FOLDSIM_HOST_PORT', f"`define FOLDSIM_HOST_ID_W {max(1, hp['id_w'])}",
+                  f"`define FOLDSIM_HOST_DATA_W {hp['fields']['wdata']}",
+                  f"`define FOLDSIM_HOST_ADDR_W {hp['fields']['awaddr']}",
+                  f'`define FOLDSIM_HOST_LATENCY {lat}', f'`define FOLDSIM_HOST_BURST {burst}']
     header = vmem_ports(a, ports)
     lines += mem_windows(a, m, ports, masters, header)
     return '\n'.join(lines) + '\n' + header
@@ -584,6 +608,96 @@ def kernel_vh(a, m):
 def sim_ports(a):
     """The target's ports as the simulator has them: {name_bits: width}."""
     return {p['name']: p['width'] for p in json.load(open(os.path.join(a.gen, 'foldsim_sim.json')))['ports']}
+
+
+def sim_dirs(a):
+    """The simulator's ports' directions: {name: 'in' | 'out'} (a target input's channel bits are 'in')."""
+    return {p['name']: p['dir'] for p in json.load(open(os.path.join(a.gen, 'foldsim_sim.json')))['ports']}
+
+
+# The target's AXI4-Lite control port and its AXI4 master into host memory, as their endpoints take them: per field,
+# whether the target drives it (an output), and whether the target may lack it (the endpoint then takes OKAY, all
+# strobes, id 0). Widths are the target's, checked against the endpoint's where it has one.
+AXIL_FIELDS = [('awvalid', False, False), ('awaddr', False, False), ('wvalid', False, False), ('wdata', False, False),
+               ('wstrb', False, True), ('bready', False, False), ('arvalid', False, False), ('araddr', False, False),
+               ('rready', False, False), ('awready', True, False), ('wready', True, False), ('bvalid', True, False),
+               ('bresp', True, True), ('arready', True, False), ('rvalid', True, False), ('rdata', True, False),
+               ('rresp', True, True)]
+HOST_FIELDS = [('awvalid', True, False), ('awaddr', True, False), ('awid', True, True), ('awlen', True, False),
+               ('wvalid', True, False), ('wdata', True, False), ('wstrb', True, True), ('wlast', True, False),
+               ('arvalid', True, False), ('araddr', True, False), ('arid', True, True), ('arlen', True, False),
+               ('rready', True, False), ('bready', True, False), ('awready', False, False), ('wready', False, False),
+               ('arready', False, False), ('rvalid', False, False), ('rdata', False, False), ('rlast', False, False),
+               ('rid', False, True), ('rresp', False, True), ('bvalid', False, False), ('bid', False, True),
+               ('bresp', False, True)]
+HOST_LATENCY = 64
+HOST_BURST = 64
+
+
+def target_port(a, m, kind):
+    """The target's AXI4-Lite control port (kind 'axil') or host-memory master ('host'): None, or
+    {'prefix', 'fields': {field: width}, 'extra': [(name, width, target output)]}: the manifest's prefix
+    ([platform.control] axil, [platform] host; "" for none), else the port of the conventional name where the
+    target has one. A field the endpoint needs and the target lacks is refused; the target's other fields of
+    the prefix are extra (its outputs dropped, its inputs given zero)."""
+    if not os.path.exists(os.path.join(a.gen, 'foldsim_sim.json')):
+        return None
+    ports, dirs = sim_ports(a), sim_dirs(a)
+    if kind == 'axil':
+        ctl = m.get('platform.control')
+        pre = ctl.get('axil') if isinstance(ctl, dict) and 'axil' in ctl else (None if ctl is not None else 's_axi_ctrl')
+        fields, what = AXIL_FIELDS, '[platform.control] axil'
+    else:
+        pre = m.get('platform.host', 'm_axi_host')
+        fields, what = HOST_FIELDS, '[platform] host'
+    if not pre:
+        return None
+    if not (isinstance(pre, str) and re.fullmatch(r'[A-Za-z_]\w*', pre)):
+        sys.exit(f'foldsim_flow: {what} = {pre!r}: a port prefix of the target')
+    mine = {n[len(pre) + 1:-5]: n for n in ports if n.startswith(pre + '_') and n.endswith('_bits')}
+    if not mine:
+        if (kind == 'axil' and isinstance(m.get('platform.control'), dict)) or m.get('platform.host') is not None:
+            sys.exit(f'foldsim_flow: {what} = {pre!r}: the target has no such port')
+        return None
+    out = {'prefix': pre, 'fields': {}, 'extra': []}
+    for f, t_out, optional in fields:
+        n = mine.pop(f, None)
+        if n is None:
+            if not optional:
+                sys.exit(f'foldsim_flow: {what} {pre}: the target has no {pre}_{f}')
+            continue
+        if (dirs[n] == 'out') != t_out:
+            sys.exit(f'foldsim_flow: {what} {pre}: {pre}_{f} is a target {dirs[n] + "put"}')
+        out['fields'][f] = ports[n]
+    out['extra'] = sorted((f'{pre}_{f}', ports[n], dirs[n] == 'out') for f, n in mine.items())
+    w = out['fields']
+    if kind == 'axil':
+        if w['wdata'] != 32 or w['rdata'] != 32:
+            sys.exit(f'foldsim_flow: {what} {pre}: a 32-bit port (the kernel\'s control port is), not {w["wdata"]}')
+        if w['awaddr'] != w['araddr']:
+            sys.exit(f'foldsim_flow: {what} {pre}: AWADDR and ARADDR differ in width')
+    else:
+        if w['wdata'] != w['rdata'] or w['awaddr'] != w['araddr'] or w['awaddr'] > 64:
+            sys.exit(f'foldsim_flow: {what} {pre}: WDATA/RDATA or AWADDR/ARADDR differ, or addresses past 64 bits')
+        if w['awlen'] != 8 or w['arlen'] != 8:
+            sys.exit(f'foldsim_flow: {what} {pre}: AXI4 lengths are 8 bits')
+        ids = {w[f] for f in ('awid', 'arid', 'rid', 'bid') if f in w}
+        if len(ids) > 1:
+            sys.exit(f'foldsim_flow: {what} {pre}: its ids differ in width')
+        out['id_w'] = ids.pop() if ids else 0
+    return out
+
+
+def sinks(a, m):
+    """The target outputs taken and dropped: [platform] sink, else `interrupt` where the target has it."""
+    ports, dirs = sim_ports(a), sim_dirs(a)
+    names = m.get('platform.sink')
+    if names is None:
+        names = ['interrupt'] if 'interrupt_bits' in ports else []
+    for n in names:
+        if f'{n}_bits' not in ports or dirs[f'{n}_bits'] != 'out':
+            sys.exit(f'foldsim_flow: [platform] sink {n}: not a target output')
+    return [(n, ports[f'{n}_bits']) for n in names]
 
 
 def control(a, m):
@@ -596,6 +710,9 @@ def control(a, m):
         return ctl
     ports = sim_ports(a)
     ctl = {}
+    # (A Vitis kernel's reset: active low.)
+    if 'reset_bits' not in ports and 'ap_rst_n_bits' in ports:
+        ctl['reset'] = '!ap_rst_n'
     for key, port, _, _ in ROLES:
         if f'{port}_bits' not in ports:
             continue
@@ -616,7 +733,7 @@ def binding(m, ctl=None):
         ctl = m.get('platform.control')
     if not isinstance(ctl, dict):
         sys.exit('afu: the manifest has no [platform.control] binding (the control endpoint\'s target ports)')
-    known = {'reset', 'start', 'busy', 'csr_req', 'csr_rsp', 'csr_addr_width', 'csr_data_width'}
+    known = {'reset', 'start', 'busy', 'csr_req', 'csr_rsp', 'csr_addr_width', 'csr_data_width', 'axil'}
     for k in ctl:
         if k not in known:
             sys.exit(f'afu: [platform.control] {k}: not one of {sorted(known)}')
@@ -671,6 +788,35 @@ def afu(a, m):
     sim = [f'        `FOLDSIM_IN({name})' for _, _, _, _, name, _ in bind if name]
     # (foldsim --announced-env: the control endpoint's channels all take its `soon`.)
     sim += [f"        .{name}_soon (ctl_soon)" for _, _, _, _, name, _ in bind if name and f'{name}_soon' in ports]
+    # The target's control port and host-memory master on their endpoints' channels (tax_*, hst_*, the
+    # template's), a field the target lacks tied off; their other fields, and the sinks, on channels of their own.
+    for kind, tag, fields in (('axil', 'tax', AXIL_FIELDS), ('host', 'hst', HOST_FIELDS)):
+        tp = target_port(a, m, kind)
+        if tp is None:
+            continue
+        pre = tp['prefix']
+        for f, t_out, _ in fields:
+            if f in tp['fields']:
+                n = f'{pre}_{f}'
+                sim.append(f'        .{n}_valid ({tag}_{f}_valid), .{n}_ready ({tag}_{f}_ready), '
+                           f'.{n}_bits ({tag}_{f}_bits)')
+                if f'{n}_soon' in ports:
+                    sim.append(f"        .{n}_soon (1'b0)")
+            elif t_out:
+                ties += [f"    assign {tag}_{f}_valid = 1'b1;", f"    assign {tag}_{f}_bits = '0;"]
+            else:
+                ties.append(f"    assign {tag}_{f}_ready = 1'b1;")
+        for n, w, t_out in tp['extra']:
+            chans.append(f'    `FOLDSIM_CH({n}, {w})')
+            ties += [f"    assign {n}_ready = 1'b1;"] if t_out else [f"    assign {n}_valid = 1'b1;",
+                                                                    f"    assign {n}_bits = '0;"]
+            sim.append(f'        `FOLDSIM_IN({n})')
+            if not t_out and f'{n}_soon' in ports:
+                sim.append(f"        .{n}_soon (1'b0)")
+    for n, w in sinks(a, m):
+        chans.append(f'    `FOLDSIM_CH({n}, {w})')
+        ties.append(f"    assign {n}_ready = 1'b1;")
+        sim.append(f'        `FOLDSIM_IN({n})')
     ctrl = [f'        `FOLDSIM_IN({port})' if chan == port else
             f'        .{port}_valid ({chan}_valid), .{port}_ready ({chan}_ready), .{port}_bits ({chan}_bits)'
             for port, _, _, chan, _, _ in bind]
@@ -727,6 +873,14 @@ def kernel_srcs(a):
     for f in ('foldsim_axi_drain.sv', 'foldsim_drain_rx.sv', 'foldsim_afu_reset.sv'):
         if os.path.exists(os.path.join(d, f)):
             files.append(os.path.join(d, f))
+    # The target's control port's and host-memory master's endpoints, where the target has them (kernel-vh
+    # FOLDSIM_TGT_AXIL, FOLDSIM_HOST_PORT).
+    kvh = os.path.join(gen, 'foldsim_kernel.vh')
+    kv = open(kvh).read() if os.path.exists(kvh) else ''
+    if re.search(r'^`define FOLDSIM_TGT_AXIL\s*$', kv, re.M):
+        files.append(os.path.join(d, 'foldsim_tctl.sv'))
+    if re.search(r'^`define FOLDSIM_HOST_PORT\s*$', kv, re.M):
+        files.append(os.path.join(d, 'foldsim_hmem.sv'))
     files += [os.path.join(d, 'foldsim_ctrl.sv'), os.path.abspath(a.afu or os.path.join(gen, 'foldsim_afu.sv'))]
     return '\n'.join([f'+incdir+{d}', f'+incdir+{gen}', os.path.join(gen, 'foldsim_sim.sv')] + files) + '\n'
 
@@ -789,8 +943,10 @@ def cfg(a, m):
         lanes = vmem_lanes(a, m, [k for _, k, _ in vports(a, m)])
     a.direct_groups = [g for g, _ in lanes]
     masters = vmem_ports(a, mem_ports(m), '--masters').strip()
+    # (The kernel's master m_axi_host, where the target has a host-memory master, on the card's host tag.)
+    host = [] if target_port(a, m, 'host') else ['--no-host']
     cmd = [sys.executable, os.path.join(FLOW, 'platform', 'gen_platform.py'), '--flow=aved',
-           f'--device={m.get("platform.device", DEVICE)}', '--emit=cfg', '--kernel=foldsim_afu', '--no-host',
+           f'--device={m.get("platform.device", DEVICE)}', '--emit=cfg', '--kernel=foldsim_afu'] + host + [
            f'--mem-ports={masters}', f'--kernel-mhz={freq(a, m)}']
     vp = vports(a, m)
     hbm = [k for _, k, _ in vp] + [k for _, cs in lanes for k in cs]

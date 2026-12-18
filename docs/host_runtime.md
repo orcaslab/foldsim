@@ -91,7 +91,7 @@ uses virtual memories adds from the register contract
 sequenceDiagram
     participant H as Host
     participant K as Kernel registers
-    H->>K: read ID (0x464F4C44), VERSION (6)
+    H->>K: read ID (0x464F4C44), VERSION (7)
     H->>K: read RST_ID at 0x1000 (FRST: drain-then-reset present)
     H->>K: write MEM_BASE_LO / _HI, CTRL = 1
     opt virtual memories (VMEM_BYTES != 0)
@@ -115,7 +115,7 @@ sequenceDiagram
 ### 1. Open
 
 1. Read `ID` and check it is `FOLDSIM_ID` (`0x464F4C44`). Read `VERSION`
-   and check it is the `FOLDSIM_VERSION` the host was built with (6).
+   and check it is the `FOLDSIM_VERSION` the host was built with (7).
 2. Read `RST_ID` at `0x1000`. If it is `FOLDSIM_RST_ID` (`0x46525354`), the
    kernel has the drain-then-reset. A kernel without it reads `FOLDSIM_ID`
    there; do not write the RST block on such a kernel.
