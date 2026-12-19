@@ -230,7 +230,7 @@ Writes to `CMD` while the queue is full are dropped. A host waits for
 
 All offsets are byte offsets on `s_axi_control`. Registers are 32-bit words:
 the byte bits of an address and the write strobes are ignored. An offset not
-listed reads zero. `FOLDSIM_REG_VERSION` is 7 at this commit (7: the target window TGT).
+listed reads zero. `FOLDSIM_REG_VERSION` is 8 at this commit (7: the target window TGT; 8: the memory endpoint takes AXI4 INCR bursts).
 
 The window `0x040`–`0x0BF` is empty on purpose. On the V80, the PCIe block's
 MSI-X table sits at that offset of the BAR that the first kernel is mapped at,
@@ -257,7 +257,7 @@ in `shell/rtl/foldsim_regs.vh` and `shell/include/foldsim_regs.h`.
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x000` | `ID` | R | `0x464F4C44` (`FOLDSIM_ID`, "FOLD"). |
-| `0x004` | `VERSION` | R | Register map version, `7`. |
+| `0x004` | `VERSION` | R | Register map version, `8`. |
 | `0x008` | `CTRL` | R/W | Bit 0: the target runs (tokens flow). Set at kernel reset. |
 | `0x00C` | `STATUS` | R | Bit 0 `BUSY`, bit 1 `FULL` (command queue full), bit 2 `RSP` (a DCR read has its response), bit 3 `MEM_ERR` (the target made a burst), bit 4 `VMEM_MOVE` (a virtual-memory region move is under way). |
 | `0x010` | `CMD_ADDR` | R/W | DCR address of the next command. |
@@ -276,8 +276,9 @@ in `shell/rtl/foldsim_regs.vh` and `shell/include/foldsim_regs.h`.
 | `0x0FC` | `VMEM_BYTES_HI` | R | High word of `VMEM_BYTES` (regions past 4 GiB). |
 | `0x100 + 8c` | `FINISH(c)` | R | Class `c`'s finish count, low then high word (48 bits, `c` < 96). |
 
-`STATUS` bit 3 (`MEM_ERR`) is the memory endpoint's `error`: it takes only
-single-beat transactions, and a burst sets the bit (see below).
+`STATUS` bit 3 (`MEM_ERR`) is the memory endpoint's `error`: a burst AXI4
+forbids (across 4 KiB, or a WLAST off its AW burst's last beat), or any burst
+on an endpoint built with `SPEC` 1 or 2, sets the bit (see below).
 
 ### Virtual-memory region protocol
 
@@ -677,9 +678,36 @@ target, as a token endpoint.
   target sees the model's timing.
 - **Ordering.** Until memory has acknowledged a write, a read of its block
   and a later write of it wait, so every later request sees the write.
-- **Single beats.** The endpoint takes only single-beat transactions. A
-  burst sets `error` (`STATUS` bit 3), goes nowhere, and from the next cycle
-  the endpoint is ready for nothing.
+- **Bursts.** With `SPEC` 0 the endpoint takes AXI4 INCR bursts of AxLEN
+  0..255 (its channels carry no AxBURST or AxSIZE: every burst is INCR, of
+  `DATA_W`-bit beats), as the U55C's HBM ports do. Each beat is a read or
+  write of its own block, to the bank model and to device memory alike, so a
+  burst is timed as the beats it is made of, and a single beat exactly as
+  before (the unit tests show the single-beat traffic of every setup
+  unchanged, cycle for cycle, host cycles included):
+  - An AR (AW) burst takes its first beat in its handshake's cycle, as a
+    single beat does, and the rest one a target cycle after it, each as soon
+    as a single beat would be taken then (a read slot and room; a write slot
+    and room). AR's (AW's) ready stays low until the burst's last beat is in.
+  - Every W beat is one W: the n-th W beat and the n-th AW beat form a write
+    (W may lead its AW, as before). B answers a burst once, when the write of
+    its last beat is acknowledged; the endpoint takes the acknowledgements of
+    its other beats itself, one a target cycle.
+  - R returns each id's beats in request order, RLAST on a burst's last: the
+    bank model answers reads in the order their data departs, so while an id
+    has a burst's beat in flight, an answer to any read of the id carries the
+    id's oldest read (its data, RLAST), and the read answered takes that
+    read's place. The k-th beat of an id leaves with the id's k-th answer; a
+    burst's last beat once all its beats have departed. Ids with no burst in
+    flight keep R as before. While a burst's beat is in flight, R's data is
+    offered a host cycle into each target cycle (host time only).
+  - A burst across a 4 KiB boundary, or a W beat whose WLAST is not its AW
+    beat's last, sets `error` (`STATUS` bit 3), goes nowhere, and from the next
+    cycle the endpoint is ready for nothing. Verilator runs print the cause.
+  With `SPEC` 1 or 2 the endpoint takes single-beat transactions only, and any
+  burst sets `error` in the same way. (The folded ports' threaded endpoint,
+  `foldsim_mem_fold`, is made from a snapshot of `foldsim_mem` by
+  `portfold_gen.sh`: it takes bursts once made from this one.)
 - **Target reset.** A target cycle in reset takes no request. It finishes
   once memory has answered every transaction from before it. It drops the
   model's state and `error`. A response from before a reset never reaches the
@@ -970,7 +998,7 @@ and it cannot reach the static shell's NoC endpoints. See
 | Answers of one id come in request order; routing relies only on that. | `foldsim_vmem_share`, `foldsim_mem_pcdemux`, `foldsim_vmem_stripe` |
 | W is offered as soon as its AW is on the master, not after AWREADY. | `foldsim_vmem_share` |
 | A burst never crosses 4 KiB. | `foldsim_vmem` (row layout), `foldsim_vport` (bursts join only within one 4 KiB page) |
-| The memory endpoint takes single-beat transactions only; a burst is an error and reaches memory in no part. | `foldsim_mem` |
+| The memory endpoint's bursts are INCR within 4 KiB, with WLAST on the last beat; any other is an error and reaches memory in no part (with `SPEC` 1 or 2, any burst). Device memory sees single beats only. | `foldsim_mem` |
 | The control port answers OKAY; it never leaves an access unanswered. | `foldsim_afu` (`rresp`, `bresp`), `foldsim_afu_reset` (`CTL_TIMEOUT`) |
 | Registers are whole words; byte bits and strobes are not decoded. | `foldsim_ctrl` |
 

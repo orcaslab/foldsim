@@ -28,8 +28,35 @@
 // memory has acknowledged it, a read of its block, and a later write of it,
 // wait to go to memory, so any later request of the target sees it.
 //
-// Single-beat transactions only, as Vortex issues them: a burst sets `error`,
-// goes nowhere, and from the next cycle on the endpoint is ready for nothing.
+// Bursts (SPEC 0): AXI4 INCR bursts of AxLEN 0..255, the endpoint's channels
+// carrying no AxBURST or AxSIZE (every burst is INCR, of DATA_W-bit beats).
+// Each beat is a read or write of its own block -- to the bank model and to
+// device memory alike, which see single beats only -- so a burst is timed as
+// the beats it is made of, and a single beat exactly as before:
+// - An AR (AW) burst takes its first beat in its handshake's cycle, as a single
+//   beat does, and its others one a target cycle after it, each as soon as a
+//   single beat would be taken then (a read slot and room; a write slot and
+//   room). AR's (AW's) ready is low from the burst's handshake until its last
+//   beat is taken.
+// - Every W beat is one W: the n-th W beat and the n-th AW beat form a write.
+//   B answers a burst once, when the write of its last beat is acknowledged
+//   (writes are acknowledged in the order they formed); the acknowledgements of
+//   its other beats are taken by the endpoint, one a target cycle, as B would.
+// - R: the bank model answers reads in the order their data departs, which
+//   need not be the order of a burst's beats. Whenever a read of an id that has
+//   a burst's beat in flight is answered, R carries the data, RLAST and the rest
+//   of the id's oldest read in flight instead, and the read answered takes over
+//   that read's place (its slot keeps the answered read's data buffer): R
+//   returns an id's beats in order, RLAST on each burst's last, the k-th beat of
+//   an id's reads leaving with the k-th of its answers -- a burst's last beat
+//   when every beat of it has departed. Ids with no burst in flight keep R as
+//   before. (While a burst's beat is in flight, R's data is offered a host cycle
+//   later in each target cycle: host time only.)
+// A burst that crosses a 4 KiB boundary, or a W beat whose WLAST is not its AW
+// beat's last, sets `error` and goes nowhere, and from the next cycle on the
+// endpoint is ready for nothing (as AXI4 forbids it; the channels have no
+// AxBURST to check). With SPEC 1 or 2 the endpoint takes single beats only:
+// there any burst sets `error` in the same way.
 //
 // The target's reset is a token of the control endpoint's. A target cycle in
 // reset takes no request; it finishes once every transaction memory has from
@@ -176,6 +203,9 @@ module foldsim_mem #(
     localparam HPW = $clog2(HD);
     localparam SW  = $clog2(PSLOTS);
     localparam LB  = $clog2(DATA_W / 8);
+    // Bursts are taken with SPEC 0 (above).
+    localparam BURSTS = (SPEC == 0) ? 1 : 0;
+    localparam BEAT   = DATA_W / 8;
 
     wire finish;
 
@@ -241,18 +271,45 @@ module foldsim_mem #(
     foldsim_token_in #(1, STAGED)        t_bready  (clk, reset, bready_valid,  bready_ready,  bready_bits,  finish, have[13], bready);
     foldsim_token_in #(1, STAGED)        t_treset  (clk, reset, treset_valid,  treset_ready,  treset_bits,  finish, have[14], treset);
 
+    // ---- Bursts (SPEC 0): an AR or AW burst's beats after its first ----
+    // The next beat's address and id, and the beats after it.
+    reg              rb_act, wb_act;
+    reg [ADDR_W-1:0] rb_addr, wb_addr;
+    reg [ID_W-1:0]   rb_id, wb_id;
+    reg [7:0]        rb_left, wb_left;
+    // A burst crosses a 4 KiB boundary: its first beat's place in the page
+    // plus its beats after it reach the next page.
+    function automatic crosses_4k(input [11-LB:0] blk, input [7:0] len);
+        reg [8:0] e;
+        e = 9'(blk) + 9'(len);
+        crosses_4k = (32'(e) >= 4096 / BEAT);
+    endfunction
+    // The read and the write beat the cycle may take: a burst's next beat while
+    // one is under way (no AR, AW is taken then), else the target's request.
+    wire [ADDR_W-1:0] ar_a = rb_act ? rb_addr : araddr;
+    wire [ID_W-1:0]   ar_i = rb_act ? rb_id : arid;
+    /* verilator lint_off UNUSEDSIGNAL */   // (SPEC 1 and 2: unused)
+    wire              ar_l = rb_act ? (rb_left == 8'd0) : (arlen == 8'd0);   // a burst's last beat, or single
+    wire              ar_b = rb_act | (arlen != 8'd0);                       // a beat of a burst
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [ADDR_W-1:0] aw_a = wb_act ? wb_addr : awaddr;
+    wire [ID_W-1:0]   aw_i = wb_act ? wb_id : awid;
+    wire              aw_l = wb_act ? (wb_left == 8'd0) : (awlen == 8'd0);
+
     // The requests' addresses within the port's channel, the bits the bank
     // model takes: the block index drops the port's.
-    wire [29:5] ar_ch = {araddr[29 + CH_SHIFT -: 30 - LB], araddr[LB-1:5]};
-    wire [29:5] aw_ch = {awaddr[29 + CH_SHIFT -: 30 - LB], awaddr[LB-1:5]};
+    wire [29:5] ar_ch = {ar_a[29 + CH_SHIFT -: 30 - LB], ar_a[LB-1:5]};
+    wire [29:5] aw_ch = {aw_a[29 + CH_SHIFT -: 30 - LB], aw_a[LB-1:5]};
 
     // ---- The endpoint's state ----
     // Requests in flight: writes' halves taken and not yet acknowledged.
     reg [CW-1:0] pending_aw, pending_w;
 
-    // AW ids and channel addresses waiting for their write data.
+    // AW ids and channel addresses waiting for their write data (and whether
+    // each is a burst's last beat, or single).
     reg [ID_W-1:0] awq_id [DEPTH];
     reg [29:5]     awq_addr [DEPTH];
+    reg            awq_last [DEPTH];
     reg [PW-1:0] awq_head, awq_tail;
     reg [CW-1:0] awq_count;
 
@@ -295,7 +352,7 @@ module foldsim_mem #(
     // ---- The model's outputs: functions of its state ----
     // The AR ready the target was offered: with SPEC, the candidate its R
     // fire of the cycle before chose.
-    wire ar_ready0 = ~error & bk_room & bk_slot_free;
+    wire ar_ready0 = ~error & bk_room & bk_slot_free & ~rb_act;
     wire ar_ready1 = ~error & bk_room & bk_slot_free1;
     // SPEC 2: the candidates, the error each pair of fires leaves (by the
     // one before), and the ready the target was offered this cycle by the
@@ -310,10 +367,25 @@ module foldsim_mem #(
     wire       error_cur = errn[bk_fire_prev];
     wire [1:0] ar_ready_c = {c_arready[{bk_fire_prev, 1'b1}], c_arready[{bk_fire_prev, 1'b0}]};
     wire ar_ready  = (SPEC == 2) ? ar_ready_c[0] : (((SPEC != 0) && bk_fire_prev) ? ar_ready1 : ar_ready0);
-    wire aw_ready  = (SPEC == 2) ? c_awready[{bk_fire_prev, 1'b0}] : (~error & bk_room & (32'(pending_aw) < DEPTH));
+    wire aw_ready  = (SPEC == 2) ? c_awready[{bk_fire_prev, 1'b0}]
+                   : (~error & bk_room & (32'(pending_aw) < DEPTH) & ~wb_act);
     wire w_ready   = (SPEC == 2) ? c_wready[{bk_fire_prev, 1'b0}] : (~error & (32'(pending_w) < DEPTH));
     wire r_valid  = bk_r_valid;
-    wire b_valid  = bk_b_valid;
+    // B as the target sees it: with bursts, only a burst's last beat's (b_last,
+    // the oldest unanswered write's); the endpoint takes the others itself.
+    wire b_last;
+    wire b_valid  = bk_b_valid & b_last;
+    // SPEC 0: the slot whose read R carries (r_pick: the R slot's id's oldest
+    // read, or the R slot itself), its data buffer, and whether r_pick is known
+    // by now.
+    /* verilator lint_off UNUSEDSIGNAL */   // (SPEC 1 and 2: r_pick, sl_last unused)
+    wire [SW-1:0] r_pick, r_buf;
+    wire          r_pick_ok;
+    // SPEC 0: each read slot's RLAST (a burst's last beat, or single), and the
+    // slots that hold a burst's beat (g_rord).
+    reg [PSLOTS-1:0] sl_last;
+    /* verilator lint_on UNUSEDSIGNAL */
+    reg [SW:0]       bcnt;
     // R needs its data back from memory, and B its write acknowledged.
     reg r_ok;
     always @(*) begin
@@ -321,8 +393,10 @@ module foldsim_mem #(
         if (SPEC == 2) begin
             for (integer x = 0; x < 4; ++x)
                 r_ok = r_ok & (~bk_c_valid[x] | c_arr[x]);
+        end else if (SPEC != 0) begin
+            r_ok = (~bk_r_valid | arrived[bk_r_slot]) & (~bk_r_valid1 | arrived[bk_r_slot1]);
         end else begin
-            r_ok = (~bk_r_valid | arrived[bk_r_slot]) & (~(SPEC != 0 && bk_r_valid1) | arrived[bk_r_slot1]);
+            r_ok = ~bk_r_valid | (r_pick_ok & arrived[r_buf]);
         end
     end
     wire ok = r_ok;
@@ -365,8 +439,8 @@ module foldsim_mem #(
         assign wready_bits  = w_ready;
         assign arready_bits = ar_ready;
         assign rvalid_bits  = r_valid;
-        assign rdata_bits   = slot_data[bk_r_slot];
-        assign rlast_bits   = 1'b1;
+        assign rdata_bits   = slot_data[r_buf];
+        assign rlast_bits   = ~r_valid | sl_last[r_pick];
         assign rid_bits     = bk_r_id;
         assign rresp_bits   = 2'b00;
     end
@@ -382,35 +456,63 @@ module foldsim_mem #(
     wire full_wait;
     assign finish = tokens_in & ~drain_wait & bk_done & ~full_wait;
     assign stall  = ~ok | drain_wait | (tokens_in & ~bk_done) | (tokens_in & full_wait);
-    assign idle   = bk_no_reads & (pending_aw == 0) & (pending_w == 0) & drained;
+    assign idle   = bk_no_reads & (pending_aw == 0) & (pending_w == 0) & drained & ~rb_act & ~wb_act;
 
     // ---- One target cycle, on the request side's tokens ----
     wire ar_hs = arvalid & ar_ready;
     wire aw_hs = awvalid & aw_ready;
     wire w_hs  = wvalid & w_ready;
-    wire burst = (ar_hs & (arlen != 0)) | (aw_hs & (awlen != 0)) | (w_hs & ~wlast);
+    // SPEC 0: a burst over a 4 KiB boundary, a W beat whose WLAST is not its AW
+    // beat's (wl_bad, below), and a burst's next beat taken this cycle.
+    wire ar_x  = (BURSTS != 0) & ar_hs & crosses_4k(araddr[11:LB], arlen);
+    wire aw_x  = (BURSTS != 0) & aw_hs & crosses_4k(awaddr[11:LB], awlen);
+    wire wl_bad;
+    wire rb_go = (BURSTS != 0) & rb_act & ~error & bk_room & bk_slot_free;
+    wire wb_go = (BURSTS != 0) & wb_act & ~error & bk_room & (32'(pending_aw) < DEPTH);
+    wire burst = (BURSTS != 0) ? (ar_x | aw_x | wl_bad)
+                               : ((ar_hs & (arlen != 0)) | (aw_hs & (awlen != 0)) | (w_hs & ~wlast));
     // SPEC 2: AR's handshake, fire and burst for either fire of R the cycle
     // before.
     wire [1:0] ar_hs_c   = {arvalid & ar_ready_c[1], arvalid & ar_ready_c[0]};
     wire [1:0] ar_fire_c = ar_hs_c & {2{arlen == 0}};
     wire       wburst    = (aw_hs & (awlen != 0)) | (w_hs & ~wlast);
     wire [1:0] burst_c   = (ar_hs_c & {2{arlen != 0}}) | {2{wburst}};
-    wire ar_fire = ar_hs & (arlen == 0);
-    wire aw_fire = aw_hs & (awlen == 0);
-    wire w_fire  = w_hs & wlast;
+    // The beats taken: a read, an AW beat, a W beat.
+    wire ar_fire = (BURSTS != 0) ? ((ar_hs & ~ar_x) | rb_go) : (ar_hs & (arlen == 0));
+    wire aw_fire = (BURSTS != 0) ? ((aw_hs & ~aw_x) | wb_go) : (aw_hs & (awlen == 0));
+    wire w_fire  = (BURSTS != 0) ? w_hs : (w_hs & wlast);
     // With SPEC, the bank model takes R's ready of the cycle before.
     wire r_fire  = (SPEC != 0) ? rready : (r_valid & rready);
-    wire b_fire  = b_valid & bready;
+    // The bank model's acknowledgement taken: by B, or a burst's beat but its
+    // last by the endpoint.
+    wire b_fire  = bk_b_valid & (b_last ? bready : 1'b1);
 
     // Writes: an AW and its W, in either order, form one write.
     wire          new_write = ((pending_w > pending_aw) & aw_fire)
                             | ((pending_w < pending_aw) & w_fire)
                             | (aw_fire & w_fire);
     wire          awq_empty = (awq_count == 0);
-    wire [ID_W-1:0] w_form_id = awq_empty ? awid : awq_id[awq_head];
+    wire [ID_W-1:0] w_form_id = awq_empty ? aw_i : awq_id[awq_head];
     wire [29:5]   w_form_addr = awq_empty ? aw_ch : awq_addr[awq_head];
+    wire          w_form_alast = awq_empty ? aw_l : awq_last[awq_head];
     wire          awq_pop   = new_write & ~awq_empty;
     wire          awq_push  = aw_fire & ~(new_write & awq_empty);
+    // SPEC 0: the WLAST of W beats waiting for their AW beat, the same way; a
+    // write forms only if its W beat's WLAST is its AW beat's last.
+    reg            wlq [DEPTH];
+    reg [PW-1:0]   wlq_head, wlq_tail;
+    reg [CW-1:0]   wlq_count;
+    wire           wlq_empty = (wlq_count == 0);
+    wire           w_form_wlast = wlq_empty ? wlast : wlq[wlq_head];
+    wire           wlq_pop   = new_write & ~wlq_empty;
+    wire           wlq_push  = w_fire & ~(new_write & wlq_empty);
+    assign wl_bad = (BURSTS != 0) & new_write & (w_form_wlast != w_form_alast);
+    wire           form_ok   = new_write & ~wl_bad;
+    // SPEC 0: whether each write formed and not acknowledged is a burst's last
+    // beat (or single), in the order they formed, which is B's.
+    reg            blq [DEPTH];
+    reg [PW-1:0]   blq_head, blq_tail;
+    assign b_last = (BURSTS != 0) ? blq[blq_head] : 1'b1;
 
     function automatic [CW-1:0] count(input [CW-1:0] value, input inc, input dec);
         count = (inc & ~dec) ? value + 1'b1 : ((dec & ~inc & (value != 0)) ? value - 1'b1 : value);
@@ -423,6 +525,13 @@ module foldsim_mem #(
             awq_head      <= 0;
             awq_tail      <= 0;
             awq_count     <= 0;
+            wlq_head      <= 0;
+            wlq_tail      <= 0;
+            wlq_count     <= 0;
+            blq_head      <= 0;
+            blq_tail      <= 0;
+            rb_act        <= 1'b0;
+            wb_act        <= 1'b0;
             error         <= 1'b0;
             errn          <= 2'b00;
         end else if (finish) begin
@@ -432,6 +541,13 @@ module foldsim_mem #(
                 awq_head      <= 0;
                 awq_tail      <= 0;
                 awq_count     <= 0;
+                wlq_head      <= 0;
+                wlq_tail      <= 0;
+                wlq_count     <= 0;
+                blq_head      <= 0;
+                blq_tail      <= 0;
+                rb_act        <= 1'b0;
+                wb_act        <= 1'b0;
                 error         <= 1'b0;
                 errn          <= 2'b00;
             end else begin
@@ -441,13 +557,67 @@ module foldsim_mem #(
                 if (SPEC == 2)
                     error <= error_cur;
                 if (awq_push) begin
-                    awq_id[awq_tail]   <= awid;
+                    awq_id[awq_tail]   <= aw_i;
                     awq_addr[awq_tail] <= aw_ch;
+                    awq_last[awq_tail] <= aw_l;
                     awq_tail           <= awq_tail + 1'b1;
                 end
                 if (awq_pop)
                     awq_head <= awq_head + 1'b1;
                 awq_count <= awq_count + CW'(awq_push) - CW'(awq_pop);
+                if (BURSTS != 0) begin
+                    if (wlq_push) begin
+                        wlq[wlq_tail] <= wlast;
+                        wlq_tail      <= wlq_tail + 1'b1;
+                    end
+                    if (wlq_pop)
+                        wlq_head <= wlq_head + 1'b1;
+                    wlq_count <= wlq_count + CW'(wlq_push) - CW'(wlq_pop);
+                    if (form_ok) begin
+                        blq[blq_tail] <= w_form_alast;
+                        blq_tail      <= blq_tail + 1'b1;
+                    end
+                    if (b_fire)
+                        blq_head <= blq_head + 1'b1;
+                    // A burst's next beats: from its handshake, then one a
+                    // beat taken.
+                    if (ar_hs & ~ar_x & (arlen != 8'd0)) begin
+                        rb_act  <= 1'b1;
+                        rb_id   <= arid;
+                        rb_addr <= {araddr[ADDR_W-1:LB] + 1'b1, LB'(0)};
+                        rb_left <= arlen - 8'd1;
+                    end else if (rb_go) begin
+                        rb_act  <= (rb_left != 8'd0);
+                        rb_addr <= rb_addr + ADDR_W'(BEAT);
+                        rb_left <= rb_left - 8'd1;
+                    end
+                    if (aw_hs & ~aw_x & (awlen != 8'd0)) begin
+                        wb_act  <= 1'b1;
+                        wb_id   <= awid;
+                        wb_addr <= {awaddr[ADDR_W-1:LB] + 1'b1, LB'(0)};
+                        wb_left <= awlen - 8'd1;
+                    end else if (wb_go) begin
+                        wb_act  <= (wb_left != 8'd0);
+                        wb_addr <= wb_addr + ADDR_W'(BEAT);
+                        wb_left <= wb_left - 8'd1;
+                    end
+                end
+`ifndef SYNTHESIS
+                if (~error & burst) begin
+                    if (BURSTS == 0)
+                        $display("foldsim_mem: error: a burst (ARLEN %0d / AWLEN %0d / WLAST %0d) on an endpoint built with SPEC %0d (--axi-spec), which takes single-beat transactions only; the port takes no request until the target's reset",
+                                 ar_hs ? arlen : 8'd0, aw_hs ? awlen : 8'd0, w_hs ? wlast : 1'b1, SPEC);
+                    if (ar_x)
+                        $display("foldsim_mem: error: an AR burst crosses a 4 KiB boundary (ARADDR 0x%h, ARLEN %0d), which AXI4 forbids; the port takes no request until the target's reset",
+                                 araddr, arlen);
+                    if (aw_x)
+                        $display("foldsim_mem: error: an AW burst crosses a 4 KiB boundary (AWADDR 0x%h, AWLEN %0d), which AXI4 forbids; the port takes no request until the target's reset",
+                                 awaddr, awlen);
+                    if (wl_bad)
+                        $display("foldsim_mem: error: a W beat's WLAST is %0d, and its AW beat is %0s; the port takes no request until the target's reset",
+                                 w_form_wlast, w_form_alast ? "the last of its burst (or single)" : "not the last of its burst");
+                end
+`endif
 
                 pending_aw    <= count(pending_aw, aw_fire, b_fire);
                 pending_w     <= count(pending_w, w_fire, b_fire);
@@ -525,7 +695,12 @@ module foldsim_mem #(
     // SPEC 2: a read goes to memory when the bank model takes it, at its
     // cycle's end or, if its fire waited for R's ready, a little later.
     wire arq_push = (SPEC == 2) ? bk_ar_take : (take & ar_fire);
+    /* verilator lint_off UNUSEDSIGNAL */   // (SPEC 0: the buffer's, below)
     wire [SW-1:0] arq_new_slot = (SPEC == 2) ? bk_ar_take_slot : bk_alloc_slot;
+    /* verilator lint_on UNUSEDSIGNAL */
+    // The data buffer the read takes: its slot's (SPEC 0: as the slot holds it
+    // once R's take of this cycle has moved a read; with SPEC 1 and 2, the slot).
+    wire [SW-1:0] arq_new_buf;
     reg  [63:0]   ar_held_addr;
     always @(posedge clk)
         if (finish)
@@ -533,12 +708,12 @@ module foldsim_mem #(
     always @(posedge clk)
         if (finish)
             ar_held_bkt <= bucket(64'(araddr));
-    wire [BKW-1:0] arq_in_bkt = finish ? bucket(64'(araddr)) : ar_held_bkt;
+    wire [BKW-1:0] arq_in_bkt = finish ? bucket(64'(ar_a)) : ar_held_bkt;
     // The read answered now, the next head read's count, and the forming
     // write (writes form in AW order from the ring's start: its index is the
     // count of writes formed; its AW may come now).
     wire [PW-1:0]  form_i   = PW'(wf_n);
-    wire [BKW-1:0] aw_bkt   = bucket(64'(awaddr));
+    wire [BKW-1:0] aw_bkt   = bucket(64'(aw_a));
     // One more, one less, or the same, as one addition.
     function automatic [HCW-1:0] step(input inc, input dec);
         step = {{(HCW-1){dec & ~inc}}, inc ^ dec};
@@ -550,10 +725,12 @@ module foldsim_mem #(
     endfunction
     wire arq_pop  = m_arvalid & m_arready;
     wire awm_push = take & aw_fire;
+    // (SPEC 0: an AW beat; awm and wm take beats, each a single-beat write to
+    // device memory.)
     wire awm_pop  = m_awvalid & m_awready;
     wire wm_push  = take & w_fire;
     wire wm_pop   = m_wvalid & m_wready;
-    wire form     = take & new_write;
+    wire form     = take & form_ok;
     wire rd_push  = m_rvalid & m_rready;
     wire b_push   = m_bvalid & m_bready;
     // Writes formed and acknowledged, this cycle's included.
@@ -581,7 +758,9 @@ module foldsim_mem #(
     // SPEC 0 and 1: R's candidates are reads the endpoint has taken, and a
     // taken read's data is in once memory has answered every read sent: with
     // none out as the cycle ends (and none taken by it), all are.
-    wire soon_none = (rd_out == 0) & ~arq_push;
+    // SPEC 0: and no burst's beat in flight, which would delay R's data a host
+    // cycle (r_pick_ok).
+    wire soon_none = (rd_out == 0) & ~arq_push & ((BURSTS == 0) | (bcnt == 0));
     assign soon = take & ((SPEC == 2) ? (&soon_arr) : soon_none);
 `ifndef SYNTHESIS
     // What was announced is offered: every output channel's valid, the host
@@ -644,13 +823,13 @@ module foldsim_mem #(
 
     always @(posedge clk) begin
         if (arq_push) begin
-            arq_addr[arq_tail] <= finish ? 64'(araddr) : ar_held_addr;
+            arq_addr[arq_tail] <= finish ? 64'(ar_a) : ar_held_addr;
             arq_wf[arq_tail]   <= wf_now;
             arq_bkt[arq_tail]  <= arq_in_bkt;
-            arq_slot[arq_tail] <= arq_new_slot;
+            arq_slot[arq_tail] <= arq_new_buf;
         end
         if (awm_push) begin
-            awm_addr[awm_tail] <= 64'(awaddr);
+            awm_addr[awm_tail] <= 64'(aw_a);
             awm_bkt[awm_tail]  <= aw_bkt;
         end
         rdq_bkt <= arq_bkt[rs_head];
@@ -660,11 +839,11 @@ module foldsim_mem #(
             ah = arq_head + HPW'(arq_pop);
             wh = awm_head + PW'(awm_pop);
             if (arq_push & (arq_tail == ah))
-                arh_addr <= finish ? 64'(araddr) : ar_held_addr;
+                arh_addr <= finish ? 64'(ar_a) : ar_held_addr;
             else
                 arh_addr <= arq_pop ? arq_next : arq_addr[arq_head];
             if (awm_push & (awm_tail == wh))
-                awh_addr <= 64'(awaddr);
+                awh_addr <= 64'(aw_a);
             else
                 awh_addr <= awm_pop ? awm_next : awm_addr[awm_head];
         end
@@ -676,6 +855,107 @@ module foldsim_mem #(
         // to the read's slot.
         if (rd_push)
             slot_data[arq_slot[rs_head]] <= m_rdata;
+    end
+
+    // ---- SPEC 0: R in order within an id while a burst's beat is in flight ----
+    if (BURSTS != 0) begin : g_rord
+        // Each read slot as the bank model holds it: whether it holds a read,
+        // its id, a beat of a burst, its data buffer (slot_data, arrived), and
+        // the slots holding older reads.
+        reg [PSLOTS-1:0] sl_busy, sl_burst;
+        reg [ID_W-1:0]   sl_id    [PSLOTS];
+        reg [PSLOTS-1:0] sl_older [PSLOTS];
+        reg [SW-1:0]     sbuf     [PSLOTS];
+        // The R slot's id's oldest read if the id has a burst's beat in flight,
+        // else the R slot: worked out in a host cycle, registered; valid from
+        // the second host cycle of a target cycle (the slots change only as a
+        // cycle finishes). With no burst's beat in flight it is the R slot.
+        wire [SW-1:0]    xs = bk_r_slot;
+        reg  [SW-1:0]    xp, xl_p;
+        reg              xl_fresh;
+        always @(*) begin : xlate_
+            reg [PSLOTS-1:0] g;
+            g = '0;
+            for (integer k = 0; k < PSLOTS; ++k)
+                g[k] = sl_busy[k] & (sl_id[k] == sl_id[xs]);
+            xp = xs;
+            if (|(g & sl_burst))
+                for (integer k = 0; k < PSLOTS; ++k)
+                    if (g[k] & ~(|(g & sl_older[k])))
+                        xp = SW'(k);
+        end
+        always @(posedge clk) begin
+            xl_p     <= xp;
+            xl_fresh <= ~reset & ~finish;
+        end
+        assign r_pick    = (bcnt == '0) ? xs : xl_p;
+        assign r_pick_ok = (bcnt == '0) | xl_fresh;
+        assign r_buf     = sbuf[r_pick];
+        // R's take: the R slot is freed; if R carried another slot's read, the
+        // R slot's read moves into that slot, with its data buffer (the
+        // buffers swap: the one R carried is free).
+        wire r_take = take & r_fire;
+        wire mv     = r_take & (r_pick != xs);
+        assign arq_new_buf = (mv & (bk_alloc_slot == xs)) ? sbuf[r_pick] : sbuf[bk_alloc_slot];
+        always @(posedge clk) begin
+            if (reset) begin
+                for (integer k = 0; k < PSLOTS; ++k)
+                    sbuf[k] <= SW'(k);
+            end
+            if (reset | flush) begin
+                sl_busy <= '0;
+                bcnt    <= '0;
+            end else if (take) begin : slots_
+                reg [PSLOTS-1:0] busy, rs, cs, nb;
+                busy = sl_busy;
+                if (r_take)
+                    busy[xs] = 1'b0;
+                rs = sl_older[xs];
+                for (integer i = 0; i < PSLOTS; ++i)
+                    cs[i] = sl_older[i][xs];
+                nb = PSLOTS'(1) << bk_alloc_slot;
+                for (integer i = 0; i < PSLOTS; ++i) begin : row_
+                    reg [PSLOTS-1:0] o;
+                    o = sl_older[i];
+                    if (mv) begin
+                        // The moved read takes the R slot's place in every order.
+                        if (SW'(i) == r_pick)
+                            o = rs;
+                        o[r_pick] = (SW'(i) == r_pick) ? 1'b0 : cs[i];
+                    end
+                    if (arq_push) begin
+                        // A new read is younger than every read held.
+                        if (SW'(i) == bk_alloc_slot)
+                            o = busy & ~nb;
+                        else
+                            o[bk_alloc_slot] = 1'b0;
+                    end
+                    sl_older[i] <= o;
+                end
+                if (mv) begin
+                    sl_burst[r_pick] <= sl_burst[xs];
+                    sl_last[r_pick]  <= sl_last[xs];
+                    sbuf[r_pick]     <= sbuf[xs];
+                    sbuf[xs]         <= sbuf[r_pick];
+                end
+                if (arq_push) begin
+                    sl_id[bk_alloc_slot]    <= ar_i;
+                    sl_burst[bk_alloc_slot] <= ar_b;
+                    sl_last[bk_alloc_slot]  <= ar_l;
+                end
+                sl_busy <= busy | (arq_push ? nb : '0);
+                bcnt    <= bcnt - (SW+1)'(r_take & sl_burst[r_pick]) + (SW+1)'(arq_push & ar_b);
+            end
+        end
+    end else begin : g_no_rord
+        assign r_pick      = bk_r_slot;
+        assign r_buf       = bk_r_slot;
+        assign r_pick_ok   = 1'b1;
+        assign arq_new_buf = arq_new_slot;
+        always @(posedge clk) begin
+            sl_last <= '1;
+            bcnt    <= '0;
+        end
     end
 
     if (TELEMETRY != 0) begin : g_telemetry
@@ -787,7 +1067,7 @@ module foldsim_mem #(
                 reg [PSLOTS-1:0] a;
                 a = arrived;
                 if (arq_push)
-                    a[arq_new_slot] = 1'b0;
+                    a[arq_new_buf] = 1'b0;
                 if (rd_push)
                     a[arq_slot[rs_head]] = 1'b1;
                 arrived <= a;
@@ -851,10 +1131,10 @@ module foldsim_mem #(
         .finish         (finish),
         .treset         (treset),
         .ar_fire        (ar_fire),
-        .ar_id          (arid),
+        .ar_id          (ar_i),
         .ar_addr        (ar_ch),
         .aw_fire        (aw_fire),
-        .new_write      (new_write),
+        .new_write      (form_ok),
         .nw_id          (w_form_id),
         .nw_addr        (w_form_addr),
         .r_fire         (r_fire),

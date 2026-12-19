@@ -22,7 +22,7 @@
 `define FOLDSIM_REGS_VH
 
 `define FOLDSIM_ID              32'h464F4C44
-`define FOLDSIM_VERSION         32'd7
+`define FOLDSIM_VERSION         32'd8
 
 `define FOLDSIM_REG_ID          12'h000
 `define FOLDSIM_REG_VERSION     12'h004
