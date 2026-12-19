@@ -1,0 +1,43 @@
+# REQUIRES: toml
+# foldsim_flow.py on a GPU-style target with no [platform.control] table: the
+# reset binds !ap_rst_n by name; the target's AXI4-Lite slave s_axi_ctrl binds
+# the target-control endpoint (tax_*, FOLDSIM_TGT_AXIL) and its AXI4 master
+# m_axi_host the host-memory endpoint (hst_*, FOLDSIM_HOST_PORT, the target's
+# id width); an output the endpoints do not use (m_axi_host_awprot) and the
+# sink (interrupt) take every token. cfg links the host master to the card's
+# host tag.
+# RUN: python3 %foldsim_tools/foldsim_flow.py kernel-vh --gen %S/Inputs/flow/genafu_gpu --set platform.mem_ports=1 --set platform.mem_id_width=5 | FileCheck %s --check-prefix=VH
+# RUN: python3 %foldsim_tools/foldsim_flow.py afu --gen %S/Inputs/flow/genafu_gpu | FileCheck %s
+# RUN: python3 %foldsim_tools/foldsim_flow.py cfg --gen %S/Inputs/flow/genafu_gpu --set platform.mem_ports=1 --set platform.mem_id_width=5 --freq 200 | FileCheck %s --check-prefix=CFG
+# VH: `define FOLDSIM_TGT_AXIL
+# VH-NEXT: `define FOLDSIM_TGT_AXIL_ADDR_W 16
+# VH-NEXT: `define FOLDSIM_HOST_PORT
+# VH-NEXT: `define FOLDSIM_HOST_ID_W 5
+# VH-NEXT: `define FOLDSIM_HOST_DATA_W 512
+# VH-NEXT: `define FOLDSIM_HOST_ADDR_W 64
+# VH-NEXT: `define FOLDSIM_HOST_LATENCY 64
+# VH-NEXT: `define FOLDSIM_HOST_BURST 64
+# CHECK: `FOLDSIM_CH(tax_awvalid, 1)
+# CHECK: `FOLDSIM_CH(tax_rresp, 2)
+# CHECK: `FOLDSIM_CH(hst_awvalid, 1)
+# CHECK: `FOLDSIM_CH(hst_bresp, 2)
+# CHECK: `FOLDSIM_CH(ap_rst_n, 1)
+# CHECK: `FOLDSIM_CH(m_axi_host_awprot, 3)
+# CHECK-NEXT: `FOLDSIM_CH(interrupt, 1)
+# CHECK-NEXT: assign ap_rst_n_valid = foldsim_ctl_reset_valid;
+# CHECK-NEXT: assign foldsim_ctl_reset_ready = ap_rst_n_ready;
+# CHECK-NEXT: assign ap_rst_n_bits = ~foldsim_ctl_reset_bits;
+# CHECK: assign m_axi_host_awprot_ready = 1'b1;
+# CHECK-NEXT: assign interrupt_ready = 1'b1;
+# CHECK: foldsim_sim sim (
+# CHECK: `FOLDSIM_IN(ap_rst_n),
+# CHECK-NEXT: .s_axi_ctrl_awvalid_valid (tax_awvalid_valid), {{.*}}
+# CHECK: .s_axi_ctrl_rresp_valid (tax_rresp_valid), {{.*}}
+# CHECK-NEXT: .m_axi_host_awvalid_valid (hst_awvalid_valid), {{.*}}
+# CHECK: .m_axi_host_bresp_valid (hst_bresp_valid), {{.*}}
+# CHECK-NEXT: `FOLDSIM_IN(m_axi_host_awprot),
+# CHECK-NEXT: `FOLDSIM_IN(interrupt)
+# CHECK-NEXT: );
+# CHECK-NOT: @{{[A-Z_]+}}@
+# CFG: sp=foldsim_afu_0.m_axi_mem_0:MEM
+# CFG-NEXT: sp=foldsim_afu_0.m_axi_host:HBM8

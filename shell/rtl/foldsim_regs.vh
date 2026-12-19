@@ -22,7 +22,7 @@
 `define FOLDSIM_REGS_VH
 
 `define FOLDSIM_ID              32'h464F4C44
-`define FOLDSIM_VERSION         32'd6
+`define FOLDSIM_VERSION         32'd7
 
 `define FOLDSIM_REG_ID          12'h000
 `define FOLDSIM_REG_VERSION     12'h004
@@ -183,6 +183,11 @@
 //                that count plus one pops the head (any other value, as a
 //                write the path repeats, pops nothing).
 // The kernel's reset resets all of it.
+// The target's own AXI4-Lite control port (foldsim_tctl.sv, a kernel whose
+// target binds one: foldsim_flow.py's [platform.control] axil): the upper
+// half of the control port, 0x8000-0xFFFF, is the target port's offsets
+// 0x0000-0x7FFF. An access ends with the target's answer.
+`define FOLDSIM_REG_TGT_BASE     16'h8000
 `define FOLDSIM_REG_PROF_BASE    16'h2000
 `define FOLDSIM_REG_PROF_INFO    16'h2000
 `define FOLDSIM_REG_PROF_CTRL    16'h2004

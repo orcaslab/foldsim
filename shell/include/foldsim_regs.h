@@ -19,7 +19,7 @@
 #pragma once
 
 #define FOLDSIM_ID              0x464F4C44u
-#define FOLDSIM_VERSION         6u
+#define FOLDSIM_VERSION         7u
 
 #define FOLDSIM_REG_ID          0x000u
 #define FOLDSIM_REG_VERSION     0x004u
@@ -186,6 +186,12 @@ enum {
 #define FOLDSIM_RST_STATUS_ACTIVE    (1u << 12)
 #define FOLDSIM_RST_STATUS_CTL_LOST  (1u << 13)  // a control-endpoint access timed out (answered here)
 #define FOLDSIM_RST_STATUS_COUNT(s)  ((s) >> 16)
+
+// The target's own AXI4-Lite control port (shell/rtl/foldsim_tctl.sv), in a kernel whose target binds one
+// (foldsim_flow.py's [platform.control] axil): offset o of the target's port at FOLDSIM_REG_TGT(o), o < 0x8000. An
+// access ends with the target's answer, in target cycles.
+#define FOLDSIM_REG_TGT_BASE      0x8000u
+#define FOLDSIM_REG_TGT(o)        (FOLDSIM_REG_TGT_BASE + (o))
 
 // The profile stream's registers (shell/rtl/foldsim_prof.sv), in a kernel whose simulator was built with --profile
 // (FOLDSIM_PROFILE; foldsim_sim.json `profile`). From FOLDSIM_REG_PROF_BASE of the control port. A kernel without
