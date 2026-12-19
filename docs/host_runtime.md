@@ -91,7 +91,7 @@ uses virtual memories adds from the register contract
 sequenceDiagram
     participant H as Host
     participant K as Kernel registers
-    H->>K: read ID (0x464F4C44), VERSION (7)
+    H->>K: read ID (0x464F4C44), VERSION (8)
     H->>K: read RST_ID at 0x1000 (FRST: drain-then-reset present)
     H->>K: write MEM_BASE_LO / _HI, CTRL = 1
     opt virtual memories (VMEM_BYTES != 0)
@@ -115,7 +115,7 @@ sequenceDiagram
 ### 1. Open
 
 1. Read `ID` and check it is `FOLDSIM_ID` (`0x464F4C44`). Read `VERSION`
-   and check it is the `FOLDSIM_VERSION` the host was built with (7).
+   and check it is the `FOLDSIM_VERSION` the host was built with (8).
 2. Read `RST_ID` at `0x1000`. If it is `FOLDSIM_RST_ID` (`0x46525354`), the
    kernel has the drain-then-reset. A kernel without it reads `FOLDSIM_ID`
    there; do not write the RST block on such a kernel.
@@ -365,7 +365,7 @@ shell's unit test compares them cycle for cycle
 |---|---|
 | `DramBankModel` | One channel as a reservation-based bank model. Each request is scheduled once, at the first clocks every constraint allows. Read and write buffers with a write drain between watermarks. Optional refresh. |
 | `DramBankSim` | The model behind a host simulator's DRAM interface: one channel per memory bank. |
-| `DramBankAxi` | The model as one AXI4 memory port, as `foldsim_mem` is: single-beat transactions, read slots, outputs from registered state. |
+| `DramBankAxi` | The model as one AXI4 memory port, as `foldsim_mem` is: read slots, outputs from registered state; single-beat transactions, or (`Config::bursts`, as `foldsim_mem` with `SPEC` 0) AXI4 INCR bursts timed beat by beat. |
 
 A runtime that wants a particular memory computes the clocks with
 `dram_timing::clocks` and `dram_timing::refresh` at the configured data rate

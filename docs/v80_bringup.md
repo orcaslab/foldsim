@@ -121,7 +121,7 @@ registers (`shell/include/foldsim_regs.h`):
 | Step | Register | Check or value |
 |---|---|---|
 | Identify | `FOLDSIM_REG_ID` (0x000) | must read `FOLDSIM_ID`, `0x464F4C44` |
-| Version | `FOLDSIM_REG_VERSION` (0x004) | must equal `FOLDSIM_VERSION` (7) |
+| Version | `FOLDSIM_REG_VERSION` (0x004) | must equal `FOLDSIM_VERSION` (8) |
 | Device memory | `FOLDSIM_REG_MEM_BASE_LO/HI` (0x0C0/0x0C4) | the device address of target address 0 (`0x4000000000` for the V80's `MEM` tag) |
 | Run | `FOLDSIM_REG_CTRL` (0x008) | bit 0: the target runs |
 | Reset the target | `FOLDSIM_REG_CMD` (0x018) | queue `FOLDSIM_CMD_RESET` with the reset cycles in `CMD_DATA`, then wait until `STATUS` bit `FOLDSIM_STATUS_BUSY` clears |
