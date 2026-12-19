@@ -1,0 +1,1068 @@
+{
+ "top": "vortex_afu",
+ "threads": {
+  "vortex_afu_model": 1
+ },
+ "ports": [
+  {
+   "dir": "in",
+   "name": "hostClock",
+   "width": 0
+  },
+  {
+   "dir": "in",
+   "name": "hostReset",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "ap_rst_n_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "ap_rst_n_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "ap_rst_n_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_awvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awready_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_awready_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_awready_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_awaddr_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awaddr_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awaddr_bits",
+   "width": 64
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_awid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awid_bits",
+   "width": 5
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_awlen_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awlen_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_awlen_bits",
+   "width": 8
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_wvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wready_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_wready_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_wready_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_wdata_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wdata_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wdata_bits",
+   "width": 512
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_wstrb_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wstrb_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wstrb_bits",
+   "width": 64
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_wlast_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wlast_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_wlast_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_arvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_arvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_arvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_arready_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_arready_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_arready_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_araddr_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_araddr_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_araddr_bits",
+   "width": 64
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_arid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_arid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_arid_bits",
+   "width": 5
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_arlen_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_arlen_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_arlen_bits",
+   "width": 8
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_rvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rready_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_rready_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_rready_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_rdata_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rdata_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rdata_bits",
+   "width": 512
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_rlast_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rlast_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rlast_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_rid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rid_bits",
+   "width": 5
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_rresp_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rresp_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_rresp_bits",
+   "width": 2
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_bvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_bvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_bvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_bready_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_bready_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_bready_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_bresp_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_bresp_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_bresp_bits",
+   "width": 2
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_mem_0_bid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_bid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_mem_0_bid_bits",
+   "width": 5
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_awvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awready_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_awready_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_awready_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_awaddr_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awaddr_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awaddr_bits",
+   "width": 64
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_awid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awid_bits",
+   "width": 5
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_awlen_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awlen_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awlen_bits",
+   "width": 8
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_wvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wready_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_wready_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_wready_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_wdata_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wdata_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wdata_bits",
+   "width": 512
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_wstrb_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wstrb_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wstrb_bits",
+   "width": 64
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_wlast_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wlast_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_wlast_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_arvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_arvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_arvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_arready_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_arready_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_arready_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_araddr_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_araddr_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_araddr_bits",
+   "width": 64
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_arid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_arid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_arid_bits",
+   "width": 5
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_arlen_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_arlen_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_arlen_bits",
+   "width": 8
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_rvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rready_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_rready_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_rready_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_rdata_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rdata_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rdata_bits",
+   "width": 512
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_rlast_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rlast_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rlast_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_rid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rid_bits",
+   "width": 5
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_rresp_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rresp_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_rresp_bits",
+   "width": 2
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_bvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_bvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_bvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_bready_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_bready_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_bready_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_bresp_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_bresp_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_bresp_bits",
+   "width": 2
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_bid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_bid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_bid_bits",
+   "width": 5
+  },
+  {
+   "dir": "in",
+   "name": "m_axi_host_awprot_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awprot_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "m_axi_host_awprot_bits",
+   "width": 3
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_awvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_awvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_awvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_awready_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_awready_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_awready_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_awaddr_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_awaddr_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_awaddr_bits",
+   "width": 16
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_wvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_wvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_wvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_wready_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_wready_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_wready_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_wdata_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_wdata_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_wdata_bits",
+   "width": 32
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_wstrb_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_wstrb_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_wstrb_bits",
+   "width": 4
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_arvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_arvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_arvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_arready_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_arready_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_arready_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_araddr_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_araddr_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_araddr_bits",
+   "width": 16
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_rvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_rvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_rvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_rready_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_rready_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_rready_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_rdata_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_rdata_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_rdata_bits",
+   "width": 32
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_rresp_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_rresp_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_rresp_bits",
+   "width": 2
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_bvalid_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_bvalid_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_bvalid_bits",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_bready_ready",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_bready_valid",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_bready_bits",
+   "width": 1
+  },
+  {
+   "dir": "in",
+   "name": "s_axi_ctrl_bresp_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_bresp_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "s_axi_ctrl_bresp_bits",
+   "width": 2
+  },
+  {
+   "dir": "in",
+   "name": "interrupt_ready",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "interrupt_valid",
+   "width": 1
+  },
+  {
+   "dir": "out",
+   "name": "interrupt_bits",
+   "width": 1
+  }
+ ]
+}

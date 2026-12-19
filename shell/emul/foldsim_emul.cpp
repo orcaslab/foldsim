@@ -44,6 +44,9 @@ uint64_t env_or(const char* name, uint64_t value) {
 }
 
 constexpr uint64_t kPage = 4096;
+// The kernel cycles a register access may take: a target-port access (FOLDSIM_REG_TGT_BASE up) lasts target cycles,
+// and the kernel answers any access by its own timeout (foldsim_afu_reset CTL_TIMEOUT) well before this.
+constexpr int kRegCycles = 1 << 20;
 constexpr uint32_t kBeat = 64;
 
 #ifndef FOLDSIM_MEM_MASTERS
@@ -78,6 +81,15 @@ constexpr uint32_t kBeat = 64;
 static_assert(FOLDSIM_HBM_MASTERS >= 0 && FOLDSIM_HBM_MASTERS <= 64, "the kernel has at most 64 direct HBM masters");
 static_assert(FOLDSIM_MEM_MASTERS >= 1 && FOLDSIM_MEM_MASTERS <= 32, "the kernel has 1 to 32 memory-port masters");
 static_assert(FOLDSIM_AXI_PORTS <= 32, "the kernel has at most 32 device-memory masters");
+// The target's host-memory master's (FOLDSIM_HOST_PORT of the generated foldsim_kernel.vh: the kernel's m_axi_host,
+// foldsim_hmem), served after the device-memory masters from this process's memory: its addresses are the host's
+// pointers, as a card's slave bridge gives a kernel the host's buffers.
+#ifdef FOLDSIM_HOST_PORT
+#define FOLDSIM_HOST_PORTS 1
+#else
+#define FOLDSIM_HOST_PORTS 0
+#endif
+#define FOLDSIM_EMUL_PORTS (FOLDSIM_AXI_PORTS + FOLDSIM_HOST_PORTS)
 
 // Device memory: sparse, zero where never written.
 // (garbage: a byte never written reads as a hash of its address, not zero: HBM
@@ -238,7 +250,7 @@ public:
     top_->s_axi_control_wstrb = 0xf;
     top_->s_axi_control_bready = 1;
     bool aw = false, w = false, b = false;
-    for (int i = 0; i < 1000 && !b; ++i) {
+    for (int i = 0; i < kRegCycles && !b; ++i) {
       top_->ap_clk = 0;
       top_->eval();
       bool aw_fire = top_->s_axi_control_awvalid && top_->s_axi_control_awready;
@@ -263,7 +275,7 @@ public:
     top_->s_axi_control_araddr = offset;
     top_->s_axi_control_rready = 1;
     bool r = false;
-    for (int i = 0; i < 1000 && !r; ++i) {
+    for (int i = 0; i < kRegCycles && !r; ++i) {
       top_->ap_clk = 0;
       top_->eval();
       bool ar_fire = top_->s_axi_control_arvalid && top_->s_axi_control_arready;
@@ -294,6 +306,25 @@ public:
 
 private:
   using id_t = std::remove_reference_t<decltype(Vfoldsim_afu::m_axi_mem_0_rid)>;
+
+  // Master k's memory: device memory, or (the host master) this process's.
+  bool host_port(int k) const { return k >= FOLDSIM_AXI_PORTS; }
+  void port_read(int k, uint64_t addr, uint8_t* data, uint64_t size) {
+    if (host_port(k))
+      std::memcpy(data, reinterpret_cast<const void*>(uintptr_t(addr)), size);
+    else
+      memory_.read(addr, data, size, mem_garbage_);
+  }
+  void port_write(int k, uint64_t addr, const uint8_t* data, uint64_t size, const uint8_t* strobe) {
+    if (!host_port(k)) {
+      memory_.write(addr, data, size, strobe, mem_garbage_);
+      return;
+    }
+    auto* dst = reinterpret_cast<uint8_t*>(uintptr_t(addr));
+    for (uint64_t i = 0; i < size; ++i)
+      if (strobe == nullptr || strobe[i])
+        dst[i] = data[i];
+  }
 
   // A read's beat, with the data memory held when it took the request: a
   // write that comes after it is not in its response.
@@ -451,6 +482,23 @@ private:
 #if FOLDSIM_AXI_PORTS > 31
     FOLDSIM_PORT(31)
 #endif
+#ifdef FOLDSIM_HOST_PORT
+    {
+      port_t& p = ports_[FOLDSIM_AXI_PORTS];
+      p.awvalid = &top_->m_axi_host_awvalid; p.awready = &top_->m_axi_host_awready;
+      p.wvalid = &top_->m_axi_host_wvalid;   p.wready = &top_->m_axi_host_wready;
+      p.arvalid = &top_->m_axi_host_arvalid; p.arready = &top_->m_axi_host_arready;
+      p.rvalid = &top_->m_axi_host_rvalid;   p.rready = &top_->m_axi_host_rready;
+      p.rlast = &top_->m_axi_host_rlast;     p.rid = &top_->m_axi_host_rid;
+      p.rresp = &top_->m_axi_host_rresp;     p.bvalid = &top_->m_axi_host_bvalid;
+      p.bready = &top_->m_axi_host_bready;   p.bid = &top_->m_axi_host_bid;
+      p.bresp = &top_->m_axi_host_bresp;     p.awaddr = &top_->m_axi_host_awaddr;
+      p.araddr = &top_->m_axi_host_araddr;   p.wstrb = &top_->m_axi_host_wstrb;
+      p.wdata = &top_->m_axi_host_wdata;     p.rdata = &top_->m_axi_host_rdata;
+      p.awlen = &top_->m_axi_host_awlen;     p.arlen = &top_->m_axi_host_arlen;
+      p.awid = &top_->m_axi_host_awid;       p.arid = &top_->m_axi_host_arid;
+    }
+#endif
   }
 #undef FOLDSIM_PORT
 
@@ -511,7 +559,7 @@ private:
     return at < last ? last : at;
   }
   void drive_memory() {
-    for (int k = 0; k < FOLDSIM_AXI_PORTS; ++k) {
+    for (int k = 0; k < FOLDSIM_EMUL_PORTS; ++k) {
       auto& p = ports_[k];
       *p.awready = coin(k);
       *p.wready = coin(k);
@@ -560,8 +608,8 @@ private:
 #if FOLDSIM_HBM_MASTERS > 0 && defined(FOLDSIM_HBM_KCLK)
     hsample();
 #endif
-    std::array<sample_t, FOLDSIM_AXI_PORTS> smp;
-    for (int k = 0; k < FOLDSIM_AXI_PORTS; ++k) {
+    std::array<sample_t, FOLDSIM_EMUL_PORTS> smp;
+    for (int k = 0; k < FOLDSIM_EMUL_PORTS; ++k) {
       auto& p = ports_[k];
       auto& x = smp[k];
       x.ar = *p.arvalid && *p.arready;
@@ -600,7 +648,7 @@ private:
     // Each block of the target's memory belongs to one port, and each
     // virtual memory's region to its controller's, so the order the ports
     // are served in is not visible.
-    for (int k = 0; k < FOLDSIM_AXI_PORTS; ++k) {
+    for (int k = 0; k < FOLDSIM_EMUL_PORTS; ++k) {
       auto& p = ports_[k];
       const auto& x = smp[k];
       if (axi_trace_ != nullptr) {
@@ -623,7 +671,7 @@ private:
         for (uint32_t i = 0; i <= x.arlen; ++i) {
           request_t req;
           req.at = due(k, p.reads.empty() ? 0 : p.reads.back().at);
-          memory_.read(x.araddr + uint64_t(i) * kBeat, req.data.data(), kBeat, mem_garbage_);
+          port_read(k, x.araddr + uint64_t(i) * kBeat, req.data.data(), kBeat);
           req.id = x.arid;
           req.last = (i == x.arlen);
           p.reads.push_back(req);
@@ -652,7 +700,7 @@ private:
         if (stressed(k))
           p.pend.emplace_back(a.addr + uint64_t(a.done) * kBeat, p.w.front());
         else
-          memory_.write(a.addr + uint64_t(a.done) * kBeat, p.w.front().data(), kBeat, p.w.front().data() + kBeat, mem_garbage_);
+          port_write(k, a.addr + uint64_t(a.done) * kBeat, p.w.front().data(), kBeat, p.w.front().data() + kBeat);
         p.w.pop_front();
         if (++a.done == a.beats) {
           p.writes.push_back({due(k, p.writes.empty() ? 0 : p.writes.back().at), a.id, std::move(p.pend)});
@@ -662,7 +710,7 @@ private:
       }
       if (x.b_fire) {
         for (const auto& bt : p.writes.front().beats)
-          memory_.write(bt.first, bt.second.data(), kBeat, bt.second.data() + kBeat, mem_garbage_);
+          port_write(k, bt.first, bt.second.data(), kBeat, bt.second.data() + kBeat);
         p.writes.pop_front();
         p.b_up = false;
       }
@@ -1074,7 +1122,7 @@ private:
   FILE* trace_ = nullptr;
   FILE* axi_trace_ = nullptr;
   FILE* reg_trace_ = nullptr;
-  std::array<port_t, FOLDSIM_AXI_PORTS> ports_;
+  std::array<port_t, FOLDSIM_EMUL_PORTS> ports_;
 };
 
 foldsim_emul::foldsim_emul() : impl_(new Impl()) {}
