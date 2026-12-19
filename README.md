@@ -212,7 +212,7 @@ channel per target port and a `profile_finish` bit per class),
 The shell (`shell/`, installed as `share/foldsim/shell`) is target-agnostic.
 A target joins it through a wrapper module with plain ports: a control
 interface (register writes, start, busy) and up to 8 AXI4 memory ports, of
-single-beat transactions. `rtl/foldsim_afu.sv` puts the generated simulator
+single beats and INCR bursts. `rtl/foldsim_afu.sv` puts the generated simulator
 inside the shell. It takes the generated `foldsim_sim.vh` and a
 `foldsim_kernel.vh` the target's flow writes: `FOLDSIM_MEM_PORTS`,
 `FOLDSIM_MEM_CH_SHIFT`, `FOLDSIM_MEM_ID_W`, `FOLDSIM_MEM_REPEAT` and, for

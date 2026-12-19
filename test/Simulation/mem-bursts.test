@@ -1,0 +1,59 @@
+# REQUIRES: verilator
+# The memory endpoint's AXI4 INCR bursts (shell/rtl/foldsim_mem.sv) in its unit test (shell/test/foldsim_mem):
+# with SPEC 0, bursts of 2 to 64 beats (a whole 4 KiB page now and then) among single beats, on ids shared with
+# reads outstanding, against the C++ model (shell/model/dram_bank_model.h, DramBankAxi with bursts): every target
+# cycle's AR/AW/W ready, R and B as the model's, R returning each id's beats in request order with the right data
+# and RLAST on a burst's last only, one B a burst; across setups of one page, anywhere, streams, small queues, R
+# seldom taken, refresh, resets with bursts under way. What AXI4 forbids sets `error` and reaches HBM in no part:
+# a burst across 4 KiB (AR, AW), ARLEN 255, WLAST on a burst's first beat, no WLAST on a single beat. The
+# single-beat setups run as before (their error cases are the burst ones now). With SPEC 2 any burst is an
+# error and the burst setups are skipped. Then two defects must fail: R not reordered within an id, and B
+# answered for every beat.
+# RUN: rm -rf %t && mkdir -p %t/m1 %t/m2
+# RUN: %verilator --build --exe --language 1800-2012 --assert -Wall -Wpedantic -Wno-DECLFILENAME -Wno-REDEFMACRO -Wno-GENUNNAMED --x-initial unique --x-assign unique -DSIMULATION -DNDEBUG -j 4 -I%S/../../shell/rtl %S/../../shell/rtl/foldsim_token.sv --cc foldsim_mem --top-module foldsim_mem -GSTAGED=1 %S/../../shell/test/foldsim_mem/main.cpp -CFLAGS "-std=c++17 -O2 -I%S/../../shell/test/foldsim_mem -I%S/../../shell/model" --Mdir %t/s0 -o fm > %t/s0.log 2>&1
+# RUN: %t/s0/fm burst_small | FileCheck %s --check-prefixes=CHECK,SMALL
+# RUN: %t/s0/fm burst_stream | FileCheck %s --check-prefixes=CHECK,STREAM
+# RUN: %t/s0/fm burst_queues | FileCheck %s
+# RUN: %t/s0/fm burst_full | FileCheck %s
+# RUN: %t/s0/fm burst_a100 | FileCheck %s
+# RUN: %t/s0/fm bank | FileCheck %s --check-prefix=SINGLE
+# RUN: %verilator --build --exe --language 1800-2012 --assert -Wall -Wpedantic -Wno-DECLFILENAME -Wno-REDEFMACRO -Wno-GENUNNAMED --x-initial unique --x-assign unique -DSIMULATION -DNDEBUG -j 4 -I%S/../../shell/rtl %S/../../shell/rtl/foldsim_token.sv --cc foldsim_mem --top-module foldsim_mem -GSTAGED=1 -GSPEC=2 %S/../../shell/test/foldsim_mem/main.cpp -CFLAGS "-std=c++17 -O2 -I%S/../../shell/test/foldsim_mem -I%S/../../shell/model -DFOLDSIM_MEM_SPEC=2" --Mdir %t/s2 -o fm > %t/s2.log 2>&1
+# RUN: %t/s2/fm bank | FileCheck %s --check-prefix=SPEC2
+# RUN: %t/s2/fm burst_small | FileCheck %s --check-prefix=SKIP
+# RUN: sed -e 's/            if (|(g & sl_burst))/            if (1'"'"'b0)/' %S/../../shell/rtl/foldsim_mem.sv > %t/m1/foldsim_mem.sv
+# RUN: grep -q "if (1'b0)" %t/m1/foldsim_mem.sv
+# RUN: %verilator --build --exe --language 1800-2012 --assert -Wno-fatal -Wno-lint -Wno-style --x-initial unique -DSIMULATION -DNDEBUG -j 4 -I%t/m1 -I%S/../../shell/rtl %S/../../shell/rtl/foldsim_token.sv %t/m1/foldsim_mem.sv --cc --top-module foldsim_mem -GSTAGED=1 %S/../../shell/test/foldsim_mem/main.cpp -CFLAGS "-std=c++17 -O2 -I%S/../../shell/test/foldsim_mem -I%S/../../shell/model" --Mdir %t/m1/o -o ../fm > %t/m1.log 2>&1
+# RUN: not %t/m1/fm burst_small | FileCheck %s --check-prefix=NOORDER
+# RUN: sed -e "s/    assign b_last = (BURSTS != 0) ? blq\[blq_head\] : 1'b1;/    assign b_last = 1'b1;/" %S/../../shell/rtl/foldsim_mem.sv > %t/m2/foldsim_mem.sv
+# RUN: grep -q "assign b_last = 1'b1;" %t/m2/foldsim_mem.sv
+# RUN: %verilator --build --exe --language 1800-2012 --assert -Wno-fatal -Wno-lint -Wno-style --x-initial unique -DSIMULATION -DNDEBUG -j 4 -I%t/m2 -I%S/../../shell/rtl %S/../../shell/rtl/foldsim_token.sv %t/m2/foldsim_mem.sv --cc --top-module foldsim_mem -GSTAGED=1 %S/../../shell/test/foldsim_mem/main.cpp -CFLAGS "-std=c++17 -O2 -I%S/../../shell/test/foldsim_mem -I%S/../../shell/model" --Mdir %t/m2/o -o ../fm > %t/m2.log 2>&1
+# RUN: not %t/m2/fm burst_small | FileCheck %s --check-prefix=EVERYB
+
+# CHECK-NOT: FAIL
+# CHECK: {{burst_[a-z0-9]+}} traffic: target cycles {{[0-9]+}}, host cycles {{[0-9]+}}, {{[0-9]+}} compared; {{[0-9]+}} R, {{[0-9]+}} B; {{[1-9][0-9]*}} read and {{[1-9][0-9]*}} write bursts
+# SMALL-SAME: ({{[1-9][0-9]*}} whole pages, {{[1-9][0-9]*}} on an id with reads out)
+# STREAM-SAME: ({{[1-9][0-9]*}} whole pages, {{[0-9]+}} on an id with reads out)
+# CHECK: error case: AR burst across 4 KiB (ARLEN 4, block 60): error, nothing reached HBM, reset clears it
+# CHECK: error case: AW burst across 4 KiB (AWLEN 4, block 60): error, nothing reached HBM, reset clears it
+# CHECK: error case: AR burst of ARLEN 255: error, nothing reached HBM, reset clears it
+# CHECK: error case: WLAST on the first beat of an AWLEN 1 burst: error, nothing reached HBM, reset clears it
+# CHECK: error case: no WLAST on a single-beat write: error, nothing reached HBM, reset clears it
+# CHECK: {{burst_[a-z0-9]+}} target cycles {{.*}}: ok
+# CHECK: PASSED!
+
+# SINGLE-NOT: FAIL
+# SINGLE: bank         traffic: {{.*}}; 0 read and 0 write bursts
+# SINGLE: error case: AR burst across 4 KiB
+# SINGLE: bank         target cycles {{.*}}: ok
+# SINGLE: PASSED!
+
+# SPEC2-NOT: FAIL
+# SPEC2: error case: AR burst (ARLEN 3): error, nothing reached HBM, reset clears it
+# SPEC2: error case: AW burst (AWLEN 1): error, nothing reached HBM, reset clears it
+# SPEC2: error case: W without WLAST: error, nothing reached HBM, reset clears it
+# SPEC2: PASSED!
+# SKIP: burst_small  skipped: bursts are SPEC 0's
+# SKIP: PASSED!
+
+# NOORDER: FAIL burst_small {{.*}}: R id {{[0-9]+}} at 0x{{[0-9a-f]+}}: {{RLAST [01], expected [01]|R data wrong}}
+# EVERYB: FAIL burst_small {{.*}}: BVALID 1, model 0
