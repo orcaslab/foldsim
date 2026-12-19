@@ -24,7 +24,13 @@
 //   * a reset with HBM transactions in flight finishes only once HBM has
 //     answered them all, takes no request, and delivers nothing from before
 //     it to the target after it;
-//   * a burst sets `error` and reaches HBM in no part, and a reset clears it.
+//   * SPEC 0: INCR bursts (up to a whole 4 KiB page, ids shared with reads
+//     outstanding) are timed as the model's beats, R returns each id's beats
+//     in order with RLAST on a burst's last, B answers a burst once; a burst
+//     across 4 KiB, or a WLAST that is not the AW burst's last beat's, sets
+//     `error` and reaches HBM in no part, and a reset clears it;
+//   * SPEC 1 and 2: a burst sets `error` and reaches HBM in no part, and a
+//     reset clears it.
 //
 //   ./foldsim_mem            every setup
 //   ./foldsim_mem <name>     one setup
@@ -66,6 +72,8 @@ constexpr int kIdW = 4;     // ID_W
 #ifndef FOLDSIM_MEM_SPEC
 #define FOLDSIM_MEM_SPEC 0
 #endif
+// SPEC 0 takes INCR bursts; SPEC 1 and 2 single beats only.
+constexpr bool kBursts = FOLDSIM_MEM_SPEC == 0;
 constexpr uint64_t kBase = 0x10000000ull;
 constexpr uint64_t kMagic = 0x3ff7f000ull;      // offered only in reset cycles
 constexpr uint64_t kBurstAddr = 0x3ff7e000ull;  // offered only as a burst
@@ -103,6 +111,11 @@ struct Setup {
   uint32_t refi = 0, rfc = 0;
   // HBM's slowest answer, in host cycles, outside the busy windows.
   int hbm_lat = 40;
+  // SPEC 0: the share of requests made bursts, their most beats after the
+  // first, and the share of bursts that are a whole page (64 beats).
+  double p_burst = 0;
+  int max_len = 15;
+  double p_max = 0;
 };
 
 const Setup kSetups[] = {
@@ -151,6 +164,23 @@ const Setup kSetups[] = {
   // model has acknowledged and HBM has not taken yet.
   {"early_b",        dram_timing::Standard::HBM2, 400, 800, 0, 0, 32, 32, 26, 7,
    Traffic::Small, 0.9, 0.3, 1.0, 4000, DramBankModel::Refresh::Off, 0, 0, 300},
+  // SPEC 0 bursts (skipped with SPEC 1 and 2): one page, shared ids, whole-page
+  // bursts; anywhere; streams; small queues and slots; R seldom taken; resets
+  // with HBM busy and bursts under way; refresh.
+  {"burst_small",    dram_timing::Standard::HBM2, 400, 800, 0, 0, 32, 32, 26, 7,
+   Traffic::Small, 0.4, 0.3, 0.9, 4000, DramBankModel::Refresh::Off, 0, 0, 40, 0.5, 15, 0.1},
+  {"burst_random",   dram_timing::Standard::HBM2, 400, 800, 3, 0, 32, 32, 26, 7,
+   Traffic::Random, 0.5, 0.3, 0.8, 4000, DramBankModel::Refresh::Off, 0, 0, 40, 0.3, 31, 0.05},
+  {"burst_stream",   dram_timing::Standard::HBM3, 1980, 6545, 0, 0, 32, 32, 26, 7,
+   Traffic::Stream, 0.7, 0.4, 0.9, 4000, DramBankModel::Refresh::Off, 0, 0, 40, 0.4, 63, 0.1},
+  {"burst_queues",   dram_timing::Standard::HBM2, 700, 3200, 7, 5, 6, 4, 3, 2,
+   Traffic::Random, 0.6, 0.5, 0.7, 4000, DramBankModel::Refresh::Off, 0, 0, 40, 0.3, 7, 0.05},
+  {"burst_full",     dram_timing::Standard::HBM2, 400, 800, 0, 0, 32, 32, 26, 7,
+   Traffic::Rows, 0.9, 0.2, 0.15, 4000, DramBankModel::Refresh::Off, 0, 0, 40, 0.3, 15, 0.05},
+  {"burst_a100",     dram_timing::Standard::HBM2, 1410, 3038, 190, 257, 32, 32, 26, 7,
+   Traffic::Random, 0.5, 0.3, 0.8, 4000, DramBankModel::Refresh::PerBank, 0, 0, 40, 0.3, 63, 0.1},
+  {"burst_early_b",  dram_timing::Standard::HBM2, 400, 800, 0, 0, 32, 32, 26, 7,
+   Traffic::Small, 0.9, 0.3, 1.0, 4000, DramBankModel::Refresh::Off, 0, 0, 300, 0.3, 7, 0.02},
 };
 
 const Setup* setup = nullptr;
@@ -200,6 +230,10 @@ DramBankAxi::Config bank_config(const Setup& s) {
   c.queue = s.queue;
   c.read_slots = FOLDSIM_MEM_READ_SLOTS;
   c.write_slots = 16;
+  // SPEC 0 takes bursts: the model then takes target addresses.
+  c.bursts = kBursts;
+  c.beat = 64;
+  c.ch_shift = FOLDSIM_MEM_CH_SHIFT;
   return c;
 }
 
@@ -307,27 +341,39 @@ struct Hbm {
 
 Hbm hbm;
 
-// ---- The target: an AXI4 master issuing single-beat reads and writes ----
-// Like Vortex's AXI adapter, it has no two reads with one id outstanding.
-struct Op { uint64_t addr; int id; Line data; };
+// ---- The target: an AXI4 master issuing reads and writes ----
+// Single beats, and (SPEC 0, a setup's p_burst) INCR bursts within a 4 KiB
+// page. Like Vortex's AXI adapter, it has no two single-beat reads with one id
+// outstanding; a burst takes any id, also one with reads outstanding, and R
+// must return each id's beats in the order they were asked for, RLAST on a
+// burst's last.
+struct Op { uint64_t addr; int id; Line data; int len = 0; };
+struct WBeat { uint64_t addr; Line data; bool last; };
 
 struct Master {
   bool generate = false;
   bool reset = false;
   bool offer_magic = false;
-  int burst = 0;  // 0 none, 1 AR, 2 AW, 3 a W without WLAST
+  // An error case (burst_case): its AR, AW and W offers, each until taken.
+  int burst = 0;
+  bool x_ar = false, x_aw = false, x_w = false;
+  Op x_ar_op{}, x_aw_op{};
+  bool x_wlast = true;
   bool rready = true, bready = true;
 
   bool ar_v = false, aw_v = false, w_v = false;
-  Op ar{}, aw{}, w{};
-  int ar_len = 0, aw_len = 0;
-  bool w_last = true;
+  bool ar_x = false, aw_x = false, w_x = false;  // the offer is the error case's
+  Op ar{}, aw{};
+  WBeat w{};
 
-  std::deque<Op> ar_q, aw_q, w_q;
-  struct ReadExp { Op op; bool known; uint64_t fired; };
-  std::map<int, ReadExp> reads;    // fired, awaiting R, by id
-  std::deque<Op> aw_only, w_only;
-  struct WriteExp { Op op; uint64_t formed; };
+  std::deque<Op> ar_q, aw_q;
+  std::deque<WBeat> w_q;
+  struct ReadExp { uint64_t addr; bool known; Line data; bool last, single; };
+  std::map<int, std::deque<ReadExp>> reads;   // beats asked for, awaiting R, by id, in order
+  size_t read_ops = 0;                        // reads (single or burst) awaiting R
+  std::deque<Op> aw_only;
+  std::deque<WBeat> w_only;
+  struct WriteExp { Op op; std::vector<WBeat> beats; uint64_t formed; };
   std::deque<WriteExp> writes;
 
   std::map<uint64_t, Line> known;
@@ -339,6 +385,7 @@ struct Master {
   int next_wid = 0;
   uint64_t stream = 0;
   uint64_t n_r = 0, n_b = 0, stale = 0;
+  uint64_t n_rbursts = 0, n_wbursts = 0, n_max = 0, n_shared = 0;
   // Reads made of a block whose acknowledged write HBM does not hold yet.
   uint64_t early_reads = 0;
 
@@ -378,26 +425,64 @@ struct Master {
     return 0;
   }
 
+  // A request's beats: a burst (setup p_burst, SPEC 0) of up to max_len + 1
+  // beats from a, within a's 4 KiB page; now and then (p_max) the longest
+  // there is, a whole page.
+  int pick_len(uint64_t* a) {
+    if (!kBursts || setup->p_burst == 0 || !chance(setup->p_burst))
+      return 0;
+    if (chance(setup->p_max)) {
+      *a &= ~uint64_t(4095);
+      return 63;
+    }
+    const int room = 63 - int((*a & 4095) / 64);
+    return room == 0 ? 0 : rand_int(1, std::min(room, setup->max_len));
+  }
+
   void make_requests() {
     if (!generate || reset)
       return;
-    if (ar_q.size() + reads.size() < 16 && !free_rids.empty() && chance(setup->p_read)) {
-      const uint64_t a = this->pick_addr();
-      if (!pending_writes.count(a)) {
-        ++busy[a];
-        const int id = *free_rids.begin();
-        free_rids.erase(free_rids.begin());
-        ar_q.push_back({a, id, {}});
+    // (A single-beat read needs an id with none out; a burst takes any.)
+    const bool can_read = (kBursts && setup->p_burst != 0) || !free_rids.empty();
+    if (ar_q.size() + read_ops < 16 && can_read && chance(setup->p_read)) {
+      uint64_t a = this->pick_addr();
+      const int len = this->pick_len(&a);
+      bool ok = len != 0 || !free_rids.empty();
+      for (int k = 0; k <= len && ok; ++k)
+        ok = !pending_writes.count(a + 64 * k);
+      if (ok) {
+        for (int k = 0; k <= len; ++k)
+          ++busy[a + 64 * k];
+        int id;
+        if (len == 0) {
+          id = *free_rids.begin();
+          free_rids.erase(free_rids.begin());
+        } else {
+          id = rand_int(0, 15);
+          n_shared += reads.count(id) != 0;
+          n_max += len == 63;
+          ++n_rbursts;
+        }
+        ar_q.push_back({a, id, {}, len});
       }
     }
     if (aw_q.size() + writes.size() < 24 && chance(setup->p_write)) {
-      const uint64_t a = this->pick_addr();
-      if (busy[a] == 0) {
-        ++busy[a];
-        Op op{a, next_wid++ & 15, make_line(a, version++)};
+      uint64_t a = this->pick_addr();
+      const int len = this->pick_len(&a);
+      bool ok = true;
+      for (int k = 0; k <= len && ok; ++k)
+        ok = busy.count(a + 64 * k) == 0;
+      if (ok) {
+        Op op{a, next_wid++ & 15, {}, len};
         aw_q.push_back(op);
-        w_q.push_back(op);
-        pending_writes.insert(a);
+        for (int k = 0; k <= len; ++k) {
+          const uint64_t b = a + 64 * k;
+          ++busy[b];
+          w_q.push_back({b, make_line(b, version++), k == len});
+          pending_writes.insert(b);
+        }
+        n_wbursts += len != 0;
+        n_max += len == 63;
       }
     }
   }
@@ -407,40 +492,44 @@ struct Master {
     bready = chance(setup->p_ready);
     if (reset) {
       ar_v = offer_magic;
-      ar = {kMagic, 0, {}};
-      ar_len = 0;
+      ar = {kMagic, 0, {}, 0};
+      ar_x = false;
       aw_v = w_v = false;
       return;
     }
-    if (burst == 1 && !ar_v) {
-      ar_v = true;
-      ar = {kBurstAddr, 1, {}};
-      ar_len = 3;
-    } else if (burst == 2 && !aw_v) {
-      aw_v = true;
-      aw = {kBurstAddr, 2, {}};
-      aw_len = 1;
-    } else if (burst == 3 && !w_v) {
-      w_v = true;
-      w = {kBurstAddr, 3, make_line(kBurstAddr, 0)};
-      w_last = false;
+    if (burst != 0) {
+      if (x_ar && !ar_v) {
+        ar_v = ar_x = true;
+        ar = x_ar_op;
+        x_ar = false;
+      }
+      if (x_aw && !aw_v) {
+        aw_v = aw_x = true;
+        aw = x_aw_op;
+        x_aw = false;
+      }
+      if (x_w && !w_v) {
+        w_v = w_x = true;
+        w = {kBurstAddr, make_line(kBurstAddr, 0), x_wlast};
+        x_w = false;
+      }
     }
     if (!ar_v && !ar_q.empty() && chance(0.8)) {
       ar_v = true;
+      ar_x = false;
       ar = ar_q.front();
-      ar_len = 0;
       ar_q.pop_front();
     }
     if (!aw_v && !aw_q.empty() && chance(0.6)) {
       aw_v = true;
+      aw_x = false;
       aw = aw_q.front();
-      aw_len = 0;
       aw_q.pop_front();
     }
     if (!w_v && !w_q.empty() && chance(0.6)) {
       w_v = true;
+      w_x = false;
       w = w_q.front();
-      w_last = true;
       w_q.pop_front();
     }
   }
@@ -451,25 +540,26 @@ struct Master {
   }
 
   void cycle(bool arready, bool awready, bool wready, bool rvalid, const Line& rdata, int rid,
-             bool bvalid, int bid) {
+             bool rlast, bool bvalid, int bid) {
     if (reset) {
       for (auto& kv : reads)
-        read_done(kv.second.op.addr);
-      for (auto* q : {&aw_only, &w_only})
-        for (auto& op : *q)
-          unknown.insert(op.addr);
+        for (auto& e : kv.second)
+          read_done(e.addr);
+      for (auto& op : aw_only)
+        for (int k = 0; k <= op.len; ++k)
+          unknown.insert(op.addr + 64 * k);
+      for (auto& wb : w_only)
+        unknown.insert(wb.addr);
       for (auto& wr : writes)
-        unknown.insert(wr.op.addr);
-      for (auto& op : ar_q)
-        read_done(op.addr);
+        for (auto& wb : wr.beats)
+          unknown.insert(wb.addr);
       for (auto& op : aw_q)
-        unknown.insert(op.addr);
-      for (auto& op : w_q)
-        unknown.insert(op.addr);
-      if (aw_v) unknown.insert(aw.addr);
-      if (w_v) unknown.insert(w.addr);
-      if (ar_v && ar.addr != kMagic) read_done(ar.addr);
+        for (int k = 0; k <= op.len; ++k)
+          unknown.insert(op.addr + 64 * k);
+      for (auto& wb : w_q)
+        unknown.insert(wb.addr);
       reads.clear();
+      read_ops = 0;
       aw_only.clear();
       w_only.clear();
       writes.clear();
@@ -489,12 +579,19 @@ struct Master {
         ++stale;
         CHECK(false, "R id %d with no read outstanding", rid);
       } else {
-        const ReadExp e = it->second;
-        reads.erase(it);
-        free_rids.insert(rid);
+        const ReadExp e = it->second.front();
+        it->second.pop_front();
+        if (it->second.empty())
+          reads.erase(it);
+        if (e.single)
+          free_rids.insert(rid);
+        if (e.last)
+          --read_ops;
+        CHECK(rlast == e.last, "R id %d at 0x%lx: RLAST %d, expected %d", rid, (unsigned long)e.addr,
+              rlast, e.last);
         if (e.known)
-          CHECK(rdata == e.op.data, "R data wrong at 0x%lx", (unsigned long)e.op.addr);
-        read_done(e.op.addr);
+          CHECK(rdata == e.data, "R data wrong at 0x%lx (id %d)", (unsigned long)e.addr, rid);
+        read_done(e.addr);
       }
     }
     if (bvalid && bready) {
@@ -506,49 +603,52 @@ struct Master {
         const WriteExp e = writes.front();
         writes.pop_front();
         CHECK(bid == e.op.id, "B id %d, expected %d", bid, e.op.id);
-        known[e.op.addr] = e.op.data;
-        unknown.erase(e.op.addr);
-        pending_writes.erase(e.op.addr);
-        read_done(e.op.addr);
+        for (const auto& wb : e.beats) {
+          known[wb.addr] = wb.data;
+          unknown.erase(wb.addr);
+          pending_writes.erase(wb.addr);
+          read_done(wb.addr);
+        }
       }
     }
     if (ar_v && arready) {
       ar_v = false;
-      if (ar_len == 0) {
-        const auto it = known.find(ar.addr);
-        const bool k = !unknown.count(ar.addr);
-        ReadExp e{ar, k, tcycle};
-        e.op.data = (it != known.end()) ? it->second : Line{};
-        if (k && it != known.end()) {
-          const auto m = hbm.mem.find(kBase + ar.addr);
-          if (m == hbm.mem.end() || m->second != it->second)
-            ++early_reads;
+      if (!ar_x) {
+        for (int k = 0; k <= ar.len; ++k) {
+          const uint64_t a = ar.addr + 64 * k;
+          const auto it = known.find(a);
+          const bool kn = !unknown.count(a);
+          ReadExp e{a, kn, (it != known.end()) ? it->second : Line{}, k == ar.len, ar.len == 0};
+          if (kn && it != known.end()) {
+            const auto m = hbm.mem.find(kBase + a);
+            if (m == hbm.mem.end() || m->second != it->second)
+              ++early_reads;
+          }
+          reads[ar.id].push_back(e);
         }
-        reads[ar.id] = e;
-      } else {
-        burst = 0;
+        ++read_ops;
       }
     }
-    const bool aw_fire = aw_v && awready;
-    const bool w_fire = w_v && wready;
-    if (aw_fire) {
+    if (aw_v && awready) {
       aw_v = false;
-      if (aw_len == 0)
+      if (!aw_x)
         aw_only.push_back(aw);
-      else
-        burst = 0;
     }
-    if (w_fire) {
+    if (w_v && wready) {
       w_v = false;
-      if (w_last)
+      if (!w_x)
         w_only.push_back(w);
-      else
-        burst = 0;
     }
-    while (!aw_only.empty() && !w_only.empty()) {
-      writes.push_back({aw_only.front(), tcycle});
+    if (burst != 0 && !x_ar && !x_aw && !x_w && !(ar_v && ar_x) && !(aw_v && aw_x) && !(w_v && w_x))
+      burst = 0;
+    while (!aw_only.empty() && w_only.size() > size_t(aw_only.front().len)) {
+      WriteExp e{aw_only.front(), {}, tcycle};
+      for (int k = 0; k <= e.op.len; ++k) {
+        e.beats.push_back(w_only.front());
+        w_only.pop_front();
+      }
       aw_only.pop_front();
-      w_only.pop_front();
+      writes.push_back(e);
     }
   }
 };
@@ -562,7 +662,7 @@ enum { O_AWREADY, O_WREADY, O_ARREADY, O_RVALID, O_RDATA, O_RLAST, O_RID, O_RRES
        O_BRESP, O_BID, NUM_OUT };
 
 bool taken[NUM_IN], got[NUM_OUT];
-bool o_awready, o_wready, o_arready, o_rvalid, o_bvalid;
+bool o_awready, o_wready, o_arready, o_rvalid, o_rlast, o_bvalid;
 int o_rid, o_bid;
 Line o_rdata;
 bool after_reset = false;
@@ -578,17 +678,17 @@ void drive_tokens() {
   IN(I_AWVALID, awvalid, m.aw_v);
   IN(I_AWADDR, awaddr, m.aw.addr);
   IN(I_AWID, awid, m.aw.id);
-  IN(I_AWLEN, awlen, m.aw_len);
+  IN(I_AWLEN, awlen, m.aw.len);
   IN(I_WVALID, wvalid, m.w_v);
   dut->wdata_valid = !taken[I_WDATA];
   for (int i = 0; i < kWords; ++i)
     dut->wdata_bits[i] = m.w.data[i];
   IN(I_WSTRB, wstrb, ~0ull);
-  IN(I_WLAST, wlast, m.w_last);
+  IN(I_WLAST, wlast, m.w.last);
   IN(I_ARVALID, arvalid, m.ar_v);
   IN(I_ARADDR, araddr, m.ar.addr);
   IN(I_ARID, arid, m.ar.id);
-  IN(I_ARLEN, arlen, m.ar_len);
+  IN(I_ARLEN, arlen, m.ar.len);
   IN(I_RREADY, rready, m.rready);
   IN(I_BREADY, bready, m.bready);
   IN(I_TRESET, treset, m.reset);
@@ -626,7 +726,7 @@ void sample_tokens(bool in_take[NUM_IN], bool out_take[NUM_OUT]) {
   if (out_take[O_RID]) o_rid = (dut->rid_bits >> (sel * kIdW)) & ((1 << kIdW) - 1);
   if (out_take[O_BVALID]) o_bvalid = dut->bvalid_bits;
   if (out_take[O_BID]) o_bid = dut->bid_bits;
-  if (out_take[O_RLAST]) CHECK((dut->rlast_bits >> sel) & 1, "RLAST low");
+  if (out_take[O_RLAST]) o_rlast = (dut->rlast_bits >> sel) & 1;
   if (out_take[O_RRESP]) CHECK(((dut->rresp_bits >> (2 * sel)) & 3) == 0, "RRESP not OKAY");
   if (out_take[O_BRESP]) CHECK(dut->bresp_bits == 0, "BRESP not OKAY");
 }
@@ -681,14 +781,14 @@ void golden_cycle() {
   DramBankAxi::Inputs in;
   in.ar_valid = m.ar_v;
   in.ar_id = m.ar.id;
-  in.ar_addr = channel_addr(m.ar.addr);
-  in.ar_len = m.ar_len;
+  in.ar_addr = kBursts ? m.ar.addr : channel_addr(m.ar.addr);
+  in.ar_len = m.ar.len;
   in.aw_valid = m.aw_v;
   in.aw_id = m.aw.id;
-  in.aw_addr = channel_addr(m.aw.addr);
-  in.aw_len = m.aw_len;
+  in.aw_addr = kBursts ? m.aw.addr : channel_addr(m.aw.addr);
+  in.aw_len = m.aw.len;
   in.w_valid = m.w_v;
-  in.w_last = m.w_last;
+  in.w_last = m.w.last;
   in.r_ready = m.rready;
   in.b_ready = m.bready;
   g.step(in);
@@ -723,7 +823,7 @@ void run(uint64_t n) {
       after_reset = true;
     golden_cycle();
     const bool fire = o_rvalid && master.rready;
-    master.cycle(o_arready, o_awready, o_wready, o_rvalid, o_rdata, o_rid, o_bvalid, o_bid);
+    master.cycle(o_arready, o_awready, o_wready, o_rvalid, o_rdata, o_rid, o_rlast, o_bvalid, o_bid);
     prev_fire2 = prev_fire;
     prev_fire = fire;
     ++tcycle;
@@ -749,26 +849,58 @@ void drain() {
   run(4);
 }
 
-void burst_case(int kind, const char* what) {
+// An error case: its AR, AW and W offers (none: not offered), at kBurstAddr's
+// page. Each must be taken, set `error` and leave every ready low, reach HBM
+// in no part, and be cleared by a reset.
+struct ErrorCase {
+  const char* what;
+  int ar_len, aw_len, w_last;  // -1: no AR, AW, W
+  uint64_t off;                // the AR's or AW's offset in the page
+};
+
+void burst_case(int kind, const ErrorCase& x) {
   drain();
   const uint64_t ar = hbm.n_ar, aw = hbm.n_aw, w = hbm.n_w;
   master.burst = kind;
+  master.x_ar = x.ar_len >= 0;
+  master.x_aw = x.aw_len >= 0;
+  master.x_w = x.w_last >= 0;
+  master.x_ar_op = {kBurstAddr + x.off, 1, {}, std::max(x.ar_len, 0)};
+  master.x_aw_op = {kBurstAddr + x.off, 2, {}, std::max(x.aw_len, 0)};
+  master.x_wlast = x.w_last > 0;
   for (int i = 0; i < 64 && master.burst != 0; ++i)
     run(1);
-  CHECK(master.burst == 0, "%s: never taken", what);
+  const int before = failures;
+  CHECK(master.burst == 0, "%s: never taken", x.what);
   run(2);
-  CHECK(dut->error, "%s: no error", what);
-  CHECK(!o_arready && !o_awready && !o_wready, "%s: still ready after the error", what);
+  CHECK(dut->error, "%s: no error", x.what);
+  CHECK(!o_arready && !o_awready && !o_wready, "%s: still ready after the error", x.what);
   master.generate = true;
   run(50);
   master.generate = false;
-  CHECK(hbm.n_ar == ar && hbm.n_aw == aw && hbm.n_w == w, "%s: reached HBM", what);
-  CHECK(dut->error, "%s: error cleared without a reset", what);
+  CHECK(hbm.n_ar == ar && hbm.n_aw == aw && hbm.n_w == w, "%s: reached HBM", x.what);
+  CHECK(dut->error, "%s: error cleared without a reset", x.what);
   reset_cycles(3, false);
-  CHECK(!dut->error, "%s: reset left the error", what);
+  CHECK(!dut->error, "%s: reset left the error", x.what);
+  if (failures == before)
+    printf("%-12s error case: %s: error, nothing reached HBM, reset clears it\n", setup->name, x.what);
   master.generate = true;
   run(800);
 }
+
+// SPEC 0: what AXI4 forbids of bursts. SPEC 1 and 2: any burst.
+const ErrorCase kErrorCases[] = {
+  {"AR burst across 4 KiB (ARLEN 4, block 60)", 4, -1, -1, 60 * 64},
+  {"AW burst across 4 KiB (AWLEN 4, block 60)", -1, 4, -1, 60 * 64},
+  {"AR burst of ARLEN 255", 255, -1, -1, 0},
+  {"WLAST on the first beat of an AWLEN 1 burst", -1, 1, 1, 0},
+  {"no WLAST on a single-beat write", -1, 0, 0, 0},
+};
+const ErrorCase kSingleBeatCases[] = {
+  {"AR burst (ARLEN 3)", 3, -1, -1, 0},
+  {"AW burst (AWLEN 1)", -1, 1, -1, 0},
+  {"W without WLAST", -1, -1, 0, 0},
+};
 
 void configure() {
   const Setup& s = *setup;
@@ -803,6 +935,10 @@ void configure() {
 
 int run_setup(const Setup& s) {
   setup = &s;
+  if (s.p_burst != 0 && !kBursts) {
+    printf("%-12s skipped: bursts are SPEC 0's\n", s.name);
+    return 0;
+  }
   rng.seed(7);
   host_cycle = tcycle = 0;
   prev_fire = prev_fire2 = false;
@@ -847,16 +983,27 @@ int run_setup(const Setup& s) {
     run(s.cycles / 2);
   }
 
-  burst_case(1, "AR burst");
-  burst_case(2, "AW burst");
-  burst_case(3, "W without WLAST");
+  // (The traffic so far, as before the endpoint took bursts.)
+  printf("%-12s traffic: target cycles %lu, host cycles %lu, %lu compared; %lu R, %lu B; "
+         "%lu read and %lu write bursts (%lu whole pages, %lu on an id with reads out)\n",
+         s.name, (unsigned long)tcycle, (unsigned long)host_cycle, (unsigned long)compared,
+         (unsigned long)master.n_r, (unsigned long)master.n_b, (unsigned long)master.n_rbursts,
+         (unsigned long)master.n_wbursts, (unsigned long)master.n_max, (unsigned long)master.n_shared);
+  int kind = 0;
+  if (kBursts)
+    for (const auto& x : kErrorCases)
+      burst_case(++kind, x);
+  else
+    for (const auto& x : kSingleBeatCases)
+      burst_case(++kind, x);
 
   drain();
   CHECK(hbm.n_aw == hbm.n_w, "HBM took %lu AWs and %lu Ws", (unsigned long)hbm.n_aw,
         (unsigned long)hbm.n_w);
   CHECK(hbm.outstanding() == 0, "HBM left with %zu transactions", hbm.outstanding());
   CHECK(!hbm.ar_seen.count(kBase + kMagic), "a request made in reset reached HBM");
-  CHECK(!hbm.ar_seen.count(kBase + kBurstAddr), "a burst reached HBM");
+  for (uint64_t k = 0; k < 64; ++k)
+    CHECK(!hbm.ar_seen.count(kBase + kBurstAddr + 64 * k), "an error case's read reached HBM");
   CHECK(dut->idle, "endpoint not idle at the end");
   CHECK(master.stale == 0, "%lu stale responses", (unsigned long)master.stale);
   // One bank's conflicts leave too little in flight for every reset to meet.

@@ -19,7 +19,7 @@
 #pragma once
 
 #define FOLDSIM_ID              0x464F4C44u
-#define FOLDSIM_VERSION         7u
+#define FOLDSIM_VERSION         8u
 
 #define FOLDSIM_REG_ID          0x000u
 #define FOLDSIM_REG_VERSION     0x004u
