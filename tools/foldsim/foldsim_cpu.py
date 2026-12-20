@@ -1243,6 +1243,7 @@ def main():
                      # is the same)
                      [tool('arcilator'), f'{d}/pre.mlir', '--no-generate-driver', '--observe-memories',
                       f'--state-file={d}/state.json', '-o', f'{d}/m.ll'] + arc_opts,
+                     'internalize',
                      'eval-variants',
                      [tool('opt'), a.opt, f'{d}/m.ll', '-o', f'{d}/m.bc'],
                      [tool('llc'), a.opt, f'-mcpu={a.march}', '--relocation-model=pic', '-filetype=obj',
@@ -1274,6 +1275,13 @@ def main():
                             os.remove(f'{pre}.ra')
                     if on_pre:
                         on_pre()
+                    continue
+                if s == 'internalize':
+                    ll = os.path.join(d, 'm.ll')
+                    text = open(ll).read()
+                    x = internalize(text, f'fscpu_u{k}_')
+                    if x != text:
+                        open(ll, 'w').write(x)
                     continue
                 if s == 'eval-variants':
                     var = eval_variants(n, d)
@@ -1534,6 +1542,20 @@ def main():
     print(f'foldsim-cpu: {sched["levels"]} combinational levels, '
           f'{len(sched["items"])} combinational evaluations per cycle at most', flush=True)
     print(f'foldsim-cpu: done in {time.time() - t0:.1f} s', flush=True)
+
+
+LL_DEFINE_RE = re.compile(r'^define (?!(?:private|internal|available_externally|linkonce|weak|common|appending|'
+                          r'extern_weak|linkonce_odr|weak_odr|external) )(.*?@)([\w$.]+)\(', re.M)
+
+
+def internalize(ll, own):
+    """A unit's LLVM IR (arcilator's) with every function it defines but its
+    own (`own`: fscpu_u<k>_, what the engine calls) internal: a DPI call's
+    wrapper (<symbol>_wrapper, its symbol the one declaration of the C
+    function the models' units share) is the unit's alone, else two units
+    that call one DPI function define its wrapper twice and do not link."""
+    return LL_DEFINE_RE.sub(lambda m: m.group(0) if m.group(2).startswith(own)
+                            else f'define internal {m.group(1)}{m.group(2)}(', ll)
 
 
 def batch_setup(a, order, uid, counts):

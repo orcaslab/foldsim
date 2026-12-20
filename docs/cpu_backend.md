@@ -40,6 +40,11 @@ positional classes, `--class-at`, `--class-auto` or a manifest
 A module is compiled again only when its MLIR changed, so a second run on the
 same extraction takes seconds.
 
+A unit's LLVM IR keeps its own functions (`fscpu_u<k>_*`) external and makes
+every other function arcilator defines internal: the wrapper of a DPI call,
+named after the function's symbol, which every unit that calls the function
+would otherwise define.
+
 ## 2. The simulator
 
 Every module that instantiates others is cut at its instances: an instance's

@@ -1,0 +1,19 @@
+# Three units call one DPI function (fsim_dpi/top.sv with Lane and Acc
+# classes: Lane, Acc, and the top's model, which holds the other Lane). The
+# models declare the function once, and arcilator makes a wrapper named after
+# its symbol in each unit that calls it: the backend makes the wrappers
+# internal, so the units link, and the simulator equals Verilator's model.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/fsim_dpi
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Acc Lane > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 2>&1 | FileCheck %s --check-prefix=COMPILE
+# RUN: nm %t/cpu/units/*/m.o | FileCheck %s --check-prefix=SYMS
+# RUN: %clangxx -std=c++17 -I%t/cpu tb_engine.cpp dpi.cpp %t/cpu/engine.cpp %t/cpu/units/*/*.o -o %t/tb
+# RUN: %t/tb > %t/fs.out
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module Top -Mdir %t/vl top.sv %S/Inputs/fsim_dpi/tb.cpp %S/Inputs/fsim_dpi/dpi.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: diff %t/vl.out %t/fs.out
+# COMPILE: foldsim-cpu: 4 modules compiled, 4 instances
+# SYMS-NOT: T {{.*}}_wrapper
+# SYMS: U fsim_dpi_mix
+# SYMS-NOT: T {{.*}}_wrapper
