@@ -2635,6 +2635,53 @@ def ClockGates : Pass<"foldsim-clock-gates", "::mlir::ModuleOp"> {
                            "circt::hw::HWDialect"];
 }
 
+def SplitFalseLoops
+    : Pass<"foldsim-split-false-loops", "::circt::hw::HWModuleOp"> {
+  let summary = "Split cycles of combinational values that no bit lies on";
+  let description = [{
+    A vector whose part i+1 is computed from its part i (an unrolled
+    iteration over a packed array, as a divider's stages) is a cycle of
+    values though no bit depends on itself. A simulator that orders whole
+    values (arcilator) refuses it as a combinational loop. On each such
+    cycle, an extract of a concatenation, an extract, a mux, an and, or or
+    xor, a replicate (within one copy), or of the low bits of an add, sub or
+    mul is replaced by the bits it reads of their operands, round after
+    round, until no cycle is left; a cycle that no extract moves out of is a
+    loop bit by bit and is left as it is. Values on no cycle are not
+    touched.
+  }];
+  let options = [
+    Option<"maxRounds", "max-rounds", "unsigned", "64",
+           "The most rounds of extracts pushed one op further">,
+  ];
+  let dependentDialects = ["circt::comb::CombDialect", "circt::hw::HWDialect"];
+}
+
+def MemWriteFlag : Pass<"foldsim-mem-write-flag", "::circt::hw::HWModuleOp"> {
+  let summary = "A register that says whether an edge wrote a memory";
+  let description = [{
+    A module whose memories (seq.firmem) have write ports, all on one clock,
+    gains a register on that clock and an output of it, `output-name`
+    (default `fscpu_mem_written`, i1): its next value is true when a write
+    port writes at the edge (its enable, a read-write port's write mode, and
+    a mask not all zero; an absent enable or mask counts as all ones). After
+    an edge it says whether that edge may have written a memory. A simulator
+    that finds the edges that changed nothing by comparing an instance's
+    state before and after its edge (fsim's edge skipping) then compares the
+    state outside the memories and this flag, not the memories. The memories
+    and the module's other logic are unchanged; a module without write ports,
+    with write ports on more than one clock, with an instance (it may be a
+    memory of its own, such as a FIRRTL_Memory generated module), or that
+    already has an output of the name is left as it is.
+  }];
+  let options = [
+    Option<"outputName", "output-name", "std::string", "\"fscpu_mem_written\"",
+           "The name of the flag's register and output">,
+  ];
+  let dependentDialects = ["circt::comb::CombDialect", "circt::seq::SeqDialect",
+                           "circt::hw::HWDialect"];
+}
+
 def SyncAsyncResets : Pass<"foldsim-sync-async-resets", "::circt::hw::HWModuleOp"> {
   let summary = "Simulate registers with an asynchronous reset cycle by cycle";
   let description = [{
@@ -2978,7 +3025,7 @@ def RemoveDeadPorts : Pass<"foldsim-remove-dead-ports", "::mlir::ModuleOp"> {
            "as foldsim-remove-dead-state's">,
     Option<"keepMemories", "keep-memories", "bool", "false",
            "every memory is live, and its writes: the host may read any "
-           "memory by its path (a harness's program "
+           "memory by its path (fsim's Model::memory, a harness's program "
            "load and result check), whether or not the design reads it">,
   ];
   let statistics = [

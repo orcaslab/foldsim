@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // foldsim-clock-gates: a design's clock gates as enables of the state they
-// clock. A folded simulator has one clock; a register on a
+// clock. A folded or cycle-based simulator has one clock; a register on a
 // gated clock is a register on that clock that takes its next value only in
 // the cycles the gate is open (see Passes.td).
 //

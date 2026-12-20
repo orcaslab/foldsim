@@ -127,7 +127,7 @@ flowchart LR
   A verification op whose result the design's logic reads is refused.
 - **Tests:** `test/Transforms/firrtl-to-hw.mlir`,
   `test/Transforms/firrtl-to-hw-errors.mlir`, and end to end
-  `test/Driver/firrtl-driver.test`.
+  `test/Driver/fsim-firrtl.test`.
 
 ### foldsim-forward-clocks
 
@@ -147,7 +147,7 @@ flowchart LR
   and the port is removed, a register on a constant clock (without an asynchronous
   reset) is its initial value (its preset, else zero), and a memory write
   port on one is erased.
-- **Why:** a folded simulator has one clock, which must reach every register
+- **Why:** the simulators have one clock, which must reach every register
   directly; and `foldsim-extract-models` refuses a class output its parent
   reads that has no bits (a clock), and a class clock that is not one of its
   parent's inputs.
@@ -203,14 +203,15 @@ flowchart LR
   `<clock>_foldsim_enable`, fed by the gate's enable (true at ungated
   instances), and is gated by it inside. The latch's enable is its input as
   it is while the clock is low: what the cell samples at the rising edge.
-- **Why:** a folded simulator has one clock; `foldsim-extract-models`
-  refuses "clock of a model not from a parent input". A clock gate opens or
-  closes the clock for a whole cycle, so it is exactly an enable on that
-  clock.
+- **Why:** a folded or cycle-based simulator has one clock;
+  `foldsim-extract-models` refuses "clock of a model not from a parent
+  input" and the CPU backend a derived clock. A clock gate opens or closes
+  the clock for a whole cycle, so it is exactly an enable on that clock.
 - **Driver:** always, on the flat design (a gate is local to its module
   once the module is flat), before `foldsim-sync-async-resets`.
 - **Refuses:** a gated clock used as a value or leaving its module.
-- **Tests:** `test/Transforms/clock-gates.mlir`.
+- **Tests:** `test/Transforms/clock-gates.mlir`; end to end against
+  Verilator, `test/Driver/cpu-clock-gate.test`.
 
 ### foldsim-localize-read-addresses
 
@@ -799,6 +800,23 @@ check it matches, with and without stalls (for example
 ---
 
 ## Passes outside the pipeline
+
+### foldsim-split-false-loops
+
+- **File:** `lib/Transforms/SplitFalseLoops.cpp`. Scope: each `hw.module`.
+- **In:** a cycle of combinational values that no bit lies on: a vector
+  whose part i+1 is computed from its part i (an unrolled iteration over a
+  packed array, as the stages of cvfpu's `div_sqrt_top_mvp`).
+- **Out:** on each such cycle, an extract of a concatenation, an extract, a
+  mux, an and, or or xor, a replicate (within one copy), or of the low bits
+  of an add, sub or mul, replaced by the bits it reads of their operands,
+  round after round, until no cycle is left. A loop bit by bit is left as it
+  is; values on no cycle are not touched.
+- **Why:** arcilator orders whole values and refuses such a cycle
+  ("combinational loop detected", `ConvertToArcs`).
+- **Driver:** `foldsim_cpu.py` runs it on each unit's `pre.mlir` (after
+  `hw-aggregate-to-comb`, before arcilator and the batched backend).
+- **Tests:** `test/Transforms/split-false-loops.mlir`.
 
 ### foldsim-fame5
 

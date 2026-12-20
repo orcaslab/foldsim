@@ -12,6 +12,7 @@ add_mlir_library(FoldsimTransforms
   FAME5.cpp
   FindPipelines.cpp
   MemoriesToRegisters.cpp
+  MemWriteFlag.cpp
   MergeMemories.cpp
   FuseModels.cpp
   Observers.cpp
@@ -30,6 +31,7 @@ add_mlir_library(FoldsimTransforms
   OutlineScopes.cpp
   RemoveDeadState.cpp
   SplitArrayRegisters.cpp
+  SplitFalseLoops.cpp
   ReplicateControls.cpp
   RestorePrime.cpp
   SnapshotPort.cpp
