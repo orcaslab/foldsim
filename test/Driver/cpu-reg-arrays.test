@@ -1,0 +1,58 @@
+# Registers written through a decoded index become memories before a class's
+# form is chosen (--reg-arrays, default 4): Arr's eight data words (two write
+# ports, port b first) and six valid bits (set and clear by index, a 3-bit
+# index with two values past the last entry) are each a seq.firmem in its
+# pre.mlir, which both the plain and the batched backend compile. Equal to the
+# RTL in Verilator on every cycle: plain, every class batched, and with
+# --reg-arrays 0 (the registers kept).
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_reg_arrays
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Arr > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 > %t/cpu.log 2>&1
+# RUN: cat %t/cpu/units/*/pre.mlir | FileCheck %s --check-prefix=PRE
+# RUN: %clangxx -std=c++17 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -o %t/tb
+# RUN: %t/tb | FileCheck %s
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpuk --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Arr --batch Top_model --batch-backend foldsim_cpu_kernels 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: %clangxx -std=c++17 -I%t/cpuk tb.cpp %t/cpuk/engine.cpp %t/cpuk/units/*/*.o -o %t/tbk
+# RUN: %t/tbk | FileCheck %s
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu0 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --reg-arrays 0 > %t/cpu0.log 2>&1
+# RUN: cat %t/cpu0/units/*/pre.mlir | FileCheck %s --check-prefix=OFF
+# RUN: %clangxx -std=c++17 -I%t/cpu0 tb.cpp %t/cpu0/engine.cpp %t/cpu0/units/*/m.o -o %t/tb0
+# RUN: %t/tb0 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal --top-module tb -Mdir %t/obj tb.sv top.sv > %t/verilator.log 2>&1
+# RUN: %t/obj/Vtb | FileCheck %s
+# PRE-DAG: seq.firmem 0, 1, undefined, port_order {register_names = ["f_0.r", "f_1.r", "f_2.r", "f_3.r", "f_4.r", "f_5.r"]} : <6 x 1>
+# PRE-DAG: seq.firmem 0, 1, undefined, port_order {register_names = ["g_0.r", "g_1.r", "g_2.r", "g_3.r", "g_4.r", "g_5.r", "g_6.r", "g_7.r"]} : <8 x 8>
+# PRE-NOT: seq.firreg
+# BATCH: Arr {{.*}} batched (foldsim_cpu_kernels)
+# OFF-NOT: seq.firmem
+# CHECK: c 10 o 83916701
+# CHECK-NEXT: c 11 o 83886253
+# CHECK-NEXT: c 12 o 86245564
+# CHECK-NEXT: c 13 o 97789900
+# CHECK-NEXT: c 14 o 97799132
+# CHECK-NEXT: c 15 o 81018091
+# CHECK-NEXT: c 16 o 78615547
+# CHECK-NEXT: c 17 o 83034123
+# CHECK-NEXT: c 18 o 72120091
+# CHECK-NEXT: c 19 o 72124202
+# CHECK-NEXT: c 20 o 74448954
+# CHECK-NEXT: c 21 o 213780554
+# CHECK-NEXT: c 22 o 215019865
+# CHECK-NEXT: c 23 o 215020137
+# CHECK-NEXT: c 24 o 248521337
+# CHECK-NEXT: c 25 o 516948104
+# CHECK-NEXT: c 26 o 1053849496
+# CHECK-NEXT: c 27 o 1053853608
+# CHECK-NEXT: c 28 o 1053819064
+# CHECK-NEXT: c 29 o 1020266695
+# CHECK-NEXT: c 30 o 1020282839
+# CHECK-NEXT: c 31 o 1019190759
+# CHECK-NEXT: c 32 o 1009627382
+# CHECK-NEXT: c 33 o 1009604614
+# CHECK-NEXT: c 34 o 1009627158
+# CHECK-NEXT: c 35 o 1009644582
+# CHECK-NEXT: c 36 o 1024655413
+# CHECK-NEXT: c 37 o 1039730757
+# CHECK-NEXT: c 38 o 771311445
+# CHECK-NEXT: c 39 o 1039747428

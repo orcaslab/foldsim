@@ -1,0 +1,33 @@
+# The CPU backend forwards outputs that only rearrange bits: Glue's outputs
+# are slices, concatenations, replications and constants of its inputs, so
+# Mix's inputs are copied from the Reg instances' outputs as bit segments
+# (`wide` across 64-bit words, the constants set once), and Glue, with no state
+# and no output left that a link reads, is never evaluated. Equal to the RTL in
+# Verilator on every cycle: with arcilator units, with every class batched by
+# the default backend, and with the forwarding off (FOLDSIM_CPU_REWIRE=0).
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_rewire
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Reg Glue Mix > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 2>&1 | FileCheck %s --check-prefix=COMPILE
+# RUN: FileCheck %s --check-prefix=ENGINE < %t/cpu/engine.json
+# RUN: %clangxx -std=c++17 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -o %t/tb
+# RUN: %t/tb | FileCheck %s
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpuk --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Reg --batch Glue --batch Mix --batch-backend foldsim_cpu_kernels 2>&1 | FileCheck %s --check-prefix=COMPILE
+# RUN: %clangxx -std=c++17 -I%t/cpuk tb.cpp %t/cpuk/engine.cpp %t/cpuk/units/*/*.o -o %t/tbk
+# RUN: %t/tbk | FileCheck %s
+# RUN: env FOLDSIM_CPU_REWIRE=0 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu0 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 2>&1 | FileCheck %s --check-prefix=OFF
+# RUN: %clangxx -std=c++17 -I%t/cpu0 tb.cpp %t/cpu0/engine.cpp %t/cpu0/units/*/m.o -o %t/tb0
+# RUN: %t/tb0 | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal --top-module tb -Mdir %t/obj tb.sv top.sv > %t/verilator.log 2>&1
+# RUN: %t/obj/Vtb | FileCheck %s
+# COMPILE: links after forwarding through wires ({{[1-9][0-9]*}} bit segments, {{[1-9][0-9]*}} constant bits)
+# OFF: links after forwarding through wires (0 bit segments, 0 constant bits)
+# ENGINE: "dead_instances": 1
+# CHECK: c 2 o 0 p 0
+# CHECK-NEXT: c 3 o 6555 p 2851015093
+# CHECK-NEXT: c 4 o 41924 p 1092235182
+# CHECK-NEXT: c 5 o 33732 p 4194669096
+# CHECK-NEXT: c 6 o 14725 p 3311020395
+# CHECK-NEXT: c 7 o 23867 p 2633790522
+# CHECK-NEXT: c 8 o 12118 p 3483696347
+# CHECK-NEXT: c 9 o 55987 p 3586742020

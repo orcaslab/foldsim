@@ -1,0 +1,67 @@
+# Edge skipping with memories left out of the snapshots: a class whose
+# memories have write ports gains the memory-write flag (foldsim-mem-write-
+# flag), its instances' snapshots hold the state outside the memories and
+# the flag, and an edge that wrote a memory is never a quiet one. Every run
+# prints the same as the engine without skipping: the default, the whole
+# state in the snapshots (FOLDSIM_CPU_SNAP_MEMORIES=1), the instances ticked
+# in unit order, not class by class (FOLDSIM_CPU_ORDER=unit), on three threads,
+# without the flag (--no-mem-flag), and the classes batched (strided: the
+# flag in the block, the memories out of the snapshots too; vector: no
+# skipping).
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_memskip
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Ram Log > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 > %t/cpu.log 2>&1
+# RUN: cat %t/cpu/units/*/variants.json | FileCheck %s --check-prefix=VARIANTS
+# RUN: FileCheck %s --check-prefix=MODELS < %t/cpu/engine.cpp
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -lpthread -o %t/tb
+# RUN: env FOLDSIM_CPU_SKIP=0 %t/tb > %t/ref.txt
+# RUN: FileCheck %s < %t/ref.txt
+# RUN: env FOLDSIM_CPU_PROFILE=1 %t/tb > %t/out.txt 2> %t/prof.txt
+# RUN: diff %t/ref.txt %t/out.txt
+# RUN: FileCheck %s --check-prefix=SKIPS < %t/prof.txt
+# RUN: env FOLDSIM_CPU_SNAP_MEMORIES=1 %t/tb > %t/whole.txt
+# RUN: diff %t/ref.txt %t/whole.txt
+# RUN: env FOLDSIM_CPU_ORDER=unit %t/tb > %t/unit.txt
+# RUN: diff %t/ref.txt %t/unit.txt
+# RUN: env FOLDSIM_CPU_LAZY=2 FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tb > %t/out3.txt
+# RUN: diff %t/ref.txt %t/out3.txt
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/noflag --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --no-mem-flag > %t/noflag.log 2>&1
+# RUN: FileCheck %s --check-prefix=NOFLAG < %t/noflag/engine.cpp
+# RUN: %clangxx -std=c++17 -O1 -I%t/noflag tb.cpp %t/noflag/engine.cpp %t/noflag/units/*/m.o -lpthread -o %t/tbn
+# RUN: %t/tbn > %t/outn.txt
+# RUN: diff %t/ref.txt %t/outn.txt
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_LANES=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Ram --batch Log 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: FileCheck %s --check-prefix=BATCHES < %t/cpu1/engine.cpp
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu1 tb.cpp %t/cpu1/engine.cpp %t/cpu1/units/*/*.o -lpthread -o %t/tb1
+# RUN: env FOLDSIM_CPU_PROFILE=1 %t/tb1 > %t/out1.txt 2> %t/prof1.txt
+# RUN: diff %t/ref.txt %t/out1.txt
+# RUN: FileCheck %s --check-prefix=SKIPS < %t/prof1.txt
+# RUN: env FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tb1 > %t/out13.txt
+# RUN: diff %t/ref.txt %t/out13.txt
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_LANES=4 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu4 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Ram --batch Log 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu4 tb.cpp %t/cpu4/engine.cpp %t/cpu4/units/*/*.o -lpthread -o %t/tb4
+# RUN: %t/tb4 > %t/out4.txt
+# RUN: diff %t/ref.txt %t/out4.txt
+# CHECK: c 499
+# CHECK: c 5999
+# VARIANTS: "mem_flag": true
+# VARIANTS: "mem_flag": true
+# The flag's byte (mw) and the snapshot's segments (seg0, nseg, bytes): the
+# state before and after the memory; none in Top's model (no memory); then
+# edge_pure.
+# MODELS: const model_t kModels
+# MODELS: , true, {{[0-9]+}}, {{[0-9]+}}u, 2u, {{[0-9]+}}u, true, {{[^}]*}}},  // Ram
+# MODELS: , true, {{[0-9]+}}, {{[0-9]+}}u, 2u, {{[0-9]+}}u, true, {{[^}]*}}},  // Log
+# MODELS: , true, -1, 0u, 0u, {{[0-9]+}}u, true, {{[^}]*}}},  // Top_model
+# MODELS: const uint32_t kSnapSeg[8]
+# NOFLAG: const model_t kModels
+# NOFLAG: , true, -1, 0u, 0u, {{[0-9]+}}u, true, {{[^}]*}}},  // Ram
+# NOFLAG: , true, -1, 0u, 0u, {{[0-9]+}}u, true, {{[^}]*}}},  // Log
+# NOFLAG: const uint32_t kSnapSeg[2] = {0,0};
+# BATCH: Ram {{.*}} batched (foldsim_cpu_kernels)
+# BATCH: Log {{.*}} batched (foldsim_cpu_kernels)
+# BATCHES: const batch_t kBatches
+# SKIPS: edges skipped
+# SKIPS-DAG: yes Log
+# SKIPS-DAG: yes Ram

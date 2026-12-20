@@ -47,9 +47,11 @@ if str(getattr(config, "foldsim_hbm_lanes", "")).upper() in ("ON", "1", "TRUE", 
     config.available_features.add("hbm-lanes")
 
 # The CPU backend (foldsim_cpu.py) compiles each class with arcilator, opt and
-# llc from one directory (--circt-bin): CIRCT's, or the LLVM tools' beside it;
-# its engine and testbench build with clang++.
-_cpu_dirs = [d for d in (config.circt_tools_dir, config.llvm_tools_dir) if d]
+# llc from one directory (--circt-bin): FOLDSIM_CPU_CIRCT_BIN (as foldsim_cpu.py
+# takes it; a directory with circt-verilog too, which the fsim tests import with),
+# CIRCT's, or the LLVM tools' beside it; its engine and testbench build with clang++.
+_cpu_dirs = [d for d in (os.environ.get("FOLDSIM_CPU_CIRCT_BIN"), config.circt_tools_dir,
+                         config.llvm_tools_dir) if d]
 for _d in _cpu_dirs:
     if all(os.path.isfile(os.path.join(_d, t)) for t in ("arcilator", "circt-opt", "opt", "llc")):
         config.available_features.add("arcilator")

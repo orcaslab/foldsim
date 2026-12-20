@@ -94,6 +94,14 @@ install(PROGRAMS foldsim_gate.py DESTINATION bin)
 # that shell/cpu's host runs behind the foldsim_emul interface.
 configure_file(foldsim_cpu.py ${CMAKE_BINARY_DIR}/bin/foldsim_cpu.py COPYONLY)
 install(PROGRAMS foldsim_cpu.py DESTINATION bin)
+# Its reference batched backend: a class's arcilator instances behind the batched-class
+# interface (--batch-backend foldsim_cpu_batch_ref), the reference SIMD backends are checked against.
+configure_file(foldsim_cpu_batch_ref.py ${CMAKE_BINARY_DIR}/bin/foldsim_cpu_batch_ref.py COPYONLY)
+install(PROGRAMS foldsim_cpu_batch_ref.py DESTINATION bin)
+# Its default batched backend: a class translated into C++ over its instances (scalar, or
+# vector blocks of up to 16), accepted only after a lockstep test against its arcilator model.
+configure_file(foldsim_cpu_kernels.py ${CMAKE_BINARY_DIR}/bin/foldsim_cpu_kernels.py COPYONLY)
+install(PROGRAMS foldsim_cpu_kernels.py DESTINATION bin)
 # Its CIRCT and LLVM tools (circt-opt, arcilator, opt, llc) come from the CIRCT foldsim
 # is built on, whose IR the driver writes. They are installed in libexec/foldsim_cpu,
 # where foldsim_cpu.py finds them, off PATH, so an installation compiles simulators

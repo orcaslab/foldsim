@@ -1,0 +1,18 @@
+# The calling thread kept off the workers' cores: the engine pins each worker
+# to one CPU and restricts (does not pin) the thread that starts them, to the
+# CPUs of no worker's core if there are two or more, else to those of no
+# worker if two or more, else leaves it as it was (a busy thread it starts
+# later, a runtime's polling thread, inherits the set and must not share one
+# CPU with it). The checker runs the model on sets taken from the allowed
+# CPUs (4 cores and 3 threads, 6 cores and 4, 3 cores and 3, 2 CPUs and 4,
+# cores with their SMT siblings) and compares each thread's allowed CPUs with
+# the rule; a case the machine has too few CPUs for is skipped.
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/discover
+# RUN: %foldsim_tools/fsim build --top Top -f top.f --manifest discover.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/build.log 2>&1
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 @%t/fs.cflags %S/Inputs/discover/affinity_tb.cpp @%t/fs.ldflags -o %t/tb
+# RUN: python3 %S/Inputs/discover/affinity_check.py %t/tb | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: affinity: {{[0-9]+}} cases, 0 failed

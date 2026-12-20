@@ -1,0 +1,42 @@
+# The CPU backend schedules bit by bit: Top's logic packs Buf's request
+# {fire, valid, key}, fire from Blk's ready, which follows Buf's ready, which
+# depends on valid and key but not on fire (only a register reads it). Port
+# by port that is a combinational loop (Buf.req -> Buf.ready -> Blk.ready ->
+# Buf.req); bit by bit it is none, so it compiles: the link into Buf.req
+# splits into bit segments final at different levels (11 links become 12).
+# Equal to the RTL in Verilator on every cycle: with arcilator units and with
+# every class batched by the default backend. With TRUE_LOOP, Buf's ready
+# reads fire too: the loop closes bit by bit and is reported.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_false_loop
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Buf Blk > %t/gen.log 2>&1
+# RUN: FileCheck %s --check-prefix=MODELS < %t/gen/models.mlir
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 2>&1 | FileCheck %s --check-prefix=COMPILE
+# RUN: %clangxx -std=c++17 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -o %t/tb
+# RUN: %t/tb | FileCheck %s
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpuk --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Buf --batch Blk --batch Top_model --batch-backend foldsim_cpu_kernels 2>&1 | FileCheck %s --check-prefix=COMPILE
+# RUN: %clangxx -std=c++17 -I%t/cpuk tb.cpp %t/cpuk/engine.cpp %t/cpuk/units/*/*.o -o %t/tbk
+# RUN: %t/tbk | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal --top-module tb -Mdir %t/obj tb.sv top.sv > %t/verilator.log 2>&1
+# RUN: %t/obj/Vtb | FileCheck %s
+# RUN: foldsim --srcs top.f --top Top --out %t/gent --static --models-only --define TRUE_LOOP Buf Blk > %t/gent.log 2>&1
+# RUN: not python3 %foldsim_tools/foldsim_cpu.py --models %t/gent/models.mlir --top Top --out %t/cput --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 2>&1 | FileCheck %s --check-prefix=LOOP
+# LOOP: foldsim-cpu: a combinational loop through
+# The request reaches Buf as one port, from Top's logic.
+# MODELS: hw.instance "b" @Buf(clk: %clk: !seq.clock, reset: %reset: i1, req: %logic.b_req: i8)
+# COMPILE: 11 links after forwarding through wires
+# COMPILE: copies per cycle (12 links,
+# CHECK: c 2 o 1
+# CHECK-NEXT: c 3 o 1
+# CHECK-NEXT: c 4 o 259
+# CHECK-NEXT: c 5 o 258
+# CHECK-NEXT: c 6 o 518
+# CHECK-NEXT: c 7 o 519
+# CHECK-NEXT: c 8 o 777
+# CHECK-NEXT: c 9 o 776
+# CHECK-NEXT: c 10 o 1036
+# CHECK-NEXT: c 11 o 1037
+# CHECK-NEXT: c 12 o 1295
+# CHECK-NEXT: c 13 o 1294
+# CHECK-NEXT: c 14 o 1554
+# CHECK-NEXT: c 15 o 1555

@@ -1,0 +1,51 @@
+# The engine's run-time choices leave the cycles alone: edge skipping of
+# quiet instances (by copy and compare of their state) and the Moore copies
+# they make unnecessary, and the partition over threads recomputed at run
+# time (FOLDSIM_CPU_CALIBRATE); a module without clocked state (Mix) has no
+# edge, per instance or batched.
+# Every run prints the same as the per-instance engine on one thread with
+# no skipping, on a design whose instances are idle most cycles; so does the
+# eval function in the combinational phase instead of the _comb one (Ctr's
+# Moore q is not stored there, its Mealy mo is), and every instance lazy
+# (its edge without its Mealy outputs, _edge: Ctr's mo; its first
+# combinational item forced), on one thread and on three.
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_quiet
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Ctr Mix > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 > %t/cpu.log 2>&1
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -lpthread -o %t/tb
+# RUN: env FOLDSIM_CPU_SKIP=0 %t/tb > %t/ref.txt
+# RUN: FileCheck %s < %t/ref.txt
+# RUN: cat %t/cpu/units/*/variants.json | FileCheck %s --check-prefix=VARIANTS
+# RUN: env FOLDSIM_CPU_SKIP=0 FOLDSIM_CPU_COMB_FN=0 %t/tb > %t/nocomb.txt
+# RUN: diff %t/ref.txt %t/nocomb.txt
+# RUN: env FOLDSIM_CPU_LAZY=2 %t/tb > %t/lazy.txt
+# RUN: diff %t/ref.txt %t/lazy.txt
+# RUN: env FOLDSIM_CPU_LAZY=2 FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tb > %t/lazy3.txt
+# RUN: diff %t/ref.txt %t/lazy3.txt
+# RUN: env FOLDSIM_CPU_PROFILE=1 %t/tb > %t/out.txt 2> %t/prof.txt
+# RUN: diff %t/ref.txt %t/out.txt
+# RUN: FileCheck %s --check-prefix=SKIPS < %t/prof.txt
+# RUN: env FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tb > %t/out3.txt
+# RUN: diff %t/ref.txt %t/out3.txt
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_LANES=4 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu4 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Ctr --batch Mix 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: FileCheck %s --check-prefix=STATELESS < %t/cpu4/engine.cpp
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu4 tb.cpp %t/cpu4/engine.cpp %t/cpu4/units/*/*.o -lpthread -o %t/tb4
+# RUN: %t/tb4 > %t/out4.txt
+# RUN: diff %t/ref.txt %t/out4.txt
+# RUN: env FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tb4 > %t/out43.txt
+# RUN: diff %t/ref.txt %t/out43.txt
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_LANES=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Ctr --batch Mix 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu1 tb.cpp %t/cpu1/engine.cpp %t/cpu1/units/*/*.o -lpthread -o %t/tb1
+# RUN: env FOLDSIM_CPU_THREADS=2 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tb1 > %t/out1.txt
+# RUN: diff %t/ref.txt %t/out1.txt
+# CHECK: c 499
+# CHECK: c 5999
+# VARIANTS: "comb": true, "edge": true, "comb_fn": true, "note": "comb: 2 output stores dropped; edge: 1 output stores dropped", "mem_flag": true
+# BATCH: Ctr {{.*}} batched (foldsim_cpu_kernels)
+# BATCH: Mix {{.*}} batched (foldsim_cpu_kernels)
+# STATELESS: const batch_t kBatches
+# STATELESS: , false, {{-?[0-9]+}}, {{[0-9]+}}u, {{[0-9]+}}u, {{[0-9]+}}u, {{[0-9]+}}u, true}, // Ctr
+# STATELESS: , true, {{-?[0-9]+}}, {{[0-9]+}}u, {{[0-9]+}}u, {{[0-9]+}}u, {{[0-9]+}}u, true}, // Mix
+# SKIPS: edges skipped
+# SKIPS: u{{[0-9]+}} {{ *}}0.{{[0-9]+}} {{ *}}0.{{[0-9]*[1-9][0-9]*}} yes Ctr

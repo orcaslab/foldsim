@@ -1,0 +1,48 @@
+# Edge skipping of instances whose edges call C: a DPI call without a clock
+# (an always_comb block's) is made when its arguments change, so an edge
+# with the inputs and the state of the last one, which changed nothing, makes
+# none, and Mix's instances may skip their edges (edge_pure); a clocked call
+# is a side effect of every edge, and Acc's may not. Every run prints the
+# same as the engine without skipping: the default, without skipping the
+# edges with calls (FOLDSIM_CPU_SKIP_CALLS=0), on three threads, and the
+# classes batched (strided).
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_dpiskip
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Mix Acc > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 > %t/cpu.log 2>&1
+# RUN: FileCheck %s --check-prefix=MODELS < %t/cpu/engine.cpp
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu tb.cpp dpi.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -lpthread -o %t/tb
+# RUN: env FOLDSIM_CPU_SKIP=0 %t/tb > %t/ref.txt
+# RUN: FileCheck %s < %t/ref.txt
+# RUN: env FOLDSIM_CPU_PROFILE=1 %t/tb > %t/out.txt 2> %t/prof.txt
+# RUN: diff %t/ref.txt %t/out.txt
+# RUN: FileCheck %s --check-prefix=SKIPS < %t/prof.txt
+# RUN: env FOLDSIM_CPU_SKIP_CALLS=0 FOLDSIM_CPU_PROFILE=1 %t/tb > %t/nocalls.txt 2> %t/profn.txt
+# RUN: diff %t/ref.txt %t/nocalls.txt
+# RUN: FileCheck %s --check-prefix=NOCALLS < %t/profn.txt
+# RUN: env FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tb > %t/out3.txt
+# RUN: diff %t/ref.txt %t/out3.txt
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_LANES=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Mix --batch Acc 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: FileCheck %s --check-prefix=BATCHES < %t/cpu1/engine.cpp
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu1 tb.cpp dpi.cpp %t/cpu1/engine.cpp %t/cpu1/units/*/*.o -lpthread -o %t/tb1
+# RUN: env FOLDSIM_CPU_PROFILE=1 %t/tb1 > %t/out1.txt 2> %t/prof1.txt
+# RUN: diff %t/ref.txt %t/out1.txt
+# RUN: FileCheck %s --check-prefix=SKIPS < %t/prof1.txt
+# CHECK: c 499
+# CHECK: c 5999
+# pure (no effect), then edge_pure (none but calls without a clock)
+# MODELS: const model_t kModels
+# MODELS-DAG: , false, {{-?[0-9]+}}, {{[0-9]+}}u, {{[0-9]+}}u, {{[0-9]+}}u, true, {{[^}]*}}},  // Mix
+# MODELS-DAG: , false, {{-?[0-9]+}}, {{[0-9]+}}u, {{[0-9]+}}u, {{[0-9]+}}u, false, {{[^}]*}}},  // Acc
+# BATCH: Mix {{.*}} batched (foldsim_cpu_kernels)
+# BATCH: Acc {{.*}} batched (foldsim_cpu_kernels)
+# BATCHES: const batch_t kBatches
+# BATCHES-DAG: , {{[0-9]+}}u, true},  // Mix
+# BATCHES-DAG: , {{[0-9]+}}u, false},  // Acc
+# SKIPS: edges skipped
+# SKIPS: yes Mix
+# SKIPS-NOT: Acc
+# SKIPS: foldsim-cpu:
+# NOCALLS: edges skipped
+# NOCALLS-NOT: Mix
+# NOCALLS: foldsim-cpu: lazy

@@ -2,16 +2,32 @@
 # writes models.mlir), foldsim_cpu.py compiles each class once and every
 # instance gets its own state, and the simulator equals the RTL in Verilator
 # on every cycle. Inc's chain crosses all three of its instances in one cycle,
-# so the clock-low settle needs several rounds of links.
+# so the combinational phase needs several levels. The same with both classes
+# batched by the reference backend (their instances behind the batched-class
+# interface), and by the default backend (foldsim_cpu_kernels: C++ over the
+# instances, kept regardless of its timing). The per-instance one also with
+# every instance lazy (its edge without its Mealy outputs, its first
+# combinational item forced).
 # REQUIRES: arcilator, clang, verilator
 # RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu
 # RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Inc Acc > %t/gen.log 2>&1
-# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 2>&1 | FileCheck %s --check-prefix=COMPILE
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 2>&1 | FileCheck %s --check-prefix=COMPILE
 # RUN: %clangxx -std=c++17 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -o %t/tb
 # RUN: %t/tb | FileCheck %s
+# RUN: env FOLDSIM_CPU_LAZY=2 %t/tb | FileCheck %s
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpub --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Inc --batch Acc --batch-backend foldsim_cpu_batch_ref 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: %clangxx -std=c++17 -I%t/cpub tb.cpp %t/cpub/engine.cpp %t/cpub/units/*/*.o -o %t/tbb
+# RUN: %t/tbb | FileCheck %s
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpuk --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Inc --batch Acc --batch-backend foldsim_cpu_kernels 2>&1 | FileCheck %s --check-prefix=KERNELS
+# RUN: %clangxx -std=c++17 -I%t/cpuk tb.cpp %t/cpuk/engine.cpp %t/cpuk/units/*/*.o -o %t/tbk
+# RUN: %t/tbk | FileCheck %s
 # RUN: %verilator --binary --timing -Wno-fatal --top-module tb -Mdir %t/obj tb.sv top.sv > %t/verilator.log 2>&1
 # RUN: %t/obj/Vtb | FileCheck %s
 # COMPILE: foldsim-cpu: 4 modules compiled, 8 instances
+# BATCH-DAG: Inc {{.*}} batched (foldsim_cpu_batch_ref)
+# BATCH-DAG: Acc {{.*}} batched (foldsim_cpu_batch_ref)
+# KERNELS-DAG: Inc {{.*}} batched (foldsim_cpu_kernels)
+# KERNELS-DAG: Acc {{.*}} batched (foldsim_cpu_kernels)
 # CHECK: c 2 y 0 z 10
 # CHECK-NEXT: c 3 y 0 z 31
 # CHECK-NEXT: c 4 y 18 z 48

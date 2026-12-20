@@ -1,0 +1,29 @@
+# A latch-based clock gate end to end: foldsim-clock-gates turns the gated
+# clock of Acc's first instance into an enable input (clk_foldsim_enable) on
+# the free-running clock, which its registers and memory ports take; the CPU
+# simulator equals the RTL in Verilator on every cycle, the gated instance
+# holding its state in the cycles the gate is closed (c 3 to 4, c 6 to 7).
+# The enable's name begins with the clock's: foldsim_cpu.py tells them apart.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_gate
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Acc > %t/gen.log 2>&1
+# RUN: FileCheck %s --check-prefix=MODELS < %t/gen/models.mlir
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 2>&1 | FileCheck %s --check-prefix=COMPILE
+# RUN: %clangxx -std=c++17 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -o %t/tb
+# RUN: %t/tb | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal -Wno-lint --top-module tb -Mdir %t/obj tb.sv top.sv > %t/verilator.log 2>&1
+# RUN: %t/obj/Vtb | FileCheck %s
+# MODELS: hw.module @Acc(in %clk : !seq.clock, {{.*}}in %clk_foldsim_enable : i1
+# MODELS: seq.firmem.write_port {{.*}} clock %clk enable %clk_foldsim_enable
+# MODELS: seq.firmem.read_port {{.*}} clock %clk enable %clk_foldsim_enable
+# MODELS-NOT: llhd.
+# COMPILE: foldsim-cpu: 3 modules compiled, 4 instances
+# COMPILE: foldsim-cpu: done
+# CHECK: c 2 y 0 z 0
+# CHECK-NEXT: c 3 y 7 z 7
+# CHECK-NEXT: c 4 y 7 z 24
+# CHECK-NEXT: c 5 y 24 z 41
+# CHECK-NEXT: c 6 y 47 z 53
+# CHECK-NEXT: c 7 y 47 z 126
+# CHECK-NEXT: c 8 y 73 z 196
+# CHECK-NEXT: c 9 y 105 z 30

@@ -1,0 +1,76 @@
+# The activity-driven evaluation (--activity N, docs/cpu_backend.md 2.4)
+# leaves the cycles alone: each unit with state gets an activity object
+# (arcilator --activity: its logic in regions under flags, each evaluated only
+# if a value it reads changed) beside its plain one, on the same state. Every
+# run prints the same as the plain engine (FOLDSIM_CPU_ACTIVITY=0): with the
+# activity object always (2), as the engine decides per instance from sampled
+# costs (1, the default; its tests switch every instance both ways), on one
+# thread and on three, with lazy instances, with quiet-instance skipping off,
+# and with the eval function in the combinational phase. Regions of one
+# operation and of the default size; the region counters
+# (FOLDSIM_CPU_ACTIVITY_STATS=1) leave the cycles alone too, and so does a
+# build that keeps the regions its profile (FOLDSIM_CPU_ACTIVITY_PROFILE) found
+# hot ungated. Without --activity the build makes the activity objects at the
+# default region size (150); with an arcilator that has no --activity (stock
+# CIRCT), it warns and builds the plain objects only, as with --activity 0.
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_quiet
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Ctr Mix > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 > %t/cpu.log 2>&1
+# RUN: %clangxx -std=c++17 -O1 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -lpthread -o %t/tb
+# RUN: env FOLDSIM_CPU_SKIP=0 %t/tb > %t/ref.txt
+# RUN: FileCheck %s < %t/ref.txt
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/act --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 1 > %t/act.log 2>&1
+# RUN: cat %t/act/units/*/act.json | FileCheck %s --check-prefix=ACTJSON
+# RUN: FileCheck %s --check-prefix=ENGINE < %t/act/engine.cpp
+# RUN: %clangxx -std=c++17 -O1 -I%t/act tb.cpp %t/act/engine.cpp %t/act/units/*/*.o -lpthread -o %t/tba
+# RUN: env FOLDSIM_CPU_ACTIVITY=0 %t/tba > %t/a0.txt
+# RUN: diff %t/ref.txt %t/a0.txt
+# RUN: env FOLDSIM_CPU_ACTIVITY=2 %t/tba > %t/a2.txt
+# RUN: diff %t/ref.txt %t/a2.txt
+# RUN: env FOLDSIM_CPU_ACTIVITY=2 FOLDSIM_CPU_SKIP=0 FOLDSIM_CPU_COMB_FN=0 %t/tba > %t/a2n.txt
+# RUN: diff %t/ref.txt %t/a2n.txt
+# RUN: env FOLDSIM_CPU_ACTIVITY=2 FOLDSIM_CPU_LAZY=2 FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tba > %t/a23.txt
+# RUN: diff %t/ref.txt %t/a23.txt
+# RUN: env FOLDSIM_CPU_PROFILE=1 %t/tba > %t/a1.txt 2> %t/a1prof.txt
+# RUN: diff %t/ref.txt %t/a1.txt
+# RUN: FileCheck %s --check-prefix=PROFILE < %t/a1prof.txt
+# RUN: env FOLDSIM_CPU_LAZY=2 FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tba > %t/a13.txt
+# RUN: diff %t/ref.txt %t/a13.txt
+# RUN: env FOLDSIM_CPU_ACTIVITY_STATS=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/actd --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 48 > %t/actd.log 2>&1
+# RUN: %clangxx -std=c++17 -O1 -I%t/actd tb.cpp %t/actd/engine.cpp %t/actd/units/*/*.o -lpthread -o %t/tbd
+# RUN: env FOLDSIM_CPU_ACTIVITY=2 %t/tbd > %t/d2.txt
+# RUN: diff %t/ref.txt %t/d2.txt
+# RUN: env FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_CALIBRATE=64,512 FOLDSIM_CPU_PIN=0 %t/tbd > %t/d13.txt
+# RUN: diff %t/ref.txt %t/d13.txt
+# RUN: env FOLDSIM_CPU_ACTIVITY=2 FOLDSIM_CPU_ACTIVITY_PROFILE=%t/prof.txt %t/tbd > %t/dp.txt
+# RUN: diff %t/ref.txt %t/dp.txt
+# RUN: FileCheck %s --check-prefix=PROF < %t/prof.txt
+# RUN: env FOLDSIM_CPU_ACTIVITY_PROFILE=%t/prof.txt FOLDSIM_CPU_ACTIVITY_HOT_RATE=0.01 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/actp --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 48 > %t/actp.log 2>&1
+# RUN: cat %t/actp/units/*/act.json | FileCheck %s --check-prefix=PROFJSON
+# RUN: %clangxx -std=c++17 -O1 -I%t/actp tb.cpp %t/actp/engine.cpp %t/actp/units/*/*.o -lpthread -o %t/tbp
+# RUN: env FOLDSIM_CPU_ACTIVITY=2 %t/tbp > %t/p2.txt
+# RUN: diff %t/ref.txt %t/p2.txt
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/def --circt-bin %arcilator_bin --jobs 2 --march x86-64 > %t/def.log 2>&1
+# RUN: cat %t/def/units/*/act.json | FileCheck %s --check-prefix=DEFJSON
+# RUN: mkdir -p %t/stock && ln -s %arcilator_bin/circt-opt %arcilator_bin/opt %arcilator_bin/llc %t/stock/
+# RUN: printf '#!/bin/sh\nif [ "$1" = --help-hidden ]; then %arcilator_bin/arcilator --help-hidden | grep -v activity; exit 0; fi\nexec %arcilator_bin/arcilator "$@"\n' > %t/stock/arcilator
+# RUN: chmod +x %t/stock/arcilator
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/stockb --circt-bin %t/stock --jobs 2 --march x86-64 > %t/stock.log 2>&1
+# RUN: FileCheck %s --check-prefix=STOCK < %t/stock.log
+# RUN: %clangxx -std=c++17 -O1 -I%t/stockb tb.cpp %t/stockb/engine.cpp %t/stockb/units/*/m.o -lpthread -o %t/tbs
+# RUN: %t/tbs > %t/s.txt
+# RUN: diff %t/ref.txt %t/s.txt
+# CHECK: c 499
+# CHECK: c 5999
+# ACTJSON: "act_opts": ["--activity", "--activity-region-size=1"]
+# ACTJSON-SAME: "regions": {{[1-9]}}
+# ACTJSON-SAME: "flags": [{{[0-9]+}}, {{[0-9]+}}]
+# ENGINE: fscpu_u{{[0-9]+}}a_eval
+# PROFILE: activity-driven evaluation
+# PROFILE: u{{[0-9]+}} {{.*}} Ctr
+# PROF: Ctr {{[0-9a-f]+}} {{[0-9]+}} {{[0-9.]+}}
+# PROFJSON: "--activity-hot-rate=0.01"
+# PROFJSON-SAME: "profile": "{{[0-9a-f]+}}"
+# DEFJSON: "act_opts": ["--activity", "--activity-region-size=150"]
+# STOCK: warning: {{.*}}arcilator has no --activity

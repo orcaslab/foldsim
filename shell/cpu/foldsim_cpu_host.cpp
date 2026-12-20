@@ -21,11 +21,21 @@
 //
 // One target cycle is one engine cycle: the control endpoint drives the
 // target's control inputs and the memory ports their responses; the target
-// settles with the clock low; the host takes its requests and outputs (the
-// samples a clock edge would register); the clock rises; the bank models step.
-// The target runs only while the host touches a register, each access
-// FOLDSIM_CPU_MMIO_CYCLES target cycles (16 by default): a host that polls the
-// status is what lets it run, as with the kernel in Verilator.
+// settles (its combinational phase); the host takes its requests and outputs
+// (the samples a clock edge would register); the clock rises; the bank models
+// step.
+// The target runs only while the host touches a register, each access up to
+// FOLDSIM_CPU_MMIO_CYCLES target cycles (16 by default), and only while the
+// platform has work: a reset and the cycles after it, a command, a start the
+// target has not answered, a DCR read it has not answered, the target busy, a
+// memory channel with a transaction in flight. An idle platform holds its
+// cycle, so the target's time is the device's, not the host's: a command
+// queued while the platform works is taken on the first cycle it is idle (a
+// reset at once), and drives the target on the cycle it is taken. Every
+// launch then starts on a cycle the device and the commands before it fix,
+// counted from the reset's release, where the bank models' DRAM clocks start
+// too: a DRAM clock that is no multiple of the core clock meets every launch
+// at the same phase, whatever the host's polling.
 //
 // The target's control ports and memory ports are named by the platform
 // binding the build passes (FSCPU_CTL_* and FSCPU_MEM_PREFIX, the kernel
@@ -36,6 +46,7 @@
 #include "dram_bank_model.h"
 #include "fscpu_engine.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -151,14 +162,38 @@ port_t find_port(const std::string& name, bool required = true) {
   return {};
 }
 
+// A port's low 64 bits, read and written a cycle many times: copies of a
+// constant size (inlined), never a variable-size memcpy (a library call).
 inline uint64_t get(const uint8_t* st, const port_t& p) {
-  uint64_t v = 0;
-  memcpy(&v, st + p.off, std::min<uint32_t>(p.bytes(), 8));
+  const uint8_t* q = st + p.off;
+  uint64_t v;
+  switch (std::min<uint32_t>(p.bytes(), 8)) {
+  case 1: v = q[0]; break;
+  case 2: { uint16_t x; memcpy(&x, q, 2); v = x; break; }
+  case 3: { uint16_t x; memcpy(&x, q, 2); v = x | uint64_t(q[2]) << 16; break; }
+  case 4: { uint32_t x; memcpy(&x, q, 4); v = x; break; }
+  case 8: memcpy(&v, q, 8); break;
+  default: {  // 5 to 7 bytes
+    uint32_t x; memcpy(&x, q, 4); v = x;
+    for (uint32_t i = 4; i < p.bytes(); ++i) v |= uint64_t(q[i]) << (8 * i);
+  }
+  }
   return p.bits >= 64 ? v : (v & ((uint64_t(1) << p.bits) - 1));
 }
 
 inline void put(uint8_t* st, const port_t& p, uint64_t v) {
-  memcpy(st + p.off, &v, std::min<uint32_t>(p.bytes(), 8));
+  uint8_t* q = st + p.off;
+  switch (std::min<uint32_t>(p.bytes(), 8)) {
+  case 1: q[0] = uint8_t(v); break;
+  case 2: { const uint16_t x = uint16_t(v); memcpy(q, &x, 2); break; }
+  case 3: { const uint16_t x = uint16_t(v); memcpy(q, &x, 2); q[2] = uint8_t(v >> 16); break; }
+  case 4: { const uint32_t x = uint32_t(v); memcpy(q, &x, 4); break; }
+  case 8: memcpy(q, &v, 8); break;
+  default: {  // 5 to 7 bytes
+    const uint32_t x = uint32_t(v); memcpy(q, &x, 4);
+    for (uint32_t i = 4; i < p.bytes(); ++i) q[i] = uint8_t(v >> (8 * i));
+  }
+  }
 }
 
 // A memory port of the target: its signals, its bank model and its in-flight state.
@@ -214,10 +249,13 @@ public:
   ~Impl() {
     if (stats_) {
       const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
+      const double comb = cycles_ ? double(eng_.comb_evals()) / cycles_ / fscpu_num_instances : 0.0;
+      const double edge = cycles_ ? double(eng_.edge_evals()) / cycles_ / fscpu_num_instances : 0.0;
       fprintf(stderr, "foldsim-cpu: %lu target cycles in %.1f s of wall time (%.0f cycles/s), "
-              "%.0f s in the target (%.0f cycles/s), %.2f evaluations per instance per cycle\n",
+              "%.0f s in the target (%.0f cycles/s), %.2f evaluations per instance per cycle "
+              "(%.2f edge + %.2f combinational), %u threads\n",
               (unsigned long)cycles_, s, cycles_ / s, run_s_, cycles_ / std::max(run_s_, 1e-9),
-              cycles_ ? double(evals_) / cycles_ / fscpu_num_instances : 0.0);
+              edge + comb, edge, comb, eng_.threads());
     }
   }
 
@@ -308,11 +346,18 @@ private:
   static constexpr uint32_t kMemTimings = 18;
   static constexpr uint32_t kMemTReset[kMemTimings] = {2, 2, 2, 4, 6, 2, 6, 6, 6, 14, 19, 2, 5, 2, 2, 6, 2, 2};
 
-  bool busy() const {
-    bool mem_busy = false;
-    for (auto& a : axi_) mem_busy |= !a.mem->idle() || !a.wr_addr.empty();
-    return !queue_.empty() || cur_.op != FOLDSIM_CMD_NONE || start_pending_ || target_busy_ || mem_busy
-        || reset_count_ != 0;
+  // The platform has work, or a command queued: the status's busy, and what runs the target.
+  bool busy() const { return !queue_.empty() || !this->idle(); }
+
+  // No reset or command in progress, none of the cycles a reset lets the target run before its
+  // busy counts (it may lag the release), no start or DCR read the target has not answered, the
+  // target not busy, every memory channel quiet.
+  bool idle() const {
+    for (auto& a : axi_) {
+      if (!a.mem->idle() || !a.wr_addr.empty()) return false;
+    }
+    return cur_.op == FOLDSIM_CMD_NONE && reset_count_ == 0 && post_reset_ == 0 && !start_pending_
+        && !rsp_pending_ && !target_busy_;
   }
 
   // The bank models with the settings the registers hold (DramBankModel::Config), each port's channel.
@@ -430,6 +475,13 @@ private:
   }
 
   void cycle() {
+    // the next command: on the first cycle the platform is idle, a reset at once
+    if (cur_.op == FOLDSIM_CMD_NONE && reset_count_ == 0 && !queue_.empty()
+        && (queue_.front().op == FOLDSIM_CMD_RESET || this->idle())) {
+      cur_ = queue_.front();
+      queue_.pop_front();
+      if (cur_.op == FOLDSIM_CMD_RESET) reset_hold_ = std::max<uint32_t>(cur_.data, 1);
+    }
     uint8_t* st = eng_.top();
     const bool in_reset = reset_count_ != 0 || cur_.op == FOLDSIM_CMD_RESET;
     const bool dcr = !in_reset && (cur_.op == FOLDSIM_CMD_DCR_WRITE || cur_.op == FOLDSIM_CMD_DCR_READ);
@@ -441,10 +493,12 @@ private:
     put(st, dcr_data_, cur_.data);
     put(st, start_, start);
 
-    evals_ += eng_.settle();
+    eng_.settle();
 
+    if (dcr && cur_.op == FOLDSIM_CMD_DCR_READ) rsp_pending_ = true;
     if (get(st, rsp_valid_)) {
       rsp_ready_ = true;
+      rsp_pending_ = false;
       rsp_data_v_ = uint32_t(get(st, rsp_data_));
     }
     const bool busy = get(st, busy_);
@@ -459,6 +513,7 @@ private:
       if (reset_count_ <= 1) this->mem_reset();
     } else {
       for (auto& a : axi_) { a.mem->step(a.in); this->axi_drive(st, a); }
+      if (post_reset_ != 0) --post_reset_;
     }
     target_busy_ = busy;
     if (start) {
@@ -469,26 +524,27 @@ private:
       --start_wait_;
     }
 
-    // the next command, once a reset has run its cycles
+    // the command retires: a reset after its cycles, the target then running as many before its
+    // busy counts; any other command after its one cycle
     if (cur_.op == FOLDSIM_CMD_RESET) mem_refresh_ = cur_.addr & 3;
     const uint32_t reset_next = reset_count_ != 0 ? reset_count_ - 1
                               : (cur_.op == FOLDSIM_CMD_RESET && cur_.data > 1) ? cur_.data - 1 : 0;
     const bool reset_last = reset_count_ != 0 ? reset_count_ == 1
                           : !(cur_.op == FOLDSIM_CMD_RESET && cur_.data > 1);
     reset_count_ = reset_next;
-    if (reset_last && !queue_.empty()) {
-      cur_ = queue_.front();
-      queue_.pop_front();
-    } else if (reset_last || reset_count_ == 0) {
-      cur_ = {FOLDSIM_CMD_NONE, cur_.addr, cur_.data};
+    if (in_reset) {
+      start_pending_ = false;
+      rsp_pending_ = false;
+      if (reset_last) post_reset_ = reset_hold_;
     }
+    if (reset_last) cur_ = {FOLDSIM_CMD_NONE, cur_.addr, cur_.data};
     ++cycles_;
   }
 
   void run(uint64_t n) {
     if (!run_) return;
     const auto t = std::chrono::steady_clock::now();
-    for (uint64_t i = 0; i < n; ++i) this->cycle();
+    for (uint64_t i = 0; i < n && this->busy(); ++i) this->cycle();
     run_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
   }
 
@@ -502,12 +558,14 @@ private:
   std::deque<cmd_t> queue_;
   cmd_t cur_{FOLDSIM_CMD_NONE, 0, 0};
   uint32_t reset_count_ = kResetCycles;
+  uint32_t reset_hold_ = kResetCycles;  // the cycles the last reset held the target
+  uint32_t post_reset_ = 0;             // the cycles out of reset before the target's busy counts
   uint32_t cmd_addr_ = 0, cmd_data_ = 0;
   uint32_t run_ = 1;
-  bool start_pending_ = false, target_busy_ = false, rsp_ready_ = false, mem_error_ = false;
+  bool start_pending_ = false, target_busy_ = false, rsp_ready_ = false, rsp_pending_ = false, mem_error_ = false;
   uint16_t start_wait_ = 0;
   uint32_t rsp_data_v_ = 0;
-  uint64_t cycles_ = 0, evals_ = 0;
+  uint64_t cycles_ = 0;
 
   // the memory endpoints' settings (foldsim_ctrl's reset values)
   uint64_t mem_base_ = 0x4000000000ull;
