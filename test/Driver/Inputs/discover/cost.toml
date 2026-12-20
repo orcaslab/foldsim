@@ -1,0 +1,5 @@
+# discover-cost.test: no class or unit named; only the bound lowered to the
+# size of a synthetic design (half of it, at least 2400 ops).
+[classes]
+split_parts = 2
+split_min = 2400

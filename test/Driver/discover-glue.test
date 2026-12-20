@@ -1,0 +1,38 @@
+# What discovery counts and where it does not cut (foldsim --discover,
+# Inputs/discover/glue.sv; the thresholds lowered to its size, in ops of the
+# imported design). Gen's generate branch not taken adds nothing to its size
+# (the import has none of it): four digits, not five. Cache holds the two instances of Bank, a shared
+# class, and the logic that spreads requests over them (its in_ready follows
+# in_addr through their ready): glue around them, not cut, though the top's
+# unit is over the bound; Unit and Gen are cut. Then fsim builds the design
+# with these classes and its model matches Verilator's after every
+# evaluation, on one thread and on three.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/discover
+# RUN: foldsim --srcs glue.f --top GlueTop --out %t/lift --static --models-only --max-unroll-trip-count 8192 \
+# RUN:   --discover --discover-split-parts 4 --discover-split-min 120 --discover-reuse-min 120 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LIFT
+# RUN: FileCheck %s --check-prefix=JSON --input-file %t/lift/discovery.json
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module GlueTop -Mdir %t/vl glue.sv %S/Inputs/discover/glue_tb.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: %foldsim_tools/fsim build --top GlueTop -f glue.f --manifest glue.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fs | FileCheck %s --check-prefix=INFO
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/discover/glue_tb.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: env FSIM_THREADS=1 %t/tb_fs > %t/fs1.out
+# RUN: diff %t/vl.out %t/fs1.out
+# RUN: env FSIM_THREADS=3 %t/tb_fs > %t/fs3.out
+# RUN: diff %t/vl.out %t/fs3.out
+# LIFT: foldsim: discovered 3 classes: Bank Unit Gen (
+# JSON-DAG: "reason": "not split: glue around shared classes' instances"
+# JSON-DAG: "reason": "shared: 2 instances, 2 per enclosing instance"
+# JSON: "definition": "Gen",
+# JSON-NEXT: "module": "Gen",
+# JSON-NEXT: "instances": 1,
+# JSON-NEXT: "size": {{[0-9][0-9][0-9][0-9]}},
+# BUILD: fsim: GlueTop: {{[0-9]+}} classes, {{[0-9]+}} instances
+# INFO: classes: 3 discovered
+# INFO-DAG: Bank 2 {{.*}}discovered
+# INFO-DAG: Unit 1 {{.*}}discovered
+# INFO-DAG: Gen 1 {{.*}}discovered

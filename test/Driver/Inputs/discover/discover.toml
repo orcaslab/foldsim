@@ -1,0 +1,9 @@
+# fsim-discover.test: no class or unit named; only discovery's size
+# thresholds lowered to the size of a synthetic design, and even cuts: Big is
+# split off as the largest unit's most even cut (by cost, the default, a design
+# this small is cheapest in one unit; discover-cost.test).
+[classes]
+reuse_min = 6
+split_parts = 4
+split_min = 12
+split_policy = "even"

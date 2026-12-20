@@ -1,0 +1,38 @@
+# Where discovery's split classes fall (foldsim --discover,
+# Inputs/discover/cost.sv; the bound, 1/split_parts of the design, at half
+# of it; sizes in ops of the imported design, its lane loops unrolled). Even cuts (--split-policy even) take Core, the subtree that cuts
+# the design most evenly: a container of three units whose ready output
+# follows its input in the same cycle. By cost (the default) the cuts are
+# the functional units with registered outputs, Alu and Mul, and Reg rather
+# than Pass, the same size but with an output that follows its input: Core's
+# glue, Front and Pass stay in the top's unit. Then fsim builds the design
+# with the classes cost picks, and its model matches Verilator's after every
+# evaluation, on one thread and on three.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/discover
+# RUN: foldsim --srcs cost.f --top CostTop --out %t/even --static --models-only --max-unroll-trip-count 8192 \
+# RUN:   --discover --discover-split-parts 2 --discover-split-min 10000 --discover-split-policy even 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=EVEN
+# RUN: foldsim --srcs cost.f --top CostTop --out %t/cost --static --models-only --max-unroll-trip-count 8192 \
+# RUN:   --discover --discover-split-parts 2 --discover-split-min 2400 2>&1 | FileCheck %s --check-prefix=COST
+# RUN: FileCheck %s --check-prefix=JSON --input-file %t/cost/discovery.json
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module CostTop -Mdir %t/vl cost.sv %S/Inputs/discover/cost_tb.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: %foldsim_tools/fsim build --top CostTop -f cost.f --manifest cost.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fs | FileCheck %s --check-prefix=INFO
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/discover/cost_tb.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: env FSIM_THREADS=1 %t/tb_fs > %t/fs1.out
+# RUN: diff %t/vl.out %t/fs1.out
+# RUN: env FSIM_THREADS=3 %t/tb_fs > %t/fs3.out
+# RUN: diff %t/vl.out %t/fs3.out
+# EVEN: foldsim: discovered 1 classes: Core (
+# COST: foldsim: discovered 3 classes: Alu Mul Reg (
+# JSON-DAG: "reason": "split by cost: {{[0-9]+}} ops, 7 boundary ports, 0 Mealy outputs, in CostTop's unit
+# JSON-DAG: "reason": "split by cost: {{[0-9]+}} ops, 3 boundary ports, 0 Mealy outputs, in CostTop's unit
+# BUILD: fsim: CostTop: 5 classes, 5 instances
+# INFO: classes: 3 discovered
+# INFO-DAG: Alu 1 {{.*}}discovered
+# INFO-DAG: Mul 1 {{.*}}discovered
+# INFO-DAG: Reg 1 {{.*}}discovered

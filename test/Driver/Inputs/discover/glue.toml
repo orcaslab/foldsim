@@ -1,0 +1,6 @@
+# discover-glue.test: no class or unit named; the thresholds lowered to the
+# size of a synthetic design.
+[classes]
+split_parts = 4
+split_min = 120
+reuse_min = 120

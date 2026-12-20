@@ -16,7 +16,7 @@
 #  - --exclude Duo: SetA and SetB at each of their two sets become the classes.
 #  - Lanes: a 64-lane loop the import unrolls weighs 64 copies of its body:
 #    over --reuse-min 100 where Rolled, the body once, is not.
-#  - --split-min 1 cuts Acted's one instance with state into a
+#  - --split-min 1 with even cuts cuts Acted's one instance with state into a
 #    class of its own; --split-parts 0 cuts none.
 # Imported without dropping prints (circt-verilog --ir-hw): Peeked's ID, read
 # by its message, becomes hw-dedup's dedup_const input, each instance passing
@@ -35,9 +35,9 @@
 # RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d4.json --reuse-min 100 \
 # RUN:   --split-min 100000 | FileCheck %s --check-prefix=LANES
 # RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d5.json --reuse-min 1 \
-# RUN:   --split-min 1 | FileCheck %s --check-prefix=SPLIT
+# RUN:   --split-min 1 --split-policy even | FileCheck %s --check-prefix=SPLIT
 # RUN: python3 %foldsim_tools/foldsim_discover.py --stats %t/stats.json --top Edge --out %t/d6.json --reuse-min 1 \
-# RUN:   --split-min 1 --split-parts 0 | FileCheck %s --check-prefix=ALL
+# RUN:   --split-min 1 --split-parts 0 --split-policy even | FileCheck %s --check-prefix=ALL
 # RUN: circt-verilog --ir-hw --top=Edge --allow-hierarchical-const edge.sv -o %t/prints.mlir 2> /dev/null
 # RUN: FileCheck %s --check-prefix=PRINTS --input-file %t/prints.mlir
 # RUN: foldsim-opt %t/prints.mlir -o /dev/null --pass-pipeline='builtin.module(foldsim-discovery-stats{report=%t/prints.json})'

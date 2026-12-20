@@ -419,7 +419,8 @@ def discover_classes(a, here, out, stats):
     sys.path.insert(0, here)
     import foldsim_discover
     split = a.discover_split if a.discover_split is not None else bool(getattr(a, 'models_only', False))
-    kw = {'exclude': a.discover_exclude, 'split_parts': a.discover_split_parts if split else 0}
+    kw = {'exclude': a.discover_exclude, 'split_parts': a.discover_split_parts if split else 0,
+          'policy': a.discover_split_policy or os.environ.get('FOLDSIM_SPLIT_POLICY', 'cost')}
     if a.discover_reuse_min:
         kw['reuse_min'] = a.discover_reuse_min
     if a.discover_split_min:
@@ -3229,6 +3230,8 @@ def build_parser():
                     help='with --discover: a unit\'s bound, 1/N of the design (default 16; 0: no split classes)')
     ap.add_argument('--discover-split-min', type=int, default=0, metavar='OPS',
                     help="with --discover: the bound's floor (ops; default foldsim_discover.py's)")
+    ap.add_argument('--discover-split-policy', choices=('cost', 'even'), default='',
+                    help='with --discover: split classes by cost (default; FOLDSIM_SPLIT_POLICY) or even cuts')
     ap.add_argument('--lift-unit', action='append', default=[], metavar='U[:drop=P,...][;port=P,...][;sets]',
                     help='unit U given plain-port boundaries before the import (foldsim-lift, pyslang; '
                          'repeatable): for a `port=` promotion, which nothing else makes; discovery needs none')

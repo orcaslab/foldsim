@@ -1,0 +1,33 @@
+# A subtree that calls a DPI import in its combinational logic may be cut,
+# whatever its size (foldsim --discover, Inputs/discover/dpi.sv; a call is a
+# `sim.func.dpi.call` without a clock in the imported design): DpiTop's
+# unit has Mealy outputs, so its logic runs again in the combinational phase,
+# with Dot's four calls if Dot stays in it. By cost Dot is a class of its own
+# (a few dozen ops, below reuse_min); Mix, the same logic without the
+# calls, is not. With FOLDSIM_DPI_NS=0 (calls cost nothing) neither is. Then
+# fsim builds the design with no manifest, and its model matches Verilator's
+# after every evaluation, on one thread and on two.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/discover
+# RUN: foldsim --srcs dpi.f --top DpiTop --out %t/dpi --static --models-only --discover 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DPI
+# RUN: FileCheck %s --check-prefix=JSON --input-file %t/dpi/discovery.json
+# RUN: env FOLDSIM_DPI_NS=0 foldsim --srcs dpi.f --top DpiTop --out %t/free --static --models-only --discover 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=FREE
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module DpiTop -Mdir %t/vl dpi.sv %S/Inputs/discover/dpi_tb.cpp %S/Inputs/discover/dpi_c.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: %foldsim_tools/fsim build --top DpiTop -f dpi.f --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fs | FileCheck %s --check-prefix=INFO
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/discover/dpi_tb.cpp %S/Inputs/discover/dpi_c.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: env FSIM_THREADS=1 %t/tb_fs > %t/fs1.out
+# RUN: diff %t/vl.out %t/fs1.out
+# RUN: env FSIM_THREADS=2 %t/tb_fs > %t/fs2.out
+# RUN: diff %t/vl.out %t/fs2.out
+# DPI: foldsim: discovered 1 classes: Dot (
+# JSON: "reason": "split by cost: {{[0-9]+}} ops, 4 DPI calls per combinational evaluation, 4 boundary ports, 0 Mealy outputs, in DpiTop's unit
+# FREE: foldsim: discovered 0 classes (
+# BUILD: fsim: DpiTop: 3 classes, 3 instances
+# INFO: classes: 1 discovered
+# INFO: Dot 1 {{.*}}discovered
