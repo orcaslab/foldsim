@@ -63,11 +63,17 @@ files of one name are an error.
 | `--circt-bin DIR` | `circt-verilog` and the import's tools (default `CIRCT_BIN`, else `PATH`) |
 | `--cpu-circt-bin DIR` | `circt-opt`, `arcilator`, `opt` and `llc` of the backend (default `FSIM_CIRCT_BIN` or `FOLDSIM_CPU_CIRCT_BIN`, else the Foldsim installation's) |
 | `--lift-python PY` | a Python with pyslang, for a manifest lift unit with a `port=` promotion (default `LIFT_PYTHON`, else `python3`); nothing else needs one |
-| `--cxx`, `--opt`, `--march` | the C++ compiler (default `CXX`, else `c++`), and the optimization level (`-O3`) and target CPU (`native`) of the backend, the engine and the adapter |
+| `--cxx`, `--opt`, `--march` | the C++ compiler (default `CXX`, else `c++`), and the optimization level (`-O3`) and target CPU (`FOLDSIM_CPU_MARCH`, else `native`) of the backend, the engine and the adapter |
 | `--format F` | the sources' language: `sv`, `firrtl`, or `auto` (default; above) |
 | `--batch-min N` | batch every class of at least N instances where the batched backend pays (`cpu_backend.md` 2.3); default 1 (every class), 0: none (`FSIM_BATCH_MIN`) |
 | `--activity N` | activity-driven evaluation (`cpu_backend.md` 2.4): each unbatched class with state also compiled with its logic in regions of about N operations, each evaluated only if a value it reads changed; the engine picks, per instance, the faster of the two objects at run time. Default 150 (`FSIM_ACTIVITY_REGION`); 0: off. An arcilator without the activity pass (stock CIRCT) builds as with 0, with a warning |
 | `--force` | rebuild even if nothing changed |
+
+`FOLDSIM_CPU_CACHE=DIR` (and `FOLDSIM_CPU_CACHE_MAX`) in the environment gives the backend a class cache
+shared between builds: a class another build compiled (another output directory, configuration, commit or
+machine with the same tools) is taken from it, not compiled again (`cpu_backend.md` 1). `fsim cache stats
+[DIR]` reports on it, `fsim cache prune [DIR] [--max SIZE] [--unused DURATION] [--used-before EPOCH]` trims it.
+Machines of several CPUs share one only with a fixed target (`FOLDSIM_CPU_MARCH=x86-64-v3`).
 
 `fsim info DIR` prints a built model's classes (instances, state size,
 batched or not, discovered or forced by the manifest), the lift units, and

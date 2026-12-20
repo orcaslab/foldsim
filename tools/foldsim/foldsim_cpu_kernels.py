@@ -1749,18 +1749,20 @@ extern "C" void fscpu_b{k}_init(void* st, uint32_t n) {{
 }}
 
 // a full block (constant lanes: the vector loops alone) and a part of one,
-// functions of their own (the build counts a full block's instructions)
-static __attribute__((noinline)) void tick_full_b{k}(blk_t* b) {{ tick_blk(b, 0, {lanes}); }}
-static __attribute__((noinline)) void tick_part_b{k}(blk_t* b, int l0, int l1) {{ tick_blk(b, l0, l1); }}
-static __attribute__((noinline)) void comb_full_b{k}(blk_t* b) {{ comb_blk(b, 0, {lanes}); }}
-static __attribute__((noinline)) void comb_part_b{k}(blk_t* b, int l0, int l1) {{ comb_blk(b, l0, l1); }}
+// functions of their own (the build counts a full block's instructions),
+// named after the class (profiles tell the classes apart) as its interface
+// is (fscpu_b<k>: the class cache renames them for another unit)
+static __attribute__((noinline)) void fscpu_b{k}_tick_full(blk_t* b) {{ tick_blk(b, 0, {lanes}); }}
+static __attribute__((noinline)) void fscpu_b{k}_tick_part(blk_t* b, int l0, int l1) {{ tick_blk(b, l0, l1); }}
+static __attribute__((noinline)) void fscpu_b{k}_comb_full(blk_t* b) {{ comb_blk(b, 0, {lanes}); }}
+static __attribute__((noinline)) void fscpu_b{k}_comb_part(blk_t* b, int l0, int l1) {{ comb_blk(b, l0, l1); }}
 
 extern "C" void fscpu_b{k}_tick(void* st, uint32_t lo, uint32_t hi) {{
   blk_t* b = static_cast<blk_t*>(st);
   for (uint32_t i = lo; i < hi;) {{
     const uint32_t l0 = i % {lanes}, l1 = (hi - i + l0 < {lanes}) ? hi - i + l0 : {lanes};
-    if (l0 == 0 && l1 == {lanes}) tick_full_b{k}(&b[i / {lanes}]);
-    else tick_part_b{k}(&b[i / {lanes}], int(l0), int(l1));
+    if (l0 == 0 && l1 == {lanes}) fscpu_b{k}_tick_full(&b[i / {lanes}]);
+    else fscpu_b{k}_tick_part(&b[i / {lanes}], int(l0), int(l1));
     i += l1 - l0;
   }}
 }}
@@ -1769,8 +1771,8 @@ extern "C" void fscpu_b{k}_comb(void* st, uint32_t lo, uint32_t hi) {{
   blk_t* b = static_cast<blk_t*>(st);
   for (uint32_t i = lo; i < hi;) {{
     const uint32_t l0 = i % {lanes}, l1 = (hi - i + l0 < {lanes}) ? hi - i + l0 : {lanes};
-    if (l0 == 0 && l1 == {lanes}) comb_full_b{k}(&b[i / {lanes}]);
-    else comb_part_b{k}(&b[i / {lanes}], int(l0), int(l1));
+    if (l0 == 0 && l1 == {lanes}) fscpu_b{k}_comb_full(&b[i / {lanes}]);
+    else fscpu_b{k}_comb_part(&b[i / {lanes}], int(l0), int(l1));
     i += l1 - l0;
   }}
 }}
@@ -2029,7 +2031,7 @@ def cxx():
     raise Unsupported('no C++ compiler')
 
 
-def compile_and_check(u, name, unit, lanes, instances, unit_dir, state, opt, march, tag):
+def compile_and_check(u, name, unit, lanes, check_n, unit_dir, state, opt, march, tag):
     """One variant (a block of `lanes` instances): batch<tag>.cpp compiled and
     checked in lockstep against arcilator; (gen, object, timings (tick
     arcilator, tick batched, comb arcilator, comb batched), test output)."""
@@ -2046,7 +2048,7 @@ def compile_and_check(u, name, unit, lanes, instances, unit_dir, state, opt, mar
     csrc = os.path.join(unit_dir, f'batch{tag}_check.cpp')
     exe = os.path.join(unit_dir, f'batch{tag}_check')
     cycles = os.environ.get('FOLDSIM_CPU_BATCH_CHECK', '2000')
-    open(csrc, 'w').write(check_source(g, unit, state, 37 if instances > 1 else 5, int(cycles)))
+    open(csrc, 'w').write(check_source(g, unit, state, check_n, int(cycles)))
     r = subprocess.run([cxx(), '-std=c++17', '-O1', '-fno-strict-aliasing', csrc, obj,
                         os.path.join(unit_dir, 'm.o'), '-o', exe], capture_output=True, text=True)
     if r.returncode != 0:
@@ -2130,6 +2132,33 @@ def text_bytes(path, skip=()):
     return total
 
 
+def plan(instances, lanes_max, stateless):
+    """What build() makes of a class's instance count and block cap (all it
+    uses them for): the forms it tries (lanes a block), per form the
+    instances a block holds (code per instance divides by them), the
+    instances the lockstep check runs, and whether the log notes a block
+    capped below the class's lanes."""
+    forced = int(os.environ.get('FOLDSIM_CPU_BATCH_LANES') or 0)
+    # A class without registers or memories evaluates only its ports'
+    # copies and a few operations, which a vector block cannot share: its
+    # vector form is several times the scalar code (Vortex: 3x) and costs
+    # the compiler most of the class's build, so only the scalar form is
+    # built for it.
+    vec = 1 if stateless else min(lanes_for(instances), lanes_max or LANES)
+    forms = [forced] if forced else sorted({vec, 1}, reverse=True)
+    return {'forms': forms, 'per_block': [min(f, instances) for f in forms], 'check': 37 if instances > 1 else 5,
+            'capped': bool(lanes_max and lanes_max < lanes_for(instances) and not stateless and not forced)}
+
+
+def cache_inputs(instances, lanes_max):
+    """A class cache's key of build()'s instance count and block cap: their
+    plan for a class with registers or memories and for one without (which
+    one a class is follows from its IR, in the cache's key). Two counts with
+    one plan build the same object (a Vortex class with one instance per
+    core, its blocks capped at one lane: 2 cores or 8)."""
+    return [plan(instances, lanes_max, st) for st in (False, True)]
+
+
 def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt='-O3', march='native',
           lanes_max=None):
     """Compiles class `name` (unit k) into units/<k>/batch.o and batch.json;
@@ -2160,22 +2189,18 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
                               'not worth a second compilation')
         u = Unit(open(pre_mlir).read())
         state = json.load(open(state_json))[0]
-        forced = int(os.environ.get('FOLDSIM_CPU_BATCH_LANES') or 0)
-        # A class without registers or memories evaluates only its ports'
-        # copies and a few operations, which a vector block cannot share: its
-        # vector form is several times the scalar code (Vortex: 3x) and costs
-        # the compiler most of the class's build, so only the scalar form is
-        # built for it.
-        stateless = not u.regs and not u.mems
-        vec = 1 if stateless else min(lanes_for(instances), lanes_max or LANES)
-        forms = [forced] if forced else sorted({vec, 1}, reverse=True)
+        # the instance count and the block cap enter only through the plan
+        # (cache_inputs: a class cache's key of them)
+        p = plan(instances, lanes_max, not u.regs and not u.mems)
+        forms = p['forms']
+        per_block = dict(zip(forms, p['per_block']))
         tried = []
         err = None
 
         def form(lanes):   # the forms are independent (files of their own): built side by side
             tag = '' if lanes == forms[0] else f'_l{lanes}'
             try:
-                return compile_and_check(u, name, unit, lanes, instances, unit_dir, state, opt, march, tag) + (tag,), None
+                return compile_and_check(u, name, unit, lanes, p['check'], unit_dir, state, opt, march, tag) + (tag,), None
             except Unsupported as e:
                 return None, e
         with cf.ThreadPoolExecutor(len(forms)) as ex:
@@ -2208,8 +2233,8 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
             if x[0].lanes > 1:
                 names, sz = full_path(x)
                 if names:
-                    return sum(sz[n] for n in names) / min(x[0].lanes, instances)
-            return text_bytes(x[1], ('_bytes', '_init', '_port')) / min(x[0].lanes, instances)
+                    return sum(sz[n] for n in names) / per_block[x[0].lanes]
+            return text_bytes(x[1], ('_bytes', '_init', '_port')) / per_block[x[0].lanes]
 
         def instrs(x):   # log only: instructions per instance on the same paths
             if x[0].lanes > 1:
@@ -2217,7 +2242,7 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
             else:
                 names = [n for n in func_sizes(x[1]) if not n.endswith(('_bytes', '_init', '_port'))]
             n = func_instrs(x[1], set(names))
-            return None if n is None else n / min(x[0].lanes, instances)
+            return None if n is None else n / per_block[x[0].lanes]
         best = min(reversed(tried), key=per_instance)   # the scalar form on a tie
         g, obj, t, out, tag = best
         size = per_instance(best)
@@ -2231,7 +2256,7 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
         if ai is not None:
             notes += f'; instructions per instance: arcilator {ai}, ' + ', '.join(
                 f'{x[0].lanes} lanes {instrs(x) or 0:.0f}' for x in tried)
-        if lanes_max and lanes_max < lanes_for(instances) and not stateless and not forced:
+        if p['capped']:
             notes += f' (blocks of at most {lanes_max}: within a subtree)'
         if any(x[2] for x in tried):   # FOLDSIM_CPU_BATCH_TIME
             notes += '; ns per instance (log only): ' + '; '.join(

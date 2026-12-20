@@ -18,6 +18,7 @@
                [--format auto|sv|firrtl] [--dpi file.cpp] [--cflags FLAGS] --out <dir> [--jobs N]
                [--manifest overrides.toml]
     fsim info <dir>
+    fsim cache stats|prune [dir] [--max SIZE] [--unused DURATION] [--used-before EPOCH]
 
 `fsim build` compiles a design into a model library for a C++ harness:
 <dir>/<top>_model.h (class <top>Model: one field per port, eval(), final()),
@@ -404,7 +405,7 @@ def build(a):
     # change the model and the tools.
     cpu_circt = a.cpu_circt_bin or ''
     tools = [os.path.join(fb, x) for x in ('foldsim', 'foldsim-opt', 'foldsim_discover.py', 'foldsim_cpu.py',
-                                           'foldsim_cpu_kernels.py')] + \
+                                           'foldsim_cpu_kernels.py', 'foldsim_cpu_cache.py')] + \
             ([os.path.join(fb, 'foldsim-lift')] if lift_plan(man.get('lift', []), [])[0] else []) + \
             [os.path.join(HERE, x) for x in ('fsim', 'fsim.py', 'fsim_ports.py') if os.path.exists(os.path.join(HERE, x))] + \
             [os.path.join(inc_dir, 'fsim_model.h'), os.path.join(src_dir, 'fsim_runtime.cpp'),
@@ -606,7 +607,16 @@ def info(a):
     print(f'sources {j["sources"]}, manifest {j["manifest"] or "(none)"}, stamp {j["stamp"][:16]}')
 
 
+def cache_cli(argv):
+    """`fsim cache stats|prune ...`: the CPU backend's class cache (foldsim_cpu_cache.py)."""
+    sys.path.insert(0, foldsim_bin())
+    import foldsim_cpu_cache
+    foldsim_cpu_cache.cli(argv, prog='fsim cache')
+
+
 def main():
+    if sys.argv[1:2] == ['cache']:   # its own arguments (stats, prune and theirs): foldsim_cpu_cache.cli
+        return cache_cli(sys.argv[2:])
     ap = argparse.ArgumentParser(prog='fsim', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     b = sub.add_parser('build', help='compile a design into a model library')
@@ -634,7 +644,9 @@ def main():
                         '(default LIFT_PYTHON); nothing else needs one')
     b.add_argument('--cxx', default=os.environ.get('CXX', 'c++'))
     b.add_argument('--opt', default='-O3')
-    b.add_argument('--march', default='native')
+    b.add_argument('--march', default=os.environ.get('FOLDSIM_CPU_MARCH') or 'native',
+                   help='the classes\' target CPU (default FOLDSIM_CPU_MARCH, else native; e.g. x86-64-v3 for a '
+                        'class cache that machines of several CPUs share)')
     b.add_argument('--batch-min', type=int, default=int(os.environ.get('FSIM_BATCH_MIN', '1')),
                    help='batch every class of at least this many instances where the backend takes it '
                         '(default 1: every class; 0: none)')
@@ -659,6 +671,8 @@ def main():
                         'sources are one .fir or .fir.mlir file, else sv')
     b.add_argument('--force', action='store_true', help='rebuild even if the stamp is unchanged')
     b.add_argument('files', nargs='*')
+    c = sub.add_parser('cache', help='the class cache (FOLDSIM_CPU_CACHE): stats, prune (fsim cache -h)')
+    c.add_argument('args', nargs=argparse.REMAINDER)
     i = sub.add_parser('info', help='a built model: classes, instances, build times, schedule')
     i.add_argument('dir')
     i.add_argument('--cflags', action='store_true', help='print the harness\'s compile flags')
@@ -666,6 +680,8 @@ def main():
     a = ap.parse_args()
     if a.cmd == 'build':
         build(a)
+    elif a.cmd == 'cache':
+        cache_cli(a.args)
     else:
         info(a)
 

@@ -32,10 +32,11 @@ positional classes, `--class-at`, `--class-auto` or a manifest
 | `--models`, `--top`, `--out` | the extraction, its top module and the output directory |
 | `--circt-bin DIR` | the directory with `circt-opt`, `arcilator`, `opt` and `llc` (default `FOLDSIM_CPU_CIRCT_BIN`, else the installation's `libexec/foldsim_cpu`, else `PATH`) |
 | `--jobs N` | modules compiled, and their batched classes built, in parallel (default: the CPU count) |
-| `--opt`, `--march` | `opt`'s level (`-O3`) and `llc`'s `-mcpu` (`native`; a module `llc` cannot compile for the host's CPU is retried for `x86-64-v3`) |
+| `--opt`, `--march` | `opt`'s level (`-O3`) and `llc`'s `-mcpu` (`FOLDSIM_CPU_MARCH`, else `native`) |
 | `--define NAME=VALUE` | a `#define` written into `fscpu_engine.h`, for the host to read |
 | `--batch CLASS`, `--batch-min N`, `--batch-span F`, `--batch-span-1t F`, `--batch-backend MODULE` | batched classes (2.3) |
 | `--activity N` | activity-driven evaluation, regions of about N operations (2.4); default 150, 0 off |
+| `--cache DIR` | the class cache (default `FOLDSIM_CPU_CACHE`; off when neither is set): see below |
 
 A module is compiled again only when its MLIR changed, so a second run on the
 same extraction takes seconds.
@@ -44,6 +45,61 @@ A unit's LLVM IR keeps its own functions (`fscpu_u<k>_*`) external and makes
 every other function arcilator defines internal: the wrapper of a DPI call,
 named after the function's symbol, which every unit that calls the function
 would otherwise define.
+
+**The class cache.** A class's compilation is a function of its prepared IR
+(its cut MLIR after `circt-opt`, the split of false loops and the unions
+erased, the registers written through an index made memories), the tools and
+the options alone, so the same class in another build
+compiles to the same object: in another output directory, another
+configuration of the design (the classes it shares with the first), another
+commit (the classes the change left as they were), or on another machine with
+the same tools. With a cache directory (`--cache`, `FOLDSIM_CPU_CACHE`) every
+class compiled is stored there, and a build takes from it each class an
+earlier build compiled; a batched class's backend object (2.3), or its
+decline, is kept as well. The output's last cache lines count the hits and
+misses and name the classes taken.
+
+- The key is the prepared IR in a canonical form: the unit's index
+  (`fscpu_u<k>`) and the symbols of the DPI functions it declares (which the
+  import numbers per scope, `@dpi_imul_2832`) replaced by what they stand for
+  (the unit, the function's C name). A reused entry is renamed to this build's
+  names (`objcopy --redefine-syms` on its objects, the same substitution in its
+  text files); its prepared IR must then equal this build's, byte for byte, or
+  the class is compiled. The cut MLIR's digest (the same names replaced) is a
+  second name of the entry, so a class whose cut MLIR an earlier build
+  prepared is taken before it is prepared.
+- With it: the content digest (sha256) of each tool, `circt-opt`, `foldsim-opt`,
+  `arcilator`, `opt` and `llc` (computed once per installed file and kept in the
+  cache), so builds with the tools at other paths share entries; the target
+  (`--march`; `native` as the host's CPU name, `llc`'s, and its features); the
+  backend's source; `--opt`; the options that change what is compiled from the
+  prepared IR (`--mux-cf`, `--no-comb-fn`). A unit's activity object (2.4) is
+  kept under the class's key, `--activity` and its profile's lines; the
+  several-thread form of a batched class under its own block size. A batched
+  class's key adds its instance count and the most instances a block may
+  hold, as the backend's `cache_inputs()` sees them (2.3), the backend's name
+  and source, its C++ compiler's digest and version, and the
+  `FOLDSIM_CPU_BATCH*` knobs.
+- Outcomes that are not functions of these inputs are not kept: a backend's
+  result it marks `batch.nocache` (2.3: a compiler killed, out of time or
+  memory).
+- `FOLDSIM_CPU_CACHE_VERIFY=1` takes nothing from the cache: every class is
+  compiled and each entry the cache holds for one is checked against it
+  (objects up to their string tables, other outputs exactly, the backend's
+  `batch.log` report and an activity record's time and arcilator path not at
+  all; an alias that names another entry is a mismatch too); a mismatch fails
+  the build.
+- The store needs no manifest: `o/<kk>/<key>/` the entries (`meta.json` and the
+  files; the mtime of `meta.json` is the last use), `a/<kk>/<key>` the aliases,
+  `t/` the tools' digests, `tmp/` entries being written. An entry is written
+  aside and renamed into place, so builds may share one cache concurrently,
+  and a CI job may save and restore the directory whole. `FOLDSIM_CPU_CACHE_MAX`
+  caps its size (`5G` by default): past it, the least recently used entries are
+  removed. `fsim cache stats|prune` (or `foldsim_cpu_cache.py`) reports on it
+  and trims it: `prune --max SIZE` by size, `--unused 7d` by age, `--used-before
+  EPOCH` everything a job did not use (its start time).
+- For a cache that machines of several CPUs share, compile for a fixed target
+  (`FOLDSIM_CPU_MARCH=x86-64-v3`): `native` keys every entry on the host's CPU.
 
 ## 2. The simulator
 
@@ -315,7 +371,11 @@ It returns False to decline (the class stays per instance), or True after
 writing `<unit_dir>/batch.json` and `<unit_dir>/batch.o`. A result that
 depends on more than its inputs (a compile or check killed, out of time or
 out of memory: the machine's load decided) is marked by
-`<unit_dir>/batch.nocache`; the class cache does not keep it. The simulator links
+`<unit_dir>/batch.nocache`; the class cache does not keep it. A backend may define
+`cache_inputs(instances, lanes_max)`: a JSON value of what its `build()` makes of
+the two (foldsim_cpu_kernels: the forms it tries, the instances a block holds,
+the check's instance count), the class cache's key of them; without it the
+key holds both as they are. The simulator links
 `units/*/*.o` (arcilator's `m.o` stays: a backend may call
 `fscpu_u<k>_eval`). `batch.o` defines, for the class's unit number `k`:
 

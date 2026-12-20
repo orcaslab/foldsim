@@ -1,0 +1,161 @@
+# The CPU backend's class cache (FOLDSIM_CPU_CACHE, --cache; foldsim_cpu_cache.py).
+# - A class one build compiled is reused by a build in another directory, and by
+#   another configuration whose units number the classes differently (top2.sv:
+#   a class of its own first, so Inc and Acc are units 1 and 2 there, 0 and 1
+#   in top.sv); the reused objects are renamed to the unit, and the simulators
+#   equal the uncached ones on every cycle.
+# - A class's entries: its object, its activity object (--activity, kept also
+#   when the class is batched and the object dropped), and a batched class's
+#   backend objects, for one thread and for several (a form of its own).
+# - Batched classes: the backend's objects are cached too, also for another
+#   instance count the backend builds alike (top3.sv: Acc x4, one lane a block).
+# - DPI functions: the same classes whose import numbered the DPI declarations
+#   differently (@fsim_dpi_mix_9 for @fsim_dpi_mix) take the first build's
+#   objects (the prepared IR renamed; the objects name the function by its C
+#   name, and the wrapper arcilator makes for each call is internal: three
+#   units that call one function link); verify mode compiles every class and
+#   checks the entries against the fresh objects.
+# - A cut MLIR that differs but prepares to the same IR (a dead constant) is
+#   found by its prepared IR.
+# - Tools at another path with the same content share the entries; another
+#   target (--march, FOLDSIM_CPU_MARCH) does not.
+# - A batched class whose compiler was killed (timeout's exit 124) is not
+#   kept: the next build with the same compiler compiles it.
+# - stats and prune (fsim cache, foldsim_cpu_cache.py), and the size cap.
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: cd %S/Inputs/cpu && foldsim --srcs top.f --top Top --out %t/gen --static --models-only Inc Acc > %t/gen.log 2>&1
+# RUN: cd %S/Inputs/cpu_cache && foldsim --srcs top2.f --top Top --out %t/gen2 --static --models-only Dbl Inc Acc > %t/gen2.log 2>&1
+# RUN: cd %S/Inputs/fsim_dpi && foldsim --srcs top.f --top Top --out %t/gend --static --models-only Acc Lane > %t/gend.log 2>&1
+# RUN: cd %S/Inputs/cpu
+
+# Across directories, then another configuration.
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/a1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/cache 2>&1 | FileCheck %s --check-prefix=COLD
+# RUN: env FOLDSIM_CPU_CACHE=%t/cache python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/a2 --circt-bin %arcilator_bin --jobs 2 --march x86-64 2>&1 | FileCheck %s --check-prefix=WARM
+# RUN: cmp %t/a1/engine.cpp %t/a2/engine.cpp
+# RUN: cmp %t/a1/units/0/m.o %t/a2/units/0/m.o
+# RUN: %clangxx -std=c++17 -I%t/a2 tb.cpp %t/a2/engine.cpp %t/a2/units/*/*.o -o %t/tba
+# RUN: %t/tba | FileCheck %s
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen2/models.mlir --top Top --out %t/b0 --circt-bin %arcilator_bin --jobs 2 --march x86-64 > %t/b0.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen2/models.mlir --top Top --out %t/b1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/cache 2>&1 | FileCheck %s --check-prefix=OTHER
+# RUN: cmp %t/b0/engine.cpp %t/b1/engine.cpp
+# RUN: nm %t/b1/units/1/m.o | FileCheck %s --check-prefix=RENAMED
+# RUN: %clangxx -std=c++17 -I%t/b0 tb.cpp %t/b0/engine.cpp %t/b0/units/*/*.o -o %t/tbb0
+# RUN: %clangxx -std=c++17 -I%t/b1 tb.cpp %t/b1/engine.cpp %t/b1/units/*/*.o -o %t/tbb1
+# RUN: %t/tbb0 > %t/b0.out && %t/tbb1 > %t/b1.out && diff %t/b0.out %t/b1.out
+
+# Batched classes.
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/k1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/kc --batch Inc --batch Acc > %t/k1.log 2>&1
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen2/models.mlir --top Top --out %t/k2 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/kc --batch Inc --batch Acc 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen2/models.mlir --top Top --out %t/k0 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --batch Inc --batch Acc > %t/k0.log 2>&1
+# RUN: cmp %t/k0/engine.cpp %t/k2/engine.cpp
+# RUN: %clangxx -std=c++17 -I%t/k2 tb.cpp %t/k2/engine.cpp %t/k2/units/*/*.o -o %t/tbk2
+# RUN: %t/tbk2 > %t/k2.out && diff %t/b0.out %t/k2.out
+# Verify mode compares a batched entry's outputs, not its report (batch.log ends with the time the backend took).
+# RUN: python3 -c "import glob; [open(f, 'a').write('(99.9 s)\n') for f in glob.glob('%t/kc/o/*/*/batch.log')]"
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_CACHE_VERIFY=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen2/models.mlir --top Top --out %t/k3 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/kc --batch Inc --batch Acc 2>&1 | FileCheck %s --check-prefix=VERIFYB
+
+# The same classes under other names (Inc_7, Acc_12): the entries are shared, and the files that carry a class's
+# name (batch.json, batch.log) take this build's; the result is the uncached build's.
+# RUN: cd %S/Inputs/cpu_cache && foldsim --srcs top4.f --top Top --out %t/gen4 --static --models-only Inc_7 Acc_12 > %t/gen4.log 2>&1
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen4/models.mlir --top Top --out %t/n1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/kc --batch Inc_7 --batch Acc_12 2>&1 | FileCheck %s --check-prefix=NAMES
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen4/models.mlir --top Top --out %t/n0 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --batch Inc_7 --batch Acc_12 > %t/n0.log 2>&1
+# RUN: cmp %t/n0/engine.cpp %t/n1/engine.cpp
+# RUN: cat %t/n1/units/0/batch.json %t/n1/units/1/batch.json | FileCheck %s --check-prefix=NAMESJ
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_CACHE_VERIFY=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen4/models.mlir --top Top --out %t/n2 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/kc --batch Inc_7 --batch Acc_12 2>&1 | FileCheck %s --check-prefix=VERIFYB
+
+# A batched class with another instance count that the backend builds alike (one lane a block): shared.
+# RUN: cd %S/Inputs/cpu_cache && foldsim --srcs top3.f --top Top --out %t/gen3 --static --models-only Inc Acc > %t/gen3.log 2>&1
+# RUN: cd %S/Inputs/cpu
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_LANES=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/l1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/lc --batch Inc --batch Acc > %t/l1.log 2>&1
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_LANES=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen3/models.mlir --top Top --out %t/l2 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/lc --batch Inc --batch Acc 2>&1 | FileCheck %s --check-prefix=LANES
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_LANES=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen3/models.mlir --top Top --out %t/l0 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --batch Inc --batch Acc > %t/l0.log 2>&1
+# RUN: %clangxx -std=c++17 -I%t/l0 tb.cpp %t/l0/engine.cpp %t/l0/units/*/*.o -o %t/tbl0
+# RUN: %clangxx -std=c++17 -I%t/l2 tb.cpp %t/l2/engine.cpp %t/l2/units/*/*.o -o %t/tbl2
+# RUN: %t/tbl0 > %t/l0.out && %t/tbl2 > %t/l2.out && diff %t/l0.out %t/l2.out
+
+# DPI symbols numbered differently: the same classes, renamed on reuse; then verify mode.
+# RUN: sed -E 's/@fsim_dpi_mix(_[0-9]+)?([^0-9_]|$)/@fsim_dpi_mix_9\1\2/g' %t/gend/models.mlir > %t/gend/models9.mlir
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gend/models.mlir --top Top --out %t/d1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/dc > %t/d1.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gend/models9.mlir --top Top --out %t/d0 --circt-bin %arcilator_bin --jobs 2 --march x86-64 > %t/d0.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gend/models9.mlir --top Top --out %t/d2 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/dc 2>&1 | FileCheck %s --check-prefix=DPI
+# RUN: cat %t/d2/units/*/m.mlir | FileCheck %s --check-prefix=DPISYM
+# RUN: nm %t/d2/units/*/m.o | FileCheck %s --check-prefix=DPIOBJ
+# RUN: cat %t/d2/units/*/pre.mlir | FileCheck %s --check-prefix=DPIPRE
+# RUN: %clangxx -std=c++17 -I%t/d0 %S/Inputs/fsim_dpi/tb_engine.cpp %S/Inputs/fsim_dpi/dpi.cpp %t/d0/engine.cpp %t/d0/units/*/*.o -o %t/tbd0
+# RUN: %clangxx -std=c++17 -I%t/d2 %S/Inputs/fsim_dpi/tb_engine.cpp %S/Inputs/fsim_dpi/dpi.cpp %t/d2/engine.cpp %t/d2/units/*/*.o -o %t/tbd2
+# RUN: %t/tbd0 > %t/d0.out && %t/tbd2 > %t/d2.out && diff %t/d0.out %t/d2.out
+# RUN: env FOLDSIM_CPU_CACHE_VERIFY=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gend/models9.mlir --top Top --out %t/d3 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/dc 2>&1 | FileCheck %s --check-prefix=VERIFY
+
+# A dead constant in Inc's cut MLIR: canonicalization removes it, the prepared IR finds the entry.
+# RUN: sed -e '/hw.module @Inc(/a\    %%fscpu_dead = hw.constant 5 : i8' %t/gen/models.mlir > %t/gen/models_dead.mlir
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models_dead.mlir --top Top --out %t/a4 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/cache 2>&1 | FileCheck %s --check-prefix=PREP
+
+# Tools at another path, the same content: shared; another target: not.
+# RUN: mkdir -p %t/tools2
+# RUN: ln -L %arcilator_bin/arcilator %t/tools2/arcilator || cp -L %arcilator_bin/arcilator %t/tools2/arcilator
+# RUN: ln -L %arcilator_bin/circt-opt %t/tools2/circt-opt || cp -L %arcilator_bin/circt-opt %t/tools2/circt-opt
+# RUN: ln -L %arcilator_bin/opt %t/tools2/opt || cp -L %arcilator_bin/opt %t/tools2/opt
+# RUN: ln -L %arcilator_bin/llc %t/tools2/llc || cp -L %arcilator_bin/llc %t/tools2/llc
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/a5 --circt-bin %t/tools2 --jobs 2 --march x86-64 --cache %t/cache 2>&1 | FileCheck %s --check-prefix=WARM
+# RUN: env FOLDSIM_CPU_MARCH=x86-64-v2 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/a6 --circt-bin %arcilator_bin --jobs 2 --cache %t/cache 2>&1 | FileCheck %s --check-prefix=COLD
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/a7 --circt-bin %arcilator_bin --jobs 2 --march x86-64-v2 --cache %t/cache 2>&1 | FileCheck %s --check-prefix=WARM
+
+# A compiler killed (exit 124, timeout's): the outcome is not kept; the next build compiles it.
+# RUN: printf '#!/bin/sh\n[ -n "$FAKE_TIMEOUT" ] && [ "$1" != --version ] && exit 124\nexec %clangxx "$@"\n' > %t/cxx.sh && chmod +x %t/cxx.sh
+# RUN: env FAKE_TIMEOUT=1 FOLDSIM_CPU_CXX=%t/cxx.sh FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/t1 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/tc --batch Inc --batch Acc 2>&1 | FileCheck %s --check-prefix=KILLED
+# RUN: ls %t/t1/units/0/batch.nocache
+# RUN: env FOLDSIM_CPU_CXX=%t/cxx.sh FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/t2 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/tc --batch Inc --batch Acc 2>&1 | FileCheck %s --check-prefix=RETRIED
+
+# stats, prune, the size cap.
+# RUN: %foldsim_tools/fsim cache stats %t/cache | FileCheck %s --check-prefix=STATS
+# RUN: env FOLDSIM_CPU_CACHE_MAX=1K python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/a3 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --cache %t/cache 2>&1 | FileCheck %s --check-prefix=EVICT
+# RUN: python3 %foldsim_tools/foldsim_cpu_cache.py prune %t/kc --unused 0 | FileCheck %s --check-prefix=PRUNE
+# RUN: %foldsim_tools/fsim cache stats %t/kc | FileCheck %s --check-prefix=EMPTY
+
+# COLD: class cache: 0 hits, 13 misses
+# WARM: class cache: 13 hits, 0 misses
+# WARM: class cache: taken: Inc, Acc, Top_model, Top
+# OTHER: class cache: 11 hits, 5 misses
+# OTHER: class cache: taken: Inc, Acc, Top_model
+# RENAMED: T fscpu_u1_eval
+# BATCH: class cache: 11 hits, 5 misses
+# BATCH: class cache: taken: {{.*}}; batched: Inc, Acc
+
+# NAMES: class cache: 13 hits, 0 misses
+# NAMES: class cache: taken: {{.*}}; batched: {{(Inc_7, Acc_12|Acc_12, Inc_7)}}
+# NAMESJ-DAG: "module": "Inc_7"
+# NAMESJ-DAG: "module": "Acc_12"
+# NAMESJ-NOT: "module": "{{Inc|Acc}}"
+
+# VERIFYB-NOT: warning: entry
+# VERIFYB: class cache: verified {{[1-9][0-9]*}} entries against this build, 0 mismatches
+# LANES: Acc {{.*}} batched (foldsim_cpu_kernels)
+# LANES: class cache: taken: Inc, Acc; batched: Inc, Acc
+# DPI: class cache: 11 hits, 0 misses
+# DPI: class cache: taken: Lane, Top_model, Acc, Top
+# DPISYM-NOT: @fsim_dpi_mix(
+# DPISYM: sim.func.dpi private @fsim_dpi_mix_9(
+# DPIOBJ-NOT: T {{.*}}_wrapper
+# DPIOBJ: U fsim_dpi_mix
+# DPIOBJ-NOT: T {{.*}}_wrapper
+# DPIPRE-NOT: @fsim_dpi_mix{{[(\s]}}
+# DPIPRE: sim.func.dpi.call @fsim_dpi_mix_9(
+# VERIFY: class cache: 0 hits, 11 misses
+# VERIFY: class cache: verified 11 entries against this build, 0 mismatches
+# PREP: class cache: 13 hits, 0 misses
+# PREP: class cache: taken: Acc, Top_model, Top (by the prepared IR: Inc)
+# KILLED-DAG: Inc {{.*}} batch declined
+# KILLED-DAG: class cache: 5 results not kept
+# RETRIED-DAG: Inc {{.*}} batched (foldsim_cpu_kernels)
+# RETRIED-DAG: class cache: taken: Inc, Acc, Top_model, Top
+# STATS: entries, {{.*}} classes
+# EVICT: class cache: 13 hits, 0 misses, {{.*}} entries evicted
+# PRUNE: entries removed
+# EMPTY: 0 entries
+# CHECK: c 2 y 0 z 10
+# CHECK-NEXT: c 3 y 0 z 31
+# CHECK-NEXT: c 4 y 18 z 48
+# CHECK-NEXT: c 5 y 50 z 92
+# CHECK-NEXT: c 6 y 123 z 168
+# CHECK-NEXT: c 7 y 13 z 239

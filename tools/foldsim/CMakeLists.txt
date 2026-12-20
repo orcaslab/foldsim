@@ -94,6 +94,9 @@ install(PROGRAMS foldsim_gate.py DESTINATION bin)
 # that shell/cpu's host runs behind the foldsim_emul interface.
 configure_file(foldsim_cpu.py ${CMAKE_BINARY_DIR}/bin/foldsim_cpu.py COPYONLY)
 install(PROGRAMS foldsim_cpu.py DESTINATION bin)
+# Its class cache (FOLDSIM_CPU_CACHE): compiled classes shared between builds.
+configure_file(foldsim_cpu_cache.py ${CMAKE_BINARY_DIR}/bin/foldsim_cpu_cache.py COPYONLY)
+install(PROGRAMS foldsim_cpu_cache.py DESTINATION bin)
 # Its reference batched backend: a class's arcilator instances behind the batched-class
 # interface (--batch-backend foldsim_cpu_batch_ref), the reference SIMD backends are checked against.
 configure_file(foldsim_cpu_batch_ref.py ${CMAKE_BINARY_DIR}/bin/foldsim_cpu_batch_ref.py COPYONLY)

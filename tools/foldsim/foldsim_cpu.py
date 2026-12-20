@@ -888,7 +888,10 @@ def main():
                     help='foldsim-opt (default: the one beside this script, else PATH)')
     ap.add_argument('--jobs', type=int, default=os.cpu_count())
     ap.add_argument('--opt', default='-O3')
-    ap.add_argument('--march', default='native')
+    ap.add_argument('--march', default=os.environ.get('FOLDSIM_CPU_MARCH') or 'native',
+                    help='llc\'s -mcpu and the batched backend\'s -march (default FOLDSIM_CPU_MARCH, else native; '
+                         'a fixed target such as x86-64-v3 makes objects any machine of it runs, and a class '
+                         'cache shared by such machines)')
     ap.add_argument('--define', action='append', default=[], metavar='NAME=VALUE',
                     help='a constant of the build for the host, written into fscpu_engine.h')
     ap.add_argument('--batch', action='append',
@@ -943,6 +946,9 @@ def main():
                          'seq.firmem with a write port per index and a read port per index mux tree; 0: off '
                          '(default FOLDSIM_CPU_REG_ARRAYS, else 4; off with a warning if circt-opt has no '
                          'arc-infer-register-arrays)')
+    ap.add_argument('--cache', default='',
+                    help='the class cache, compiled classes shared between builds (default FOLDSIM_CPU_CACHE; '
+                         'its size cap FOLDSIM_CPU_CACHE_MAX, default 5G): see foldsim_cpu_cache.py')
     a = ap.parse_args()
 
     tool = lambda t: os.path.join(a.circt_bin, t) if a.circt_bin else t
@@ -987,6 +993,12 @@ def main():
         (['--activity-stats'] if os.environ.get('FOLDSIM_CPU_ACTIVITY_STATS', '0') != '0' else []) \
         if a.activity > 0 else []
     os.makedirs(a.out, exist_ok=True)
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import foldsim_cpu_cache
+    # (the options that change what a class compiles to, beyond its cut MLIR, the tools and the target)
+    cache = foldsim_cpu_cache.open_cache(a.cache, tool, a.opt, a.march, a.foldsim_opt,
+                                         {'arc_opts': arc_opts, 'comb_fn': a.comb_fn, 'mem_flag': a.mem_flag,
+                                          'reg_arrays': a.reg_arrays})
     t0 = time.time()
     text = unify_dpis(open(a.models).read())
     mods, externs, dpis = parse_modules(text)
@@ -1131,6 +1143,14 @@ def main():
             if all(j.get(x) == v for x, v in want.items()):
                 return None
         drop_activity(d)
+        xkey = None
+        if cache and n in ckeys:
+            # (the arcilator is in every key by its content; its path here is the record's)
+            xkey = cache.derived_key('x', ckeys[n][0], {x: v for x, v in want.items() if x != 'arcilator'})
+            if cache.fetch(xkey, d, k, ckeys[n][1], name=n) is not None:
+                json.dump(dict(json.load(open(af)), arcilator=want['arcilator']), open(af, 'w'))
+                how[n + '#act'] = 'cached'
+                return None
         t = time.time()
         steps = [[tool('arcilator'), f'{d}/pre.mlir', '--no-generate-driver', '--observe-memories',
                   f'--state-file={d}/ma.state.json', '-o', f'{d}/ma.ll'] + arc_opts + act_opts +
@@ -1150,7 +1170,7 @@ def main():
                 ll = re.sub(r'^define (?!(?:private|internal|linkonce|linkonce_odr|weak|weak_odr|'
                             r'available_externally)\b)(?=[^@\n]*@(?![\w.$]*fscpu_u' + str(k) + r'a(?:_|\()))',
                             'define internal ', ll, flags=re.M)
-                open(f'{d}/ma.ll', 'w').write(ll)
+                open(f'{d}/ma.ll', 'w').write(internal_runtime_record(ll))
                 continue
             if st == 'eval-variants':
                 var = eval_variants(n, d, 'ma.ll', 'ma.state.json', 'a', edge=False)
@@ -1158,11 +1178,20 @@ def main():
             p = subprocess.run(st, capture_output=True, text=True)
             if p.returncode:
                 return f'{os.path.basename(st[0])} (--activity): ' + p.stderr.strip()[:2000]
-        return lambda: finish_activity(n, d, af, want, var, t)
+        return lambda: finish_activity(n, d, af, want, var, t, xkey)
 
     # The activity object checked against the unit's state (its plain
-    # object's, compiled by then) and recorded.
-    def finish_activity(n, d, af, want, var, t):
+    # object's, compiled by then) and recorded (and stored in the class
+    # cache under xkey).
+    def finish_activity(n, d, af, want, var, t, xkey=None):
+        r = record_activity(n, d, af, want, var, t)
+        if r is None and xkey:
+            cache.store(xkey, d, uid[n], ckeys[n][1],
+                        [f for f in ('act.json', 'ma.state.json', 'ma.o') if os.path.exists(os.path.join(d, f))],
+                        time.time() - t, name=n)
+        return r
+
+    def record_activity(n, d, af, want, var, t):
         plain = json.load(open(f'{d}/state.json'))[0]
         act = json.load(open(f'{d}/ma.state.json'))[0]
         have = {(x['name'], x['type'], x['offset']) for x in act['states']}
@@ -1197,7 +1226,13 @@ def main():
         return None
 
     # Each module once: cut MLIR -> arcilator -> object (on_pre: called once
-    # pre.mlir, the input of arcilator, is there).
+    # pre.mlir, the input of arcilator, is there). With the class cache, a
+    # class an earlier build compiled is taken from it: by its cut MLIR (an
+    # alias) before it is prepared, else by its prepared IR; a class compiled
+    # here is stored in it (ckeys: each class's key and names; how: what the
+    # cache gave).
+    ckeys, how = {}, {}
+
     def compile_one(n, on_pre=None):
         k = uid[n]
         d = os.path.join(a.out, 'units', str(k))
@@ -1224,9 +1259,19 @@ def main():
             and json.load(open(vf)).get('mem_flag', False) == flag \
             and json.load(open(vf)).get('arc_opts', []) == arc_opts \
             and json.load(open(vf)).get('reg_arrays', 0) == a.reg_arrays
+        if cache:
+            akey, anames = cache.cut_key(src, k, extra=f'mem_flag={flag}')
         if old != src or not os.path.exists(os.path.join(d, 'm.o')) or not var_ok:
-            open(mp, 'w').write(src)
             drop_activity(d)
+            if cache:
+                r = cache.resolve_alias(akey, anames)
+                if r and cache.fetch(r[0], d, k, r[1], final=False, name=n) is not None:
+                    open(mp, 'w').write(src)
+                    ckeys[n], how[n] = r, 'cached'
+                    if on_pre:
+                        on_pre()
+                    return n, None, 0.0
+            open(mp, 'w').write(src)
             # A cycle of values no bit lies on (a packed array's part i+1 computed
             # from its part i) split into the bits each part reads: arcilator orders
             # whole values and refuses such a cycle as a combinational loop.
@@ -1273,13 +1318,24 @@ def main():
                             os.replace(f'{pre}.ra', pre)
                         else:
                             os.remove(f'{pre}.ra')
+                    if cache:
+                        # the prepared IR: a class of the same canonical form another build compiled
+                        text = open(os.path.join(d, 'pre.mlir')).read()
+                        ckeys[n] = cache.class_key(text, k)
+                        if cache.fetch(ckeys[n][0], d, k, ckeys[n][1], local={'pre.mlir': text}, name=n) is not None:
+                            cache.alias(akey, *ckeys[n])
+                            how[n] = 'cached (prepared IR)'
+                            os.remove(os.path.join(d, 'pre0.mlir'))
+                            if on_pre:
+                                on_pre()
+                            return n, None, time.time() - t
                     if on_pre:
                         on_pre()
                     continue
                 if s == 'internalize':
                     ll = os.path.join(d, 'm.ll')
                     text = open(ll).read()
-                    x = internalize(text, f'fscpu_u{k}_')
+                    x = internal_runtime_record(internalize(text, f'fscpu_u{k}_'))
                     if x != text:
                         open(ll, 'w').write(x)
                     continue
@@ -1293,7 +1349,12 @@ def main():
             json.dump(dict(var, mem_flag=flag, arc_opts=arc_opts, reg_arrays=a.reg_arrays), open(vf, 'w'))
             for f in ('pre0.mlir', 'm.ll', 'm.bc'):
                 os.remove(os.path.join(d, f))
+            if cache:
+                cache.store(ckeys[n][0], d, k, ckeys[n][1], ('m.o', 'pre.mlir', 'state.json', 'variants.json'),
+                            time.time() - t, aliases=(akey,), name=n)
             return n, None, time.time() - t
+        if cache:   # unchanged since this directory's last build: its key, for its activity and batched objects
+            ckeys[n] = cache.class_key(open(os.path.join(d, 'pre.mlir')).read(), k)
         if on_pre:
             on_pre()
         return n, None, 0.0
@@ -1312,6 +1373,33 @@ def main():
     # (--batch-span): a class whose blocks differ between them is built twice
     caps = block_lanes(units, weights, a.batch_span_1t) if sel else {}
     caps_mt = block_lanes(units, weights, a.batch_span) if sel else {}
+
+    # A batched class's backend object (its one-thread form, or with mt its
+    # several-thread form), or its decline: from the class cache when an
+    # earlier build made it, else built (and stored, unless the backend marks
+    # the outcome batch.nocache: the machine's load decided it).
+    def batch_job(n, lanes_max, mt=False):
+        if not cache:
+            return build_batch(a, backend, n, uid, counts, tool, lanes_max, mt=mt)
+        k = uid[n]
+        d = os.path.join(a.out, 'units', str(k))
+        bkey = cache.batch_key(ckeys[n][0], backend, counts[n], lanes_max)
+        if mt:
+            bkey = cache.derived_key('m', bkey, {})
+        sub = 'mt/' if mt else ''
+        meta = cache.fetch(bkey, d, k, ckeys[n][1], name=n)
+        if meta is not None:
+            how[n + ('#batch_mt' if mt else '#batch')] = 'cached'
+            return None if meta.get('declined') else json.load(open(os.path.join(d, sub + 'batch.json')))
+        t = time.time()
+        bj = build_batch(a, backend, n, uid, counts, tool, lanes_max, mt=mt)
+        if os.path.exists(os.path.join(d, sub + 'batch.nocache')):
+            cache.not_kept(n)
+        else:
+            files = ((sub + 'batch.json', 'batch_mt.o' if mt else 'batch.o') if bj else ()) + (sub + 'batch.log',)
+            cache.store(bkey, d, k, ckeys[n][1], [f for f in files if os.path.exists(os.path.join(d, f))],
+                        time.time() - t, name=n, declined=bj is None)
+        return bj
 
     # (a unit's activity object, --activity, compiled beside its plain object
     # from the same pre.mlir, finished once that is compiled and its class
@@ -1340,9 +1428,9 @@ def main():
         bm = 'same'   # the several-thread form: the same as the one-thread form's
         if not err and n in sel:
             t = time.time()
-            b = (build_batch(a, backend, n, uid, counts, tool, caps.get(n)), time.time() - t)
+            b = (batch_job(n, caps.get(n)), time.time() - t)
             if caps_mt.get(n) != caps.get(n):
-                bm = build_batch(a, backend, n, uid, counts, tool, caps_mt.get(n), mt=True)
+                bm = batch_job(n, caps_mt.get(n), mt=True)
         if th:
             th.join()
         d = os.path.join(a.out, 'units', str(uid[n]))
@@ -1354,6 +1442,11 @@ def main():
             err = r() if callable(r) else r
             dt += time.time() - t
         else:   # batched, or no --activity
+            # (an activity object compiled all the same, recorded into the class
+            # cache: a later build of the class, batched or not, takes it)
+            r = act.get('r')
+            if cache and callable(r):
+                r()
             drop_activity(d)
         return n, err, dt, b, bm
 
@@ -1402,6 +1495,8 @@ def main():
             for n in order if (n in batched) != (n in batched_mt) or
             (n in batched and batched[n].get('granule') != batched_mt[n].get('granule'))), flush=True)
     print(f'foldsim-cpu: compiled in {time.time() - t1:.1f} s', flush=True)
+    if cache:
+        report_cache(cache, order, how)
 
     # State layouts.
     layout = {}
@@ -1556,6 +1651,45 @@ def internalize(ll, own):
     that call one DPI function define its wrapper twice and do not link."""
     return LL_DEFINE_RE.sub(lambda m: m.group(0) if m.group(2).startswith(own)
                             else f'define internal {m.group(1)}{m.group(2)}(', ll)
+
+
+def internal_runtime_record(ll):
+    """A unit's LLVM IR (arcilator's) with its runtime model record
+    (@arcRuntimeModel_<model>: the model's name and eval function, for
+    arcilator's runtime library, which the engine does not link) internal, so
+    that opt drops it: the object then holds the unit's index in its symbols'
+    names only, and an object the class cache renames to another unit is the
+    one compiled for it."""
+    return re.sub(r'^(@arcRuntimeModel_[\w$.]+ = )(global|constant)\b', r'\1internal \2', ll, flags=re.M)
+
+
+def report_cache(cache, order, how):
+    """The class cache's lines of the output: its hits and misses, the classes
+    and batched and activity objects it gave, the results it did not keep; in
+    verify mode the entries checked (a mismatch is an error)."""
+    removed = cache.evict()
+    print(f'foldsim-cpu: class cache: {cache.hits} hits, {cache.misses} misses, '
+          f'{cache.saved:.1f} s of compilation reused' + (f', {removed} entries evicted' if removed else '')
+          + f' ({cache.root})', flush=True)
+    taken = [n for n in order if how.get(n) == 'cached']
+    canon = [n for n in order if how.get(n) == 'cached (prepared IR)']
+    batches = [n for n in order if how.get(n + '#batch') or how.get(n + '#batch_mt')]
+    acts = [n for n in order if how.get(n + '#act')]
+    if taken or canon or batches or acts:
+        print('foldsim-cpu: class cache: taken: ' + (', '.join(taken) or '-')
+              + (f' (by the prepared IR: {", ".join(canon)})' if canon else '')
+              + (f'; batched: {", ".join(batches)}' if batches else '')
+              + (f'; activity: {", ".join(acts)}' if acts else ''), flush=True)
+    if cache.unkept:
+        print(f'foldsim-cpu: class cache: {cache.unkept} results not kept (an outcome the machine\'s load decided)',
+              flush=True)
+    for m in cache.mismatches:
+        sys.stderr.write(f'foldsim-cpu: class cache: warning: entry {m}\n')
+    if cache.verify:
+        print(f'foldsim-cpu: class cache: verified {cache.verified} entries against this build, '
+              f'{len(cache.mismatches)} mismatches', flush=True)
+        if cache.mismatches:
+            sys.exit('foldsim-cpu: class cache: an entry differs from the fresh compilation of its key')
 
 
 def batch_setup(a, order, uid, counts):
