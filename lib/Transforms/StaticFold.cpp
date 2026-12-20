@@ -39672,11 +39672,40 @@ LogicalResult StaticFolder::clearMemories() {
 }
 #endif
 
+/// A read-write port as the read port and the write port it is: one address,
+/// clock and enable, the read in the cycles of mode 0 and the write in those
+/// of mode 1 (the memory's simulation model, SeqToSV's). The fold builds
+/// rows, lanes and buffers from read and write ports only.
+static void splitReadWritePorts(ModuleOp top) {
+  SmallVector<seq::FirMemReadWriteOp> ports;
+  top.walk([&](seq::FirMemReadWriteOp port) { ports.push_back(port); });
+  for (auto port : ports) {
+    ImplicitLocOpBuilder b(port.getLoc(), port);
+    Value mode = port.getMode();
+    Value one = hw::ConstantOp::create(b, b.getI1Type(), 1);
+    Value enable = port.getEnable();
+    Value readEnable = comb::XorOp::create(b, mode, one);
+    Value writeEnable = mode;
+    if (enable) {
+      readEnable = comb::AndOp::create(b, enable, readEnable);
+      writeEnable = comb::AndOp::create(b, enable, mode);
+    }
+    auto read = seq::FirMemReadOp::create(b, port.getMemory(), port.getAddress(),
+                                          port.getClk(), readEnable);
+    seq::FirMemWriteOp::create(b, port.getMemory(), port.getAddress(),
+                               port.getClk(), writeEnable, port.getWriteData(),
+                               port.getMask());
+    port.getReadData().replaceAllUsesWith(read.getData());
+    port.erase();
+  }
+}
+
 LogicalResult StaticFolder::run() {
   // announced-env: the endpoint's next tokens count the host cycle before
   // they are offered.
   if (announcedEnv)
     envRoundTrip -= 1;
+  splitReadWritePorts(top);
   if (failed(splitCsfReadyCones()))
     return failure();
   inlineNetlists();
