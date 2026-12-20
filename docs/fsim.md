@@ -75,6 +75,23 @@ machine with the same tools) is taken from it, not compiled again (`cpu_backend.
 [DIR]` reports on it, `fsim cache prune [DIR] [--max SIZE] [--unused DURATION] [--used-before EPOCH]` trims it.
 Machines of several CPUs share one only with a fixed target (`FOLDSIM_CPU_MARCH=x86-64-v3`).
 
+The same store keeps whole models. A build keeps its library, header and description under a digest
+of what the model is a function of: the options above that change it, every tool by content (the
+Foldsim scripts and binaries, `circt-verilog`, the backend's tools, the runtime), the C++ compiler, the
+target (`native`: the host's CPU features) and the environment's `FOLDSIM_*`/`FSIM_*` build knobs, with
+the sources. A later build of the same design in any directory takes the model from the store and runs
+none of the steps below. It is found two ways:
+- Before the preprocessor runs, by the sources as they are: each file, the files it includes (found
+  as the preprocessor finds them, the including file's directory first, conditional includes counted)
+  and the defines.
+- After it, by the sources as preprocessed. This is the only way when an include names a macro.
+
+A build in the same directory with nothing changed is up to date before the preprocessor, by the same
+digest. fsim's own objects (the engine, the adapter, the runtime, `--dpi` sources) are kept by their
+preprocessed source, compiler and flags: a design whose classes changed but whose instances and links
+did not reuses its engine. `FOLDSIM_CPU_CACHE_VERIFY=1` builds every model and object and checks the
+store's entry against it.
+
 `fsim info DIR` prints a built model's classes (instances, state size,
 batched or not, discovered or forced by the manifest), the lift units, and
 build times; `--cflags` and `--ldflags` print what a harness compiles and

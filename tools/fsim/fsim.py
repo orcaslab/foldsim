@@ -33,7 +33,9 @@ constants, each module a group of instances, discovery picks the classes
 among them; each class one module, whatever its number of instances),
 compiled by the CPU backend (foldsim_cpu.py: arcilator per class, batched
 SIMD classes where they pay), and the model class generated around the engine
-(fsim_ports.py). An unchanged build (same stamp) does nothing. pyslang is
+(fsim_ports.py). An unchanged build (same stamp) does nothing; with the class
+cache on (FOLDSIM_CPU_CACHE), a build of a design another build compiled takes
+its model from the cache (docs/fsim.md). pyslang is
 needed only for an overrides manifest's lift unit that promotes a parameter
 to a port (`port=`, foldsim-lift).
 
@@ -360,6 +362,208 @@ def tool_identity(paths):
     return out
 
 
+# ---------------------------------------------------------------- the model cache
+
+# A build with the class cache on (FOLDSIM_CPU_CACHE) also keeps its model there:
+# the library, the model's header and its description, under a digest of what the
+# model is a function of, so that a later build of the same design (another
+# directory, another checkout, a fresh CI runner with the cache restored) takes
+# it whole. Two names: the sources as they are (each file's content, and the
+# files they include, found as the preprocessor finds them), looked up before
+# the preprocessor runs; and the sources as preprocessed, looked up after it
+# (a source whose includes are not all known by name: an include of a macro).
+# With them: the options that change the model, the content digest of every
+# tool, the C++ compiler, the target (native: the host's CPU features) and the
+# build-time knobs of the environment.
+MODEL_FILES = ('libmodel.a', 'model.h', 'model.json')
+INCLUDE_RE = re.compile(rb'`include\s*(?:"([^"\n]+)"|<([^>\n]+)>|(`?\w+))')
+# Environment knobs that change no build: the run-time ones (read by the model
+# as FSIM_<X> or FOLDSIM_CPU_<X>), the cache's own, and the tools' paths (the
+# tools are in the key by content).
+RUNTIME_KNOBS = {'THREADS', 'PROFILE', 'STATS', 'PIN', 'CPUS', 'SKIP', 'SKIP_CALLS', 'SKIP_MAX_BYTES',
+                 'CALIBRATE', 'LAZY', 'ORDER', 'PARTITION', 'PARTITION_FRAC', 'PARTITION_TOL',
+                 'SNAP_MEMORIES', 'ACTIVITY', 'CACHE', 'CACHE_MAX', 'CACHE_VERIFY', 'CIRCT_BIN'}
+PATH_KNOBS = {'FOLDSIM_PATH', 'FOLDSIM_BIN', 'FOLDSIM_OPT'}
+
+
+def include_closure(files, incdirs):
+    """[(including file's name, spelling, included file)] of every `include of
+    the files, transitively, each resolved as the preprocessor does (the
+    including file's directory, then the include directories in order); None
+    if one names a macro or no file is found (the includes are then unknown).
+    An include under a conditional counts: the closure is a superset."""
+    out, seen, stack = [], set(), list(reversed(files))
+    while stack:
+        f = stack.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        try:
+            text = open(f, 'rb').read()
+        except OSError:
+            return None
+        found = []
+        for m in INCLUDE_RE.finditer(text):
+            if m.group(3) is not None:
+                return None
+            name = (m.group(1) or m.group(2)).decode(errors='replace')
+            for d in [os.path.dirname(f)] + incdirs:
+                c = os.path.join(d, name)
+                if os.path.isfile(c):
+                    out.append((os.path.basename(f), name, c))
+                    found.append(c)
+                    break
+            else:
+                return None
+        stack += reversed(found)
+    return out
+
+
+def content_digest(named):
+    """The digest of [(name, path)]: each name and its file's content."""
+    h = hashlib.sha256()
+    for n, p in named:
+        h.update(n.encode() + b'\0')
+        with open(p, 'rb') as f:
+            h.update(hashlib.sha256(f.read()).digest())
+    return h.hexdigest()
+
+
+def build_knobs():
+    """The environment's FOLDSIM_* and FSIM_* variables a build reads (all but
+    RUNTIME_KNOBS and PATH_KNOBS); a variable naming a file, with its digest."""
+    out = []
+    for k, v in sorted(os.environ.items()):
+        pre = next((x for x in ('FSIM_', 'FOLDSIM_CPU_', 'FOLDSIM_') if k.startswith(x)), None)
+        if pre is None or k in PATH_KNOBS or k[len(pre):] in RUNTIME_KNOBS:
+            continue
+        out.append((k, v, content_digest([('', v)]) if os.path.isfile(v) else ''))
+    return out
+
+
+def open_store():
+    """The class cache's store (FOLDSIM_CPU_CACHE), or None."""
+    root = os.environ.get('FOLDSIM_CPU_CACHE', '')
+    if not root:
+        return None
+    sys.path.insert(0, foldsim_bin())
+    import foldsim_cpu_cache as fcc
+    return fcc.ClassCache(root, fcc.parse_size(os.environ.get('FOLDSIM_CPU_CACHE_MAX') or '5G'), None, '', '',
+                          verify=os.environ.get('FOLDSIM_CPU_CACHE_VERIFY', '0') not in ('', '0'))
+
+
+def cxx_identity(store, cxx):
+    """A C++ compiler's content digest and version line."""
+    exe = shutil.which(cxx[0]) or cxx[0]
+    try:
+        v = subprocess.run(cxx + ['--version'], capture_output=True, text=True).stdout.splitlines()[:1]
+    except OSError:
+        v = []
+    return [store.tool_digest(exe) if store else exe] + cxx[1:] + v
+
+
+def batch_cxx_identity(store):
+    """The batched backend's C++ compiler (foldsim_cpu_kernels.cxx()), as cxx_identity."""
+    sys.path.insert(0, foldsim_bin())
+    try:
+        import foldsim_cpu_kernels
+        return cxx_identity(store, [foldsim_cpu_kernels.cxx()])
+    except Exception:   # no compiler: the backend batches nothing, and that is the model
+        return ['none']
+
+
+def target_identity(march):
+    if march != 'native':
+        return march
+    sys.path.insert(0, foldsim_bin())
+    import foldsim_cpu_cache as fcc
+    return 'native:' + hashlib.sha256(fcc.host_features().encode()).hexdigest()[:16]
+
+
+def restore_model(store, key, out, top, inc_dir, what, t_start):
+    """The model of entry `key` into out (its header as <top>_model.h, its
+    description as fsim.json with this directory's paths): its description,
+    or None on a miss."""
+    stage = os.path.join(out, 'work', 'cached')
+    if os.path.isdir(stage):
+        shutil.rmtree(stage)
+    os.makedirs(stage)
+    try:
+        if store.fetch(key, stage, 0, {}) is None:
+            return None
+        info = json.load(open(os.path.join(stage, 'model.json')))
+        lib = os.path.join(out, 'libmodel.a')
+        os.replace(os.path.join(stage, 'libmodel.a'), lib)
+        os.replace(os.path.join(stage, 'model.h'), os.path.join(out, f'{top}_model.h'))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    info.update(cflags=[f'-I{out}', f'-I{inc_dir}'], ldflags=[lib, '-pthread'], cache=what,
+                times_s={'total': round(time.time() - t_start, 2)})
+    return info
+
+
+def store_model(store, key, out, info, seconds):
+    """This build's model as entry key (in verify mode: checked against it)."""
+    stage = os.path.join(out, 'work', 'cached')
+    if os.path.isdir(stage):
+        shutil.rmtree(stage)
+    os.makedirs(stage)
+    try:
+        shutil.copyfile(os.path.join(out, 'libmodel.a'), os.path.join(stage, 'libmodel.a'))
+        shutil.copyfile(os.path.join(out, info['header']), os.path.join(stage, 'model.h'))
+        portable = {k: v for k, v in info.items()
+                    if k not in ('stamp', 'raw_stamp', 'cflags', 'ldflags', 'times_s', 'inputs', 'manifest', 'cache')}
+        open(os.path.join(stage, 'model.json'), 'w').write(json.dumps(portable, indent=1, sort_keys=True) + '\n')
+        store.store(key, stage, 0, {}, MODEL_FILES, seconds, kind='model', name=info['top'])
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def cached_compile(store, base, src, obj, cxx_id):
+    """Compiles src to obj (the command base + [-c src -o obj]) unless the
+    store has the object of the same preprocessed source, compiler and flags
+    (the flags but -I: the preprocessed text is what they found): (command,
+    returncode, output, taken from the store)."""
+    cmd = base + ['-c', src, '-o', obj]
+    key = None
+    if store:
+        pre = subprocess.run(base + ['-E', '-P', src], capture_output=True)
+        if pre.returncode == 0:
+            flags = [f for f in base[1:] if not f.startswith('-I')]
+            key = 'X' + hashlib.sha256(json.dumps([cxx_id, flags]).encode() + b'\0' + pre.stdout).hexdigest()
+            d = os.path.dirname(obj)
+            n = os.path.basename(obj)
+            stage = os.path.join(d, f'.{n}.cached')
+            os.makedirs(stage, exist_ok=True)
+            try:
+                if not store.verify and store.fetch(key, stage, 0, {}) is not None:
+                    os.replace(os.path.join(stage, 'obj.o'), obj)
+                    return cmd, 0, '', True
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+    t = time.time()
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if key and p.returncode == 0:
+        stage = os.path.join(os.path.dirname(obj), f'.{os.path.basename(obj)}.store')
+        os.makedirs(stage, exist_ok=True)
+        try:
+            shutil.copyfile(obj, os.path.join(stage, 'obj.o'))
+            store.store(key, stage, 0, {}, ('obj.o',), time.time() - t, kind='object', name=os.path.basename(src))
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    return cmd, p.returncode, p.stdout + p.stderr, False
+
+
+def finish_restored(info, jpath, raw_stamp, stamp, out):
+    """A model taken from the cache: its fsim.json, and the build's report."""
+    info.update(raw_stamp=raw_stamp, stamp=stamp)
+    open(jpath + '.tmp', 'w').write(json.dumps(info, indent=1) + '\n')
+    os.replace(jpath + '.tmp', jpath)
+    print(f'fsim: {info["top"]}: {len(info["classes"])} classes, {info["instances"]} instances, '
+          f'{sum(1 for c in info["classes"].values() if c["batched"])} batched; the model from the cache '
+          f'(by its {"preprocessed " if info["cache"] == "preprocessed" else ""}sources) in {info["times_s"]["total"]:.1f} s ({out})', flush=True)
+
+
 # ---------------------------------------------------------------- build
 
 def build(a):
@@ -391,26 +595,71 @@ def build(a):
     # FIRRTL (Chisel's output): one circuit, lowered by firtool in the
     # extraction (foldsim --format firrtl); nothing to preprocess.
     fmt = source_format(a.format, srcs)
-    t = time.time()
-    if fmt == 'firrtl':
-        copies = [f for (f, _) in srcs.resolve()]
-        if len(copies) != 1 or srcs.defines or srcs.incdirs:
-            sys.exit('fsim: --format firrtl: one FIRRTL circuit, no defines or include directories')
-    else:
-        copies = preprocess(a, srcs, work, log)
-    lap('preprocess', t)
+    files = srcs.resolve()
+    if fmt == 'firrtl' and (len(files) != 1 or srcs.defines or srcs.incdirs):
+        sys.exit('fsim: --format firrtl: one FIRRTL circuit, no defines or include directories')
 
-    # The stamp: what the model is a function of. The sources as preprocessed
-    # (every include and define resolved), the overrides, the options that
-    # change the model and the tools.
+    # What the model is a function of besides its sources: the overrides, the
+    # options that change the model and the tools (every script of the
+    # Foldsim installation, its binaries, the backend's tools, the runtime).
     cpu_circt = a.cpu_circt_bin or ''
-    tools = [os.path.join(fb, x) for x in ('foldsim', 'foldsim-opt', 'foldsim_discover.py', 'foldsim_cpu.py',
-                                           'foldsim_cpu_kernels.py', 'foldsim_cpu_cache.py')] + \
+    backend_bin = cpu_circt or os.environ.get('FOLDSIM_CPU_CIRCT_BIN', '') or \
+        os.path.normpath(os.path.join(fb, '..', 'libexec', 'foldsim_cpu'))
+    tools = [os.path.join(fb, x) for x in ('foldsim', 'foldsim-opt')] + \
+            sorted(os.path.join(fb, x) for x in os.listdir(fb) if x.endswith('.py')) + \
             ([os.path.join(fb, 'foldsim-lift')] if lift_plan(man.get('lift', []), [])[0] else []) + \
             [os.path.join(HERE, x) for x in ('fsim', 'fsim.py', 'fsim_ports.py') if os.path.exists(os.path.join(HERE, x))] + \
             [os.path.join(inc_dir, 'fsim_model.h'), os.path.join(src_dir, 'fsim_runtime.cpp'),
              tool(a.circt_bin, 'firtool' if fmt == 'firrtl' else 'circt-verilog')] + \
-            ([os.path.join(cpu_circt, x) for x in ('circt-opt', 'arcilator', 'opt', 'llc')] if cpu_circt else [])
+            [os.path.join(backend_bin, x) for x in ('circt-opt', 'arcilator', 'opt', 'llc')
+             if os.path.exists(os.path.join(backend_bin, x))]
+    options = {'format': FORMAT, 'language': fmt, 'top': a.top, 'manifest': man, 'discover': discover,
+               'limits': limits, 'dpi': content_digest([(os.path.basename(x), os.path.abspath(x)) for x in a.dpi]),
+               'cflags': a.cflags, 'opt': a.opt, 'batch_min': a.batch_min, 'activity': a.activity}
+    cxx = shlex.split(a.cxx)
+
+    # The sources as they are: each file and the files it includes (None if
+    # an include is not known by name), with the defines.
+    incs = srcs.incdirs + srcs.libdirs
+    closure = [] if fmt == 'firrtl' else include_closure([f for f, _ in files], incs)
+    raw = None if closure is None else \
+        content_digest([(n, f) for f, n in files] + [(f'{i}|{n}', f) for i, n, f in closure]) + \
+        json.dumps(srcs.defines)
+    jpath = os.path.join(out, 'fsim.json')
+    lib = os.path.join(out, 'libmodel.a')
+    try:
+        old = json.load(open(jpath)) if not a.force and os.path.exists(lib) else {}
+    except (OSError, ValueError):
+        old = {}
+    local = json.dumps([options, a.march, a.cxx, cpu_circt, tool_identity(tools)], sort_keys=True)
+    raw_stamp = hashlib.sha256((local + raw).encode()).hexdigest() if raw else ''
+    if raw_stamp and old.get('raw_stamp') == raw_stamp:
+        print(f'fsim: {a.top}: up to date ({out})', flush=True)
+        return
+
+    # The model cache (the class cache's store): the model of these sources,
+    # by their digest as they are, then (after the preprocessor) as preprocessed.
+    store = open_store()
+    rkey = None
+    if store:
+        mbase = json.dumps({'options': options, 'tools': [store.tool_digest(x) for x in tools],
+                            'cxx': cxx_identity(store, cxx), 'batch_cxx': batch_cxx_identity(store),
+                            'target': target_identity(a.march), 'knobs': build_knobs()}, sort_keys=True)
+        model_key = lambda tag, digest: tag + hashlib.sha256((mbase + '\0' + digest).encode()).hexdigest()
+        rkey = model_key('R', raw) if raw else None
+        hit = store.resolve_alias(rkey, {}) if rkey and not store.verify else None
+        info = restore_model(store, hit[0], out, a.top, inc_dir, 'sources', t_start) if hit else None
+        if info:
+            return finish_restored(info, jpath, raw_stamp, '', out)
+
+    t = time.time()
+    if fmt == 'firrtl':
+        copies = [f for (f, _) in files]
+    else:
+        copies = preprocess(a, srcs, work, log)
+    lap('preprocess', t)
+
+    # The stamp: the sources as preprocessed (every include and define resolved).
     stamp_in = {'format': FORMAT, 'language': fmt, 'top': a.top, 'sources': file_digest(copies),
                 'manifest': man, 'discover': discover, 'limits': limits, 'dpi': [os.path.abspath(x) for x in a.dpi],
                 'dpi_digest': file_digest([os.path.abspath(x) for x in a.dpi]) if a.dpi else '',
@@ -418,16 +667,17 @@ def build(a):
                 'activity': a.activity,
                 'cpu_circt_bin': cpu_circt, 'tools': tool_identity(tools)}
     stamp = hashlib.sha256(json.dumps(stamp_in, sort_keys=True).encode()).hexdigest()
-    jpath = os.path.join(out, 'fsim.json')
-    lib = os.path.join(out, 'libmodel.a')
-    if not a.force and os.path.exists(jpath) and os.path.exists(lib):
-        try:
-            old = json.load(open(jpath))
-        except ValueError:
-            old = {}
-        if old.get('stamp') == stamp:
-            print(f'fsim: {a.top}: up to date ({out})', flush=True)
-            return
+    if old.get('stamp') == stamp:
+        print(f'fsim: {a.top}: up to date ({out})', flush=True)
+        return
+    pkey = None
+    if store:
+        pkey = model_key('M', content_digest([(os.path.basename(c), c) for c in copies]))
+        info = restore_model(store, pkey, out, a.top, inc_dir, 'preprocessed', t_start) if not store.verify else None
+        if info:
+            if rkey:
+                store.alias(rkey, pkey, {})
+            return finish_restored(info, jpath, raw_stamp, stamp, out)
 
     srcs_f = os.path.join(work, 'srcs.f')
     # The classes: those discovery finds on the imported design
@@ -511,7 +761,7 @@ def build(a):
     if os.path.isdir(obj):
         shutil.rmtree(obj)
     os.makedirs(obj)
-    cxx = shlex.split(a.cxx)
+    cxx_id = cxx_identity(store, cxx) if store else None
     # The engine and the adapter run every cycle: the same optimization level and target as the
     # model's own code (--opt, --march).
     base = cxx + ['-std=c++17', a.opt or '-O2', '-fPIC', '-pthread', '-DNDEBUG', f'-I{out}', f'-I{work}', f'-I{cpu}',
@@ -523,12 +773,10 @@ def build(a):
 
     def cc(j):
         src, o, extra = j
-        cmd = base + extra + ['-c', src, '-o', os.path.join(obj, o)]
-        p = subprocess.run(cmd, capture_output=True, text=True)
-        return cmd, p.returncode, p.stdout + p.stderr
+        return cached_compile(store, base + extra, src, os.path.join(obj, o), cxx_id)
     with cf.ThreadPoolExecutor(a.jobs) as ex:
-        for cmd, rc, txt in ex.map(cc, jobs):
-            log.write(f'$ {" ".join(shlex.quote(c) for c in cmd)}\n{txt}')
+        for cmd, rc, txt, kept in ex.map(cc, jobs):
+            log.write(f'$ {" ".join(shlex.quote(c) for c in cmd)}{"  (object from the cache)" if kept else ""}\n{txt}')
             if rc:
                 log.flush()
                 sys.exit(f'fsim: {os.path.basename(cmd[-3])} did not compile; see {log.name}')
@@ -566,10 +814,18 @@ def build(a):
                       'units': lift_units,
                       'forced': [c for c in classes if c not in disc.get('classes', [])]},
         'sources': len(copies), 'times_s': dict(times, total=round(time.time() - t_start, 2)),
-        'inputs': stamp_in,
+        'inputs': stamp_in, 'raw_stamp': raw_stamp,
     }
     open(jpath + '.tmp', 'w').write(json.dumps(info, indent=1) + '\n')
     os.replace(jpath + '.tmp', jpath)
+    if store:
+        store_model(store, pkey, out, info, time.time() - t_start)
+        if rkey:
+            store.alias(rkey, pkey, {})
+        store.evict()
+        if store.mismatches:
+            sys.exit('fsim: the model cache\'s entries differ from this build (FOLDSIM_CPU_CACHE_VERIFY):\n' +
+                     '\n'.join(store.mismatches))
     print(f'fsim: {a.top}: {len(eng["modules"])} classes, {eng["instances"]} instances, '
           f'{sum(1 for c in info["classes"].values() if c["batched"])} batched; built in '
           f'{info["times_s"]["total"]:.1f} s ({out})', flush=True)

@@ -264,6 +264,8 @@ def host_features():
 
 class ClassCache:
     def __init__(self, root, cap, tool, opt, march, foldsim_opt='foldsim-opt', verify=False, options=None):
+        """tool None: the store alone (entries, aliases, tool digests), for
+        entries whose keys a caller makes itself (fsim's models and objects)."""
         self.root = os.path.abspath(root)
         self.cap = cap
         self.verify = verify
@@ -275,6 +277,11 @@ class ClassCache:
         self._digests = {}
         for d in ('o', 'a', 't', 'tmp'):
             os.makedirs(os.path.join(self.root, d), exist_ok=True)
+        self.objcopy = shutil.which('llvm-objcopy') or shutil.which('objcopy') or 'objcopy'
+        self.nm = shutil.which('llvm-nm') or shutil.which('nm') or 'nm'
+        if tool is None:
+            self.llc, self.target, self.base = 'llc', march, None
+            return
         tools = {t: tool(t) for t in ('circt-opt', 'arcilator', 'opt', 'llc')}
         tools['foldsim-opt'] = foldsim_opt
         self.llc = tools['llc']
@@ -283,8 +290,6 @@ class ClassCache:
         self.base = json.dumps({'version': VERSION, 'tools': {t: self.tool_digest(p) for t, p in tools.items()},
                                 'opt': opt, 'target': self.target, 'options': options or {},
                                 'backend': file_sha(os.path.join(here, 'foldsim_cpu.py'))}, sort_keys=True)
-        self.objcopy = shutil.which('llvm-objcopy') or shutil.which('objcopy') or 'objcopy'
-        self.nm = shutil.which('llvm-nm') or shutil.which('nm') or 'nm'
 
     # -- identities -------------------------------------------------------------
     def tool_digest(self, path):
@@ -659,8 +664,9 @@ def prune(root, max_bytes=None, unused_for=None, used_before=None, target=1.0, a
 def stats(root):
     entries = scan(root)
     now = time.time()
-    units = [x for x in entries if not os.path.basename(x[2]).startswith('b')]
-    batch = [x for x in entries if os.path.basename(x[2]).startswith('b')]
+    kind = lambda x: x[3].get('kind', 'batch' if os.path.basename(x[2]).startswith('b') else 'class')
+    units = [x for x in entries if kind(x) == 'class']
+    batch = [x for x in entries if kind(x) == 'batch']
     n_alias = 0
     abase = os.path.join(root, 'a')
     for sub in os.listdir(abase) if os.path.isdir(abase) else ():
@@ -668,6 +674,8 @@ def stats(root):
     return {'root': os.path.abspath(root), 'entries': len(entries), 'bytes': sum(x[1] for x in entries),
             'classes': len(units), 'batched': sum(1 for x in batch if not x[3].get('declined')),
             'declined': sum(1 for x in batch if x[3].get('declined')), 'aliases': n_alias,
+            'models': sum(1 for x in entries if kind(x) == 'model'),
+            'objects': sum(1 for x in entries if kind(x) == 'object'),
             'compile_s': round(sum(x[3].get('seconds', 0.0) for x in entries), 1),
             'used_last_hour': sum(1 for x in entries if now - x[0] < 3600),
             'oldest_use_days': round((now - min(x[0] for x in entries)) / 86400, 2) if entries else 0.0,
@@ -709,7 +717,9 @@ def cli(argv, prog='foldsim_cpu_cache.py'):
             print(json.dumps(st, indent=1))
         else:
             print(f'{st["root"]}: {st["entries"]} entries, {human(st["bytes"])} ({st["classes"]} classes, '
-                  f'{st["batched"]} batched objects, {st["declined"]} declines); {st["aliases"]} aliases; '
+                  f'{st["batched"]} batched objects, {st["declined"]} declines'
+                  + (f', {st["models"]} models, {st["objects"]} objects' if st['models'] or st['objects'] else '')
+                  + f'); {st["aliases"]} aliases; '
                   f'{st["compile_s"]} s of compilation; {st["used_last_hour"]} used in the last hour, '
                   f'the oldest last used {st["oldest_use_days"]} days ago; {st["tools"]} tool digests')
         return
