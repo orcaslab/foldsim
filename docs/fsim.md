@@ -399,6 +399,10 @@ written in a macro, an assert without an action, and initial procedures (a
 print in two instances of one module, a parameter check that holds and one
 that fails), in a class of two instances and in the top; the outputs match
 but for the scope, and a failed assertion ends both runs with status 1.
+`test/Driver/sim-checks-initial.test` checks the import's evaluation of
+initial parameter checks (arithmetic, `$clog2`, `**`, a string compare, a
+conditional): which fire, with which argument values, per instance in the
+hierarchy's preorder, and that a branch on a design value is left out.
 
 `test/Driver/fsim-discover.test` builds a design with no class named
 (`Inputs/discover`): labels merged by the import (one class of four), two

@@ -1,0 +1,22 @@
+# foldsim-sim-checks on initial procedures (fsim): the branches decided by
+# constants (parameter checks: arithmetic, $clog2, **, a string compare, a
+# conditional), the records that fire with their arguments' values, once per
+# instance (its path), in the hierarchy's preorder (Inputs/sim_checks); a
+# branch on the design's value is not decided (counted per module).
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/sim_checks
+# RUN: circt-verilog --ir-moore --top=Top -g --mlir-print-debuginfo initial.sv -o %t/top.moore 2> /dev/null
+# RUN: foldsim-opt %t/top.moore --pass-pipeline='builtin.module(foldsim-sim-checks{report=%t/report.json})' -o /dev/null
+# RUN: python3 -c "import json; r = json.load(open('%t/report.json')); [print(x['scope'], x['task'], x['line'], ''.join(p.get('lit', '<%%d>' %% p.get('arg', -1)) for p in x['pieces']).strip(), x['words']) for x in r['initial']]; print(r['dropped'])" | FileCheck %s
+# CHECK: Top.a error 10 bad_name <0> ['4']
+# CHECK-NEXT: Top.a error 11 bad_div <0> ['10']
+# CHECK-NEXT: Top.a assert 12 []
+# CHECK-NEXT: Top.a display 13 leaf <0> ['4']
+# CHECK-NEXT: Top.b error 10 bad_name <0> ['8']
+# CHECK-NEXT: Top.b error 11 bad_div <0> ['10']
+# CHECK-NEXT: Top.b assert 12 []
+# CHECK-NEXT: Top.b display 13 leaf <0> ['8']
+# CHECK-NEXT: Top.c error 10 bad_name <0> ['4']
+# CHECK-NEXT: Top.c error 11 bad_div <0> ['10']
+# CHECK-NEXT: Top.c assert 12 []
+# CHECK-NEXT: Top.c display 13 leaf <0> ['4']
+# CHECK-NEXT: {'display (initial, not decided by constants)': 2}

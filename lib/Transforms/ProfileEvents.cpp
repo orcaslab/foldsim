@@ -514,6 +514,40 @@ std::optional<APInt> constValue(Value v, unsigned depth = 0) {
   }
   if (auto c = dyn_cast<hw::ConstantOp>(op))
     return c.getValue();
+  if (auto cond = dyn_cast<moore::ConditionalOp>(op)) {
+    // (A constant condition: the value its region yields.)
+    auto c = constValue(cond.getCondition(), depth + 1);
+    if (!c)
+      return std::nullopt;
+    Region &r = c->isZero() ? cond.getFalseRegion() : cond.getTrueRegion();
+    auto y = dyn_cast<moore::YieldOp>(r.front().getTerminator());
+    if (!y || y->getNumOperands() != 1)
+      return std::nullopt;
+    return constValue(y->getOperand(0), depth + 1);
+  }
+  if (auto cmp = dyn_cast<moore::StringCmpOp>(op)) {
+    // (Two constant strings: string parameters compared.)
+    auto text = [](Value s) -> std::optional<std::string> {
+      if (auto conv = s.getDefiningOp<moore::IntToStringOp>())
+        if (auto cs = conv->getOperand(0).getDefiningOp<moore::ConstantStringOp>())
+          return cs.getValue().str();
+      return std::nullopt;
+    };
+    auto a = text(cmp.getLhs()), b = text(cmp.getRhs());
+    if (!a || !b)
+      return std::nullopt;
+    int c = a->compare(*b);
+    bool r = false;
+    switch (cmp.getPredicate()) {
+    case moore::StringCmpPredicate::eq: r = c == 0; break;
+    case moore::StringCmpPredicate::ne: r = c != 0; break;
+    case moore::StringCmpPredicate::lt: r = c < 0; break;
+    case moore::StringCmpPredicate::le: r = c <= 0; break;
+    case moore::StringCmpPredicate::gt: r = c > 0; break;
+    case moore::StringCmpPredicate::ge: r = c >= 0; break;
+    }
+    return APInt(width, r ? 1 : 0);
+  }
   SmallVector<APInt> in;
   for (Value o : op->getOperands()) {
     auto x = constValue(o, depth + 1);
@@ -542,6 +576,8 @@ std::optional<APInt> constValue(Value v, unsigned depth = 0) {
       return bit(a.isAllOnes());
     if (n == "reduce_xor")
       return bit(a.popcount() & 1);
+    if (n == "builtin.clog2")
+      return APInt(width, a.isZero() ? 0 : (a - 1).getActiveBits());
     if (auto e = dyn_cast<moore::ExtractOp>(op)) {
       unsigned lo = e.getLowBit();
       if (lo + width > a.getBitWidth())
@@ -582,6 +618,21 @@ std::optional<APInt> constValue(Value v, unsigned depth = 0) {
   if (n == "add") return a + b;
   if (n == "sub") return a - b;
   if (n == "mul") return a * b;
+  // (A zero divisor gives X: not a constant.)
+  if ((n == "divu" || n == "divs" || n == "modu" || n == "mods") && b.isZero())
+    return std::nullopt;
+  if (n == "divu") return a.udiv(b);
+  if (n == "divs") return a.sdiv(b);
+  if (n == "modu") return a.urem(b);
+  if (n == "mods") return a.srem(b);
+  if (n == "powu") {
+    if (b.getActiveBits() > 32)
+      return std::nullopt;
+    APInt r(width, 1);
+    for (uint64_t i = 0, e = b.getZExtValue(); i < e && !r.isZero(); ++i)
+      r *= a;
+    return r;
+  }
   auto amount = [&]() { return b.getActiveBits() > 32 ? width : std::min<uint64_t>(b.getZExtValue(), width); };
   if (n == "shl") return a.shl(amount());
   if (n == "shr") return a.lshr(amount());
