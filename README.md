@@ -18,7 +18,10 @@ pipeline stages (`stage-levels-mapped`) and prices a class's area
 
 **Versions.** CIRCT: [orcaslab/circt](https://github.com/orcaslab/circt)
 `main` (`a1a895f7e`), which carries the CIRCT changes foldsim needs on top of
-llvm/circt. Beacon: the commit of the `third_party/beacon` submodule.
+llvm/circt, plus its branch `feature/fsim-ci` (`745c4853d`) for the CPU
+backend and `fsim`: arcilator's memory-write flags, register-array inference
+and mux-to-control-flow, and the fixes the CPU backend depends on. Beacon: the
+commit of the `third_party/beacon` submodule.
 
 **Related repositories:** [orcaslab/circt](https://github.com/orcaslab/circt),
 [orcaslab/beacon](https://github.com/orcaslab/beacon),
