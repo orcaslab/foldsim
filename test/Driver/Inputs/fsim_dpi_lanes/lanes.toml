@@ -1,0 +1,4 @@
+# Lanes as the only class (discovery off).
+[classes]
+modules = ["Lanes"]
+discover = false

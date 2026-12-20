@@ -1,0 +1,26 @@
+# A class (Lanes) whose ports are packed arrays of two 64-bit lanes, each lane
+# a slice read by a DPI call in one of two processes (Inputs/fsim_dpi_lanes).
+# The backend reads a unit's IR by value name, and the printer numbers sibling
+# regions alike unless asked for unique names: then a slice of c in the first
+# process and a concatenation in the second share a name, c looks unused but
+# by outputs nobody reads, and its link is dropped (the calls read zeros).
+# The units are printed with unique names, and a unit that defines a name
+# twice is refused. The model matches Verilator's.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/fsim_dpi_lanes
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module Top -Mdir %t/vl top.sv %S/Inputs/fsim_dpi_lanes/tb.cpp %S/Inputs/fsim_dpi_lanes/dpi.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: %foldsim_tools/fsim build --top Top -f top.f --manifest lanes.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: FileCheck %s --check-prefix=LINKS --input-file %t/fs/work/build.log
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/fsim_dpi_lanes/tb.cpp %S/Inputs/fsim_dpi_lanes/dpi.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: %t/tb_fs > %t/fs.out
+# RUN: diff %t/vl.out %t/fs.out
+# RUN: FileCheck %s --check-prefix=OUT --input-file %t/fs.out
+# RUN: not python3 -c "import sys; sys.path.insert(0, '%foldsim_tools'); import foldsim_cpu as f; f.comb_deps('Lanes', open('sibling_regions.mlir').read(), 'clk')" 2>&1 | FileCheck %s --check-prefix=TWICE
+# BUILD: fsim: Top: 3 classes, 3 instances
+# LINKS: foldsim-cpu: 16 links (0 into unused inputs dropped)
+# LINKS: foldsim-cpu: 9 links after forwarding through wires
+# OUT: 39 p
+# TWICE: ValueError: Lanes: value %4 defined twice in its pre.mlir (the unit must be printed with unique value names, --mlir-print-unique-ssa-ids)

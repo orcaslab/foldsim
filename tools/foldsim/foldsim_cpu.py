@@ -432,7 +432,8 @@ def comb_deps(name, text, clock):
     least significant in runs (first bit, bits, atoms), each run's atoms the
     pieces of inputs (input, first bit, bits) a path reaches those bits from;
     the outputs that are an input as it is ('ident': output -> input); the
-    inputs only such outputs use ('wire_only').
+    inputs only such outputs use ('wire_only'). Its value names must be
+    unique (check_unique_defs).
 
     Conservative: a value depends on every value its op names (for an op with
     regions, every value named inside them); registers, memories of read
@@ -449,6 +450,7 @@ def comb_deps(name, text, clock):
     if len(mods) != 1:
         raise ValueError(f'{name}: {len(mods)} modules in its pre.mlir')
     mod = next(iter(mods.values()))
+    check_unique_defs(name, mod.body)
     ins = [(n, ssa) for (d, n, ssa, ty) in mod.ports if d == 'in' and not is_clock(ty)]
     outs = [n for (d, n, ssa, ty) in mod.ports if d == 'out']
     out_w = [(int(m.group(1)) if m else None) for m in
@@ -707,6 +709,24 @@ SSA = r'%[\w$.\-]+'
 SSA_RE = re.compile(SSA)
 DEF_RE = re.compile(r'^\s*(' + SSA + r') = ')
 INT_TY_RE = re.compile(r'^i(\d+)$')
+# A unit's IR is read as text by value name, so it is printed with names unique
+# across regions (the printer numbers sibling regions alike by default).
+UNIQUE_SSA = '--mlir-print-unique-ssa-ids'
+RESULTS_RE = re.compile(r'^\s*(' + SSA + r')(?::\d+)? = ')
+
+
+def check_unique_defs(name, body):
+    """Refuse (ValueError) a unit whose IR defines a value name twice: a
+    reading by name would take one definition for the other (a use of the
+    first, in one region, for a use of the second, in a sibling one)."""
+    seen = set()
+    for line in body:
+        m = RESULTS_RE.match(line)
+        if m:
+            if m.group(1) in seen:
+                raise ValueError(f'{name}: value {m.group(1)} defined twice in its pre.mlir (the unit must be '
+                                 f'printed with unique value names, {UNIQUE_SSA})')
+            seen.add(m.group(1))
 CONST_RE = re.compile(r'^hw\.constant (-?\d+|true|false)(?: : i(\d+))?$')
 EXTRACT_RE = re.compile(r'^comb\.extract (' + SSA + r') from (\d+) : \(i(\d+)\) -> i(\d+)$')
 CONCAT_RE = re.compile(r'^comb\.concat ((?:' + SSA + r')(?:, ' + SSA + r')*) : ((?:i\d+)(?:, i\d+)*)$')
@@ -1277,10 +1297,13 @@ def main():
             # whole values and refuses such a cycle as a combinational loop.
             steps = [[tool('circt-opt'), mp, '--pass-pipeline=builtin.module(hw-aggregate-ports-to-int,'
                       'hw.module(hw-aggregate-to-comb),canonicalize,cse)', '-o', f'{d}/pre0.mlir'],
-                     # (the memory-write flag: not on the top, whose ports are the environment's)
+                     # (the memory-write flag: not on the top, whose ports are the environment's).
+                     # pre.mlir is read as text (comb_deps, rewire_pieces, the batched backend), by
+                     # value name: printed with names unique across regions, as sibling regions (two
+                     # processes) are otherwise numbered alike
                      [a.foldsim_opt, f'{d}/pre0.mlir', '--pass-pipeline=builtin.module('
                       'hw.module(foldsim-split-false-loops' + (',foldsim-mem-write-flag' if flag else '') +
-                      '),canonicalize,cse)', '-o', f'{d}/pre.mlir'],
+                      '),canonicalize,cse)', UNIQUE_SSA, '-o', f'{d}/pre.mlir'],
                      'erase-unions',
                      'reg-arrays',
                      # --observe-memories: each memory named in the state file, where the host finds it
@@ -1311,7 +1334,7 @@ def main():
                         pre = os.path.join(d, 'pre.mlir')
                         p = subprocess.run([tool('circt-opt'), pre, '--pass-pipeline=builtin.module('
                                             f'arc-infer-register-arrays{{min-rows={a.reg_arrays}}},cse,canonicalize)',
-                                            '-o', f'{pre}.ra'], capture_output=True, text=True)
+                                            UNIQUE_SSA, '-o', f'{pre}.ra'], capture_output=True, text=True)
                         if p.returncode:
                             return n, 'circt-opt: ' + p.stderr.strip()[:2000], time.time() - t
                         if 'register_names = [' in open(f'{pre}.ra').read():
