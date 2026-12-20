@@ -1,0 +1,3 @@
+# fsim.test's overrides: Stage as a class (four instances: one compiled copy).
+[classes]
+modules = ["Stage"]

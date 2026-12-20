@@ -1,0 +1,7 @@
+# fsim-lift-units.test: a lift unit with no port= promotion (nothing to lift:
+# no pyslang), and a class named after its wrapper (the definition Stage).
+[classes]
+modules = ["Stage__lift"]
+discover = false
+[lift]
+units = ["Stage"]

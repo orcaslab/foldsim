@@ -1,0 +1,3 @@
+# fsim-firrtl.test: Stage (and StageB, the same logic FIRRTL dedup merges into it) a class
+[classes]
+modules = ["Stage"]

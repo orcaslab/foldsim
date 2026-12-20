@@ -1,0 +1,37 @@
+# fsim end to end: the same harness (tb.cpp) drives Verilator's model and the
+# model fsim builds, and every output is equal after every evaluation: after
+# the falling edge, after inputs changed with no clock change, and after the
+# rising edge. Top has unpacked-array ports in both directions ([4], [3:0],
+# [0:2]), a 70-bit port, Mealy outputs fed back into inputs in the same cycle,
+# a combinational DPI call, and a class of four instances (overrides.toml)
+# chained in one cycle. The engine on one thread, on three, and with Stage
+# batched (FOLDSIM_CPU_BATCH_FORCE: the kernels backend kept regardless of
+# its timing) on two. A second build with nothing changed is up to date.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/fsim
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module Top -Mdir %t/vl top.sv %S/Inputs/fsim/tb.cpp %S/Inputs/fsim/dpi.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: %foldsim_tools/fsim build --top Top -f top.f --manifest overrides.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/fsim/tb.cpp %S/Inputs/fsim/dpi.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: env FSIM_THREADS=1 %t/tb_fs > %t/fs1.out
+# RUN: diff %t/vl.out %t/fs1.out
+# RUN: env FSIM_THREADS=3 %t/tb_fs > %t/fs3.out
+# RUN: diff %t/vl.out %t/fs3.out
+# RUN: %foldsim_tools/fsim build --top Top -f top.f --manifest overrides.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=AGAIN
+# RUN: %foldsim_tools/fsim info %t/fs | FileCheck %s --check-prefix=INFO
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 %foldsim_tools/fsim build --top Top -f top.f --manifest overrides.toml --out %t/fsb --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fsb | FileCheck %s --check-prefix=BATCHED
+# RUN: %foldsim_tools/fsim info %t/fsb --cflags > %t/fsb.cflags
+# RUN: %foldsim_tools/fsim info %t/fsb --ldflags > %t/fsb.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fsb.cflags %S/Inputs/fsim/tb.cpp %S/Inputs/fsim/dpi.cpp @%t/fsb.ldflags -o %t/tb_fsb
+# RUN: env FSIM_THREADS=2 %t/tb_fsb > %t/fsb.out
+# RUN: diff %t/vl.out %t/fsb.out
+# RUN: FileCheck %s --check-prefix=OUT --input-file %t/fs1.out
+# BUILD: fsim: Top: 3 classes, 6 instances
+# AGAIN: fsim: Top: up to date
+# INFO: Stage 4 {{[0-9]+}} no
+# BATCHED: Stage 4 {{[0-9]+}} yes
+# OUT: 0 fall q
+# OUT: 199 rise q

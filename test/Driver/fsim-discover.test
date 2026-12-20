@@ -1,0 +1,59 @@
+# fsim with no class named: discovery (foldsim --discover) picks the classes
+# from the imported design, whose modules hw-dedup merged, and the model
+# matches Verilator's after every evaluation. The design (Inputs/discover):
+# Bank x4 whose INSTANCE_ID and BANK_ID only reach messages (one module: one
+# class), Unit in two parameter sets (two modules, two classes), Stage with
+# interface ports (flattened to plain ports by the import: no lift) nested in
+# Pair x2 (a class holding a class), Big alone (split off), and Offset whose
+# OFFSET is also in a message but adds to the data (two modules of one
+# instance each, so no class). discover.toml only lowers the size thresholds
+# (in ops of the imported design).
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/discover
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module Top -Mdir %t/vl top.sv %S/Inputs/discover/tb.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: %foldsim_tools/fsim build --top Top -f top.f --manifest discover.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fs | FileCheck %s --check-prefix=INFO
+# RUN: FileCheck %s --check-prefix=DISC --input-file %t/fs/work/gen/discovery.json
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/discover/tb.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: env FSIM_THREADS=1 %t/tb_fs > %t/fs1.out
+# RUN: diff %t/vl.out %t/fs1.out
+# RUN: env FSIM_THREADS=3 %t/tb_fs > %t/fs3.out
+# RUN: diff %t/vl.out %t/fs3.out
+# The placements on three threads, recalibrated early: forced cost, forced
+# tree, and auto (both tried on alternating windows, the faster kept).
+# RUN: env FSIM_THREADS=3 FSIM_CALIBRATE=16,128 FSIM_PARTITION=cost %t/tb_fs > %t/fsc.out
+# RUN: diff %t/vl.out %t/fsc.out
+# RUN: env FSIM_THREADS=3 FSIM_CALIBRATE=16,128 FSIM_PARTITION=tree %t/tb_fs > %t/fst.out
+# RUN: diff %t/vl.out %t/fst.out
+# RUN: env FSIM_THREADS=3 FSIM_CALIBRATE=16,128 FSIM_STATS=1 %t/tb_fs > %t/fsa.out 2> %t/fsa.err
+# RUN: diff %t/vl.out %t/fsa.out
+# RUN: FileCheck %s --check-prefix=AUTO --input-file %t/fsa.err
+# A batched block's instances within one subtree of at most a quarter of the
+# design: Stage's four instances, two in each Pair, in blocks of two (the
+# multi-thread form's, whose log is in each unit's mt/).
+# RUN: cat %t/fs/work/cpu/units/*/mt/batch.log | FileCheck %s --check-prefix=SPAN
+# The manifest as an override: discovery off, its classes only.
+# RUN: env FSIM_DISCOVER=0 %foldsim_tools/fsim build --top Top -f top.f --manifest discover.toml --out %t/off --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=OFF
+# BUILD: fsim: Top: {{[0-9]+}} classes
+# SPAN: Stage: {{.*}} 2 lanes {{[0-9]+}}, 1 lanes {{[0-9]+}} (blocks of at most 2: within a subtree)
+# AUTO: 3 threads, {{.*}}; placement auto: {{cost|tree}} at {{[0-9]+}} (cost {{[0-9]+}}, tree {{[0-9]+}} ns per cycle)
+# INFO: classes: 6 discovered, nested
+# INFO-DAG: Bank 4 {{.*}}discovered
+# INFO-DAG: Unit 2 {{.*}}discovered
+# INFO-DAG: Unit_{{[0-9]+}} 2 {{.*}}discovered
+# INFO-DAG: Stage 4 {{.*}}discovered
+# INFO-DAG: Pair 2 {{.*}}discovered
+# INFO-DAG: Big 1 {{.*}}discovered
+# DISC: "classes": [
+# DISC-NEXT: "Bank",
+# DISC-NEXT: "Unit",
+# DISC-NEXT: "Unit_{{[0-9]+}}",
+# DISC-NEXT: "Pair",
+# DISC-NEXT: "Stage",
+# DISC-NEXT: "Big"
+# DISC-DAG: "module": "Offset",
+# DISC-DAG: "module": "Offset_{{[0-9]+}}",
+# OFF: fsim: Top: 2 classes, 2 instances

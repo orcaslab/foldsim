@@ -70,7 +70,7 @@ sudo apt-get install -y git cmake ninja-build clang lld python3 ccache curl \
 - **Python:** 3.10 or newer for the `foldsim` driver. A TOML manifest is read
   with `tomllib` (3.11+) or, on 3.10 (Ubuntu 22.04), `tomli`
   (`sudo apt-get install -y python3-tomli`). Some options need more packages: `foldsim-lift` (`--lift-unit`, a manifest's
-  `[lift]` units; discovery does not use it) needs `pyslang`, and the state and SLR planners need `numpy` and `scipy`, plus
+  `[lift]` units with a `port=` promotion; discovery and fsim do not use it otherwise) needs `pyslang`, and the state and SLR planners need `numpy` and `scipy`, plus
   `mtkahypar` for the SLR split. The demo needs none of them.
 - **Verilator 5:** used by the `check-foldsim` simulation tests and the demo.
   Ubuntu 24.04 packages 5.020; the tests were run with 5.050. If the packaged

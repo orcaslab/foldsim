@@ -1,0 +1,5 @@
+# fsim-lift-units.test: a lift unit with a port= promotion (foldsim-lift, pyslang).
+[classes]
+discover = false
+[lift]
+units = ["Stage;port=W"]

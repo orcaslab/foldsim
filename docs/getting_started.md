@@ -283,13 +283,15 @@ summary lines.
 
 A design written in Chisel needs no SystemVerilog: give the FIRRTL circuit
 Chisel writes (`.fir`) as the one source, and the driver lowers it with the
-`firtool` of the CIRCT you built ([driver_reference.md](driver_reference.md#a-firrtl-circuit)):
+`firtool` of the CIRCT you built ([driver_reference.md](driver_reference.md#a-firrtl-circuit)).
+For a CPU simulator of it:
 
 ```sh
-foldsim --top TestHarness --src TestHarness.fir --out sim --circt-bin $CIRCT/bin --discover
+fsim build --top TestHarness TestHarness.fir --out sim --circt-bin $CIRCT/bin
 ```
 
-`--top` is the circuit's main module.
+`--top` is the circuit's main module; the harness drives `TestHarnessModel`
+from `sim/TestHarness_model.h` as with a Verilog design ([fsim.md](fsim.md)).
 
 ## Where to go next
 

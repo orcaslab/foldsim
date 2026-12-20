@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+# Copyright © 2019-2023
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""fsim's model class: the top's ports as typed fields, and the clocked adapter.
+
+    fsim_ports.py --models <gen>/models.mlir --state <cpu>/units/<top>/state.json --top TOP
+                  --out-h TOP_model.h --out-cpp TOP_model.cpp
+
+The ports come from the top's signature in the extraction (models.mlir): an
+input or output of up to 64 bits is an unsigned integer field, a wider one an
+fsim::Wide<W>, an unpacked array (`!hw.array<N x iW>`) an fsim::Unpacked of
+its elements. The clock (`!seq.clock`) is a field the engine does not see: an
+eval() after the clock went from 0 to 1 is a rising edge. Each port's place in
+the top instance's state is arcilator's (the state file); an array is packed
+there as one integer, element k of the array type at bits [k*W, k*W+W), the
+import putting the declared range's right bound at element 0: the C++ index i
+(the range's i-th lowest index) is element i of a descending range ([N-1:0])
+and element N-1-i of an ascending one ([N], [0:N-1]). The IR keeps only the
+count: the direction comes from the import itself (`fsim_ports.py ranges`:
+a probe bound into the top whose parameters are each port's $left and
+$right, imported with the design).
+
+The adapter (docs/fsim.md, 'The clocked adapter'): eval() writes the input
+fields into the top's state, noting whether any changed, then
+
+  * after a rising clock: settles the inputs if they changed since the last
+    combinational phase, then runs the edge (every register takes its next
+    state) and the combinational phase (the outputs from the new state and the
+    inputs as they are);
+  * otherwise: the combinational phase, if an input changed;
+
+and reads the output fields back. So the outputs read between two eval()
+calls are those of the state and inputs of the last one, as in any
+cycle-based simulator.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+
+KEYWORDS = set('''alignas alignof and and_eq asm auto bitand bitor bool break case catch char char16_t char32_t
+class compl const constexpr const_cast continue decltype default delete do double dynamic_cast else enum explicit
+export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr
+operator or or_eq private protected public register reinterpret_cast return short signed sizeof static
+static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union
+unsigned using virtual void volatile wchar_t while xor xor_eq'''.split())
+
+ARRAY_RE = re.compile(r"^!hw\.u?array<(\d+)xi(\d+)>$")
+INT_RE = re.compile(r'^i(\d+)$')
+
+
+def field_name(n):
+    s = re.sub(r'[^A-Za-z0-9_]', '_', n)
+    if not s or s[0].isdigit():
+        s = '_' + s
+    return s + '_' if s in KEYWORDS else s
+
+
+def top_ports(models, top):
+    """[(dir, name, kind, count, width)] of the top's signature: kind 'clock',
+    'int' (count 1) or 'array' (count elements of width bits)."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (here, os.environ.get('FOLDSIM_BIN', '')):
+        if d and os.path.exists(os.path.join(d, 'foldsim_cpu.py')):
+            sys.path.insert(0, d)
+            break
+    import foldsim_cpu
+    mods, _, _ = foldsim_cpu.parse_modules(open(models).read())
+    if top not in mods:
+        sys.exit(f'fsim: no module {top} in {models}')
+    out = []
+    for (d, name, _ssa, ty) in mods[top].ports:
+        if ty == '!seq.clock':
+            out.append((d, name, 'clock', 1, 1))
+            continue
+        m = INT_RE.match(ty)
+        if m:
+            out.append((d, name, 'int', 1, int(m.group(1))))
+            continue
+        m = ARRAY_RE.match(ty)
+        if m:
+            out.append((d, name, 'array', int(m.group(1)), int(m.group(2))))
+            continue
+        sys.exit(f'fsim: top port {name}: type {ty} is not an integer, an array of integers or the clock')
+    return out
+
+
+PROBE = '__fsim_port_range'
+SIMPLE_ID_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_$]*$')
+
+
+def sv_name(n):
+    """A port's name as SystemVerilog writes it (escaped if not a simple identifier)."""
+    return n if SIMPLE_ID_RE.match(n) else f'\\{n} '
+
+
+def range_probe(top, ports):
+    """The range probe: a module bound into the top once per unpacked array
+    port, its parameters L and R the port's $left and $right (evaluated by the
+    import in the top's scope, as the port's declaration is)."""
+    lines = [f'// Generated by fsim (fsim_ports.py): the declared ranges of {top}\'s unpacked array ports.',
+             f'module {PROBE} (); parameter longint L = 0; parameter longint R = 0; endmodule']
+    for k, p in enumerate(ports):
+        n = sv_name(p)
+        lines.append(f'bind {top} {PROBE} #(.L($left({n})), .R($right({n}))) {PROBE}_{k} ();')
+    return '\n'.join(lines) + '\n'
+
+
+def read_srcs_f(srcs_f):
+    """(defines, incdirs, files) of fsim's source list (work/srcs.f)."""
+    defines, incdirs, files = [], [], []
+    for line in open(srcs_f):
+        line = line.strip()
+        if line.startswith('+define+'):
+            defines.append(line[8:])
+        elif line.startswith('+incdir+'):
+            incdirs.append(line[8:])
+        elif line:
+            files.append(line)
+    return defines, incdirs, files
+
+
+def range_probe_command(circt_verilog, srcs_f, top, probe, out, max_generate_steps=0):
+    """circt-verilog on the design and the probe, to Moore IR with the
+    parameters' values (-g: a dbg.variable each); the design's options as
+    foldsim's import has them."""
+    defines, incdirs, files = read_srcs_f(srcs_f)
+    return [circt_verilog, '--import-only', '-g', f'--top={top}', '--allow-use-before-declare',
+            '--allow-hierarchical-const', '--ignore-uninstantiated-modules',
+            *([f'-Xslang=--max-generate-steps={max_generate_steps}'] if max_generate_steps else []),
+            *[f'-D{x}' for x in defines], *[f'-I{x}' for x in incdirs], *files, probe, '-o', out]
+
+
+MOORE_MODULE_RE = re.compile(r'^  moore\.module (?:private )?@([\w$.]+)\(', re.M)
+
+
+def parse_range_probe(text, ports):
+    """{port: 'asc' | 'desc'} from the probe's import (range_probe_command):
+    each probe instance's module, its dbg.variable L and R, their constants."""
+    bounds = {}
+    starts = [(m.start(), m.group(1)) for m in MOORE_MODULE_RE.finditer(text)] + [(len(text), None)]
+    for (s, name), (e, _) in zip(starts, starts[1:]):
+        if not name.startswith(PROBE):
+            continue
+        body = text[s:e]
+        consts = dict(re.findall(r'%(\w+) = moore\.constant (-?\d+) :', body))
+        vals = {}
+        for var, ssa in re.findall(r'dbg\.variable "([LR])", %(\w+)', body):
+            if ssa in consts:
+                vals[var] = int(consts[ssa])
+        if set(vals) == {'L', 'R'}:
+            bounds[name] = (vals['L'], vals['R'])
+    insts = dict(re.findall(r'moore\.instance "' + PROBE + r'_(\d+)" @([\w$.]+)\(', text))
+    out = {}
+    for k, p in enumerate(ports):
+        b = bounds.get(insts.get(str(k), ''))
+        if b is None:
+            sys.exit(f'fsim: the range of port {p}: not in the probe\'s import')
+        out[p] = 'asc' if b[0] < b[1] else 'desc'
+    return out
+
+
+def unpacked_ranges(circt_verilog, srcs_f, top, ports, work, max_generate_steps=0):
+    """{port: 'asc' | 'desc'}: the declared range direction of each of the
+    top's unpacked array ports `ports`. The imported IR keeps only an array's
+    element count, so the import is asked for the bounds ($left, $right) by
+    the range probe (one import of the design, to Moore IR)."""
+    import subprocess
+    probe, out = os.path.join(work, 'port_ranges.sv'), os.path.join(work, 'port_ranges.mlir')
+    open(probe, 'w').write(range_probe(top, ports))
+    p = subprocess.run(range_probe_command(circt_verilog, srcs_f, top, probe, out, max_generate_steps),
+                       capture_output=True, text=True)
+    if p.returncode:
+        sys.exit(f'fsim: the top\'s port ranges (circt-verilog, {probe}) failed: {p.stderr.strip()[-1000:]}')
+    return parse_range_probe(open(out).read(), ports)
+
+
+def ctype(w):
+    if w <= 8:
+        return 'uint8_t'
+    if w <= 16:
+        return 'uint16_t'
+    if w <= 32:
+        return 'uint32_t'
+    if w <= 64:
+        return 'uint64_t'
+    return f'fsim::Wide<{w}>'
+
+
+def generate(models, state_json, top, out_h, out_cpp, header_name=None, ranges=None):
+    ports = top_ports(models, top)
+    st = json.load(open(state_json))[0]
+    places = {s['name']: (s['offset'], s['numBits']) for s in st['states'] if s['type'] in ('input', 'output')}
+    cls = f'{top}Model'
+    clocks = [p for p in ports if p[2] == 'clock']
+    if len(clocks) > 1:
+        sys.exit(f'fsim: {top} has {len(clocks)} clocks; one clock domain only')
+    fields, loads, stores = [], [], []
+    seen = set()
+    for (d, name, kind, n, w) in ports:
+        f = field_name(name)
+        if f in seen:
+            sys.exit(f'fsim: two ports of {top} map to the C++ name {f}')
+        seen.add(f)
+        if kind == 'clock':
+            fields.append(f'  uint8_t {f} = 0;  // the clock: an eval() after it went from 0 to 1 is a rising edge')
+            continue
+        if name not in places:
+            # an input the design never reads: kept as a field, nowhere in the state
+            if d == 'in':
+                fields.append(f'  {ctype(w) if kind == "int" else f"fsim::Unpacked<{ctype(w)}, {n}>"} {f}{{}};'
+                              '  // not read by the design')
+                continue
+            sys.exit(f'fsim: output {name} of {top} is not in its state file')
+        off, bits = places[name]
+        if bits != n * w:
+            sys.exit(f'fsim: port {name}: {n} x {w} bits, the state file has {bits}')
+        t = ctype(w)
+        if kind == 'int':
+            fields.append(f'  {t} {f}{{}};')
+            elems = [(f'{f}', off * 8)]
+        else:
+            fields.append(f'  fsim::Unpacked<{t}, {n}> {f}{{}};')
+            # element i of the C++ array is the declared range's i-th lowest
+            # index; the import puts the range's right bound at element 0
+            if n > 1 and (ranges or {}).get(name) not in ('asc', 'desc'):
+                sys.exit(f'fsim: unpacked array port {name}: its range direction is unknown')
+            asc = n > 1 and ranges[name] == 'asc'
+            elems = [(f'{f}[{i}]', off * 8 + ((n - 1 - i) if asc else i) * w) for i in range(n)]
+        for (ref, lsb) in elems:
+            if d == 'in':
+                loads.append(f'  c |= put_bits(st_, {lsb}u, {w}u, reinterpret_cast<const uint8_t*>(&{ref}));')
+            else:
+                stores.append(f'  get_bits(st_, {lsb}u, {w}u, reinterpret_cast<uint8_t*>(&{ref}), sizeof({ref}));')
+    clk = field_name(clocks[0][1]) if clocks else None
+
+    h = [
+        '// Generated by fsim (fsim_ports.py): do not edit.',
+        f'// The model of {top}: its ports as fields, eval() and final() (docs/fsim.md).',
+        '#pragma once',
+        '#include <cstdint>',
+        '#include "fsim_model.h"',
+        '',
+        'class fscpu_engine;',
+        '',
+        f'class {cls} {{',
+        'public:',
+        *fields,
+        '',
+        f'  {cls}();',
+        f'  ~{cls}();',
+        f'  {cls}(const {cls}&) = delete;',
+        f'  {cls}& operator=(const {cls}&) = delete;',
+        '  // One evaluation: a rising edge if the clock went from 0 to 1 since the last, then the outputs.',
+        '  void eval();',
+        '  // The end of the simulation (the import keeps no final blocks: nothing to run).',
+        '  void final();',
+        '  // The rising edges so far.',
+        '  uint64_t cycles() const { return cycles_; }',
+        '  // A memory of the design by its path: the instance names from the top and the memory\'s',
+        '  // name, \'.\' between (empty data if none: memory_path lists them; one of a batched class',
+        '  // has none). docs/fsim.md 3.2.',
+        '  fsim::Memory memory(const char* path) const;',
+        '  static uint32_t num_memories();',
+        '  static const char* memory_path(uint32_t i);',
+        f'  static constexpr const char* top_name = "{top}";',
+        '',
+        'private:',
+        '  bool load_inputs();',
+        '  void store_outputs();',
+        '  fscpu_engine* engine_;',
+        '  uint8_t* st_;',
+        '  uint64_t cycles_ = 0;',
+        '  uint64_t t0_ns_ = 0;',
+        '  bool clk_prev_ = false;',
+        '  bool clk_seen_ = false;',
+        '  bool need_settle_ = true;',
+        '};',
+    ]
+    cpp = [
+        '// Generated by fsim (fsim_ports.py): do not edit.',
+        f'#include "{header_name or os.path.basename(out_h)}"',
+        '#include "fscpu_engine.h"',
+        '#include <chrono>',
+        '#include <cstdio>',
+        '#include <cstdlib>',
+        '#include <cstring>',
+        '',
+        f'extern "C" const char* const fsim_scope_name = "{top}";',
+        '',
+        'using fsim::detail::get_bits;',
+        'using fsim::detail::put_bits;',
+        '',
+        'static uint64_t fsim_now_ns() {',
+        '  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(',
+        '      std::chrono::steady_clock::now().time_since_epoch()).count());',
+        '}',
+        '',
+        f'{cls}::{cls}() : engine_(new fscpu_engine), st_(engine_->top()), t0_ns_(fsim_now_ns()) {{',
+        '  store_outputs();',
+        '}',
+        '',
+        f'{cls}::~{cls}() {{',
+        '  const char* s = getenv("FSIM_STATS");',
+        '  if (s && *s && *s != \'0\') {',
+        '    const double sec = double(fsim_now_ns() - t0_ns_) * 1e-9;',
+        '    fprintf(stderr, "fsim: %s: %llu cycles in %.3f s (%.1f kHz), %u threads, "',
+        '            "%.2f edge and %.2f combinational evaluations per instance per cycle; placement %s\\n", top_name,',
+        '            (unsigned long long)cycles_, sec, sec > 0 ? cycles_ / sec * 1e-3 : 0.0, engine_->threads(),',
+        '            cycles_ ? double(engine_->edge_evals()) / (double(cycles_) * fscpu_num_instances) : 0.0,',
+        '            cycles_ ? double(engine_->comb_evals()) / (double(cycles_) * fscpu_num_instances) : 0.0,',
+        '            engine_->placement());',
+        '  }',
+        '  delete engine_;',
+        '}',
+        '',
+        '// The input fields into the top\'s state: true if any changed.',
+        f'bool {cls}::load_inputs() {{',
+        '  bool c = false;',
+        *loads,
+        '  return c;',
+        '}',
+        '',
+        f'void {cls}::store_outputs() {{',
+        *stores,
+        '}',
+        '',
+        f'void {cls}::eval() {{',
+        '  need_settle_ |= load_inputs();',
+    ]
+    if clk:
+        cpp += [
+            f'  const bool clk_now = {clk} & 1;',
+            '  const bool rise = clk_seen_ && clk_now && !clk_prev_;',
+            '  clk_prev_ = clk_now;',
+            '  clk_seen_ = true;',
+            '  if (rise) {',
+            '    if (need_settle_) engine_->settle();',
+            '    engine_->edge_settle();',
+            '    need_settle_ = false;',
+            '    ++cycles_;',
+            '    store_outputs();',
+            '    return;',
+            '  }',
+        ]
+    cpp += [
+        '  if (need_settle_) {',
+        '    engine_->settle();',
+        '    need_settle_ = false;',
+        '    store_outputs();',
+        '  }',
+        '}',
+        '',
+        f'void {cls}::final() {{}}',
+        '',
+        f'fsim::Memory {cls}::memory(const char* path) const {{',
+        '  fsim::Memory m;',
+        '  for (uint32_t i = 0; i < fscpu_num_memories; ++i) {',
+        '    const fscpu_memory_t& x = fscpu_memories[i];',
+        '    if (strcmp(x.path, path) != 0) continue;',
+        '    uint8_t* st = engine_->state(x.unit);',
+        '    if (!st) break;',
+        '    m.data = st + x.offset;',
+        '    m.stride = x.stride;',
+        '    m.bits = x.bits;',
+        '    m.depth = x.depth;',
+        '    break;',
+        '  }',
+        '  return m;',
+        '}',
+        '',
+        f'uint32_t {cls}::num_memories() {{ return fscpu_num_memories; }}',
+        '',
+        f'const char* {cls}::memory_path(uint32_t i) {{ return i < fscpu_num_memories ? fscpu_memories[i].path : nullptr; }}',
+    ]
+    open(out_h, 'w').write('\n'.join(h) + '\n')
+    open(out_cpp, 'w').write('\n'.join(cpp) + '\n')
+    return {'ports': len(ports), 'inputs': sum(1 for p in ports if p[0] == 'in' and p[2] != 'clock'),
+            'outputs': sum(1 for p in ports if p[0] == 'out'), 'clock': clocks[0][1] if clocks else None,
+            'class': cls}
+
+
+def main():
+    if sys.argv[1:2] == ['ranges']:
+        ap = argparse.ArgumentParser(description='the range direction of the top\'s unpacked array ports (JSON)')
+        ap.add_argument('--circt-verilog', default='circt-verilog')
+        ap.add_argument('--srcs', required=True)
+        ap.add_argument('--top', required=True)
+        ap.add_argument('--work', required=True, help='a directory for the probe and its import')
+        ap.add_argument('--max-generate-steps', type=int, default=0)
+        ap.add_argument('ports', nargs='+')
+        a = ap.parse_args(sys.argv[2:])
+        print(json.dumps(unpacked_ranges(a.circt_verilog, a.srcs, a.top, a.ports, a.work, a.max_generate_steps)))
+        return
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('--ranges', default='', help='the ranges JSON (fsim_ports.py ranges)')
+    ap.add_argument('--models', required=True)
+    ap.add_argument('--state', required=True)
+    ap.add_argument('--top', required=True)
+    ap.add_argument('--out-h', required=True)
+    ap.add_argument('--out-cpp', required=True)
+    a = ap.parse_args()
+    generate(a.models, a.state, a.top, a.out_h, a.out_cpp,
+             ranges=json.load(open(a.ranges)) if a.ranges else None)
+
+
+if __name__ == '__main__':
+    main()

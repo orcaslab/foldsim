@@ -203,7 +203,7 @@ foldsim-lift --srcs <srcs.f> --top <top> --out <dir>
 ```
 
 `foldsim --lift-unit U[...]` runs it before the import. Discovery
-(`foldsim --discover`) needs none: the import merges
+(`foldsim --discover`, [fsim.md](fsim.md) 2.1) needs none: the import merges
 the modules that differ only in labels (parameters only messages and
 assertions read, `hw-dedup`), and each remaining module is a group of
 instances of the same logic, so a design needs no class or lift list

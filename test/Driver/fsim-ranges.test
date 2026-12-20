@@ -1,0 +1,18 @@
+# fsim_ports.py ranges: the declared range direction of the top's unpacked
+# array ports (the imported IR keeps only an array's element count), asked of
+# the import itself: a probe bound into the top whose parameters are each
+# port's $left and $right (circt-verilog --import-only -g), read back from the
+# parameters' dbg.variable constants. No pyslang. The size form [N] is
+# ascending; ranges written with parameters, a package constant, negative
+# bounds, a conditional, an array typedef and an escaped name are evaluated as
+# slang evaluates the port's declaration.
+# REQUIRES: arcilator
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: echo %S/Inputs/fsim_ranges/pkg.sv > %t/srcs.f
+# RUN: echo %S/Inputs/fsim_ranges/top.sv >> %t/srcs.f
+# RUN: python3 %foldsim_tools/fsim_ports.py ranges --circt-verilog %arcilator_bin/circt-verilog --srcs %t/srcs.f --top Top --work %t a b c d e f g h.x | FileCheck %s
+# RUN: FileCheck %s --check-prefix=PROBE --input-file %t/port_ranges.sv
+# CHECK: {"a": "asc", "b": "asc", "c": "desc", "d": "asc", "e": "asc", "f": "asc", "g": "desc", "h.x": "desc"}
+# PROBE: module __fsim_port_range (); parameter longint L = 0; parameter longint R = 0; endmodule
+# PROBE: bind Top __fsim_port_range #(.L($left(a)), .R($right(a))) __fsim_port_range_0 ();
+# PROBE: bind Top __fsim_port_range #(.L($left(\h.x )), .R($right(\h.x ))) __fsim_port_range_7 ();

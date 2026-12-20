@@ -1,0 +1,21 @@
+# fsim with discovery off and no manifest: the whole design one unit (the top
+# with every instance inlined). Lane (two parameter sets) and Acc each import
+# the same C function in their own scope, so the import declares it under
+# three symbols with one C name; the backend declares it once per unit. The
+# model matches Verilator's.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/fsim_dpi
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module Top -Mdir %t/vl top.sv %S/Inputs/fsim_dpi/tb.cpp %S/Inputs/fsim_dpi/dpi.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: env FSIM_DISCOVER=0 %foldsim_tools/fsim build --top Top -f top.f --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: FileCheck %s --check-prefix=DECL --input-file %t/fs/work/cpu/units/0/m.mlir
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/fsim_dpi/tb.cpp %S/Inputs/fsim_dpi/dpi.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: env FSIM_THREADS=1 %t/tb_fs > %t/fs1.out
+# RUN: diff %t/vl.out %t/fs1.out
+# RUN: FileCheck %s --check-prefix=OUT --input-file %t/fs1.out
+# BUILD: fsim: Top: 2 classes, 2 instances
+# DECL-COUNT-1: sim.func.dpi {{.*}}verilogName = "fsim_dpi_mix"
+# DECL-NOT: sim.func.dpi {{.*}}verilogName = "fsim_dpi_mix"
+# OUT: 49 y0

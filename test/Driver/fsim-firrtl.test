@@ -1,0 +1,48 @@
+# fsim on a FIRRTL circuit (Chisel's output), taken as it is: the same harness
+# (tb.cpp) drives Verilator's model of firtool's SystemVerilog for the circuit
+# and the model fsim builds from the .fir, and every output is equal after
+# every evaluation (after the falling edge, after an input changed from an
+# output with no clock change, after the rising edge). Top (Inputs/firrtl)
+# has two modules of the same logic under two names, which FIRRTL's dedup
+# makes one class of four instances (overrides.toml names it), chained
+# through a Mealy output within a cycle; registers with and without a reset,
+# a memory with a write mask and read latency 1, one of read latency 0, one
+# with a read-write port, a 70-bit port, and a printf, an assert and a stop
+# that the import drops. The harness loads the first two memories before the
+# first evaluation (fsim: by path, Model::memory; the first reads return what
+# it loaded) and prints them at the end. On one thread and on three; then
+# with discovery alone (no manifest), and with --format firrtl given.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/firrtl
+# RUN: firtool top.fir --disable-all-randomization -o %t/top.sv
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module Top -Mdir %t/vl %S/Inputs/firrtl/mem_public.vlt %t/top.sv %S/Inputs/firrtl/tb.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out 2> /dev/null
+# RUN: %foldsim_tools/fsim build --top Top top.fir --manifest overrides.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fs | FileCheck %s --check-prefix=INFO
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/firrtl/tb.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: env FSIM_THREADS=1 %t/tb_fs > %t/fs1.out
+# RUN: diff %t/vl.out %t/fs1.out
+# RUN: env FSIM_THREADS=3 %t/tb_fs > %t/fs3.out
+# RUN: diff %t/vl.out %t/fs3.out
+# RUN: %foldsim_tools/fsim build --top Top top.fir --manifest overrides.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=AGAIN
+# RUN: cp top.fir %t/top.circuit
+# RUN: %foldsim_tools/fsim build --top Top --format firrtl %t/top.circuit --out %t/fsd --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=DISC
+# RUN: %foldsim_tools/fsim info %t/fsd --cflags > %t/fsd.cflags
+# RUN: %foldsim_tools/fsim info %t/fsd --ldflags > %t/fsd.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fsd.cflags %S/Inputs/firrtl/tb.cpp @%t/fsd.ldflags -o %t/tb_fsd
+# RUN: env FSIM_THREADS=2 %t/tb_fsd > %t/fsd.out
+# RUN: diff %t/vl.out %t/fsd.out
+# RUN: not %foldsim_tools/fsim build --top Stage top.fir --out %t/bad --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin
+# RUN: FileCheck %s --check-prefix=TOP --input-file %t/bad/work/build.log
+# RUN: FileCheck %s --check-prefix=OUT --input-file %t/fs1.out
+# BUILD: fsim: Top: 3 classes, 6 instances
+# INFO: Stage 4 {{[0-9]+}} no manifest
+# AGAIN: fsim: Top: up to date
+# DISC: fsim: Top: {{[0-9]+}} classes
+# TOP: --top Stage: not the FIRRTL circuit's main module (Top)
+# OUT: 0 fall q 00000000 chain 00 rdata 5a00 cdata 5b23
+# OUT: 299 rise q
+# OUT: memory 0: 785a 88f0 195e a1d5 ea60 dae0 a37e 5bf3 0c45 d4ec 6d6e f5c1 8e7c 2ef9 ff6d 67c5
+# OUT: memory 1: 59a0 0907 00de 1e7d be18 2e15 ba25 f316 b507 097d 9c54 90a4 37af 7acb 21a1 6afa

@@ -1,0 +1,27 @@
+# fsim build --activity N (docs/fsim.md): the units with state get activity
+# objects (docs/cpu_backend.md 2.4); a design whose logic calls a DPI function
+# matches Verilator's model with the activity objects always (run-time
+# FOLDSIM_CPU_ACTIVITY=2), as the engine decides (1) and never (0), with its
+# one class not batched (--batch-min 0: a batched class has no activity
+# object), and the
+# build records the option (a rebuild without it drops the activity objects).
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/fsim_dpi
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module Top -Mdir %t/vl top.sv %S/Inputs/fsim_dpi/tb.cpp %S/Inputs/fsim_dpi/dpi.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: env FSIM_DISCOVER=0 %foldsim_tools/fsim build --top Top -f top.f --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin --batch-min 0 --activity 2 > %t/build.log 2>&1
+# RUN: ls %t/fs/work/cpu/units/0 | FileCheck %s --check-prefix=FILES
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/fsim_dpi/tb.cpp %S/Inputs/fsim_dpi/dpi.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: env FSIM_THREADS=1 FOLDSIM_CPU_ACTIVITY=2 %t/tb_fs > %t/fs2.out
+# RUN: diff %t/vl.out %t/fs2.out
+# RUN: env FSIM_THREADS=1 FOLDSIM_CPU_ACTIVITY=1 %t/tb_fs > %t/fs1.out
+# RUN: diff %t/vl.out %t/fs1.out
+# RUN: env FSIM_THREADS=1 FOLDSIM_CPU_ACTIVITY=0 %t/tb_fs > %t/fs0.out
+# RUN: diff %t/vl.out %t/fs0.out
+# RUN: env FSIM_DISCOVER=0 %foldsim_tools/fsim build --top Top -f top.f --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin --batch-min 0 --activity 0 > %t/build0.log 2>&1
+# RUN: ls %t/fs/work/cpu/units/0 | FileCheck %s --check-prefix=NOACT
+# FILES: act.json
+# FILES: ma.o
+# NOACT-NOT: ma.o

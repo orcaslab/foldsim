@@ -1,0 +1,19 @@
+# fsim's manifest [lift] units after discovery moved onto the imported design:
+# a unit without a port= promotion needs no lift (the import flattens
+# interface ports, hw-dedup merges what labels and parameter sets split), so it
+# is left out and no pyslang is needed (--lift-python names none); a class
+# named after its wrapper (Stage__lift) is its definition, Stage: the same
+# classes as fsim.test's overrides. A unit with port= still goes to
+# foldsim-lift, the one remaining use of pyslang (here a python that does not
+# exist: the build stops there).
+# REQUIRES: arcilator, clang, toml
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/fsim
+# RUN: %foldsim_tools/fsim build --top Top -f top.f --manifest lift_units.toml --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin --lift-python %t/no-python 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fs | FileCheck %s --check-prefix=INFO
+# RUN: not %foldsim_tools/fsim build --top Top -f top.f --manifest lift_port.toml --out %t/fsp --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin --lift-python %t/no-python > %t/port.log 2>&1
+# RUN: FileCheck %s --check-prefix=PORT --input-file %t/fsp/work/build.log
+# BUILD: fsim: lift units Stage: nothing to lift (no port= promotion); their classes are their modules
+# BUILD: fsim: Top: 3 classes, 6 instances
+# INFO: classes: 0 discovered, 1 forced by the manifest (discovery off)
+# INFO: Stage 4 {{[0-9]+}} {{yes|no}} manifest
+# PORT: --lift-unit=Stage;port=W

@@ -1,10 +1,11 @@
 FIRRTL version 4.0.0
-; firrtl-driver.test's design, as Chisel writes a circuit: Stage and StageB are
+; fsim-firrtl.test's design, as Chisel writes a circuit: Stage and StageB are
 ; the same logic under two names (FIRRTL's dedup makes them one module, one
 ; class of four instances), chained through a Mealy output (pass) within one
 ; cycle; a register with a synchronous reset, a memory with a write mask, a
-; read port of latency 1 and one of latency 0, a wide port, a printf, an
-; assert and a stop (dropped by the import, as the Verilog import drops them).
+; read port of latency 1 and one of latency 0, a read-write port, a wide
+; port, a printf, an assert and a stop (dropped by the import, as the Verilog
+; import drops them).
 circuit Top :
   module Stage :
     input clock : Clock
@@ -63,6 +64,7 @@ circuit Top :
     output cdata : UInt<16>
     output wide_out : UInt<70>
     output cnt : UInt<16>
+    output rwdata : UInt<16>
 
     inst s0 of Stage
     inst s1 of StageB
@@ -127,6 +129,25 @@ circuit Top :
     connect mc.w.data, xor(wdata, cat(s0.acc, s1.acc))
     connect mc.w.mask, UInt<1>(1)
     connect cdata, mc.r.data
+
+    ; a read-write port: its read data shown after a read only (undefined
+    ; after a write)
+    mem mrw :
+      data-type => UInt<16>
+      depth => 8
+      read-latency => 1
+      write-latency => 1
+      readwriter => rw
+      read-under-write => undefined
+    connect mrw.rw.clk, clock
+    connect mrw.rw.en, UInt<1>(1)
+    connect mrw.rw.addr, bits(raddr, 2, 0)
+    connect mrw.rw.wmode, wen
+    connect mrw.rw.wdata, xor(wdata, UInt<16>(0h1234))
+    connect mrw.rw.wmask, UInt<1>(1)
+    reg rwrd : UInt<1>, clock
+    connect rwrd, not(wen)
+    connect rwdata, mux(rwrd, mrw.rw.rdata, UInt<16>(0))
 
     regreset count : UInt<16>, clock, reset, UInt<16>(7)
     connect count, tail(add(count, UInt<16>(3)), 1)
