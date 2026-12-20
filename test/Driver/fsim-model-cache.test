@@ -4,7 +4,8 @@
 # sources as they are: each file and the files it includes) or after it (by
 # the sources as preprocessed, when an include names a macro). Another include
 # content or another define is another model; a build in the same directory
-# with nothing changed is up to date before the preprocessor; verify mode
+# with nothing changed is up to date before the preprocessor, and one with
+# another build knob of the environment (FOLDSIM_CPU_*) is not; verify mode
 # builds the model and checks the entry against it. fsim's own objects (the
 # engine, the adapter, the runtime) are cached by their preprocessed source.
 # REQUIRES: arcilator, clang
@@ -13,6 +14,11 @@
 # RUN: FileCheck %s --check-prefix=COLD --input-file %t/a.log
 # RUN: cd %t/src && env FOLDSIM_CPU_CACHE=%t/c %foldsim_tools/fsim build --top Top top.sv -I inc --out %t/a --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/a2.log 2>&1
 # RUN: FileCheck %s --check-prefix=UPTODATE --input-file %t/a2.log
+# A build knob of the environment changed: not up to date (another model); the same knob again: up to date.
+# RUN: cd %t/src && env FOLDSIM_CPU_CACHE=%t/c FOLDSIM_CPU_MUX_CF=5 %foldsim_tools/fsim build --top Top top.sv -I inc --out %t/a --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/a3.log 2>&1
+# RUN: FileCheck %s --check-prefix=COLD --input-file %t/a3.log
+# RUN: cd %t/src && env FOLDSIM_CPU_CACHE=%t/c FOLDSIM_CPU_MUX_CF=5 %foldsim_tools/fsim build --top Top top.sv -I inc --out %t/a --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/a4.log 2>&1
+# RUN: FileCheck %s --check-prefix=UPTODATE --input-file %t/a4.log
 # RUN: cd %t/src && env FOLDSIM_CPU_CACHE=%t/c %foldsim_tools/fsim build --top Top top.sv -I inc --out %t/b --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/b.log 2>&1
 # RUN: FileCheck %s --check-prefix=WARM --input-file %t/b.log
 # RUN: %foldsim_tools/fsim info %t/b --cflags > %t/b.cflags && %foldsim_tools/fsim info %t/b --ldflags > %t/b.ldflags
@@ -38,6 +44,11 @@
 # RUN: cd %t/src && env FOLDSIM_CPU_CACHE=%t/c %foldsim_tools/fsim build --top Top top_macro.sv -I inc --out %t/m1 --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/m1.log 2>&1
 # RUN: cd %t/src && env FOLDSIM_CPU_CACHE=%t/c %foldsim_tools/fsim build --top Top top_macro.sv -I inc --out %t/m2 --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/m2.log 2>&1
 # RUN: FileCheck %s --check-prefix=MACRO --input-file %t/m2.log
+# The same by the stamp of the preprocessed sources (the include named by a macro), without the cache.
+# RUN: cd %t/src && %foldsim_tools/fsim build --top Top top_macro.sv -I inc --out %t/m2 --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/m3.log 2>&1
+# RUN: FileCheck %s --check-prefix=PPUPTODATE --input-file %t/m3.log
+# RUN: cd %t/src && env FOLDSIM_CPU_MUX_CF=5 %foldsim_tools/fsim build --top Top top_macro.sv -I inc --out %t/m2 --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/m4.log 2>&1
+# RUN: FileCheck %s --check-prefix=COLD --input-file %t/m4.log
 #
 # Verify mode: built, and checked against the entry.
 # RUN: cd %t/src && env FOLDSIM_CPU_CACHE=%t/c FOLDSIM_CPU_CACHE_VERIFY=1 %foldsim_tools/fsim build --top Top top.sv -I inc --out %t/v --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/v.log 2>&1
@@ -54,7 +65,9 @@
 # OBJ: fsim_runtime.o  (object from the cache)
 # MACRO: fsim: preprocess
 # MACRO: the model from the cache (by its preprocessed sources)
+# PPUPTODATE: fsim: preprocess
+# PPUPTODATE: up to date
 # MIX5A: memory: 55 44 82 80 cd da 36 52 bd e8 62 9c
 # MIX00: memory: 0f 1e 3c 5a 87 b4 f0 2c 77 c2 1c 76
 # MIX33: memory: 3c 2d 69 69 b4 c3 1d 3b a4 d1 49 85
-# STATS: entries, {{.*}} 4 models, {{[0-9]+}} objects
+# STATS: entries, {{.*}} 5 models, {{[0-9]+}} objects

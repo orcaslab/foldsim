@@ -110,7 +110,9 @@ A harness compiles with `fsim info DIR --cflags` (`-I<dir>
 -I<prefix>/share/fsim/include`) and links `libmodel.a` with `-pthread`.
 
 The build is stamped: a digest of the preprocessed sources, the manifest,
-the DPI sources and flags, the backend options and the tools' identities.
+the DPI sources and flags, the backend options, the environment's build knobs
+(`FOLDSIM_CPU_*`, `FOLDSIM_*`, `FSIM_*` but the run-time ones) and the tools'
+identities.
 A build whose stamp is unchanged does nothing (`fsim: <top>: up to date`).
 
 The steps (for a FIRRTL circuit, no preprocessing: the extraction lowers it

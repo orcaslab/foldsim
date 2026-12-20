@@ -631,7 +631,9 @@ def build(a):
         old = json.load(open(jpath)) if not a.force and os.path.exists(lib) else {}
     except (OSError, ValueError):
         old = {}
-    local = json.dumps([options, a.march, a.cxx, cpu_circt, tool_identity(tools)], sort_keys=True)
+    # the environment's build knobs (FOLDSIM_CPU_*, ...: the backend reads them) are part of every stamp
+    knobs = build_knobs()
+    local = json.dumps([options, a.march, a.cxx, cpu_circt, tool_identity(tools), knobs], sort_keys=True)
     raw_stamp = hashlib.sha256((local + raw).encode()).hexdigest() if raw else ''
     if raw_stamp and old.get('raw_stamp') == raw_stamp:
         print(f'fsim: {a.top}: up to date ({out})', flush=True)
@@ -644,7 +646,7 @@ def build(a):
     if store:
         mbase = json.dumps({'options': options, 'tools': [store.tool_digest(x) for x in tools],
                             'cxx': cxx_identity(store, cxx), 'batch_cxx': batch_cxx_identity(store),
-                            'target': target_identity(a.march), 'knobs': build_knobs()}, sort_keys=True)
+                            'target': target_identity(a.march), 'knobs': knobs}, sort_keys=True)
         model_key = lambda tag, digest: tag + hashlib.sha256((mbase + '\0' + digest).encode()).hexdigest()
         rkey = model_key('R', raw) if raw else None
         hit = store.resolve_alias(rkey, {}) if rkey and not store.verify else None
@@ -665,7 +667,7 @@ def build(a):
                 'dpi_digest': file_digest([os.path.abspath(x) for x in a.dpi]) if a.dpi else '',
                 'cflags': a.cflags, 'cxx': a.cxx, 'opt': a.opt, 'march': a.march, 'batch_min': a.batch_min,
                 'activity': a.activity,
-                'cpu_circt_bin': cpu_circt, 'tools': tool_identity(tools)}
+                'cpu_circt_bin': cpu_circt, 'tools': tool_identity(tools), 'knobs': knobs}
     stamp = hashlib.sha256(json.dumps(stamp_in, sort_keys=True).encode()).hexdigest()
     if old.get('stamp') == stamp:
         print(f'fsim: {a.top}: up to date ({out})', flush=True)
