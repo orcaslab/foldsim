@@ -1,0 +1,26 @@
+# fsim keeps a memory no output depends on: the host reads any memory by its
+# path (Model::memory). Top (Inputs/fsim_mem) reports through its memory: a
+# counter writes it from what it reads of it, and its only output is a
+# constant, so dead-state removal would take the memory, its writes and the
+# counter (foldsim --keep-memories keeps them). The harness reads the memory
+# back after the run, from Verilator's model (public) and from fsim's, built
+# with discovery and as one class (--no-discover: no class boundary).
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/fsim_mem
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --top-module Top -Mdir %t/vl %S/Inputs/fsim_mem/mem_public.vlt top.sv %S/Inputs/fsim_mem/tb.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %t/vl/tb_vl > %t/vl.out
+# RUN: %foldsim_tools/fsim build --top Top top.sv --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/fs.log 2>&1
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/fsim_mem/tb.cpp @%t/fs.ldflags -o %t/tb_fs
+# RUN: %t/tb_fs > %t/fs.out
+# RUN: diff %t/vl.out %t/fs.out
+# RUN: %foldsim_tools/fsim build --top Top top.sv --no-discover --out %t/fsn --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin > %t/fsn.log 2>&1
+# RUN: %foldsim_tools/fsim info %t/fsn --cflags > %t/fsn.cflags
+# RUN: %foldsim_tools/fsim info %t/fsn --ldflags > %t/fsn.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fsn.cflags %S/Inputs/fsim_mem/tb.cpp @%t/fsn.ldflags -o %t/tb_fsn
+# RUN: %t/tb_fsn > %t/fsn.out
+# RUN: diff %t/vl.out %t/fsn.out
+# RUN: FileCheck %s --input-file %t/fs.out
+# CHECK: success 0
+# CHECK: memory: 55 44 82 80 cd da 36 52 bd e8 62 9c

@@ -3460,6 +3460,10 @@ def build_parser():
     ap.add_argument('--models-only', action='store_true',
                     help='with --static: stop once the netlist and its models are cut and optimized '
                          '(<out>/models.mlir), before the fold')
+    ap.add_argument('--keep-memories', action='store_true',
+                    help='with --static: every memory stays, with its writes, whether or not the design reads it '
+                         '(foldsim-remove-dead-state keep-memories): the host reads any memory by its path '
+                         '(fsim\'s Model::memory, a harness that loads its program and checks its result there)')
     ap.add_argument('--models', default='', metavar='MODELS.MLIR',
                     help='with --static: fold this netlist and its models (as --models-only writes them, '
                          'edited or written by hand) instead of the ones cut from the sources, which still '
@@ -4671,7 +4675,9 @@ def plain_passes(ps):
             continue
         if p.startswith(profile_only):
             continue
-        out.append(p.replace('foldsim-remove-dead-state{keep-observers}', 'foldsim-remove-dead-state'))
+        out.append(p.replace('foldsim-remove-dead-state{keep-memories keep-observers}',
+                             'foldsim-remove-dead-state{keep-memories}')
+                   .replace('foldsim-remove-dead-state{keep-observers}', 'foldsim-remove-dead-state'))
     return out
 
 
@@ -4984,6 +4990,12 @@ def main():
             if os.path.exists(os.path.join(a.out, 'profile_structural.json')):
                 os.remove(os.path.join(a.out, 'profile_structural.json'))
         OPTIMIZE.append(f'foldsim-observers{{tick-bits={a.profile_tick_bits}}}')
+    # (--keep-memories: a memory no output depends on stays, with what writes it, in every dead-state removal.)
+    if getattr(a, 'keep_memories', False):
+        keep = dead_state.replace('{', '{keep-memories ') if '{' in dead_state \
+            else 'foldsim-remove-dead-state{keep-memories}'
+        OPTIMIZE[:] = [f'hw.module({keep})' if p == f'hw.module({dead_state})' else p for p in OPTIMIZE]
+        dead_state = keep
     os.makedirs(a.out, exist_ok=True)
     out = lambda f: os.path.join(a.out, f)
 

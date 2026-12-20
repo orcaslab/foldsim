@@ -2986,13 +2986,20 @@ def RemoveDeadState : Pass<"foldsim-remove-dead-state", "::circt::hw::HWModuleOp
     an unused value, but not state in a cycle of its own, such as a counter
     whose only reader is its own increment: an unconnected performance
     counter (`VX_stream_xbar`'s collision count, quadratic in its inputs)
-    keeps its whole cone. Registers and memories with a symbol stay.
+    keeps its whole cone. Registers and memories with a symbol stay. With
+    `keep-memories` every memory is live, as in foldsim-remove-dead-ports: a
+    design whose outputs depend on nothing (a test harness that reports
+    through its memory) keeps the logic that writes it.
   }];
   let options = [
     Option<"keepObservers", "keep-observers", "bool", "false",
            "FOLDSIM_PROFILE: observers (foldsim/Observers.h: registers and "
            "wires named foldsim_obs_<kind>__<label>) and what they read stay: "
            "they are read out of band">,
+    Option<"keepMemories", "keep-memories", "bool", "false",
+           "every memory is live, and its writes: the host may read any "
+           "memory by its path (fsim's Model::memory), whether or not the "
+           "design reads it">,
   ];
   let statistics = [
     Statistic<"numRemoved", "removed", "Ops removed">,

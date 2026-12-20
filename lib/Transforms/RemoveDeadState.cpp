@@ -73,16 +73,26 @@ bool removable(Operation *op, bool keepObservers) {
 } // namespace
 
 namespace foldsim {
+void deadStateLive(hw::HWModuleOp module, bool keepObservers, llvm::DenseSet<Operation *> &live,
+                   bool keepMemories);
+
 /// The ops of `module` that stay: what is not removable, and all it reads.
 void deadStateLive(hw::HWModuleOp module, bool keepObservers, llvm::DenseSet<Operation *> &live) {
+  deadStateLive(module, keepObservers, live, /*keepMemories=*/false);
+}
+
+/// The same, with every memory live (and its writes) when keepMemories.
+void deadStateLive(hw::HWModuleOp module, bool keepObservers, llvm::DenseSet<Operation *> &live,
+                   bool keepMemories) {
   Block *body = module.getBodyBlock();
   SmallVector<Operation *> work;
   auto mark = [&](Operation *op) {
     if (op && op->getBlock() == body && live.insert(op).second)
       work.push_back(op);
   };
+  // (keep-memories: every memory is live, and so are its writes.)
   for (auto &op : *body)
-    if (!removable(&op, keepObservers))
+    if (!removable(&op, keepObservers) || (keepMemories && isa<seq::FirMemOp>(op)))
       mark(&op);
   while (!work.empty()) {
     Operation *op = work.pop_back_val();
@@ -143,7 +153,7 @@ struct RemoveDeadStatePass
         }
 #endif
     llvm::DenseSet<Operation *> live;
-    foldsim::deadStateLive(module, keepObservers, live);
+    foldsim::deadStateLive(module, keepObservers, live, keepMemories);
     SmallVector<Operation *> dead;
     for (auto &op : *body)
       if (!live.contains(&op))

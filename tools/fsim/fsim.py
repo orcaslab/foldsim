@@ -440,7 +440,7 @@ def build(a):
     gen = os.path.join(work, 'gen')
     cmd = [os.path.join(fb, 'foldsim')] + (['--format', 'firrtl', '--src', copies[0]] if fmt == 'firrtl' else
                                            ['--srcs', srcs_f]) + \
-          ['--top', a.top, '--out', gen, '--static', '--models-only']
+          ['--top', a.top, '--out', gen, '--static', '--models-only', '--keep-memories']
     if a.circt_bin:
         cmd += ['--circt-bin', a.circt_bin]
     if man.get('nest'):
