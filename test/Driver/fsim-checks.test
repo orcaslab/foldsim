@@ -1,0 +1,74 @@
+# The prints and immediate assertions of clocked procedures run on fsim as on
+# Verilator (--assert): $display and $write print, $warning prints and the run
+# goes on, and a failed assertion (an $error in its else, or none: Verilator's
+# own message) prints its message, `Verilog $stop` and ends the run with exit
+# status 1. An initial procedure's checks of parameters (a print, an $error)
+# run at the first evaluation, once per instance. Chk's two instances are one
+# class (a parameter only its messages read). Each run's output matches
+# Verilator's, but for the scope: fsim names the module that holds a clocked
+# procedure's check (Chk, Top), Verilator the instance (TOP.Top.u0), and an
+# initial procedure's instance Top.u1 (Verilator: TOP.Top.u1); the seds below
+# map one to the other. Inputs/fsim_checks.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/fsim_checks
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --assert --top-module Top -Mdir %t/vl top.sv %S/Inputs/fsim_checks/tb.cpp -o tb_vl > %t/vl.log 2>&1
+# RUN: %foldsim_tools/fsim build --top Top -f top.f --out %t/fs --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILD
+# RUN: %foldsim_tools/fsim info %t/fs --cflags > %t/fs.cflags
+# RUN: %foldsim_tools/fsim info %t/fs --ldflags > %t/fs.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fs.cflags %S/Inputs/fsim_checks/tb.cpp @%t/fs.ldflags -o %t/tb_fs
+#
+# No assertion fails: prints and warnings, the run's end.
+# RUN: %t/vl/tb_vl 200 200 40 | sed -E 's/TOP\.Top\.u[01]/Chk/; s/TOP\.Top/Top/' > %t/vl.out
+# RUN: %t/tb_fs 200 200 40 > %t/fs.out
+# RUN: diff %t/vl.out %t/fs.out
+# RUN: FileCheck %s --check-prefix=OUT --input-file %t/fs.out
+#
+# An $error in an assertion's else (u0's, at cnt 30) ends the run.
+# RUN: not %t/vl/tb_vl 30 200 40 | sed -E 's/TOP\.Top\.u[01]/Chk/; s/TOP\.Top/Top/' > %t/vl_err.out
+# RUN: not %t/tb_fs 30 200 40 > %t/fs_err.out
+# RUN: diff %t/vl_err.out %t/fs_err.out
+# RUN: FileCheck %s --check-prefix=ERR --input-file %t/fs_err.out
+#
+# An initial parameter check fails (u1's): the run ends at its start.
+# RUN: %verilator --cc --exe --build -j 2 -Wno-fatal --assert +define+INIT_FAIL --top-module Top -Mdir %t/vlf top.sv %S/Inputs/fsim_checks/tb.cpp -o tb_vl > %t/vlf.log 2>&1
+# RUN: %foldsim_tools/fsim build --top Top -f top.f -DINIT_FAIL --out %t/fsf --jobs 2 --march x86-64 --circt-bin %arcilator_bin --cpu-circt-bin %arcilator_bin 2>&1 | FileCheck %s --check-prefix=BUILDF
+# RUN: %foldsim_tools/fsim info %t/fsf --cflags > %t/fsf.cflags
+# RUN: %foldsim_tools/fsim info %t/fsf --ldflags > %t/fsf.ldflags
+# RUN: %clangxx -std=c++17 -DFSIM @%t/fsf.cflags %S/Inputs/fsim_checks/tb.cpp @%t/fsf.ldflags -o %t/tb_fsf
+# RUN: not %t/vlf/tb_vl 200 200 40 | sed -E 's/TOP\.Top/Top/' > %t/vl_init.out
+# RUN: not %t/tb_fsf 200 200 40 > %t/fs_init.out
+# RUN: diff %t/vl_init.out %t/fs_init.out
+# RUN: FileCheck %s --check-prefix=INIT --input-file %t/fs_init.out
+#
+# An assert without an action fails (at cnt 25).
+# RUN: not %t/vl/tb_vl 200 25 40 | sed -E 's/TOP\.Top\.u[01]/Chk/; s/TOP\.Top/Top/' > %t/vl_bare.out
+# RUN: not %t/tb_fs 200 25 40 > %t/fs_bare.out
+# RUN: diff %t/vl_bare.out %t/fs_bare.out
+# RUN: FileCheck %s --check-prefix=BARE --input-file %t/fs_bare.out
+#
+# BUILD: fsim: checks: 8 records in 4 procedures and 2 at the start (1 assert, 4 display, 2 error, 1 warning)
+# BUILD: fsim: Top: 2 classes, 2 instances
+# OUT: leaf of width 3
+# OUT-NEXT: leaf of width 3
+# OUT-NEXT: cycle 0
+# OUT: chk0 cnt=3 q=03 b=0011 d=  3 s=3 c=D
+# OUT-NEXT: wide=10091a2b3c4d5e6f7d dec=295803789413084721021
+# OUT: chk0 cnt=19 q=ab b=0011 d= 19 s=-85 c=T
+# OUT: [49] %Warning: top.sv:32: Chk: chk0 warns at 22
+# OUT: [51] %Warning: top.sv:32: Chk: chk1 warns at 23
+# OUT: cycle 39
+# OUT-NEXT: done
+# ERR: [65] %Error: top.sv:44: Assertion failed in Chk: chk0: cnt reached 30 (q=b3)
+# ERR-NEXT: %Error: top.sv:44: Verilog $stop
+# ERR-NEXT: Aborting...
+# ERR-NOT: cycle
+# BUILDF: fsim: checks: 9 records in 4 procedures and 3 at the start (1 assert, 4 display, 3 error, 1 warning)
+# INIT: leaf of width 3
+# INIT-NEXT: leaf of width 3
+# INIT-NEXT: [0] %Error: top.sv:38: Assertion failed in Top.u1: chk1: ID 1 is not 0
+# INIT-NEXT: %Error: top.sv:38: Verilog $stop
+# INIT-NEXT: Aborting...
+# INIT-NOT: cycle
+# BARE: [55] %Error: top.sv:72: Assertion failed in Top: 'assert' failed.
+# BARE-NEXT: %Error: top.sv:72: Verilog $stop
+# BARE-NEXT: Aborting...

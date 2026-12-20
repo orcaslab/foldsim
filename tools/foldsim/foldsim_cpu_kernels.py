@@ -303,6 +303,16 @@ class Unit:
                     raise Unsupported(f'write port {st[:120]}')
                 self.writes.append((m.group(1), m.group(2), m.group(3), m.group(5), m.group(6)))
                 continue
+            if st.startswith('sim.func.dpi.call ') and ' clock ' in st:
+                # a clocked call without results (a check of the host's):
+                # at the rising edge, if enabled, on the inputs before it
+                mm = re.fullmatch(r'sim\.func\.dpi\.call (@[\w$.]+)\((.*?)\) clock (%\S+)(?: enable (%\S+))? : '
+                                  r'\((.*?)\) -> \(\)', strip_attrs(st).strip())
+                if not mm or mm.group(3) != self.clock or mm.group(1) not in self.dpis:
+                    raise Unsupported(f'DPI call {st[:160]}')
+                operands = [o.strip() for o in mm.group(2).split(',')] if mm.group(2).strip() else []
+                self.ccalls.append(Op('dpi', [], operands, decl=self.dpis[mm.group(1)], enable=mm.group(4)))
+                continue
             m = RES_RE.match(st)
             if not m:
                 raise Unsupported(f'line {st[:120]}')

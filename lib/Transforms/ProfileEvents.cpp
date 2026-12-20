@@ -52,6 +52,7 @@
 #include "circt/Dialect/SV/SVAttributes.h"
 #include "circt/Dialect/SV/SVDialect.h"
 #include "circt/Dialect/Seq/SeqOps.h"
+#include "circt/Dialect/Sim/SimOps.h"
 #include "circt/Dialect/Verif/VerifOps.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Builders.h"
@@ -62,12 +63,14 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/xxhash.h"
 #include <map>
 #include <type_traits>
 #include <utility>
@@ -78,6 +81,8 @@ namespace foldsim {
 #define GEN_PASS_DEF_MOORETOHW
 #define GEN_PASS_DEF_PROFILEEVENTSIMPORT
 #define GEN_PASS_DEF_PROFILEEVENTS
+#define GEN_PASS_DEF_SIMCHECKS
+#define GEN_PASS_DEF_SIMCHECKSCALLS
 #include "foldsim/Passes.h.inc"
 } // namespace foldsim
 
@@ -200,41 +205,9 @@ struct MooreToHWPass : public foldsim::impl::MooreToHWBase<MooreToHWPass> {
 
 } // namespace
 
-#ifdef FOLDSIM_PROFILE
-
 namespace {
 
-/// The upper bounds of a `histogram:B1,B2,...` kind (increasing), or none.
-std::optional<SmallVector<uint64_t>> histogramBounds(StringRef kind) {
-  if (!kind.consume_front("histogram:"))
-    return std::nullopt;
-  SmallVector<uint64_t> bounds;
-  SmallVector<StringRef> parts;
-  kind.split(parts, ',');
-  for (StringRef p : parts) {
-    uint64_t v;
-    if (p.trim().getAsInteger(10, v) || (!bounds.empty() && v <= bounds.back()))
-      return std::nullopt;
-    bounds.push_back(v);
-  }
-  return bounds;
-}
-
-/// A trace record's kinds (C6): `trace` (the record's valid, one bit; the
-/// label is the record's name) and `field:<record>` (a field of it; the label
-/// is the field's name). They become observer wires, not registers.
-bool traceKind(StringRef kind) {
-  if (kind == "trace")
-    return true;
-  return kind.consume_front("field:") && !kind.empty() &&
-         llvm::all_of(kind, [](char c) { return isalnum(c) || c == '_'; });
-}
-
-/// Kinds of event a tap may carry (C1).
-bool validKind(StringRef kind) {
-  return kind == "accumulate" || kind == "identity" || kind == "max" ||
-         kind == "min" || histogramBounds(kind).has_value() || traceKind(kind);
-}
+// Shared by foldsim-profile-covers (FOLDSIM_PROFILE) and foldsim-sim-checks (every build).
 
 struct Source {
   std::string file;
@@ -262,7 +235,7 @@ Source sourceOf(Location loc) {
 
 /// The SV label of the statement at `s` (`label: cover ...`), or "";
 /// `files` caches the sources read (\0: unreadable).
-std::string sourceLabel(llvm::StringMap<std::string> &files, const Source &s) {
+[[maybe_unused]] std::string sourceLabel(llvm::StringMap<std::string> &files, const Source &s) {
   if (s.file.empty())
     return "";
   auto it = files.find(s.file);
@@ -326,11 +299,12 @@ struct FormatSpecs {
     FileLineColRange r;
     unsigned ranges = 0;
     loc->walk([&](Location l) {
-      if (auto f = dyn_cast<FileLineColRange>(l))
+      if (auto f = dyn_cast<FileLineColRange>(l)) {
         if (!ranges++ || f != r)
           r = f;
         else
           --ranges;
+      }
       return WalkResult::advance();
     });
     if (ranges != 1)
@@ -396,11 +370,23 @@ struct FormatSpecs {
   }
 };
 
+/// How printPieces takes a message apart. The print records of
+/// foldsim-profile-covers (a fold: target cycles, no time) refuse what they
+/// cannot carry; foldsim-sim-checks (fsim: the host runs the simulation and
+/// has its time) takes `$time` as the host's time and, `lenient`, leaves a
+/// `?` for a piece it cannot carry (counted in `unsupported`) and pads a
+/// decimal whose specifier it cannot read with spaces (Verilator's `%<n>d`).
+struct PrintOptions {
+  bool time = false;
+  bool lenient = false;
+  unsigned unsupported = 0;
+};
+
 /// C9 (c): a print's message, taken apart for the host: its pieces in order,
 /// a literal or an argument's format (`args`: the values, in that order).
 /// Returns why not, or "".
 std::string printPieces(Value msg, llvm::json::Array &pieces, SmallVectorImpl<Value> &args,
-                        FormatSpecs &specs) {
+                        FormatSpecs &specs, PrintOptions &opts) {
   Operation *op = msg.getDefiningOp();
   if (auto lit = dyn_cast_or_null<moore::FormatLiteralOp>(op)) {
     pieces.push_back(llvm::json::Object{{"lit", lit.getLiteral().str()}});
@@ -408,9 +394,17 @@ std::string printPieces(Value msg, llvm::json::Array &pieces, SmallVectorImpl<Va
   }
   if (auto cat = dyn_cast_or_null<moore::FormatConcatOp>(op)) {
     for (Value v : cat.getInputs())
-      if (std::string why = printPieces(v, pieces, args, specs); !why.empty())
+      if (std::string why = printPieces(v, pieces, args, specs, opts); !why.empty())
         return why;
     return "";
+  }
+  // A constant string (`%s` of a literal or a localparam): its text.
+  if (auto str = dyn_cast_or_null<moore::FormatStringOp>(op)) {
+    if (auto conv = str->getOperand(0).getDefiningOp<moore::IntToStringOp>())
+      if (auto cs = conv->getOperand(0).getDefiningOp<moore::ConstantStringOp>()) {
+        pieces.push_back(llvm::json::Object{{"lit", cs.getValue().str()}});
+        return "";
+      }
   }
   auto timeIn = [](Value v) {
     // ($time, $realtime, ...: no target time in a fold; refused.)
@@ -435,7 +429,8 @@ std::string printPieces(Value msg, llvm::json::Array &pieces, SmallVectorImpl<Va
     return "";
   }
   if (auto i = dyn_cast_or_null<moore::FormatIntOp>(op)) {
-    if (timeIn(i.getValue()))
+    bool time = timeIn(i.getValue());
+    if (time && !opts.time)
       return "an argument of $time (a fold has target cycles, no time)";
     // The import gives %05d and %5d alike (pad space, width 5); Verilator pads
     // a decimal with zeros when its specifier starts `%0`: read from the
@@ -447,7 +442,7 @@ std::string printPieces(Value msg, llvm::json::Array &pieces, SmallVectorImpl<Va
       auto w = i.getSpecifierWidth();
       if (!spec.empty())
         zero = spec.size() > 1 && spec[1] == '0';
-      else if (w && *w >= 2)
+      else if (w && *w >= 2 && !opts.lenient)
         return "a decimal with a width (%" + std::to_string(*w) +
                "d) whose specifier is not in one string literal: the import does not say whether it is "
                "zero padded (%0" + std::to_string(*w) + "d)";
@@ -462,6 +457,13 @@ std::string printPieces(Value msg, llvm::json::Array &pieces, SmallVectorImpl<Va
                              {"signed", bool(i.getIsSigned())}};
     if (auto w = i.getSpecifierWidth())
       piece["width"] = int64_t(*w);
+    if (time) {
+      // ($time: the host's, when the record fires; no argument.)
+      piece.erase("arg");
+      piece["time"] = true;
+      pieces.push_back(std::move(piece));
+      return "";
+    }
     pieces.push_back(std::move(piece));
     args.push_back(i.getValue());
     return "";
@@ -475,9 +477,640 @@ std::string printPieces(Value msg, llvm::json::Array &pieces, SmallVectorImpl<Va
     args.push_back(c->getOperand(0));
     return "";
   }
+  if (opts.lenient) {
+    ++opts.unsupported;
+    pieces.push_back(llvm::json::Object{{"lit", "?"}});
+    return "";
+  }
   return op ? "a format of '" + op->getName().getStringRef().str() +
                   "' (a real or a string: not in a print record)"
             : std::string("a format that is a block argument");
+}
+
+} // namespace
+
+
+namespace {
+
+/// foldsim-sim-checks (Moore IR, every build; fsim): Passes.td.
+/// The value of a 2-state integer expression of constants (parameters, after
+/// elaboration), or none: an op it does not know, an X or Z bit, a value read
+/// from the design.
+std::optional<APInt> constValue(Value v, unsigned depth = 0) {
+  Operation *op = v.getDefiningOp();
+  if (!op || depth > 64)
+    return std::nullopt;
+  unsigned width;
+  if (auto it = dyn_cast<moore::IntType>(v.getType()))
+    width = it.getWidth();
+  else if (auto it = dyn_cast<IntegerType>(v.getType()))
+    width = it.getWidth();
+  else
+    return std::nullopt;
+  if (auto c = dyn_cast<moore::ConstantOp>(op)) {
+    if (c.getValue().hasUnknown())
+      return std::nullopt;
+    return c.getValue().toAPInt(false);
+  }
+  if (auto c = dyn_cast<hw::ConstantOp>(op))
+    return c.getValue();
+  SmallVector<APInt> in;
+  for (Value o : op->getOperands()) {
+    auto x = constValue(o, depth + 1);
+    if (!x)
+      return std::nullopt;
+    in.push_back(*x);
+  }
+  auto bit = [&](bool b) { return APInt(width, b ? 1 : 0); };
+  StringRef n = op->getName().getStringRef();
+  if (!n.consume_front("moore."))
+    return std::nullopt;
+  if (in.size() == 1) {
+    APInt a = in[0];
+    if (n == "logic_to_int" || n == "int_to_logic" || n == "to_builtin_int" || n == "from_builtin_int" ||
+        n == "conversion" || n == "trunc" || n == "zext")
+      return a.zextOrTrunc(width);
+    if (n == "sext")
+      return a.sextOrTrunc(width);
+    if (n == "not")
+      return ~a;
+    if (n == "neg")
+      return -a;
+    if (n == "bool_cast" || n == "reduce_or")
+      return bit(!a.isZero());
+    if (n == "reduce_and")
+      return bit(a.isAllOnes());
+    if (n == "reduce_xor")
+      return bit(a.popcount() & 1);
+    if (auto e = dyn_cast<moore::ExtractOp>(op)) {
+      unsigned lo = e.getLowBit();
+      if (lo + width > a.getBitWidth())
+        return std::nullopt;
+      return a.extractBits(width, lo);
+    }
+    return std::nullopt;
+  }
+  if (n == "concat") {
+    APInt r(width, 0);
+    unsigned at = width;
+    for (APInt &x : in) {
+      at -= x.getBitWidth();
+      r.insertBits(x, at);
+    }
+    return r;
+  }
+  if (in.size() != 2)
+    return std::nullopt;
+  APInt a = in[0], b = in[1];
+  if (n == "eq" || n == "case_eq" || n == "wildcard_eq")
+    return bit(a == b);
+  if (n == "ne" || n == "case_ne" || n == "wildcard_ne")
+    return bit(a != b);
+  if (n == "ult") return bit(a.ult(b));
+  if (n == "ule") return bit(a.ule(b));
+  if (n == "ugt") return bit(a.ugt(b));
+  if (n == "uge") return bit(a.uge(b));
+  if (n == "slt") return bit(a.slt(b));
+  if (n == "sle") return bit(a.sle(b));
+  if (n == "sgt") return bit(a.sgt(b));
+  if (n == "sge") return bit(a.sge(b));
+  if (a.getBitWidth() != width)
+    return std::nullopt;
+  if (n == "and") return a & b;
+  if (n == "or") return a | b;
+  if (n == "xor") return a ^ b;
+  if (n == "add") return a + b;
+  if (n == "sub") return a - b;
+  if (n == "mul") return a * b;
+  auto amount = [&]() { return b.getActiveBits() > 32 ? width : std::min<uint64_t>(b.getZExtValue(), width); };
+  if (n == "shl") return a.shl(amount());
+  if (n == "shr") return a.lshr(amount());
+  if (n == "ashr") return a.ashr(amount());
+  return std::nullopt;
+}
+
+/// The events an initial procedure reaches, in order, where its branches are
+/// decided by constants (a parameter check); false if one is not.
+bool initialEvents(moore::ProcedureOp proc, SmallVectorImpl<Operation *> &out) {
+  Block *b = &proc.getBody().front();
+  for (unsigned steps = 0; b && steps < 100000; ++steps) {
+    for (Operation &op : *b)
+      if (isa<moore::DisplayBIOp, moore::SeverityBIOp, moore::AssertOp, moore::AssumeOp>(op))
+        out.push_back(&op);
+    Operation *t = b->getTerminator();
+    if (auto br = dyn_cast<cf::BranchOp>(t)) {
+      if (br.getNumOperands())
+        return false;
+      b = br.getDest();
+    } else if (auto br = dyn_cast<cf::CondBranchOp>(t)) {
+      auto c = constValue(br.getCondition());
+      if (!c || br.getNumOperands() != 1)
+        return false;
+      b = c->isZero() ? br.getFalseDest() : br.getTrueDest();
+    } else {
+      return isa<moore::ReturnOp, moore::UnreachableOp>(t);
+    }
+  }
+  return false;
+}
+
+struct SimChecksPass : public foldsim::impl::SimChecksBase<SimChecksPass> {
+  using SimChecksBase::SimChecksBase;
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<moore::MooreDialect>();
+  }
+
+  void runOnOperation() override {
+    ModuleOp top = getOperation();
+    llvm::json::Array records;
+    std::map<std::string, int64_t> dropped;
+    FormatSpecs specs;
+    PrintOptions popts;
+    popts.time = true;
+    popts.lenient = true;
+    // Each instance's path and module, the hierarchy in preorder (an initial
+    // procedure runs once per instance).
+    llvm::StringMap<SmallVector<std::pair<std::string, StringRef>>> children;
+    llvm::StringSet<> instantiated;
+    for (auto module : top.getOps<moore::SVModuleOp>())
+      module.walk([&](moore::InstanceOp inst) {
+        children[module.getSymName()].push_back({inst.getInstanceName().str(), inst.getModuleName()});
+        instantiated.insert(inst.getModuleName());
+      });
+    std::vector<std::pair<std::string, StringRef>> preorder;
+    std::function<void(const std::string &, StringRef, unsigned)> visit = [&](const std::string &path, StringRef m,
+                                                                            unsigned depth) {
+      preorder.push_back({path, m});
+      if (depth < 256)
+        for (auto &[name, child] : children[m])
+          visit(path + "." + name, child, depth + 1);
+    };
+    for (auto module : top.getOps<moore::SVModuleOp>())
+      if (!instantiated.contains(module.getSymName()))
+        visit(module.getSymName().str(), module.getSymName(), 0);
+    llvm::StringMap<std::vector<llvm::json::Object>> initialOf;
+    llvm::json::Array initial;
+    for (auto module : top.getOps<moore::SVModuleOp>()) {
+      // Initial procedures: the events they reach, the branches decided by
+      // constants (parameter checks), with their arguments' values, run at
+      // the start (each instance's); one whose branches read the design is
+      // not evaluated.
+      SmallVector<moore::ProcedureOp> inits;
+      module.walk([&](moore::ProcedureOp proc) {
+        if (proc.getKind() == moore::ProcedureKind::Initial)
+          inits.push_back(proc);
+      });
+      for (auto proc : inits) {
+        SmallVector<Operation *> all, reached;
+        proc.walk([&](Operation *op) {
+          if (isa<moore::DisplayBIOp, moore::SeverityBIOp, moore::AssertOp, moore::AssumeOp>(op))
+            all.push_back(op);
+        });
+        if (all.empty())
+          continue;
+        auto taskOf = [](Operation *op) -> std::string {
+          if (isa<moore::DisplayBIOp>(op))
+            return "display";
+          if (auto sev = dyn_cast<moore::SeverityBIOp>(op))
+            switch (sev.getSeverity()) {
+            case moore::Severity::Info: return "info";
+            case moore::Severity::Warning: return "warning";
+            case moore::Severity::Error: return "error";
+            case moore::Severity::Fatal: return "fatal";
+            }
+          return isa<moore::AssertOp>(op) ? "assert" : "assume";
+        };
+        if (!initialEvents(proc, reached)) {
+          for (Operation *op : all) {
+            ++dropped[taskOf(op) + " (initial, not decided by constants)"];
+            op->erase();
+          }
+          continue;
+        }
+        for (Operation *op : reached) {
+          std::string task = taskOf(op);
+          Value msg;
+          if (auto d = dyn_cast<moore::DisplayBIOp>(op))
+            msg = d.getMessage();
+          else if (auto sev = dyn_cast<moore::SeverityBIOp>(op))
+            msg = sev.getMessage();
+          else if (auto c = constValue(op->getOperand(0)); !c) {
+            ++dropped[task + " (initial, not decided by constants)"];
+            continue;
+          } else if (!c->isZero()) {
+            continue; // (holds)
+          }
+          llvm::json::Array pieces, widths, words;
+          SmallVector<Value> args;
+          if (msg) {
+            if (std::string why = printPieces(msg, pieces, args, specs, popts); !why.empty()) {
+              ++dropped[task + " (" + why + ")"];
+              continue;
+            }
+          }
+          bool known = true;
+          for (Value a : args) {
+            auto x = constValue(a);
+            if (!x) {
+              known = false;
+              break;
+            }
+            widths.push_back(int64_t(x->getBitWidth()));
+            for (unsigned lo = 0; lo < x->getBitWidth(); lo += 64)
+              words.push_back(llvm::utohexstr(
+                  x->extractBits(std::min(64u, x->getBitWidth() - lo), lo).getZExtValue()));
+          }
+          if (!known) {
+            ++dropped[task + " (initial, an argument not a constant)"];
+            continue;
+          }
+          Source src = sourceOf(op->getLoc());
+          initialOf[module.getSymName()].push_back(llvm::json::Object{{"module", module.getSymName().str()},
+                                               {"task", task},
+                                               {"file", src.file},
+                                               {"line", int64_t(src.line)},
+                                               {"col", int64_t(src.col)},
+                                               {"pieces", std::move(pieces)},
+                                               {"widths", std::move(widths)},
+                                               {"words", std::move(words)}});
+        }
+        for (Operation *op : all)
+          op->erase();
+      }
+      SmallVector<std::pair<moore::ProcedureOp, Operation *>> found;
+      module.walk([&](Operation *op) {
+        bool event = isa<moore::DisplayBIOp, moore::SeverityBIOp>(op);
+        if (auto a = dyn_cast<moore::AssertOp>(op))
+          event = a.getDefer() == moore::DeferAssert::Immediate;
+        if (auto a = dyn_cast<moore::AssumeOp>(op))
+          event = a.getDefer() == moore::DeferAssert::Immediate;
+        if (event)
+          if (auto proc = op->getParentOfType<moore::ProcedureOp>())
+            found.push_back({proc, op});
+      });
+      llvm::StringSet<> names;
+      module.walk([&](moore::VariableOp v) {
+        if (auto nm = v.getName())
+          names.insert(*nm);
+      });
+      // Each event of a clocked procedure, in order: the procedure's records
+      // (one group: one call, its records fired in the procedure's order).
+      struct Event {
+        Operation *op;
+        std::string task, key;
+        Value cond;
+        Source src;
+        llvm::json::Array pieces;
+        SmallVector<Value> args;
+      };
+      llvm::MapVector<Operation *, std::vector<Event>> groups;
+      for (auto [proc, op] : found) {
+        Event e;
+        e.op = op;
+        Value msg;
+        if (auto d = dyn_cast<moore::DisplayBIOp>(op)) {
+          e.task = "display", msg = d.getMessage();
+        } else if (auto sev = dyn_cast<moore::SeverityBIOp>(op)) {
+          switch (sev.getSeverity()) {
+          case moore::Severity::Info: e.task = "info"; break;
+          case moore::Severity::Warning: e.task = "warning"; break;
+          case moore::Severity::Error: e.task = "error"; break;
+          case moore::Severity::Fatal: e.task = "fatal"; break;
+          }
+          msg = sev.getMessage();
+        } else {
+          e.task = isa<moore::AssertOp>(op) ? "assert" : "assume";
+          e.cond = op->getOperand(0);
+        }
+        if (!clockedWait(proc)) {
+          // (Once, or not on a clock: not a record. Erased as without fsim's
+          // checks; a $fatal's $finish stays, as it does there.)
+          auto kind = proc.getKind();
+          std::string where = kind == moore::ProcedureKind::Final ? "final"
+                              : kind == moore::ProcedureKind::AlwaysComb ||
+                                        kind == moore::ProcedureKind::AlwaysLatch
+                                  ? "combinational"
+                                  : "not clocked on one posedge";
+          ++dropped[e.task + " (" + where + ")"];
+          op->erase();
+          continue;
+        }
+        if (msg) {
+          if (std::string why = printPieces(msg, e.pieces, e.args, specs, popts); !why.empty()) {
+            // (lenient: only a shape no record carries)
+            ++dropped[e.task + " (" + why + ")"];
+            op->erase();
+            continue;
+          }
+        }
+        e.src = sourceOf(op->getLoc());
+        // A record's identity: its source, task and arguments' widths, not
+        // its text (a constant only the message reads must not tell two
+        // modules the import's dedup merges apart).
+        e.key = e.src.str() + "|" + e.task;
+        for (Value v : e.args)
+          e.key += "|" + std::to_string(cast<moore::IntType>(v.getType()).getWidth());
+        groups[proc].push_back(std::move(e));
+      }
+      for (auto &[procOp, events] : groups) {
+        auto proc = cast<moore::ProcedureOp>(procOp);
+        auto wait = clockedWait(proc);
+        std::string gkey;
+        for (auto &e : events)
+          gkey += e.key + ";";
+        std::string base = llvm::formatv("{0:x-}", llvm::xxh3_64bits(gkey)).str();
+        std::string group = base;
+        for (unsigned k = 1; names.contains("fsim_chk_v_" + group + "_0"); ++k)
+          group = base + "x" + std::to_string(k);
+        llvm::json::Array recs;
+        for (auto [i, e] : llvm::enumerate(events)) {
+          Operation *op = e.op;
+          std::string rec = group + "_" + std::to_string(i);
+          Location loc = op->getLoc();
+          OpBuilder mb(module.getContext());
+          mb.setInsertionPointToStart(module.getBody());
+          OpBuilder start(wait->getContext());
+          start.setInsertionPointAfter(wait);
+          OpBuilder at(op);
+          auto variable = [&](const std::string &name, moore::IntType type, Value value) {
+            Value zero = moore::ConstantOp::create(mb, loc, type, 0);
+            auto var = moore::VariableOp::create(mb, loc, moore::RefType::get(type),
+                                                 mb.getStringAttr(name), zero);
+            names.insert(name);
+            Value cleared = moore::ConstantOp::create(start, loc, type, 0);
+            moore::NonBlockingAssignOp::create(start, loc, var, cleared);
+            moore::NonBlockingAssignOp::create(at, loc, var, value);
+          };
+          if (e.cond) {
+            auto type = cast<moore::IntType>(e.cond.getType());
+            variable("fsim_chk_v_" + rec, type, moore::NotOp::create(at, loc, e.cond));
+          } else {
+            auto bit = moore::IntType::getInt(&getContext(), 1);
+            variable("fsim_chk_v_" + rec, bit, moore::ConstantOp::create(at, loc, bit, APInt(1, 1)));
+          }
+          llvm::json::Array widths;
+          for (auto [k, v] : llvm::enumerate(e.args)) {
+            auto type = cast<moore::IntType>(v.getType());
+            widths.push_back(int64_t(type.getWidth()));
+            variable("fsim_chk_f_" + rec + "_" + std::to_string(k), type, v);
+          }
+          if (e.task == "fatal") {
+            // ($fatal's own end: the host ends the run when the record fires,
+            // as on an $error. The import ends the $fatal's block unreachable
+            // after its $finish; a block entered from a branch continues where
+            // the branch's other way does, so that the procedure lowers.)
+            for (Operation *next = op->getNextNode(); next && !next->hasTrait<OpTrait::IsTerminator>();) {
+              Operation *n = next->getNextNode();
+              if (isa<moore::FinishMessageBIOp, moore::FinishBIOp>(next))
+                next->erase();
+              next = n;
+            }
+            Block *blk = op->getBlock();
+            if (auto un = dyn_cast<moore::UnreachableOp>(blk->getTerminator()))
+              if (Block *pred = blk->getSinglePredecessor())
+                if (auto br = dyn_cast<cf::CondBranchOp>(pred->getTerminator())) {
+                  bool onTrue = br.getTrueDest() == blk;
+                  Block *other = onTrue ? br.getFalseDest() : br.getTrueDest();
+                  ValueRange otherArgs = onTrue ? br.getFalseDestOperands() : br.getTrueDestOperands();
+                  // (The branch's operands dominate its only successor's end too.)
+                  if (other != blk) {
+                    OpBuilder ub(un);
+                    cf::BranchOp::create(ub, un.getLoc(), other, otherArgs);
+                    un.erase();
+                  }
+                }
+          }
+          recs.push_back(llvm::json::Object{
+              {"task", e.task},
+              {"file", e.src.file},
+              {"line", int64_t(e.src.line)},
+              {"col", int64_t(e.src.col)},
+              {"pieces", std::move(e.pieces)},
+              {"widths", std::move(widths)}});
+          op->erase();
+        }
+        records.push_back(llvm::json::Object{
+            {"group", group}, {"module", module.getSymName().str()}, {"records", std::move(recs)}});
+      }
+    }
+    // The initial records, per instance in the hierarchy's preorder.
+    for (auto &[path, m] : preorder)
+      if (auto it = initialOf.find(m); it != initialOf.end())
+        for (auto &r : it->second) {
+          llvm::json::Object copy = r;
+          copy["scope"] = path;
+          initial.push_back(std::move(copy));
+        }
+    // What fsim does not evaluate, erased as foldsim-profile-covers{drop}
+    // erases it, by kind.
+    SmallVector<Operation *> rest;
+    top.walk([&](Operation *op) {
+      if (isa<moore::CoverOp, verif::ClockedCoverOp, verif::CoverOp>(op))
+        ++dropped["cover"], rest.push_back(op);
+      else if (isa<moore::AssertOp, moore::AssumeOp, verif::ClockedAssertOp,
+                   verif::ClockedAssumeOp, verif::AssertOp, verif::AssumeOp>(op))
+        ++dropped["assertion (deferred, concurrent or outside a procedure)"], rest.push_back(op);
+      else if (isa<moore::SeverityBIOp, moore::DisplayBIOp>(op))
+        ++dropped["print (outside a procedure)"], rest.push_back(op);
+      else if (isa<moore::FDisplayBIOp, moore::FFlushBIOp>(op))
+        ++dropped["$fwrite / $fflush"], rest.push_back(op);
+      else if (auto call = dyn_cast<moore::FuncDPICallOp>(op))
+        if (call->getNumResults() == 0 &&
+            llvm::any_of(call.getInputs(), [](Value v) {
+              return isa<moore::StringType, moore::FormatStringType>(v.getType());
+            }))
+          ++dropped["DPI call given text"], rest.push_back(op);
+    });
+    for (Operation *op : rest)
+      op->erase();
+    if (!report.empty()) {
+      llvm::json::Object drops;
+      for (auto &[k, n] : dropped)
+        drops[k] = n;
+      std::error_code ec;
+      llvm::raw_fd_ostream os(report, ec);
+      if (ec) {
+        top.emitError("foldsim-sim-checks: cannot write ") << report;
+        return signalPassFailure();
+      }
+      os << llvm::formatv("{0:2}", llvm::json::Value(llvm::json::Object{
+                                       {"groups", std::move(records)},
+                                       {"initial", std::move(initial)},
+                                       {"dropped", std::move(drops)},
+                                       {"unsupported_pieces", int64_t(popts.unsupported)}}))
+         << "\n";
+    }
+  }
+};
+
+/// foldsim-sim-checks-calls (every build; fsim): Passes.td.
+struct SimChecksCallsPass
+    : public foldsim::impl::SimChecksCallsBase<SimChecksCallsPass> {
+  using SimChecksCallsBase::SimChecksCallsBase;
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<sim::SimDialect, comb::CombDialect, hw::HWDialect>();
+  }
+
+  void runOnOperation() override {
+    ModuleOp top = getOperation();
+    auto *ctx = &getContext();
+    llvm::StringMap<sim::DPIFuncOp> funcs;
+    OpBuilder tb(ctx);
+    tb.setInsertionPointToStart(top.getBody());
+    auto i64 = IntegerType::get(ctx, 64);
+    for (auto module : top.getOps<hw::HWModuleOp>()) {
+      // A group's records (its registers by record and argument), in order.
+      struct Rec {
+        seq::FirRegOp valid;
+        std::map<unsigned, seq::FirRegOp> fields;
+      };
+      llvm::MapVector<StringRef, std::map<unsigned, Rec>> groups;
+      SmallVector<seq::FirRegOp> all;
+      module.walk([&](seq::FirRegOp reg) {
+        StringRef n = reg.getName();
+        bool valid = n.consume_front("fsim_chk_v_");
+        if (!valid && !n.consume_front("fsim_chk_f_"))
+          return;
+        SmallVector<StringRef> parts;
+        n.split(parts, '_');
+        unsigned i, k = 0;
+        if (parts.size() != (valid ? 2u : 3u) || parts[1].getAsInteger(10, i) ||
+            (!valid && parts[2].getAsInteger(10, k)))
+          return;
+        all.push_back(reg);
+        if (valid)
+          groups[parts[0]][i].valid = reg;
+        else
+          groups[parts[0]][i].fields[k] = reg;
+      });
+      for (auto &[name, recs] : groups) {
+        // The call's place: the first record's register; its clock.
+        seq::FirRegOp first;
+        for (auto &[i, rec] : recs)
+          if (rec.valid) {
+            first = rec.valid;
+            break;
+          }
+        if (!first)
+          continue; // (no record of the group ever fires)
+        Location loc = first.getLoc();
+        OpBuilder b(first);
+        auto intOf = [&](Value v) -> Value {
+          if (!v.getType().isInteger())
+            v = hw::BitcastOp::create(b, loc, b.getIntegerType(hw::getBitWidth(v.getType())), v);
+          return v;
+        };
+        auto words = [&](Value v, SmallVectorImpl<Value> &out) {
+          v = intOf(v);
+          unsigned w = hw::getBitWidth(v.getType());
+          for (unsigned lsb = 0; lsb < w; lsb += 64) {
+            unsigned n = std::min(64u, w - lsb);
+            Value part = n == w ? v : Value(comb::ExtractOp::create(b, loc, v, lsb, n));
+            if (n < 64)
+              part = comb::ConcatOp::create(b, loc, hw::ConstantOp::create(b, loc, APInt(64 - n, 0)), part);
+            out.push_back(part);
+          }
+        };
+        // Each record: its fires word, then its arguments' words; the call is
+        // made when any record fires.
+        SmallVector<Value> args;
+        Value any;
+        unsigned nrec = recs.empty() ? 0 : recs.rbegin()->first + 1;
+        for (unsigned i = 0; i < nrec; ++i) {
+          auto it = recs.find(i);
+          Value fires;
+          if (it == recs.end() || !it->second.valid) {
+            fires = hw::ConstantOp::create(b, loc, APInt(1, 0)); // (never fires)
+          } else {
+            auto reg = it->second.valid;
+            if (reg.getClk() != first.getClk()) {
+              reg.emitError("foldsim-sim-checks-calls: group ") << name << ": records on two clocks";
+              return signalPassFailure();
+            }
+            fires = intOf(reg.getNext());
+            if (reg.hasReset())
+              fires = comb::MuxOp::create(b, loc, reg.getReset(), intOf(reg.getResetValue()), fires);
+            any = any ? Value(comb::OrOp::create(b, loc, any, fires)) : fires;
+          }
+          words(fires, args);
+          if (it == recs.end())
+            continue;
+          auto &fields = it->second.fields;
+          unsigned nf = fields.empty() ? 0 : fields.rbegin()->first + 1;
+          for (unsigned k = 0; k < nf; ++k) {
+            auto f = fields.find(k);
+            if (f == fields.end()) {
+              first.emitError("foldsim-sim-checks-calls: record ") << name << "_" << i << ": argument " << k
+                                                                     << " has no register";
+              return signalPassFailure();
+            }
+            words(f->second.getNext(), args);
+          }
+        }
+        std::string fname = ("fsim_chk_" + name).str();
+        auto [fit, fresh] = funcs.try_emplace(fname);
+        if (fresh) {
+          SmallVector<StringAttr> argNames;
+          SmallVector<Type> argTypes;
+          SmallVector<sim::DPIDirection> dirs;
+          for (unsigned k = 0; k < args.size(); ++k) {
+            argNames.push_back(tb.getStringAttr("w" + std::to_string(k)));
+            argTypes.push_back(i64);
+            dirs.push_back(sim::DPIDirection::Input);
+          }
+          fit->second = sim::DPIFuncOp::create(tb, loc, tb.getStringAttr(fname), argNames, argTypes, dirs,
+                                               ArrayAttr(), StringAttr());
+        } else if (fit->second.getDpiFunctionType().getNumArguments() != args.size()) {
+          first.emitError("foldsim-sim-checks-calls: group ") << name << ": two prototypes";
+          return signalPassFailure();
+        }
+        sim::DPICallOp::create(b, loc, TypeRange{}, SymbolRefAttr::get(ctx, fname), first.getClk(), any, args);
+      }
+      for (auto reg : all)
+        if (reg->use_empty())
+          reg.erase();
+    }
+  }
+};
+
+} // namespace
+
+#ifdef FOLDSIM_PROFILE
+
+namespace {
+
+/// The upper bounds of a `histogram:B1,B2,...` kind (increasing), or none.
+std::optional<SmallVector<uint64_t>> histogramBounds(StringRef kind) {
+  if (!kind.consume_front("histogram:"))
+    return std::nullopt;
+  SmallVector<uint64_t> bounds;
+  SmallVector<StringRef> parts;
+  kind.split(parts, ',');
+  for (StringRef p : parts) {
+    uint64_t v;
+    if (p.trim().getAsInteger(10, v) || (!bounds.empty() && v <= bounds.back()))
+      return std::nullopt;
+    bounds.push_back(v);
+  }
+  return bounds;
+}
+
+/// A trace record's kinds (C6): `trace` (the record's valid, one bit; the
+/// label is the record's name) and `field:<record>` (a field of it; the label
+/// is the field's name). They become observer wires, not registers.
+bool traceKind(StringRef kind) {
+  if (kind == "trace")
+    return true;
+  return kind.consume_front("field:") && !kind.empty() &&
+         llvm::all_of(kind, [](char c) { return isalnum(c) || c == '_'; });
+}
+
+/// Kinds of event a tap may carry (C1).
+bool validKind(StringRef kind) {
+  return kind == "accumulate" || kind == "identity" || kind == "max" ||
+         kind == "min" || histogramBounds(kind).has_value() || traceKind(kind);
 }
 
 /// foldsim-profile-covers (Moore IR): an immediate cover in a procedure
@@ -553,7 +1186,8 @@ struct ProfileCoversPass
           llvm::json::Array pieces;
           SmallVector<Value> args;
           FormatSpecs specs;
-          if (std::string why = printPieces(msg, pieces, args, specs); !why.empty()) {
+          PrintOptions popts;
+          if (std::string why = printPieces(msg, pieces, args, specs, popts); !why.empty()) {
             op->emitError("foldsim-profile-covers: ") << what << ": " << why;
             failed = true;
             continue;

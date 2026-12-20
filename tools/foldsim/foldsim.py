@@ -3460,6 +3460,13 @@ def build_parser():
     ap.add_argument('--models-only', action='store_true',
                     help='with --static: stop once the netlist and its models are cut and optimized '
                          '(<out>/models.mlir), before the fold')
+    ap.add_argument('--sim-checks', default='', metavar='REPORT.JSON',
+                    help='the Verilog import keeps what Verilator evaluates in a clocked procedure ($display, '
+                         '$write, the severity tasks, an immediate assert or assume without an action) as check '
+                         'records, a procedure\'s one clocked DPI call fsim_chk_<group> (foldsim-sim-checks, then '
+                         'foldsim-sim-checks-calls after the lowering), evaluates the initial procedures\' parameter '
+                         'checks, and writes the messages to REPORT.JSON; fsim generates the host side from it. '
+                         'Without it they are erased, as for a fold')
     ap.add_argument('--keep-memories', action='store_true',
                     help='with --static: every memory stays, with its writes, whether or not the design reads it '
                          '(foldsim-remove-dead-state keep-memories): the host reads any memory by its path '
@@ -5093,11 +5100,16 @@ def main():
         # --ir-hw's pipelines and options: without covers, the same design as its one-step import), which
         # also records the ports as written that discovery counts (sv-ports). Both passes are in every build:
         # a foldsim with or without FOLDSIM_PROFILE folds, and discovers on, the same design.
-        import_design()
-        run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module('
-             'foldsim-profile-covers{drop=true},'
+        # --sim-checks (fsim): the clocked procedures' prints and immediate assertions kept as check records
+        # (their messages read at their source locations: the import's debug info), made clocked DPI calls once
+        # lowered, and the initial procedures' parameter checks evaluated; everything else erased as without it.
+        checks = getattr(a, 'sim_checks', '')
+        import_design(debuginfo=bool(checks))
+        verif = f'foldsim-sim-checks{{report={checks}}},' if checks else 'foldsim-profile-covers{drop=true},'
+        calls = 'foldsim-sim-checks-calls,' if checks else ''
+        run([foldsim_opt, design + '.moore', '--pass-pipeline=builtin.module(' + verif +
              f'foldsim-moore-to-hw{{detect-memories=true preserve-unpacked-ports=true{trips}{dedup_opt}{parts}}},'
-             f'foldsim-forward-clocks{stats_pass})', '-o', design])
+             f'{calls}foldsim-forward-clocks{stats_pass})', '-o', design])
     else:
         import_design(debuginfo=True)
         # FOLDSIM_PROFILE, C1: imported to Moore IR, a clocked procedure's covers made counters there

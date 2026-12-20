@@ -200,7 +200,7 @@ def ctype(w):
     return f'fsim::Wide<{w}>'
 
 
-def generate(models, state_json, top, out_h, out_cpp, header_name=None, ranges=None):
+def generate(models, state_json, top, out_h, out_cpp, header_name=None, ranges=None, checks=False):
     ports = top_ports(models, top)
     st = json.load(open(state_json))[0]
     places = {s['name']: (s['offset'], s['numBits']) for s in st['states'] if s['type'] in ('input', 'output')}
@@ -288,6 +288,7 @@ def generate(models, state_json, top, out_h, out_cpp, header_name=None, ranges=N
         '  bool clk_prev_ = false;',
         '  bool clk_seen_ = false;',
         '  bool need_settle_ = true;',
+        '  bool started_ = false;',
         '};',
     ]
     cpp = [
@@ -339,6 +340,13 @@ def generate(models, state_json, top, out_h, out_cpp, header_name=None, ranges=N
         '}',
         '',
         f'void {cls}::eval() {{',
+    ]
+    if checks:
+        # The initial procedures' prints and checks (fsim_checks.cpp), at the
+        # first evaluation, as Verilator runs initial blocks.
+        cpp[-1:-1] = ['extern "C" void fsim_checks_initial();', '']
+        cpp += ['  if (!started_) {', '    started_ = true;', '    fsim_checks_initial();', '  }']
+    cpp += [
         '  need_settle_ |= load_inputs();',
     ]
     if clk:

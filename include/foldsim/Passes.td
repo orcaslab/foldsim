@@ -3286,6 +3286,61 @@ def ProfileCovers : Pass<"foldsim-profile-covers", "::mlir::ModuleOp"> {
   // (The Moore dialect: declared by the pass itself.)
 }
 
+def SimChecks : Pass<"foldsim-sim-checks", "::mlir::ModuleOp"> {
+  let summary = "Prints and immediate assertions of clocked procedures become "
+                "check records (fsim; Moore IR)";
+  let description = [{
+    fsim's import (every build), on circt-verilog --ir-moore's output, in
+    place of foldsim-profile-covers{drop}: what Verilator evaluates in a
+    clocked procedure (an always_ff or always procedure clocked on one
+    posedge) is kept for the host, as a check record: the i-th record of the
+    procedure's group g has `fsim_chk_v_<g>_<i>` (the record fires: cleared
+    at the procedure's start, set where the event is) and
+    `fsim_chk_f_<g>_<i>_<k>` (its k-th argument), variables the lowering
+    makes registers of the procedure. The events: $display and $write; the
+    severity tasks ($error, $fatal, $warning, $info; an `assert (c) else
+    $error(...)` imports as a branch to its $error); an immediate assert or
+    assume without an action (it fires when its condition is false, as
+    Verilator's `Assertion failed`). A $fatal's own end ($finish) goes: the
+    host ends the run on an $error or a $fatal, as Verilator does. Each
+    record's message (literals; each argument's format; `$time`, which the
+    host gives; `%m`) goes to `report` with its source, task and module.
+    An initial procedure whose branches are decided by constants (a
+    parameter check) is evaluated here: the events it reaches that fire go
+    to `report` (`initial`) with their arguments' values, once per instance
+    (its path), in the hierarchy's preorder, for the host to make at the
+    start; one whose branches or arguments read the design is not evaluated.
+    foldsim-sim-checks-calls makes each group a clocked DPI call after the
+    lowering, so that the host prints a procedure's records in source order.
+    A group is named after its records' sources, tasks and arguments' widths,
+    not their text, so that modules the import's dedup merges stay mergeable
+    (a constant only a message reads changes no record). Anything else
+    (covers, deferred and concurrent assertions, prints and checks of other
+    procedures, $fwrite, $fflush) is erased as foldsim-profile-
+    covers{drop} erases it and counted in the report (`dropped`).
+  }];
+  let options = [
+    Option<"report", "report", "std::string", "",
+           "The records' JSON (fsim generates the host's side from it)">,
+  ];
+}
+
+def SimChecksCalls : Pass<"foldsim-sim-checks-calls", "::mlir::ModuleOp"> {
+  let summary = "Each check record of foldsim-sim-checks becomes a clocked "
+                "DPI call";
+  let description = [{
+    After foldsim-moore-to-hw (fsim's import): the registers of a check record
+    group (`fsim_chk_v_<g>_<i>`, `fsim_chk_f_<g>_<i>_<k>`) give way to one
+    `sim.func.dpi.call @fsim_chk_<g>(args) clock %clk enable %any`: the
+    registers' next values (with their reset) are the call's arguments, per
+    record its fires bit and then its arguments, and %any (one of the records
+    fires) its enable, so the call is made at the clock edge where a record
+    would be set, with the values of the cycle before it, as the procedure's
+    prints and checks are. Each value is passed as 64-bit words (a wider one
+    as several, least significant first). The registers, read by nothing, go.
+  }];
+}
+
 def MooreToHW : Pass<"foldsim-moore-to-hw", "::mlir::ModuleOp"> {
   let summary = "circt-verilog's lowering from --ir-moore to --ir-hw";
   let description = [{

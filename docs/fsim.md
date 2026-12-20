@@ -67,6 +67,7 @@ files of one name are an error.
 | `--format F` | the sources' language: `sv`, `firrtl`, or `auto` (default; above) |
 | `--batch-min N` | batch every class of at least N instances where the batched backend pays (`cpu_backend.md` 2.3); default 1 (every class), 0: none (`FSIM_BATCH_MIN`) |
 | `--activity N` | activity-driven evaluation (`cpu_backend.md` 2.4): each unbatched class with state also compiled with its logic in regions of about N operations, each evaluated only if a value it reads changed; the engine picks, per instance, the faster of the two objects at run time. Default 150 (`FSIM_ACTIVITY_REGION`); 0: off. An arcilator without the activity pass (stock CIRCT) builds as with 0, with a warning |
+| `--no-checks` | erase the clocked procedures' prints and immediate assertions instead of evaluating them (2.2; `FSIM_CHECKS=0`) |
 | `--force` | rebuild even if nothing changed |
 
 `FOLDSIM_CPU_CACHE=DIR` (and `FOLDSIM_CPU_CACHE_MAX`) in the environment gives the backend a class cache
@@ -216,6 +217,59 @@ sets are hw-dedup's): it is left out, and a class the manifest names after its
 wrapper (`U__lift`, `U__lift_<set>`) is the definition `U`, each of its
 modules a class.
 
+### 2.2 Prints and assertions
+
+The prints and immediate assertions of the clocked procedures (an
+`always_ff`, or an `always` clocked on one rising edge) and of the initial
+procedures whose branches are decided by constants (parameter checks, such
+as a `STATIC_ASSERT` macro's) are evaluated as Verilator (`--assert`)
+evaluates them:
+
+- `$display` and `$write` print their message (`%d %h %x %b %o %c %s %t %m`,
+  widths, the `0` and `-` flags; `$time` is the harness's `sc_time_stamp()`,
+  Verilator's convention, else 0);
+- `$info` and `$warning` print `[<time>] %Warning: <file>:<line>: <scope>:
+  <message>` (`-Info`), and the run goes on;
+- `$error`, `$fatal` (an `assert (c) else $error(...)` is an `$error` where
+  `c` is false) and an immediate `assert` or `assume` without an action
+  (`'assert' failed.`) print `[<time>] %Error: <file>:<line>: Assertion
+  failed in <scope>: <message>` (`%Fatal`), then `%Error: <path>:<line>:
+  Verilog $stop` and `Aborting...`, and end the process with exit status 1,
+  as Verilator's `$stop` at its error limit does.
+
+The import (`foldsim-sim-checks`, `foldsim-sim-checks-calls`) makes the
+records of each clocked procedure one clocked DPI call of the model, made at
+the clock edge where the procedure would print or fail, with the values of the
+cycle before it, and with its records' messages in the import's report; an
+initial procedure's records are decided at the import (their branches and
+arguments evaluated) and those that fire are made once per instance, at the
+model's first evaluation (as Verilator runs initial blocks), in the
+hierarchy's preorder;
+fsim generates the call's host side from the report (`work/fsim_checks.cpp`,
+`fsim_checks.h`) and prints a summary: `fsim: checks: N records in M
+procedures [and K at the start] (by task); not evaluated: ...`. A procedure's records print in
+source order; the order of two procedures firing in one cycle is the
+engine's. The sources' files and lines are kept through the preprocessing
+(`circt-verilog -E --line-directives`): a check in a macro is located on the
+line the macro is used on (where the use spans several lines, its first;
+Verilator gives its last).
+
+The differences with Verilator: `<scope>` and `%m` of a clocked procedure's
+check are the module that holds it, not the instance's path (a class's
+instances share their code); an initial procedure's is the instance's path
+(`Top.u1`; Verilator: `TOP.Top.u1`); a
+`%s` of a string that is not a constant (a parameter the import's dedup made
+a port) prints `?`; the `0` and `-` flags of a format string written in a
+macro (`%05d`) are not read (the import does not keep them; the literal is
+read from the sources, and a macro's expansion is not there). Not evaluated,
+and counted in the summary: prints and assertions of other procedures
+(final, combinational: the import gives them no edge; an initial procedure
+whose branches or arguments read the design),
+deferred and concurrent assertions, covers, `$fwrite` and `$fflush`.
+A FIRRTL circuit's printf, assert and stop are erased (`--no-checks` there).
+Evaluated checks cost a DPI call per firing record and keep the logic their
+arguments read.
+
 ## 3. The model class
 
 The port fields:
@@ -311,8 +365,9 @@ Each is also read as `FOLDSIM_CPU_<NAME>`; the `FSIM_` name wins.
 - **2-state.** There is no X or Z; registers without a reset start at 0,
   where Verilator randomizes them (`--x-initial unique`). Results agree
   with Verilator for a design whose state is defined by its reset.
-- **No waveform, no SAIF, no `$display`.** The import drops prints and
-  there is no trace. Use Verilator to trace or debug.
+- **No waveform, no SAIF.** There is no trace. Use Verilator to trace or
+  debug. Prints and immediate assertions of clocked procedures are
+  evaluated (2.2); the rest of the design's prints and checks is not.
 - **The front end's limits.** A DPI call inside `always_ff` is not lowered
   by the import (call it from combinational logic with output arguments, as
   Verilator-style RTL usually does).
@@ -335,6 +390,15 @@ circuit, and both agree after every evaluation, on one, two and three
 threads, with the manifest's class and with discovery alone; it loads both
 memories before the first evaluation (`memory`, and a Verilator config
 making them public) and prints them at the end.
+
+`test/Driver/fsim-checks.test` runs prints and immediate assertions on
+fsim and on Verilator (`--assert`) from one harness (`Inputs/fsim_checks`):
+`$display` and `$write` of each format (a 70-bit value in hex and decimal, a
+signed value, a character), a `$warning`, an `$error` in an assertion's else
+written in a macro, an assert without an action, and initial procedures (a
+print in two instances of one module, a parameter check that holds and one
+that fails), in a class of two instances and in the top; the outputs match
+but for the scope, and a failed assertion ends both runs with status 1.
 
 `test/Driver/fsim-discover.test` builds a design with no class named
 (`Inputs/discover`): labels merged by the import (one class of four), two
