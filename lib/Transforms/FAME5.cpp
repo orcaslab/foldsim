@@ -158,6 +158,8 @@ public:
         compactStaging(options.compactStaging),
         foldPipelines(options.foldPipelines),
         blockStateDepth(options.registeredState ? options.blockStateDepth : 0),
+        blockStateWidth(options.blockStateWidth),
+        blockStateFree(options.blockStateFree),
         externalSchedule(options.externalSchedule),
         startGiven(options.externalSchedule || options.localSchedule),
         scheduleStart(options.scheduleStart),
@@ -310,6 +312,8 @@ private:
   bool foldPipelines;
   /// Thread state of at least this many threads asks for block RAM.
   unsigned blockStateDepth;
+  unsigned blockStateWidth;
+  unsigned *blockStateFree;
   /// Whether the turns come in on `schedule_next`, and the position on the
   /// host cycle after reset.
   bool externalSchedule;
@@ -1014,11 +1018,28 @@ Value Threader::createThreadState(ImplicitLocOpBuilder &b, StringRef stateName,
       seq::FirMemInitAttr{}, StringAttr{}, Attribute{});
   // Read at a registered index into the read-ahead register, deep thread
   // state is a block RAM read synchronously.
-  if (blockStateDepth && threads >= blockStateDepth)
+  // A narrow store would take a RAM's whole row for a few bits.
+  if (blockStateDepth && threads >= blockStateDepth &&
+      width >= blockStateWidth) {
+    // Past the block RAM budget, ultra RAM. A RAMB36 in its 512 x 72 shape
+    // and a URAM288 both hold 72 bits a row, so a store of at most 512
+    // threads and at least 72 bits takes as many of one as of the other; a
+    // narrower one would leave most of a URAM288's row empty and stays in
+    // block RAM, past the budget.
+    StringRef style = R"("block")";
+    if (blockStateFree) {
+      unsigned blocks =
+          llvm::divideCeil(width, 72) * llvm::divideCeil(threads, 512);
+      if (blocks <= *blockStateFree)
+        *blockStateFree -= blocks;
+      else if (width >= 72)
+        style = R"("ultra")";
+    }
     sv::addSVAttributes(memory.getDefiningOp(),
                         {sv::SVAttributeAttr::get(b.getContext(), "ram_style",
-                                                  R"("block")",
+                                                  style,
                                                   /*emitAsComment=*/false)});
+  }
   Value data =
       seq::FirMemReadOp::create(b, memory, threadIdx, hostClock,
                                 hw::ConstantOp::create(b, b.getI1Type(), 1));

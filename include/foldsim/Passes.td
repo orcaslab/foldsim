@@ -284,6 +284,14 @@ def Compose : Pass<"foldsim-compose", "::mlir::ModuleOp"> {
     Option<"blockStateDepth", "block-state-depth", "unsigned", "0",
            "With `registered-state`: the thread state of models of at least "
            "this many threads asks for block RAM (0: never)">,
+    Option<"blockStateWidth", "block-state-width", "unsigned", "0",
+           "With `block-state-depth`: only thread state of at least this many "
+           "bits asks for block (or ultra) RAM; narrower state keeps the "
+           "default storage (0: any width)">,
+    Option<"blockStateBudget", "block-state-budget", "unsigned", "0",
+           "With `block-state-depth`: the RAMB36 the thread state may take "
+           "in block RAM, counted as models are threaded; a store past it "
+           "of at least 72 bits asks for ultra RAM instead (0: no limit)">,
     Option<"bankedTokens", "banked-tokens", "bool", "false",
            "Keep a producer's slots in a memory also when a reader takes, by "
            "thread, the same bits from different producers (a parent's port "

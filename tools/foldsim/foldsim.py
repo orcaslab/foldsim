@@ -3221,6 +3221,13 @@ def build_parser():
     ap.add_argument('--block-state-depth', type=int, default=0,
                     help='with --registered-state: thread state of models of at least this '
                          'many threads asks for block RAM (foldsim-compose)')
+    ap.add_argument('--block-state-width', type=int, default=0,
+                    help='with --block-state-depth: only thread state of at least this many bits '
+                         'asks for block (or ultra) RAM (foldsim-compose; 0: any width)')
+    ap.add_argument('--block-state-budget', type=int, default=0,
+                    help='with --block-state-depth: the RAMB36 the thread state may take in '
+                         'block RAM; stores of at least 72 bits past it ask for ultra RAM '
+                         '(foldsim-compose; 0: no limit)')
     ap.add_argument('--banked-tokens', action='store_true',
                     help="keep slots read per thread from several producers in memories "
                          "(foldsim-compose)")
@@ -5271,6 +5278,10 @@ def main():
         compose += ' commit-enable'
     if a.block_state_depth:
         compose += f' block-state-depth={a.block_state_depth}'
+    if a.block_state_width:
+        compose += f' block-state-width={a.block_state_width}'
+    if a.block_state_budget:
+        compose += f' block-state-budget={a.block_state_budget}'
     if a.banked_tokens:
         compose += ' banked-tokens'
     if a.nest:

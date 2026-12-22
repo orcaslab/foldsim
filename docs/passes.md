@@ -431,7 +431,7 @@ Exactly one of the next two passes runs. `--static` selects
   | `nest`, `nest-skew`, `nest-control`, `nest-offsets` | off | Nested folding: a thread and its parent's are current together; `nest-control` is `local`, `wired` or `counters`. |
   | `domains` | false | Emit a tree of modules, one per class, nested as the class tree. |
   | `region-loads`, `registered-state`, `commit-select`, `state-stages`, `staged-ram-writes`, `pipeline-multipliers`, `compact-staging`, `fold-pipelines`, `idle-slots`, `pipeline-depth`, `unreverse-addresses`, `read-port-depth`, `memory-loads` | — | Passed to the threading of each model; see [`foldsim-fame5`](#foldsim-fame5). |
-  | `commit-enable`, `block-state-depth` | — | One-thread models commit by clock enable; deep thread state asks for block RAM. |
+  | `commit-enable`, `block-state-depth`, `block-state-width`, `block-state-budget` | — | One-thread models commit by clock enable; deep, wide thread state asks for block RAM, past the budget for ultra RAM. |
 
 - **Driver:** the driver options of the same names (`--schedule ready|in-turn`
   for `ready-schedule`, `--relay`, `--channel-depth`, `--copies`, `--nest`,

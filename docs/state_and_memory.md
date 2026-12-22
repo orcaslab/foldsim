@@ -103,6 +103,8 @@ A store can take a kind only if the kind meets its ports and its read latency
 | (no rule) | The pass's default rules. |
 | `--memory-registers auto\|off\|REGEX` | Keeps memories as registers, a register an entry (`foldsim-memories-to-registers`). `auto` picks those cheaper so, such as an associative table read at every entry. |
 | `--block-state-depth N` | With `--registered-state`: thread state of models of at least N threads asks for block RAM (`foldsim-compose`). |
+| `--block-state-width N` | With `--block-state-depth`: only thread state of at least N bits asks for block (or ultra) RAM; narrower state keeps the default storage (`foldsim-compose`). |
+| `--block-state-budget N` | With `--block-state-depth`: the thread state takes at most N RAMB36 in block RAM, counted in threading order; the stores of at least 72 bits past it ask for ultra RAM, narrower ones stay in block RAM (`foldsim-compose`). |
 | `--link-block-depth N`, `--link-ultra-depth N` | With `--static`: a link memory at least N deep that is its reader input's only source and is never forwarded becomes a block (or ultra) RAM, its output register the read register. |
 
 `assign` in `foldsim_storage.py` picks a kind per store. It first takes the

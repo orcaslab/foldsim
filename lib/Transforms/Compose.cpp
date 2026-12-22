@@ -2617,6 +2617,10 @@ void ComposePass::runOnOperation() {
                                        compactStaging, foldPipelines,
                                        idleSlots, pipelineDepth, blockStateDepth,
                                        commitEnable};
+  threadOptions.blockStateWidth = blockStateWidth;
+  unsigned blockStateFree = blockStateBudget;
+  if (blockStateBudget)
+    threadOptions.blockStateFree = &blockStateFree;
   threadOptions.memoryLoads = memoryLoads;
   threadOptions.readPortDepth = readPortDepth;
   threadOptions.unreverseAddresses = unreverseAddresses;

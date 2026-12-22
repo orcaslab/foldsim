@@ -44,6 +44,12 @@ struct ThreadOptions {
   /// depth in 32-entry LUTs) is split by bits into memories of at most that
   /// many, each in a region of its own (0: never).
   unsigned memoryLoads = 0;
+  /// With block state: only state of at least this many bits asks for RAM.
+  unsigned blockStateWidth = 0;
+  /// With block state: the RAMB36 still free for thread state, shared by all
+  /// the models threaded; a store of at least 72 bits that does not fit asks
+  /// for ultra RAM (null: no limit).
+  unsigned *blockStateFree = nullptr;
   /// The model's turns come from outside rather than from a counter of its
   /// own: its position (thread and idle phase, `thread * phases + phase`)
   /// for the host cycle after next in on `schedule_next`, the register
