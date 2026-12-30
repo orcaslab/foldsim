@@ -1,0 +1,31 @@
+# The batched backend (foldsim_cpu_kernels) computes a 1-bit value replicated
+# to more than 64 bits as one negation shared by its words, not as one term
+# per bit: Mix's 80-bit replicated enable is a single (0ull - x) and no
+# 64-term shift chain. Equal to the RTL in Verilator on every cycle, plain
+# and with Mix batched.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_replicate
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Mix > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 > %t/cpu.log 2>&1
+# RUN: %clangxx -std=c++17 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -o %t/tb
+# RUN: %t/tb | FileCheck %s
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpuk --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Mix --batch-backend foldsim_cpu_kernels 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: cat %t/cpuk/units/*/batch.cpp | FileCheck %s --check-prefix=SRC
+# RUN: cat %t/cpuk/units/*/batch.cpp | FileCheck %s --check-prefix=CHAIN
+# RUN: %clangxx -std=c++17 -I%t/cpuk tb.cpp %t/cpuk/engine.cpp %t/cpuk/units/*/*.o -o %t/tbk
+# RUN: %t/tbk | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal --top-module tb -Mdir %t/obj tb.sv top.sv > %t/verilator.log 2>&1
+# RUN: %t/obj/Vtb | FileCheck %s
+# BATCH: Mix {{.*}} batched (foldsim_cpu_kernels)
+# SRC: = (0ull - (uint64_t){{.*}});
+# CHAIN-NOT: << 63)
+# CHECK: c 2 y 0 z 0
+# CHECK-NEXT: c 3 y 93 z 7
+# CHECK-NEXT: c 4 y 66 z 9
+# CHECK-NEXT: c 5 y 212 z 26
+# CHECK-NEXT: c 6 y 168 z 52
+# CHECK-NEXT: c 7 y 62 z 92
+# CHECK-NEXT: c 8 y 198 z 241
+# CHECK-NEXT: c 9 y 206 z 251
+# CHECK-NEXT: c 10 y 69 z 87
+# CHECK-NEXT: c 11 y 180 z 46
