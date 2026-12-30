@@ -1918,32 +1918,49 @@ def check_source(gen, k, state, n, cycles):
         L.append(f'  if (edge && CLK >= 0) {{ s[CLK] = 1; fscpu_u{k}_eval(s); }}')
     L.append('}')
     L.append(f'constexpr bool kOneEvalEdge = {"true" if prev >= 0 else "false"};')
+    # The ports' words as tables walked by a loop, not a statement each: a
+    # class with thousands of port words otherwise makes a function of tens
+    # of thousands of lines, which the compiler takes minutes over.
+    # (port, word, state offset, bytes, mask, one-bit input / output's name)
+    L.append('struct PortWord { uint32_t port, word, off, nb; uint64_t mask; uint32_t aux; };')
+
+    def words(ports, aux):
+        rows = [f'{{{i}, {j}, {off + 8 * j}, {min(8, (bits + 7) // 8 - 8 * j)}, {mask_of(c_word(bits, j))}ull, {aux(q, bits)}}}'
+                for q, (i, name, off, bits) in enumerate(ports) for j in range(nwords(bits))]
+        return rows or ['{0, 0, 0, 0, 0, 0}']
+    ins_rows = words(ins, lambda q, bits: int(bits == 1))
+    outs_rows = words(outs, lambda q, bits: q)
+    L.append(f'static const PortWord kIn[{len(ins_rows)}] = {{{", ".join(ins_rows)}}};')
+    L.append(f'constexpr uint32_t kNumIn = {sum(nwords(b) for *_, b in ins)};')
+    L.append(f'static const PortWord kOut[{len(outs_rows)}] = {{{", ".join(outs_rows)}}};')
+    L.append(f'constexpr uint32_t kNumOut = {sum(nwords(b) for *_, b in outs)};')
+    L.append(f'static const char* const kOutName[{max(len(outs), 1)}] = {{'
+             + (', '.join(json.dumps(name) for _, name, _, _ in outs) or '""') + '};')
     # an input's value: per mode, uniform, rare ones, or held
     L.append('static void set_inputs(uint32_t i, int mode) {')
     L.append('  uint8_t* s = arc + i * STRIDE;')
-    for (i, name, off, bits) in ins:
-        nb = (bits + 7) // 8
-        for j in range(nwords(bits)):
-            cw = c_word(bits, j)
-            L.append(f'  {{ uint64_t* d = fscpu_b{k}_port(bst, i, {i}, {j}); uint64_t r = rnd();')
-            if bits == 1:
-                L.append('    r = mode == 0 ? (r & 1) : mode == 1 || mode == 4 ? ((r & 15) == 0) : mode == 2 ? ((r & 15) != 0) : *d;')
-            else:
-                L.append(f'    r = (mode == 3 && (r & 7)) || (mode == 4 && (r & 63)) ? *d : (mode == 1 && (rnd() & 1) ? (r & 7) : r) & {mask_of(cw)}ull;')
-                L.append('    if (mode == 5) r = *d;')
-            L.append(f'    *d = r; memcpy(s + {off + 8 * j}, &r, {min(8, nb - 8 * j)}); }}')
+    L.append('  for (uint32_t q = 0; q < kNumIn; ++q) {')
+    L.append('    const PortWord& e = kIn[q];')
+    L.append(f'    uint64_t* d = fscpu_b{k}_port(bst, i, e.port, e.word); uint64_t r = rnd();')
+    L.append('    if (e.aux) {')
+    L.append('      r = mode == 0 ? (r & 1) : mode == 1 || mode == 4 ? ((r & 15) == 0) : mode == 2 ? ((r & 15) != 0) : *d;')
+    L.append('    } else {')
+    L.append('      r = (mode == 3 && (r & 7)) || (mode == 4 && (r & 63)) ? *d : (mode == 1 && (rnd() & 1) ? (r & 7) : r) & e.mask;')
+    L.append('      if (mode == 5) r = *d;')
+    L.append('    }')
+    L.append('    *d = r; memcpy(s + e.off, &r, e.nb);')
+    L.append('  }')
     L.append('}')
     L.append('static void compare(long c, const char* what) {')
     L.append('  for (uint32_t i = 0; i < N; ++i) {')
     L.append('    const uint8_t* s = arc + i * STRIDE;')
-    for (i, name, off, bits) in outs:
-        nb = (bits + 7) // 8
-        for j in range(nwords(bits)):
-            cw = c_word(bits, j)
-            L.append(f'    {{ uint64_t a = 0; memcpy(&a, s + {off + 8 * j}, {min(8, nb - 8 * j)}); a &= {mask_of(cw)}ull;'
-                     f' uint64_t b = *fscpu_b{k}_port(bst, i, {i}, {j});'
-                     f' if (a != b) {{ if (mism < 8) printf("step %ld (%s) instance %u {name}[{j}]: arcilator %llx'
-                     f' batched %llx\\n", c, what, i, (unsigned long long)a, (unsigned long long)b); ++mism; }} }}')
+    L.append('    for (uint32_t q = 0; q < kNumOut; ++q) {')
+    L.append('      const PortWord& e = kOut[q];')
+    L.append('      uint64_t a = 0; memcpy(&a, s + e.off, e.nb); a &= e.mask;')
+    L.append(f'      uint64_t b = *fscpu_b{k}_port(bst, i, e.port, e.word);')
+    L.append('      if (a != b) { if (mism < 8) printf("step %ld (%s) instance %u %s[%u]: arcilator %llx batched %llx\\n",'
+             ' c, what, i, kOutName[e.aux], e.word, (unsigned long long)a, (unsigned long long)b); ++mism; }')
+    L.append('    }')
     L.append('  }')
     L.append('}')
     init_call = f'{state["initialFnSym"]}(arc + i * STRIDE);' if state.get('initialFnSym') else ''
