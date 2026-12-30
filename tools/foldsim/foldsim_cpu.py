@@ -1292,9 +1292,11 @@ def main():
                         on_pre()
                     return n, None, 0.0
             open(mp, 'w').write(src)
-            # A cycle of values no bit lies on (a packed array's part i+1 computed
-            # from its part i) split into the bits each part reads: arcilator orders
-            # whole values and refuses such a cycle as a combinational loop.
+            # Bit-sliced logic merged back into words (a concatenation of per-bit muxes:
+            # llc takes minutes on the shifts and ors of its lowering), then a cycle of
+            # values no bit lies on (a packed array's part i+1 computed from its part i,
+            # or one a merge closes) split into the bits each part reads: arcilator
+            # orders whole values and refuses such a cycle as a combinational loop.
             steps = [[tool('circt-opt'), mp, '--pass-pipeline=builtin.module(hw-aggregate-ports-to-int,'
                       'hw.module(hw-aggregate-to-comb),canonicalize,cse)', '-o', f'{d}/pre0.mlir'],
                      # (the memory-write flag: not on the top, whose ports are the environment's).
@@ -1302,7 +1304,7 @@ def main():
                      # value name: printed with names unique across regions, as sibling regions (two
                      # processes) are otherwise numbered alike
                      [a.foldsim_opt, f'{d}/pre0.mlir', '--pass-pipeline=builtin.module('
-                      'hw.module(foldsim-split-false-loops' + (',foldsim-mem-write-flag' if flag else '') +
+                      'hw.module(foldsim-merge-bit-slices,foldsim-split-false-loops' + (',foldsim-mem-write-flag' if flag else '') +
                       '),canonicalize,cse)', UNIQUE_SSA, '-o', f'{d}/pre.mlir'],
                      'erase-unions',
                      'reg-arrays',

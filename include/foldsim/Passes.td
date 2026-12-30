@@ -2657,6 +2657,35 @@ def SplitFalseLoops
   let dependentDialects = ["circt::comb::CombDialect", "circt::hw::HWDialect"];
 }
 
+def MergeBitSlices
+    : Pass<"foldsim-merge-bit-slices", "::circt::hw::HWModuleOp"> {
+  let summary = "Bit-sliced logic back to word-level logic";
+  let description = [{
+    A word computed one bit (or slice) at a time and concatenated again (a
+    per-bit select in a generate loop) costs a simulator one operation per
+    bit, and its concatenation a shift and an or per operand at the full
+    width: arcilator's code for a 2,000-operand concatenation of one-bit
+    muxes into a pipe register takes llc minutes. A run of consecutive
+    operands of a `comb.concat` that are muxes with one condition becomes
+    one mux of the concatenations of their arms, and a run of ands, ors or
+    xors (as many operands, one width) becomes one of them on the
+    concatenations of their operands, an operand shared by the whole run a
+    `comb.replicate` of it; the new concatenations are rewritten in turn.
+    Exact: the bitwise operations and the mux distribute over concatenation.
+    Only those two patterns, only operations whose only use is the
+    concatenation, and only where the operands of all the concatenations
+    decrease (a concatenation of consecutive extracts of one value counted
+    as one: the canonicalizer folds it), within `max-depth` levels. A cycle
+    a merge closes (a bit computed from a lower bit of the same word) is
+    left to foldsim-split-false-loops, which runs after it.
+  }];
+  let options = [
+    Option<"maxDepth", "max-depth", "unsigned", "16",
+           "The most levels of operand lists a merge looks through">,
+  ];
+  let dependentDialects = ["circt::comb::CombDialect", "circt::hw::HWDialect"];
+}
+
 def MemWriteFlag : Pass<"foldsim-mem-write-flag", "::circt::hw::HWModuleOp"> {
   let summary = "A register that says whether an edge wrote a memory";
   let description = [{
