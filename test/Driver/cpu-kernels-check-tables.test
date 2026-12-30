@@ -1,0 +1,19 @@
+# The batched backend's lockstep test (batch_check.cpp) drives and compares
+# the class's ports from tables in a loop, not with a statement per port
+# word, so its size does not grow with the ports' width; Mix still passes it
+# (batched means its lockstep tests were EXACT).
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_replicate
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Mix > %t/gen.log 2>&1
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpuk --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Mix --batch-backend foldsim_cpu_kernels 2>&1 | FileCheck %s --check-prefix=BATCH
+# RUN: cat %t/cpuk/units/*/batch_check.cpp | FileCheck %s
+# BATCH: Mix {{.*}} batched (foldsim_cpu_kernels)
+# CHECK: static const PortWord kIn[
+# CHECK: static void set_inputs(
+# CHECK-NEXT: uint8_t* s = arc + i * STRIDE;
+# CHECK-NEXT: for (uint32_t q = 0; q < kNumIn; ++q) {
+# CHECK-NOT: fscpu_b{{[0-9]+}}_port(bst, i, {{[0-9]+}}, {{[0-9]+}})
+# CHECK: static void compare(
+# CHECK: for (uint32_t q = 0; q < kNumOut; ++q) {
+# CHECK-NOT: fscpu_b{{[0-9]+}}_port(bst, i, {{[0-9]+}}, {{[0-9]+}})
+# CHECK: int main(

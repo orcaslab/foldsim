@@ -496,7 +496,10 @@ synchronous reset, memories with or without a write mask, read-write ports. `FOL
 the lockstep test. The lockstep test runs `FOLDSIM_CPU_BATCH_CHECK` cycles
 (default 2000); `FOLDSIM_CPU_BATCH_TIME=N` also times both models over N
 cycles, for `batch.log` only (off by default: it decides nothing and was most
-of the test's time).
+of the test's time). The test drives and compares the ports' words from
+tables in a loop, not a statement per word: a class with thousands of port
+words (a Vortex cache cluster: 7,607 in, 7,962 out) otherwise made a function
+of 30,000 lines that `clang -O1` took 10 minutes over.
 
 A class's backend is built as soon as its arcilator model is compiled, the
 classes side by side over `--jobs` (largest first) and a class's forms side
