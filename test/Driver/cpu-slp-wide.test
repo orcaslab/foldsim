@@ -1,0 +1,29 @@
+# A class holding an integer wider than SLP_MAX_INT_BITS (Cam: 64 entries of 74
+# bits in one 4736-bit register) is compiled without SLP vectorization: a
+# bundle of such values is a vector llc splits into words per lane, and at
+# <128 x i18944> (an L2 TLB's 256 entries) its SelectionDAG legalization
+# crashes. Equal to the RTL in Verilator on every cycle.
+# REQUIRES: arcilator, clang, verilator
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu_slp_wide
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Cam > %t/gen.log 2>&1
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 | FileCheck %s --check-prefix=SLP
+# RUN: %clangxx -std=c++17 -I%t/cpu tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/m.o -o %t/tb
+# RUN: %t/tb | FileCheck %s
+# RUN: %verilator --binary --timing -Wno-fatal --top-module tb -Mdir %t/obj tb.sv top.sv > %t/verilator.log 2>&1
+# RUN: %t/obj/Vtb | FileCheck %s
+# SLP: Cam {{.*}} SLP off (i{{[0-9]+}})
+# SLP-NOT: Top {{.*}} SLP off
+# CHECK: c 2 y 0 z 0
+# CHECK-NEXT: c 3 y 60 z 134
+# CHECK-NEXT: c 4 y 196 z 241
+# CHECK-NEXT: c 5 y 60 z 140
+# CHECK-NEXT: c 6 y 206 z 253
+# CHECK-NEXT: c 7 y 60 z 146
+# CHECK-NEXT: c 8 y 208 z 249
+# CHECK-NEXT: c 9 y 60 z 152
+# CHECK-NEXT: c 10 y 218 z 253
+# CHECK-NEXT: c 11 y 60 z 158
+# CHECK-NEXT: c 12 y 220 z 193
+# CHECK-NEXT: c 13 y 60 z 164
+# CHECK-NEXT: c 14 y 230 z 253
+# CHECK-NEXT: c 15 y 60 z 170

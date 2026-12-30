@@ -46,6 +46,14 @@ every other function arcilator defines internal: the wrapper of a DPI call,
 named after the function's symbol, which every unit that calls the function
 would otherwise define.
 
+**Wide integers.** A unit whose LLVM IR holds an integer wider than 4096 bits
+(`SLP_MAX_INT_BITS`: a register array held as one value, such as 256 entries
+of 74 bits as an `i18944`) is optimized without SLP vectorization
+(`-vectorize-slp=false`). `llc` splits each lane of a vector of such values
+into words, and at `<128 x i18944>` its SelectionDAG legalization crashes; the
+lanes are word operations either way, so the vector saves nothing. The
+per-class report marks such a class `SLP off (i<bits>)`.
+
 **The class cache.** A class's compilation is a function of its prepared IR
 (its cut MLIR after `circt-opt`, the split of false loops and the unions
 erased, the registers written through an index made memories), the tools and

@@ -645,6 +645,19 @@ LL_GEP_RE = re.compile(r'^\s*(%[\w.]+) = getelementptr i8, ptr %0, i64 (\d+)$')
 LL_LOAD_RE = re.compile(r'^(\s*)(%[\w.]+) = load (i\d+), ptr (%[\w.]+)(?:, align \d+)?$')
 LL_STORE_RE = re.compile(r'^\s*store i\d+ \S+, ptr (%[\w.]+)(?:, align \d+)?$')
 
+# The widest integer an SLP bundle may hold. A wider one is a register array
+# flattened into one value (256 entries of 74 bits as an i18944): llc splits
+# each lane of such a vector into its words, and at <128 x i18944> its
+# SelectionDAG legalization crashes. The lanes are word operations either way,
+# so the vector saves nothing.
+SLP_MAX_INT_BITS = 4096
+LL_INT_RE = re.compile(r'(?<![\w%@$.])i(\d+)\b')
+
+
+def widest_int(ll):
+    """The widest integer type of the LLVM IR text ll, in bits (0 without one)."""
+    return max(map(int, LL_INT_RE.findall(ll)), default=0)
+
 
 def add_eval_variant(ll, sym, suffix, prev_off, drop_offs):
     """arcilator's LLVM IR `ll` of a model with eval function `<sym>_eval`,
@@ -1176,7 +1189,7 @@ def main():
                   f'--state-file={d}/ma.state.json', '-o', f'{d}/ma.ll'] + arc_opts + act_opts +
                  ([f'--activity-profile={d}/act_prof.txt'] if want['profile'] else []),
                  'rename', 'eval-variants',
-                 [tool('opt'), a.opt, f'{d}/ma.ll', '-o', f'{d}/ma.bc'],
+                 opt_step(n, f'{d}/ma.ll', f'{d}/ma.bc'),
                  [tool('llc'), a.opt, f'-mcpu={a.march}', '--relocation-model=pic', '-filetype=obj',
                   f'{d}/ma.bc', '-o', f'{d}/ma.o.tmp']]
         var = {}
@@ -1195,6 +1208,7 @@ def main():
             if st == 'eval-variants':
                 var = eval_variants(n, d, 'ma.ll', 'ma.state.json', 'a', edge=False)
                 continue
+            st = st() if callable(st) else st
             p = subprocess.run(st, capture_output=True, text=True)
             if p.returncode:
                 return f'{os.path.basename(st[0])} (--activity): ' + p.stderr.strip()[:2000]
@@ -1252,6 +1266,19 @@ def main():
     # here is stored in it (ckeys: each class's key and names; how: what the
     # cache gave).
     ckeys, how = {}, {}
+    # the classes compiled without SLP vectorization: their widest integer
+    slp_off = {}
+
+    def opt_step(n, ll, out):
+        """opt over the IR file ll, a step run once ll is written: without SLP
+        vectorization where ll holds an integer wider than SLP_MAX_INT_BITS."""
+        def cmd():
+            w = widest_int(open(ll).read())
+            if w <= SLP_MAX_INT_BITS:
+                return [tool('opt'), a.opt, ll, '-o', out]
+            slp_off[n] = w
+            return [tool('opt'), a.opt, '-vectorize-slp=false', ll, '-o', out]
+        return cmd
 
     def compile_one(n, on_pre=None):
         k = uid[n]
@@ -1315,7 +1342,7 @@ def main():
                       f'--state-file={d}/state.json', '-o', f'{d}/m.ll'] + arc_opts,
                      'internalize',
                      'eval-variants',
-                     [tool('opt'), a.opt, f'{d}/m.ll', '-o', f'{d}/m.bc'],
+                     opt_step(n, f'{d}/m.ll', f'{d}/m.bc'),
                      [tool('llc'), a.opt, f'-mcpu={a.march}', '--relocation-model=pic', '-filetype=obj',
                       f'{d}/m.bc', '-o', f'{d}/m.o.tmp']]
             t = time.time()
@@ -1367,6 +1394,7 @@ def main():
                 if s == 'eval-variants':
                     var = eval_variants(n, d)
                     continue
+                s = s() if callable(s) else s
                 p = subprocess.run(s, capture_output=True, text=True)
                 if p.returncode:
                     return n, f'{os.path.basename(s[0])}: ' + p.stderr.strip()[:2000], time.time() - t
@@ -1484,8 +1512,8 @@ def main():
                 errors.append((n, err))
     for n in order:
         err, dt, b, _ = results[n]
-        print(f'  {n:50} x{counts[n]:<5} {dt:7.1f} s' + (f'  ERROR {err.splitlines()[0][:200]}' if err else ''),
-              flush=True)
+        print(f'  {n:50} x{counts[n]:<5} {dt:7.1f} s' + (f'  SLP off (i{slp_off[n]})' if n in slp_off else '') +
+              (f'  ERROR {err.splitlines()[0][:200]}' if err else ''), flush=True)
     if errors:
         for n, err in errors:
             sys.stderr.write(f'\nfoldsim-cpu: {n} did not compile:\n{err}\n')
