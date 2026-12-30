@@ -1292,8 +1292,11 @@ class Gen:
             return
         if kind == 'replicate':
             xw = ows[0]
-            if xw == 1 and w <= 64:
-                env[r] = [self.local(body, f'(0ull - (uint64_t){ops[0][0]})' + (f' & {mask_of(w)}ull' if w < 64 else ''), w)]
+            if xw == 1:
+                # every word all ones or all zeros: one negation shared by the words, not a term per bit
+                m = self.local(body, f'(0ull - (uint64_t){ops[0][0]})' + (f' & {mask_of(w)}ull' if w < 64 else ''),
+                               min(w, 64))
+                env[r] = [m if w <= 64 or c_word(w, j) == 64 else self.masked(body, w, j, m) for j in range(nwords(w))]
                 return
             env[r] = self.from_parts(body, w, [(i * xw, ops[0], xw) for i in range(w // xw)])
             return
