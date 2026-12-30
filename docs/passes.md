@@ -801,6 +801,27 @@ check it matches, with and without stalls (for example
 
 ## Passes outside the pipeline
 
+### foldsim-merge-bit-slices
+
+- **File:** `lib/Transforms/MergeBitSlices.cpp`. Scope: each `hw.module`.
+- **In:** a word computed one bit (or slice) at a time and concatenated
+  again: a `comb.concat` whose consecutive operands are muxes with one
+  condition, or ands, ors or xors of one width and as many operands.
+- **Out:** each such run one operation on the concatenations of its operand
+  lists (`mux(c, concat(a_i), concat(b_i))`; an operand the whole run shares
+  a `comb.replicate`), the new concatenations rewritten in turn. Only
+  operations whose only use is the concatenation, and only where the
+  operands of all the concatenations decrease (consecutive extracts of one
+  value counting as one), within `max-depth` (16) levels. Exact: bitwise
+  operations and the mux distribute over concatenation.
+- **Why:** arcilator lowers a concatenation to a shift and an or per operand
+  at its full width; llc's instruction selection is superlinear on it (an
+  XLEN-64, 32-lane ALU's 2,057-operand concatenation of per-bit muxes into a
+  pipe register: llc 221 s, the class 425 s and more).
+- **Driver:** `foldsim_cpu.py` runs it on each unit's `pre.mlir`, before
+  `foldsim-split-false-loops` (which splits a cycle a merge closes).
+- **Tests:** `test/Transforms/merge-bit-slices.mlir`.
+
 ### foldsim-split-false-loops
 
 - **File:** `lib/Transforms/SplitFalseLoops.cpp`. Scope: each `hw.module`.
@@ -815,7 +836,8 @@ check it matches, with and without stalls (for example
 - **Why:** arcilator orders whole values and refuses such a cycle
   ("combinational loop detected", `ConvertToArcs`).
 - **Driver:** `foldsim_cpu.py` runs it on each unit's `pre.mlir` (after
-  `hw-aggregate-to-comb`, before arcilator and the batched backend).
+  `hw-aggregate-to-comb` and `foldsim-merge-bit-slices`, before arcilator
+  and the batched backend).
 - **Tests:** `test/Transforms/split-false-loops.mlir`.
 
 ### foldsim-fame5

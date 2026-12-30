@@ -19,6 +19,7 @@ add_mlir_library(FoldsimTransforms
   LiftCounters.cpp
   LaneScan.cpp
   LowerWideNegation.cpp
+  MergeBitSlices.cpp
   NarrowShiftAmounts.cpp
   IndexClassInputs.cpp
   CompressAddTrees.cpp
