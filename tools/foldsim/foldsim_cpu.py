@@ -932,9 +932,9 @@ def main():
                     metavar='CLASS',
                     help='a class (module) to compile into a batched backend, all its instances in one state '
                          '(default FOLDSIM_CPU_BATCH, a list); see docs/cpu_backend.md')
-    ap.add_argument('--batch-min', type=int, default=int(os.environ.get('FOLDSIM_CPU_BATCH_MIN', '1') or 0),
+    ap.add_argument('--batch-min', type=int, default=int(os.environ.get('FOLDSIM_CPU_BATCH_MIN', '2') or 0),
                     help='also batch every class of at least this many instances, if the backend takes it '
-                         '(default FOLDSIM_CPU_BATCH_MIN, else 1: every class, as fsim; 0: none)')
+                         '(default FOLDSIM_CPU_BATCH_MIN, else 2: multi-instance classes, as fsim; 0: none)')
     ap.add_argument('--batch-span', type=float, default=float(os.environ.get('FOLDSIM_CPU_BATCH_SPAN') or 0.25),
                     help='a batched block\'s instances lie within one subtree of at most this fraction of the '
                          'design (default FOLDSIM_CPU_BATCH_SPAN, else 0.25: no block spans the subtrees a tree '
@@ -1450,18 +1450,23 @@ def main():
             cache.not_kept(n)
         else:
             files = ((sub + 'batch.json', 'batch_mt.o' if mt else 'batch.o') if bj else ()) + (sub + 'batch.log',)
+            if not mt:
+                files += tuple(f for f in ('l1/batch.json', 'l1/batch.o', 'l1/batch.log')
+                               if os.path.exists(os.path.join(d, f)))
             cache.store(bkey, d, k, ckeys[n][1], [f for f in files if os.path.exists(os.path.join(d, f))],
                         time.time() - t, name=n, declined=bj is None)
         return bj
 
     # (a unit's activity object, --activity, compiled beside its plain object
     # from the same pre.mlir, finished once that is compiled and its class
-    # known not batched; dropped if batched)
+    # known not batched; dropped if batched; deferred until batching declines
+    # when batching is selected without a class cache)
     def unit_job(n):
         act = {}
         ready = threading.Event()
         th = None
-        if a.activity > 0:
+        speculate_act = a.activity > 0 and (cache or n not in sel)
+        if speculate_act:
             def run_act():
                 ready.wait()
                 if act.get('skip'):
@@ -1491,7 +1496,13 @@ def main():
             pass
         elif a.activity > 0 and (b is None or b[0] is None or bm is None):
             t = time.time()
-            r = act.get('r')
+            if speculate_act:
+                r = act.get('r')
+            else:
+                try:
+                    r = compile_activity(n)
+                except Exception as e:
+                    r = f'--activity: {e!r}'
             err = r() if callable(r) else r
             dt += time.time() - t
         else:   # batched, or no --activity
@@ -1762,6 +1773,7 @@ def batch_setup(a, order, uid, counts):
             if os.path.exists(path):
                 os.remove(path)
         shutil.rmtree(os.path.join(a.out, 'units', str(uid[n]), 'mt'), ignore_errors=True)
+        shutil.rmtree(os.path.join(a.out, 'units', str(uid[n]), 'l1'), ignore_errors=True)
     if not sel:
         return set(), None
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -1786,6 +1798,35 @@ def build_batch(a, backend, n, uid, counts, tool, lanes_max=None, mt=False):
         u = d
         d = os.path.join(u, 'mt')
         os.makedirs(d, exist_ok=True)
+        k = uid[n]
+        # When caps_mt == 1, reuse the 1-lane object already compiled and checked
+        # during the 1-thread build (units/<k>/batch.o if granule==1, or
+        # units/<k>/l1/batch.o) by renaming symbols via objcopy.
+        if lanes_max == 1 and not os.environ.get('FOLDSIM_CPU_BATCH_LANES') \
+                and not os.path.exists(os.path.join(u, 'batch.nocache')):
+            src_dir = None
+            bj_path = os.path.join(u, 'batch.json')
+            if os.path.exists(bj_path) and os.path.exists(os.path.join(u, 'batch.o')):
+                if json.load(open(bj_path)).get('granule') == 1:
+                    src_dir = u
+            l1_dir = os.path.join(u, 'l1')
+            if src_dir is None and os.path.exists(os.path.join(l1_dir, 'batch.json')) \
+                    and os.path.exists(os.path.join(l1_dir, 'batch.o')):
+                src_dir = l1_dir
+            if src_dir is not None:
+                tool_ = shutil.which('llvm-objcopy') or shutil.which('objcopy') or 'objcopy'
+                ren = [f'--redefine-sym=fscpu_b{k}_{f}=fscpu_b{k}t_{f}' for f in ('bytes', 'init', 'tick', 'comb', 'port')]
+                r = subprocess.run([tool_] + ren + [os.path.join(src_dir, 'batch.o'), os.path.join(u, 'batch_mt.o')],
+                                   capture_output=True, text=True)
+                if r.returncode:
+                    sys.exit(f'foldsim-cpu: {n}: renaming the several-thread form\'s symbols: {r.stderr.strip()}')
+                shutil.copyfile(os.path.join(src_dir, 'batch.json'), os.path.join(d, 'batch.json'))
+                if os.path.exists(os.path.join(src_dir, 'batch.log')):
+                    shutil.copyfile(os.path.join(src_dir, 'batch.log'), os.path.join(d, 'batch.log'))
+                return json.load(open(os.path.join(d, 'batch.json')))
+            if os.path.exists(os.path.join(l1_dir, 'batch.log')):
+                shutil.copyfile(os.path.join(l1_dir, 'batch.log'), os.path.join(d, 'batch.log'))
+                return None
         for f in ('pre.mlir', 'state.json', 'm.o'):
             shutil.copy(os.path.join(u, f), d)
     extra = {}

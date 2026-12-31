@@ -1,0 +1,181 @@
+# Batch-min default 2, l1->mt reuse for caps_mt == 1 (and non-reuse for caps_mt > 1),
+# and deferred compile_activity() when batching without a class cache:
+# - Default --batch-min 2 skips x1 class Single while batching x4 Cell and Sub.
+# - Explicit --batch Single still forces Single batching under default --batch-min 2.
+# - --batch-min 0 batches 0 classes.
+# - Cell (x4, caps_mt=1) reuses units/<k>/l1/batch.o -> batch_mt.o via objcopy
+#   without compiling mt/batch.cpp; Sub inside Pair x2 (caps_mt=2 > 1) still
+#   compiles mt/batch.cpp separately.
+# - With --activity 2 and no cache, batched classes do not compile ma.o; when
+#   batching declines, compile_activity() runs afterward and produces ma.o.
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: split-file %s %t/src
+# RUN: cd %t/src && foldsim --srcs top.f --top Top --out %t/gen --static --models-only Single Cell Sub Pair > %t/gen.log 2>&1
+
+# Record clang++ and arcilator --activity invocations via thin wrappers.
+# RUN: printf '#!/bin/sh\necho "$*" >> %t/cxx.log\nexec %clangxx "$@"\n' > %t/cxx.sh && chmod +x %t/cxx.sh
+# RUN: mkdir -p %t/cbin && ln -s %arcilator_bin/circt-opt %arcilator_bin/opt %arcilator_bin/llc %t/cbin/
+# RUN: printf '#!/bin/sh\ncase "$*" in *--activity*) echo "$*" >> %t/act.log ;; esac\nexec %arcilator_bin/arcilator "$@"\n' > %t/cbin/arcilator && chmod +x %t/cbin/arcilator
+
+# 1. Default --batch-min 2 + --activity 2 (no cache):
+#    - Single (x1) is not batched (and gets ma.o);
+#    - Cell (x4, caps_mt=1) batches, saves l1/batch.o, reuses it for batch_mt.o without compiling mt/batch.cpp, and skips ma.o;
+#    - Sub (x4 in Pair x2, caps_mt=2) compiles mt/batch.cpp separately and skips ma.o.
+# RUN: env FOLDSIM_CPU_CXX=%t/cxx.sh FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/cpu --circt-bin %t/cbin --jobs 2 --march x86-64 --activity 2 2>&1 | FileCheck %s --check-prefix=DEF
+# RUN: python3 %t/src/chk.py %t/cpu %t/cxx.log %t/act.log | FileCheck %s --check-prefix=REUSE
+# RUN: nm %t/cpu/units/*/batch_mt.o | FileCheck %s --check-prefix=MTSYM
+
+# Verify runtime parity on 1 thread and 3 threads against unbatched reference.
+# RUN: python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/ref --circt-bin %arcilator_bin --jobs 2 --march x86-64 --batch-min 0 --activity 0 > %t/ref.log 2>&1
+# RUN: %clangxx -std=c++17 -I%t/ref %t/src/tb.cpp %t/ref/engine.cpp %t/ref/units/*/*.o -lpthread -o %t/tb_ref
+# RUN: %clangxx -std=c++17 -I%t/cpu %t/src/tb.cpp %t/cpu/engine.cpp %t/cpu/units/*/*.o -lpthread -o %t/tb_cpu
+# RUN: %t/tb_ref > %t/ref.out
+# RUN: env FOLDSIM_CPU_THREADS=1 %t/tb_cpu > %t/cpu1.out && diff %t/ref.out %t/cpu1.out
+# RUN: env FOLDSIM_CPU_THREADS=3 FOLDSIM_CPU_PIN=0 %t/tb_cpu > %t/cpu3.out && diff %t/ref.out %t/cpu3.out
+
+# 2. Negative control: --batch-min 0 batches 0 units.
+# RUN: python3 -c "import json, os; d='%t/ref/units'; assert not any(os.path.exists(os.path.join(d, u, 'batch.o')) for u in os.listdir(d)); print('MIN0_OK')" | FileCheck %s --check-prefix=MIN0
+
+# 3. Negative control: explicit --batch Single overrides default --batch-min 2.
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/forced --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Single 2>&1 | FileCheck %s --check-prefix=FORCED
+
+# 4. Deferred activity fallback: when batching declines (impossible margin), ma.o still compiles afterward.
+# RUN: env FOLDSIM_CPU_BATCH_MARGIN=0.99 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/decl --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 2 2>&1 | FileCheck %s --check-prefix=DECLACT
+# RUN: python3 -c "import json, os; eng=json.load(open('%t/decl/engine.json'))['modules']; uc=eng['Cell']['unit']; assert os.path.exists(f'%t/decl/units/{uc}/ma.o'); print('FALLBACK_ACT_OK')" | FileCheck %s --check-prefix=FALLACT
+
+# DEF-NOT: Single {{.*}} batched
+# DEF-DAG: Cell {{.*}} batched (foldsim_cpu_kernels)
+# DEF-DAG: Sub {{.*}} batched (foldsim_cpu_kernels)
+# REUSE: REUSE_AND_DEFER_OK
+# MTSYM: T fscpu_b{{[0-9]+}}t_tick
+# MIN0: MIN0_OK
+# FORCED-DAG: Single {{.*}} batched (foldsim_cpu_kernels)
+# DECLACT-DAG: Cell {{.*}} batch declined
+# FALLACT: FALLBACK_ACT_OK
+
+//--- top.f
+top.sv
+//--- top.sv
+module Single (
+    input  logic        clk,
+    input  logic        reset,
+    input  logic [31:0] a,
+    output logic [31:0] y
+);
+    logic [31:0] r0, r1;
+    always_ff @(posedge clk) begin
+        if (reset) begin r0 <= 0; r1 <= 0; end
+        else begin r0 <= a ^ 32'h12345678; r1 <= r0 + (a * 32'd3); end
+    end
+    assign y = r1 ^ (r0 >> 3);
+endmodule
+
+module Cell (
+    input  logic        clk,
+    input  logic        reset,
+    input  logic [31:0] a,
+    output logic [31:0] y
+);
+    logic [31:0] r0, r1;
+    always_ff @(posedge clk) begin
+        if (reset) begin r0 <= 0; r1 <= 0; end
+        else begin r0 <= (a + 32'h9e3779b9) ^ (r1 << 1); r1 <= r0 + a; end
+    end
+    assign y = r1 + (r0 & 32'hffff);
+endmodule
+
+module Sub (
+    input  logic        clk,
+    input  logic        reset,
+    input  logic [31:0] a,
+    output logic [31:0] y
+);
+    logic [31:0] r0, r1;
+    always_ff @(posedge clk) begin
+        if (reset) begin r0 <= 0; r1 <= 0; end
+        else begin r0 <= a ^ 32'hdeadbeef; r1 <= r0 + (a << 2); end
+    end
+    assign y = r1 ^ r0;
+endmodule
+
+module Pair (
+    input  logic        clk,
+    input  logic        reset,
+    input  logic [31:0] a0,
+    input  logic [31:0] a1,
+    output logic [31:0] y0,
+    output logic [31:0] y1
+);
+    Sub s0 (.clk(clk), .reset(reset), .a(a0), .y(y0));
+    Sub s1 (.clk(clk), .reset(reset), .a(a1), .y(y1));
+endmodule
+
+module Top (
+    input  logic        clk,
+    input  logic        reset,
+    input  logic [31:0] x,
+    output logic [31:0] out
+);
+    logic [31:0] s, c0, c1, c2, c3, p00, p01, p10, p11;
+    Single u_single (.clk(clk), .reset(reset), .a(x), .y(s));
+    Cell   u_c0     (.clk(clk), .reset(reset), .a(s), .y(c0));
+    Cell   u_c1     (.clk(clk), .reset(reset), .a(c0), .y(c1));
+    Cell   u_c2     (.clk(clk), .reset(reset), .a(c1), .y(c2));
+    Cell   u_c3     (.clk(clk), .reset(reset), .a(c2), .y(c3));
+    Pair   u_p0     (.clk(clk), .reset(reset), .a0(c0), .a1(c1), .y0(p00), .y1(p01));
+    Pair   u_p1     (.clk(clk), .reset(reset), .a0(c2), .a1(c3), .y0(p10), .y1(p11));
+    assign out = s ^ c3 ^ p00 ^ p01 ^ p10 ^ p11;
+endmodule
+//--- tb.cpp
+#include <cstdio>
+#include <cstring>
+#include "fscpu_engine.h"
+
+static const fscpu_port_t& port(const char* name) {
+  for (uint32_t i = 0; i < fscpu_num_top_ports; ++i)
+    if (!strcmp(fscpu_top_ports[i].name, name)) return fscpu_top_ports[i];
+  throw 1;
+}
+
+int main() {
+  fscpu_engine e;
+  uint8_t* st = e.top();
+  const auto &reset = port("reset"), &x = port("x"), &out = port("out");
+  for (int c = 0; c < 12; ++c) {
+    st[reset.offset] = (c < 2);
+    uint32_t v = uint32_t(c * 7 + 3);
+    memcpy(st + x.offset, &v, 4);
+    e.settle();
+    uint32_t o = 0;
+    memcpy(&o, st + out.offset, 4);
+    if (c >= 2) printf("c %d out %u\n", c, o);
+    e.edge();
+  }
+  return 0;
+}
+//--- chk.py
+import json
+import os
+import sys
+
+out, cxx_log, act_log = sys.argv[1], sys.argv[2], sys.argv[3]
+eng = json.load(open(os.path.join(out, 'engine.json')))['modules']
+uc = eng['Cell']['unit']
+us = eng['Sub']['unit']
+usi = eng['Single']['unit']
+cxx = open(cxx_log).read()
+act = open(act_log).read()
+assert not os.path.exists(f'{out}/units/{uc}/ma.o'), 'Cell should skip ma.o'
+assert not os.path.exists(f'{out}/units/{us}/ma.o'), 'Sub should skip ma.o'
+assert os.path.exists(f'{out}/units/{usi}/ma.o'), 'Single x1 should compile ma.o'
+assert os.path.exists(f'{out}/units/{uc}/l1/batch.o'), 'Cell should keep l1/batch.o'
+assert os.path.exists(f'{out}/units/{uc}/batch_mt.o'), 'Cell should produce batch_mt.o'
+assert not os.path.exists(f'{out}/units/{uc}/mt/batch.cpp'), 'Cell caps_mt==1 should not emit mt/batch.cpp'
+assert os.path.exists(f'{out}/units/{us}/mt/batch.cpp'), 'Sub caps_mt>1 must compile mt/batch.cpp separately'
+assert f'units/{uc}/mt/batch.cpp' not in cxx, 'Cell mt/batch.cpp must not invoke clang++'
+assert f'units/{us}/mt/batch.cpp' in cxx, 'Sub mt/batch.cpp must invoke clang++'
+assert f'units/{uc}/pre.mlir' not in act, 'Cell must defer and skip arcilator --activity'
+assert f'units/{us}/pre.mlir' not in act, 'Sub must defer and skip arcilator --activity'
+print('REUSE_AND_DEFER_OK')
+

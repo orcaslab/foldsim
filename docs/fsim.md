@@ -65,7 +65,7 @@ files of one name are an error.
 | `--lift-python PY` | a Python with pyslang, for a manifest lift unit with a `port=` promotion (default `LIFT_PYTHON`, else `python3`); nothing else needs one |
 | `--cxx`, `--opt`, `--march` | the C++ compiler (default `CXX`, else `c++`), and the optimization level (`-O3`) and target CPU (`FOLDSIM_CPU_MARCH`, else `native`) of the backend, the engine and the adapter |
 | `--format F` | the sources' language: `sv`, `firrtl`, or `auto` (default; above) |
-| `--batch-min N` | batch every class of at least N instances where the batched backend pays (`cpu_backend.md` 2.3); default 1 (every class), 0: none (`FSIM_BATCH_MIN`) |
+| `--batch-min N` | batch every class of at least N instances where the batched backend pays (`cpu_backend.md` 2.3); default 2 (multi-instance classes), 1: every class, 0: none (`FSIM_BATCH_MIN`) |
 | `--activity N` | activity-driven evaluation (`cpu_backend.md` 2.4): each unbatched class with state also compiled with its logic in regions of about N operations, each evaluated only if a value it reads changed; the engine picks, per instance, the faster of the two objects at run time. Default 150 (`FSIM_ACTIVITY_REGION`); 0: off. An arcilator without the activity pass (stock CIRCT) builds as with 0, with a warning |
 | `--no-checks` | erase the clocked procedures' prints and immediate assertions instead of evaluating them (2.2; `FSIM_CHECKS=0`) |
 | `--force` | rebuild even if nothing changed |

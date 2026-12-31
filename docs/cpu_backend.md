@@ -335,8 +335,8 @@ A class may be compiled by a **batched backend** instead of arcilator: all
 its instances in one state, evaluated over ranges (for instance as SIMD
 lanes). `foldsim_cpu.py` selects classes with `--batch CLASS` (repeatable;
 default `FOLDSIM_CPU_BATCH`, a list) and `--batch-min N` (every class of at
-least N instances; `FOLDSIM_CPU_BATCH_MIN`; default 1, every class the
-backend takes, as fsim's; 0: only the `--batch` ones). The backend is a Python module
+least N instances; `FOLDSIM_CPU_BATCH_MIN`; default 2, multi-instance classes,
+as fsim's; 1: every class the backend takes; 0: only the `--batch` ones). The backend is a Python module
 (`--batch-backend`, default `FOLDSIM_CPU_BATCH_BACKEND`, else
 `foldsim_cpu_kernels`), found beside `foldsim_cpu.py` or on `PYTHONPATH`;
 if `--batch-min` alone selected classes and the module is absent, nothing is
@@ -369,7 +369,8 @@ best in as few blocks as its lanes allow: where `--batch-span-1t` (default
 `FOLDSIM_CPU_BATCH_SPAN_1T`, else 1: no limit) gives a class other blocks
 than `--batch-span`, it is built in both forms (the second in
 `units/<k>/mt`, linked as `units/<k>/batch_mt.o` with its symbols renamed
-`fscpu_b<k>t_*`), each form's engine is generated in a namespace of its own
+`fscpu_b<k>t_*`; when `--batch-span` caps blocks at 1 lane, the 1-lane object
+compiled during the one-thread build is reused directly by symbol renaming), each form's engine is generated in a namespace of its own
 in `engine.cpp`, and `fscpu_engine` makes the one the thread count asks for
 at start (`FOLDSIM_CPU_THREADS` 1: the one-thread form). Rocket with 4 cores:
 the tile class in one block of 4 lanes on one thread, 31 % faster than per
@@ -507,7 +508,12 @@ cycles, for `batch.log` only (off by default: it decides nothing and was most
 of the test's time). The test drives and compares the ports' words from
 tables in a loop, not a statement per word: a class with thousands of port
 words (a Vortex cache cluster: 7,607 in, 7,962 out) otherwise made a function
-of 30,000 lines that `clang -O1` took 10 minutes over.
+of 30,000 lines that `clang -O1` took 10 minutes over. Emitted C++ over
+`FOLDSIM_CPU_BATCH_MAX_CPP_MB` (default 4.2 MB) or
+`FOLDSIM_CPU_BATCH_MAX_CPP_LINES` (default 85000 lines) is declined before
+compiling, and `clang++` compiles are bounded by
+`FOLDSIM_CPU_BATCH_COMPILE_TIMEOUT` (default 90 s; timeout marks
+`batch.nocache` and falls back to `arcilator`).
 
 A class's backend is built as soon as its arcilator model is compiled, the
 classes side by side over `--jobs` (largest first) and a class's forms side
