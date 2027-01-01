@@ -640,7 +640,9 @@ bool foldsim::PipelineAnalysis::dependsOnPipeline(Value value,
 /// The operands of an `and` of one bit, nested ands flattened; the value
 /// itself if it is not one.
 static void andFactors(Value value, SmallVectorImpl<Value> &factors) {
-  if (!value)
+  // A constant 1 is no term: a black box whose clock enable is tied high is
+  // enabled on every edge, like a register written on every edge.
+  if (!value || matchPattern(value, m_One()))
     return;
   if (auto andOp = value.getDefiningOp<comb::AndOp>();
       andOp && andOp.getType().isInteger(1)) {
@@ -859,6 +861,19 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
   auto violate = [&](unsigned n, StringRef why) {
     violations.push_back({n, why.str()});
   };
+  auto nodeName = [&](unsigned n) -> std::string {
+    if (nodes[n].reg >= 0)
+      return (candidates[nodes[n].reg].reg.getName() + "[" +
+              Twine(nodes[n].bit) + "]")
+          .str();
+    return allBoxes[nodes[n].box].inst.getInstanceName().str();
+  };
+  // Why each node was left out, and in which round: a node left out because
+  // another was is explained by that one.
+  std::vector<std::pair<int, std::string>> excludedAs(nodes.size(), {-1, ""});
+  // The round from which a box tied high is taken apart from the registers.
+  std::vector<int> boxAloneFrom(nodes.size(), -1);
+  int round = 0;
 
   // Which included nodes a set has, and whether it has anything else.
   DenseMap<unsigned, std::pair<SmallVector<unsigned>, bool>> info;
@@ -900,7 +915,43 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
     return result;
   };
 
-  for (bool changed = true; changed;) {
+  // What a box's sources hold that breaks its rule: the first that is not a
+  // node of the pipeline, or the layers it reads.
+  auto explain = [&](unsigned n) -> std::string {
+    std::string text;
+    llvm::raw_string_ostream os(text);
+    os << " (round " << round << ", layer " << layer[n] << ")";
+    bool outside = false;
+    for (auto [lo, hi] : d.atoms.get(nodes[n].sources))
+      if (lo == 0)
+        outside = true;
+    if (outside)
+      os << "; reads logic that is no candidate (an input, a register with a "
+            "reset or hold, or a box without a contract)";
+    auto &[list, ext] = infoOf(nodes[n].sources);
+    (void)ext;
+    unsigned shown = 0;
+    for (auto m : list) {
+      if (shown == 4)
+        break;
+      if (!included[m]) {
+        os << "; reads " << nodeName(m) << ", left out in round "
+           << excludedAs[m].first << ": " << excludedAs[m].second;
+        ++shown;
+      } else if (!compatible(n, m)) {
+        os << "; reads " << nodeName(m) << " on another enable";
+        ++shown;
+      } else {
+        os << "; reads " << nodeName(m) << " at layer " << layer[m];
+        ++shown;
+      }
+    }
+    if (list.size() > shown)
+      os << "; and " << (list.size() - shown) << " more";
+    return text;
+  };
+
+  for (bool changed = true; changed; ++round) {
     changed = false;
     info.clear();
     predCache.assign(nodes.size(), std::nullopt);
@@ -1266,8 +1317,17 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
     }
 
     for (auto &[n, why] : violations) {
-      if (!included[n])
+      if (!included[n] || boxAloneFrom[n] == round)
         continue;
+      // A box tied high that no pipeline of registers written on every edge
+      // can take may still fold in a pipeline of such boxes alone.
+      if (nodes[n].box >= 0 && boxAloneFrom[n] < 0 && nodes[n].enable &&
+          matchPattern(nodes[n].enable, m_One())) {
+        boxAloneFrom[n] = round;
+        factorsOf[n] = {nodes[n].enable};
+        changed = true;
+        continue;
+      }
       LLVM_DEBUG({
         auto &node = nodes[n];
         llvm::dbgs() << "exclude "
@@ -1280,7 +1340,28 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
       included[n] = 0;
       reasons[why] += nodeBits(n);
       changed = true;
+      excludedAs[n] = {round, why};
+      if (nodes[n].box >= 0)
+        excludedAs[n].second += explain(n);
     }
+  }
+
+  for (unsigned n = 0; n < nodes.size(); ++n) {
+    if (nodes[n].box < 0)
+      continue;
+    if (!included[n]) {
+      excludedBoxes.push_back({nodeName(n), excludedAs[n].second});
+      continue;
+    }
+    if (component[n] < 0)
+      continue;
+    auto &comp = components[component[n]];
+    unsigned depth = comp.stored ? comp.layers : comp.layers - 1;
+    if (depth < 3)
+      excludedBoxes.push_back(
+          {nodeName(n), ("fewer than three stages to fold (depth " +
+                         Twine(depth) + ")")
+                            .str()});
   }
 
   // The pipelines: connected sets of at least three folded layers, merged by

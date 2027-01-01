@@ -123,6 +123,9 @@ void FindPipelinesPass::runOnOperation() {
        << (sumFF >= 0 ? "+" : "") << sumFF << "\n";
     for (auto &[why, bits] : analysis.rejected)
       os << "  left out: " << why << ": " << bits << " bits\n";
+    if (explainBoxes)
+      for (auto &[name, why] : analysis.excludedBoxes)
+        os << "  box left out: " << name << ": " << why << "\n";
     copy.erase();
   }
   markAllAnalysesPreserved();

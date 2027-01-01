@@ -4,12 +4,16 @@
 // output's tokens from cycle W on, once every stage of the model holds
 // values of its inputs (enables and valids high, reset, in the first cycles);
 // the target resets again in mid-run.
-// `N` instances; prints MATCH or the first difference.
+// `N` instances; prints MATCH or the first difference. `W`: the first cycle
+// compared, past the deepest pipeline of the model.
 `ifndef N
 `define N 4
 `endif
+`ifndef W
+`define W 8
+`endif
 module tb;
-  localparam N = `N, T = 96, W = 8;
+  localparam N = `N, T = 96, W = `W;
   function automatic logic [31:0] mix(int t, int k);
     logic [31:0] x = 32'(t) * 32'h9e3779b9 ^ 32'(k) * 32'h85ebca6b;
     x ^= x >> 15; x *= 32'h2c1b3c6d; x ^= x >> 12;

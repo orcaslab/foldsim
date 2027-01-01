@@ -2452,6 +2452,9 @@ def FindPipelines : Pass<"foldsim-find-pipelines", "::mlir::ModuleOp"> {
     Option<"stagingRegisters", "staging-registers", "unsigned", "3",
            "Registers per bit of threaded state besides its memory (3 with "
            "registered state and two state stages)">,
+    Option<"explainBoxes", "explain-boxes", "bool", "false",
+           "Also print each black box with a pipeline contract that is in no "
+           "pipeline, with the rule that left it out and what broke it">,
   ];
   let dependentDialects = [
     "circt::hw::HWDialect",

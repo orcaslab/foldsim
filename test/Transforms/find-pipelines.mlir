@@ -1,4 +1,16 @@
-// RUN: foldsim-opt %s --foldsim-find-pipelines="models=Ok=4,Short=4,Gated=4,Box=4,BoxOut=4,Feedback=4,MixedEnables=4,Unbalanced=4,ReadEarly=4,BadGate=4,GatedBox=4" | FileCheck %s
+// RUN: foldsim-opt %s --foldsim-find-pipelines="models=Ok=4,Short=4,Gated=4,Box=4,BoxOut=4,BoxAlways=4,BoxAlwaysReadEarly=4,BoxNever=4,BoxSignal=4,Feedback=4,MixedEnables=4,Unbalanced=4,ReadEarly=4,BadGate=4,GatedBox=4" | FileCheck %s
+// Each box left out, with the rule and what broke it (explain-boxes).
+// RUN: foldsim-opt %s --foldsim-find-pipelines="models=GatedBox=4,BoxAlways=4,BoxAlwaysReadEarly=4,BoxNever=4,BoxSignal=4 explain-boxes" | FileCheck %s --check-prefix=EXPLAIN
+// EXPLAIN-LABEL: model GatedBox threads 4
+// EXPLAIN: box left out: box: black box with a gate on its enable (round {{[0-9]+}}, layer {{[0-9]+}})
+// EXPLAIN-LABEL: model BoxAlways threads 4
+// EXPLAIN-NOT: box left out
+// EXPLAIN-LABEL: model BoxAlwaysReadEarly threads 4
+// EXPLAIN-NOT: box left out
+// EXPLAIN-LABEL: model BoxNever threads 4
+// EXPLAIN: box left out: box2: inputs at a later stage
+// EXPLAIN-LABEL: model BoxSignal threads 4
+// EXPLAIN: box left out: box2: inputs at a later stage
 
 // Four stages on one enable: folded, the last layer staying.
 // CHECK-LABEL: model Ok threads 4
@@ -94,6 +106,89 @@ hw.module @BoxOut(in %clk : !seq.clock, in %en : i1, in %a : i8, out y : i8) {
   %true = hw.constant true
   %q, %qv = hw.instance "box" @XBox(clk: %clk: !seq.clock, ce: %en: i1, d: %a: i8, d_valid: %true: i1) -> (q: i8, q_valid: i1)
   hw.output %q : i8
+}
+
+// Black boxes whose clock enable is tied high, between registers written on
+// every edge: one pipeline on no enable, both boxes in it.
+// CHECK-LABEL: model BoxAlways threads 4
+// CHECK-NEXT: pipeline 0: L=10 depth=9 keeps-last-layer enable=always registers=6 boxes=2
+hw.module @BoxAlways(in %clk : !seq.clock, in %a : i8, out y : i8) {
+  %true = hw.constant true
+  %r0 = seq.firreg %a clock %clk : i8
+  %q1, %qv1 = hw.instance "box1" @XBox(clk: %clk: !seq.clock, ce: %true: i1, d: %r0: i8, d_valid: %true: i1) -> (q: i8, q_valid: i1)
+  %d1 = seq.firreg %r0 clock %clk : i8
+  %d2 = seq.firreg %d1 clock %clk : i8
+  %d3 = seq.firreg %d2 clock %clk : i8
+  %d4 = seq.firreg %d3 clock %clk : i8
+  %x = comb.xor %q1, %d4 : i8
+  %q2, %qv2 = hw.instance "box2" @XBox(clk: %clk: !seq.clock, ce: %true: i1, d: %x: i8, d_valid: %true: i1) -> (q: i8, q_valid: i1)
+  %r9 = seq.firreg %q2 clock %clk : i8
+  hw.output %r9 : i8
+}
+
+// A box tied high read before the last stage of the registers' pipeline: it
+// folds in a pipeline of its own, the register feeding it is left out.
+// CHECK-LABEL: model BoxAlwaysReadEarly threads 4
+// CHECK-NEXT: pipeline 0: L=8 depth=7 keeps-last-layer enable=always registers=8 boxes=0
+// CHECK: pipeline 1: L=4 depth=4 stores-last-layer enable=always registers=0 boxes=1
+// CHECK-NOT: pipeline 2
+// CHECK: left out: read before the last stage: 8 bits
+hw.module @BoxAlwaysReadEarly(in %clk : !seq.clock, in %a : i8, out y : i8, out z : i8) {
+  %true = hw.constant true
+  %r0 = seq.firreg %a clock %clk : i8
+  %q1, %qv1 = hw.instance "box1" @XBox(clk: %clk: !seq.clock, ce: %true: i1, d: %r0: i8, d_valid: %true: i1) -> (q: i8, q_valid: i1)
+  %d1 = seq.firreg %r0 clock %clk : i8
+  %d2 = seq.firreg %d1 clock %clk : i8
+  %d3 = seq.firreg %d2 clock %clk : i8
+  %d4 = seq.firreg %d3 clock %clk : i8
+  %d5 = seq.firreg %d4 clock %clk : i8
+  %d6 = seq.firreg %d5 clock %clk : i8
+  %d7 = seq.firreg %d6 clock %clk : i8
+  %d8 = seq.firreg %d7 clock %clk : i8
+  hw.output %q1, %d8 : i8, i8
+}
+
+// The same with the boxes' clock enable tied low: never enabled, which is no
+// "always": the boxes do not join the registers written on every edge (the
+// first box folds alone on its own enable, the second is left out).
+// CHECK-LABEL: model BoxNever threads 4
+// CHECK-NEXT: pipeline 0: L=4 depth=3 keeps-last-layer enable=always registers=4 boxes=0
+// CHECK: pipeline 1: L=4 depth=4 stores-last-layer enable=signal registers=0 boxes=1
+// CHECK-NOT: pipeline 2
+// CHECK: left out: inputs at a later stage: 8 bits
+hw.module @BoxNever(in %clk : !seq.clock, in %a : i8, out y : i8) {
+  %true = hw.constant true
+  %false = hw.constant false
+  %r0 = seq.firreg %a clock %clk : i8
+  %q1, %qv1 = hw.instance "box1" @XBox(clk: %clk: !seq.clock, ce: %false: i1, d: %r0: i8, d_valid: %true: i1) -> (q: i8, q_valid: i1)
+  %d1 = seq.firreg %r0 clock %clk : i8
+  %d2 = seq.firreg %d1 clock %clk : i8
+  %d3 = seq.firreg %d2 clock %clk : i8
+  %d4 = seq.firreg %d3 clock %clk : i8
+  %x = comb.xor %q1, %d4 : i8
+  %q2, %qv2 = hw.instance "box2" @XBox(clk: %clk: !seq.clock, ce: %false: i1, d: %x: i8, d_valid: %true: i1) -> (q: i8, q_valid: i1)
+  %r9 = seq.firreg %q2 clock %clk : i8
+  hw.output %r9 : i8
+}
+
+// And with the boxes on an enable the registers do not share.
+// CHECK-LABEL: model BoxSignal threads 4
+// CHECK-NEXT: pipeline 0: L=4 depth=3 keeps-last-layer enable=always registers=4 boxes=0
+// CHECK: pipeline 1: L=4 depth=4 stores-last-layer enable=signal registers=0 boxes=1
+// CHECK-NOT: pipeline 2
+// CHECK: left out: inputs at a later stage: 8 bits
+hw.module @BoxSignal(in %clk : !seq.clock, in %en : i1, in %a : i8, out y : i8) {
+  %true = hw.constant true
+  %r0 = seq.firreg %a clock %clk : i8
+  %q1, %qv1 = hw.instance "box1" @XBox(clk: %clk: !seq.clock, ce: %en: i1, d: %r0: i8, d_valid: %true: i1) -> (q: i8, q_valid: i1)
+  %d1 = seq.firreg %r0 clock %clk : i8
+  %d2 = seq.firreg %d1 clock %clk : i8
+  %d3 = seq.firreg %d2 clock %clk : i8
+  %d4 = seq.firreg %d3 clock %clk : i8
+  %x = comb.xor %q1, %d4 : i8
+  %q2, %qv2 = hw.instance "box2" @XBox(clk: %clk: !seq.clock, ce: %en: i1, d: %x: i8, d_valid: %true: i1) -> (q: i8, q_valid: i1)
+  %r9 = seq.firreg %q2 clock %clk : i8
+  hw.output %r9 : i8
 }
 
 // An accumulator: its register is on a loop.

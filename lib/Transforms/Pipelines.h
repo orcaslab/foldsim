@@ -122,6 +122,9 @@ public:
   std::vector<Pipeline> pipelines;
   /// Why candidates were left out, with how many bits: reason -> bits.
   llvm::SmallVector<std::pair<std::string, uint64_t>> rejected;
+  /// Each black box with a pipeline contract that is in no pipeline: its
+  /// instance name, and the rule that left it out with what broke it.
+  llvm::SmallVector<std::pair<std::string, std::string>> excludedBoxes;
 
   /// Whether a bit of `value` depends on a bit of a register or black box of
   /// the pipeline `pipeline`.
