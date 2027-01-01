@@ -259,6 +259,21 @@ struct foldsim::PipelineAnalysis::Impl {
   // Tracing a bit through wiring and muxes, for the valid chains.
   std::map<Leaf, int> assume;
   bool trace(Value value, unsigned bit, Leaves &out, unsigned depth = 0);
+  /// The bits a value's bit may be, and whether they are few enough, by the
+  /// value, the bit and the depth it is reached at, under `assume`: muxes
+  /// whose arms share subtrees are traced once per bit, not once per path.
+  DenseMap<std::tuple<Value, unsigned, unsigned>, std::pair<bool, Leaves>>
+      traced;
+  bool traceOnce(Value value, unsigned bit, Leaves &out, unsigned depth);
+  void setAssume(std::optional<Leaf> leaf, int bit) {
+    if (leaf)
+      assume[*leaf] = bit;
+    traced.clear();
+  }
+  void clearAssume() {
+    assume.clear();
+    traced.clear();
+  }
   std::optional<bool> evalBool(Value value, unsigned depth);
   /// The atoms of each pipeline found.
   std::vector<llvm::BitVector> memberAtom;
@@ -503,6 +518,26 @@ bool foldsim::PipelineAnalysis::Impl::trace(Value value, unsigned bit,
                                            Leaves &out, unsigned depth) {
   if (depth > 64)
     return false;
+  std::tuple<Value, unsigned, unsigned> key{value, bit, depth};
+  auto it = traced.find(key);
+  if (it == traced.end()) {
+    Leaves leaves;
+    bool ok = traceOnce(value, bit, leaves, depth);
+    it = traced.try_emplace(key, ok, std::move(leaves)).first;
+  }
+  if (!it->second.first)
+    return false;
+  for (auto &leaf : it->second.second) {
+    if (!llvm::is_contained(out, leaf))
+      out.push_back(leaf);
+    if (out.size() > 4)
+      return false;
+  }
+  return true;
+}
+
+bool foldsim::PipelineAnalysis::Impl::traceOnce(Value value, unsigned bit,
+                                               Leaves &out, unsigned depth) {
   auto add = [&](Leaf leaf) {
     if (!llvm::is_contained(out, leaf))
       out.push_back(leaf);
@@ -1108,11 +1143,9 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
                 r[0].value || r[0].bit != 0)
               return std::nullopt;
           }
-          d.assume.clear();
-          if (primeLeaf)
-            d.assume[*primeLeaf] = 0;
-          if (enableLeaf)
-            d.assume[*enableLeaf] = 1;
+          d.clearAssume();
+          d.setAssume(primeLeaf, 0);
+          d.setAssume(enableLeaf, 1);
           Leaves on;
           bool ok = d.trace(reg.getNext(), leaf.bit, on);
           std::optional<Leaf> from;
@@ -1124,14 +1157,14 @@ LogicalResult foldsim::PipelineAnalysis::run(ImplicitLocOpBuilder &b) {
             from = l;
           }
           if (enableLeaf) {
-            d.assume[*enableLeaf] = 0;
+            d.setAssume(enableLeaf, 0);
             Leaves off;
             ok = ok && d.trace(reg.getNext(), leaf.bit, off);
             for (auto &l : off)
               if (!(l == leaf) && !(!l.value && l.bit == 0))
                 ok = false;
           }
-          d.assume.clear();
+          d.clearAssume();
           if (!ok)
             return std::nullopt;
           return from;
