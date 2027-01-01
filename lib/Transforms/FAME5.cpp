@@ -31,6 +31,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/Debug.h"
+#include <array>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -1112,14 +1113,44 @@ void Threader::writeThreadState(ImplicitLocOpBuilder &b, Value memory,
                              Value{});
 }
 
+/// The wiring built while peeling one register's holds, by what it is built
+/// from: built twice, a slice, concatenation, bitcast or mux is the same value,
+/// so the peel's memos see a shared subtree as one value.
+struct BitsCache {
+  DenseMap<std::tuple<Value, unsigned, unsigned>, Value> slices;
+  std::map<std::vector<void *>, Value> concats;
+  DenseMap<std::pair<Value, Type>, Value> casts;
+  std::map<std::array<void *, 3>, Value> muxes;
+};
+
+static Value concatBits(ImplicitLocOpBuilder &b, ArrayRef<Value> pieces,
+                        BitsCache *cache) {
+  if (!cache)
+    return b.createOrFold<comb::ConcatOp>(pieces);
+  std::vector<void *> key;
+  for (auto piece : pieces)
+    key.push_back(piece.getAsOpaquePointer());
+  auto [it, inserted] = cache->concats.try_emplace(std::move(key));
+  if (inserted)
+    it->second = b.createOrFold<comb::ConcatOp>(pieces);
+  return it->second;
+}
+
 /// Bits `[low, low + width)` of the integer `value`, looking through wiring.
 static Value sliceBits(ImplicitLocOpBuilder &b, Value value, unsigned low,
-                       unsigned width) {
+                       unsigned width, BitsCache *cache = nullptr) {
   if (low == 0 && hw::getBitWidth(value.getType()) == width)
     return value;
-  if (auto extract = value.getDefiningOp<comb::ExtractOp>())
-    return sliceBits(b, extract.getInput(), extract.getLowBit() + low, width);
-  if (auto concat = value.getDefiningOp<comb::ConcatOp>()) {
+  if (cache) {
+    auto it = cache->slices.find({value, low, width});
+    if (it != cache->slices.end())
+      return it->second;
+  }
+  Value slice;
+  if (auto extract = value.getDefiningOp<comb::ExtractOp>()) {
+    slice = sliceBits(b, extract.getInput(), extract.getLowBit() + low, width,
+                      cache);
+  } else if (auto concat = value.getDefiningOp<comb::ConcatOp>()) {
     // The operands are most significant first.
     SmallVector<Value> pieces;
     unsigned operandLow = hw::getBitWidth(concat.getType());
@@ -1129,16 +1160,21 @@ static Value sliceBits(ImplicitLocOpBuilder &b, Value value, unsigned low,
       unsigned lo = std::max(low, operandLow);
       unsigned hi = std::min(low + width, operandLow + operandWidth);
       if (lo < hi)
-        pieces.push_back(sliceBits(b, operand, lo - operandLow, hi - lo));
+        pieces.push_back(
+            sliceBits(b, operand, lo - operandLow, hi - lo, cache));
     }
-    return pieces.size() == 1 ? pieces[0]
-                              : b.createOrFold<comb::ConcatOp>(pieces);
+    slice = pieces.size() == 1 ? pieces[0] : concatBits(b, pieces, cache);
+  } else {
+    slice = b.createOrFold<comb::ExtractOp>(value, low, width);
   }
-  return b.createOrFold<comb::ExtractOp>(value, low, width);
+  if (cache)
+    cache->slices[{value, low, width}] = slice;
+  return slice;
 }
 
 /// The concatenation of `pieces`, adjacent slices of one value joined.
-static Value joinBits(ImplicitLocOpBuilder &b, ArrayRef<Value> pieces) {
+static Value joinBits(ImplicitLocOpBuilder &b, ArrayRef<Value> pieces,
+                      BitsCache *cache = nullptr) {
   SmallVector<Value> joined;
   for (auto piece : pieces) {
     auto extract = piece.getDefiningOp<comb::ExtractOp>();
@@ -1149,54 +1185,107 @@ static Value joinBits(ImplicitLocOpBuilder &b, ArrayRef<Value> pieces) {
             last.getLowBit()) {
       joined.back() = sliceBits(b, extract.getInput(), extract.getLowBit(),
                                 hw::getBitWidth(extract.getType()) +
-                                    hw::getBitWidth(last.getType()));
+                                    hw::getBitWidth(last.getType()),
+                                cache);
       continue;
     }
     joined.push_back(piece);
   }
-  return joined.size() == 1 ? joined[0]
-                            : b.createOrFold<comb::ConcatOp>(joined);
+  return joined.size() == 1 ? joined[0] : concatBits(b, joined, cache);
 }
 
 /// `value` as `type`, looking through bitcasts.
-static Value castBits(ImplicitLocOpBuilder &b, Value value, Type type) {
+static Value castBits(ImplicitLocOpBuilder &b, Value value, Type type,
+                      BitsCache *cache = nullptr) {
   if (value.getType() == type)
     return value;
   if (auto cast = value.getDefiningOp<hw::BitcastOp>())
-    return castBits(b, cast.getInput(), type);
-  return b.createOrFold<hw::BitcastOp>(type, value);
+    return castBits(b, cast.getInput(), type, cache);
+  if (!cache)
+    return b.createOrFold<hw::BitcastOp>(type, value);
+  auto [it, inserted] = cache->casts.try_emplace({value, type});
+  if (inserted)
+    it->second = b.createOrFold<hw::BitcastOp>(type, value);
+  return it->second;
+}
+
+using foldsim::HeldWrite;
+
+namespace {
+/// The write of one register, peeled from its next value: the branches of its
+/// muxes that hold the register become the write's enable, the others its
+/// data. A next value whose muxes share subtrees is walked once per value, not
+/// once per path to it: the wiring the peel builds is cached by what it is
+/// built from, and hoisting and peeling by the value. Its result can still
+/// grow with the paths (a register written in bit groups, each under a guard
+/// of its own after the one before, peels into a data mux per combination of
+/// the guards), so the peel stops after `budget` steps.
+class Peeler {
+public:
+  Peeler(ImplicitLocOpBuilder &b, Value reg, size_t budget)
+      : b(b), reg(reg), budget(budget) {}
+  HeldWrite peel(Value next);
+  bool exhausted() const { return steps > budget; }
+
+private:
+  Value hoistMux(Value value);
+  Value mux(Value cond, Value onTrue, Value onFalse);
+  bool step() { return ++steps <= budget; }
+
+  ImplicitLocOpBuilder &b;
+  Value reg;
+  size_t budget;
+  BitsCache cache;
+  DenseMap<Value, Value> hoisted;
+  DenseMap<Value, HeldWrite> peeled;
+  size_t steps = 0;
+};
+} // namespace
+
+Value Peeler::mux(Value cond, Value onTrue, Value onFalse) {
+  auto [it, inserted] = cache.muxes.try_emplace(
+      {cond.getAsOpaquePointer(), onTrue.getAsOpaquePointer(),
+       onFalse.getAsOpaquePointer()});
+  if (inserted)
+    it->second = comb::MuxOp::create(b, cond, onTrue, onFalse);
+  return it->second;
 }
 
 /// `value` with the mux below its wiring (bitcasts, extracts and concats)
 /// moved to the top, or `value` if there is none: a mux of the slices of the
 /// register is the register.
-static Value hoistMux(ImplicitLocOpBuilder &b, Value value) {
+Value Peeler::hoistMux(Value value) {
   auto *op = value.getDefiningOp();
-  if (!op)
+  if (!op || !isa<hw::BitcastOp, comb::ExtractOp, comb::ConcatOp>(op))
     return value;
-  if (auto cast = dyn_cast<hw::BitcastOp>(op)) {
-    auto mux = hoistMux(b, cast.getInput()).getDefiningOp<comb::MuxOp>();
-    if (!mux)
-      return value;
-    return comb::MuxOp::create(
-        b, mux.getCond(), castBits(b, mux.getTrueValue(), value.getType()),
-        castBits(b, mux.getFalseValue(), value.getType()));
-  }
-  if (auto extract = dyn_cast<comb::ExtractOp>(op)) {
-    auto mux = hoistMux(b, extract.getInput()).getDefiningOp<comb::MuxOp>();
-    if (!mux)
-      return value;
-    unsigned low = extract.getLowBit(),
-             width = hw::getBitWidth(extract.getType());
-    return comb::MuxOp::create(b, mux.getCond(),
-                               sliceBits(b, mux.getTrueValue(), low, width),
-                               sliceBits(b, mux.getFalseValue(), low, width));
-  }
-  if (auto concat = dyn_cast<comb::ConcatOp>(op)) {
+  if (auto it = hoisted.find(value); it != hoisted.end())
+    return it->second;
+  if (!step())
+    return value;
+  auto hoist = [&]() -> Value {
+    if (auto cast = dyn_cast<hw::BitcastOp>(op)) {
+      auto mux = hoistMux(cast.getInput()).getDefiningOp<comb::MuxOp>();
+      if (!mux)
+        return value;
+      return this->mux(mux.getCond(),
+                       castBits(b, mux.getTrueValue(), value.getType(), &cache),
+                       castBits(b, mux.getFalseValue(), value.getType(), &cache));
+    }
+    if (auto extract = dyn_cast<comb::ExtractOp>(op)) {
+      auto mux = hoistMux(extract.getInput()).getDefiningOp<comb::MuxOp>();
+      if (!mux)
+        return value;
+      unsigned low = extract.getLowBit(),
+               width = hw::getBitWidth(extract.getType());
+      return this->mux(mux.getCond(),
+                       sliceBits(b, mux.getTrueValue(), low, width, &cache),
+                       sliceBits(b, mux.getFalseValue(), low, width, &cache));
+    }
+    auto concat = cast<comb::ConcatOp>(op);
     SmallVector<Value> pieces;
     Value cond;
     for (auto operand : concat.getInputs()) {
-      pieces.push_back(hoistMux(b, operand));
+      pieces.push_back(hoistMux(operand));
       auto mux = pieces.back().getDefiningOp<comb::MuxOp>();
       if (!mux)
         continue;
@@ -1217,50 +1306,253 @@ static Value hoistMux(ImplicitLocOpBuilder &b, Value value) {
       onTrue.push_back(split ? mux.getTrueValue() : piece);
       onFalse.push_back(split ? mux.getFalseValue() : piece);
     }
-    return comb::MuxOp::create(b, cond, joinBits(b, onTrue),
-                               joinBits(b, onFalse));
-  }
-  return value;
+    return this->mux(cond, joinBits(b, onTrue, &cache),
+                     joinBits(b, onFalse, &cache));
+  };
+  Value result = hoist();
+  hoisted[value] = result;
+  return result;
 }
+
+HeldWrite Peeler::peel(Value next) {
+  if (next == reg)
+    return {/*holds=*/true, {}, {}};
+  if (auto it = peeled.find(next); it != peeled.end())
+    return it->second;
+  if (!step())
+    return {false, {}, next};
+  auto write = [&]() -> HeldWrite {
+    Value hoisted = hoistMux(next);
+    if (hoisted == reg)
+      return {/*holds=*/true, {}, {}};
+    auto mux = hoisted.getDefiningOp<comb::MuxOp>();
+    if (!mux)
+      return {false, {}, hoisted};
+    auto onTrue = peel(mux.getTrueValue());
+    auto onFalse = peel(mux.getFalseValue());
+    if (onTrue.holds && onFalse.holds)
+      return {true, {}, {}};
+    auto one = [&]() { return hw::ConstantOp::create(b, b.getI1Type(), 1); };
+    auto cond = mux.getCond();
+    if (onTrue.holds)
+      return {false,
+              onFalse.enable
+                  ? b.createOrFold<comb::AndOp>(
+                        b.createOrFold<comb::XorOp>(cond, one()),
+                        onFalse.enable)
+                  : b.createOrFold<comb::XorOp>(cond, one()),
+              onFalse.data};
+    if (onFalse.holds)
+      return {false,
+              onTrue.enable ? b.createOrFold<comb::AndOp>(cond, onTrue.enable)
+                            : cond,
+              onTrue.data};
+    Value enable;
+    if (onTrue.enable || onFalse.enable)
+      enable = b.createOrFold<comb::MuxOp>(
+          cond, onTrue.enable ? onTrue.enable : one(),
+          onFalse.enable ? onFalse.enable : one());
+    Value data = onTrue.data == mux.getTrueValue() &&
+                         onFalse.data == mux.getFalseValue()
+                     ? hoisted
+                     : b.createOrFold<comb::MuxOp>(cond, onTrue.data,
+                                                   onFalse.data);
+    return {false, enable, data};
+  }();
+  peeled[next] = write;
+  return write;
+}
+
+/// The values of the wiring and muxes a next value is built from, up to
+/// `limit`: what a peel of it walks.
+static size_t peelCone(Value next, size_t limit) {
+  DenseSet<Value> seen;
+  SmallVector<Value> stack{next};
+  while (!stack.empty() && seen.size() < limit) {
+    Value value = stack.pop_back_val();
+    auto *op = value.getDefiningOp();
+    if (!op || !isa<comb::MuxOp, hw::BitcastOp, comb::ExtractOp,
+                    comb::ConcatOp>(op) ||
+        !seen.insert(value).second)
+      continue;
+    for (auto operand : op->getOperands())
+      stack.push_back(operand);
+  }
+  return seen.size();
+}
+
+namespace {
+/// When a register may be written: on the host cycles its next value may differ
+/// from it, bit by bit. A mux's is its condition's choice of its arms', a
+/// concatenation's any of its pieces', an extract's its input's at the bits it
+/// takes, and the register's own bits at their own position are never written;
+/// anything else may be. Memoized by the bits asked of a value and where they
+/// lie in the register, its size is that of the next value's cone, whatever
+/// the paths through it.
+class WriteEnable {
+public:
+  WriteEnable(ImplicitLocOpBuilder &b, Value reg, size_t budget)
+      : b(b), reg(reg), budget(budget) {}
+  /// The enable of bits [low, low + width) of `value`, which lie at `at` in the
+  /// register: a constant when known.
+  Value of(Value value, unsigned low, unsigned width, unsigned at);
+  bool exhausted() const { return steps > budget; }
+
+private:
+  Value constant(bool bit) {
+    Value &c = bit ? one : zero;
+    if (!c)
+      c = hw::ConstantOp::create(b, b.getI1Type(), bit);
+    return c;
+  }
+  bool isConstant(Value value, bool bit) {
+    return value == (bit ? one : zero);
+  }
+  Value any(Value x, Value y);
+  Value choose(Value cond, Value onTrue, Value onFalse);
+
+  ImplicitLocOpBuilder &b;
+  Value reg;
+  size_t budget;
+  Value one, zero;
+  DenseMap<std::tuple<Value, unsigned, unsigned, unsigned>, Value> enables;
+  size_t steps = 0;
+};
+} // namespace
+
+Value WriteEnable::any(Value x, Value y) {
+  if (isConstant(x, true) || isConstant(y, false) || x == y)
+    return x;
+  if (isConstant(y, true) || isConstant(x, false))
+    return y;
+  return b.createOrFold<comb::OrOp>(x, y);
+}
+
+Value WriteEnable::choose(Value cond, Value onTrue, Value onFalse) {
+  if (onTrue == onFalse)
+    return onTrue;
+  auto notCond = [&]() {
+    return b.createOrFold<comb::XorOp>(cond, constant(true));
+  };
+  if (isConstant(onTrue, true) && isConstant(onFalse, false))
+    return cond;
+  if (isConstant(onTrue, false) && isConstant(onFalse, true))
+    return notCond();
+  if (isConstant(onFalse, false))
+    return b.createOrFold<comb::AndOp>(cond, onTrue);
+  if (isConstant(onTrue, false))
+    return b.createOrFold<comb::AndOp>(notCond(), onFalse);
+  if (isConstant(onTrue, true))
+    return b.createOrFold<comb::OrOp>(cond, onFalse);
+  if (isConstant(onFalse, true))
+    return b.createOrFold<comb::OrOp>(notCond(), onTrue);
+  return b.createOrFold<comb::MuxOp>(cond, onTrue, onFalse);
+}
+
+Value WriteEnable::of(Value value, unsigned low, unsigned width, unsigned at) {
+  if (value == reg)
+    return constant(low != at);
+  auto *op = value.getDefiningOp();
+  if (!op || !isa<comb::MuxOp, hw::BitcastOp, comb::ExtractOp,
+                  comb::ConcatOp>(op))
+    return constant(true);
+  std::tuple<Value, unsigned, unsigned, unsigned> key{value, low, width, at};
+  if (auto it = enables.find(key); it != enables.end())
+    return it->second;
+  if (++steps > budget)
+    return constant(true);
+  Value enable;
+  if (auto mux = dyn_cast<comb::MuxOp>(op)) {
+    enable = choose(mux.getCond(), of(mux.getTrueValue(), low, width, at),
+                    of(mux.getFalseValue(), low, width, at));
+  } else if (auto bitcast = dyn_cast<hw::BitcastOp>(op)) {
+    enable = of(bitcast.getInput(), low, width, at);
+  } else if (auto extract = dyn_cast<comb::ExtractOp>(op)) {
+    enable = of(extract.getInput(), extract.getLowBit() + low, width, at);
+  } else {
+    // The operands are most significant first.
+    auto concat = cast<comb::ConcatOp>(op);
+    enable = constant(false);
+    unsigned operandLow = hw::getBitWidth(concat.getType());
+    for (auto operand : concat.getInputs()) {
+      unsigned operandWidth = hw::getBitWidth(operand.getType());
+      operandLow -= operandWidth;
+      unsigned lo = std::max(low, operandLow);
+      unsigned hi = std::min(low + width, operandLow + operandWidth);
+      if (lo < hi)
+        enable = any(enable, of(operand, lo - operandLow, hi - lo,
+                                at + (lo - low)));
+    }
+  }
+  enables[key] = enable;
+  return enable;
+}
+
+namespace {
+/// Records the ops built while a register is peeled, so those its write does
+/// not use are erased again.
+struct CreatedOps : public OpBuilder::Listener {
+  void notifyOperationInserted(Operation *op,
+                               OpBuilder::InsertPoint) override {
+    ops.push_back(op);
+  }
+  SmallVector<Operation *> ops;
+};
+} // namespace
+
+/// Steps of a register's peel per value of its next value's cone, and at least
+/// `peelBaseSteps`, before the peel gives way to the write enable alone.
+static constexpr size_t peelStepsPerValue = 64, peelBaseSteps = 4096;
+/// Steps of the write enable's walk before the register is written every cycle:
+/// the walk visits each value of the cone a few times, so a register that gets
+/// here is a foldsim bug.
+static constexpr size_t enableBudget = size_t(1) << 24;
 
 foldsim::HeldWrite foldsim::peelHolds(ImplicitLocOpBuilder &b, Value next,
                                       Value reg) {
-  if (next == reg)
-    return {/*holds=*/true, {}, {}};
-  next = hoistMux(b, next);
-  if (next == reg)
-    return {/*holds=*/true, {}, {}};
-  auto mux = next.getDefiningOp<comb::MuxOp>();
-  if (!mux)
-    return {false, {}, next};
-  auto onTrue = peelHolds(b, mux.getTrueValue(), reg);
-  auto onFalse = peelHolds(b, mux.getFalseValue(), reg);
-  if (onTrue.holds && onFalse.holds)
-    return {true, {}, {}};
-  auto one = [&]() { return hw::ConstantOp::create(b, b.getI1Type(), 1); };
-  auto cond = mux.getCond();
-  if (onTrue.holds)
-    return {false,
-            onFalse.enable
-                ? b.createOrFold<comb::AndOp>(
-                      b.createOrFold<comb::XorOp>(cond, one()), onFalse.enable)
-                : b.createOrFold<comb::XorOp>(cond, one()),
-            onFalse.data};
-  if (onFalse.holds)
-    return {false,
-            onTrue.enable ? b.createOrFold<comb::AndOp>(cond, onTrue.enable)
-                          : cond,
-            onTrue.data};
-  Value enable;
-  if (onTrue.enable || onFalse.enable)
-    enable =
-        b.createOrFold<comb::MuxOp>(cond, onTrue.enable ? onTrue.enable : one(),
-                                    onFalse.enable ? onFalse.enable : one());
-  Value data =
-      onTrue.data == mux.getTrueValue() && onFalse.data == mux.getFalseValue()
-          ? next
-          : b.createOrFold<comb::MuxOp>(cond, onTrue.data, onFalse.data);
-  return {false, enable, data};
+  auto *listener = b.getListener();
+  CreatedOps created;
+  if (!listener)
+    b.setListener(&created);
+  size_t cone = peelCone(next, enableBudget);
+  Peeler peeler(b, reg, std::max(peelBaseSteps, peelStepsPerValue * cone));
+  auto write = peeler.peel(next);
+  if (peeler.exhausted()) {
+    // Too many paths to peel: the register is written with its next value
+    // whenever that may differ from it, which it does not when not written.
+    WriteEnable enables(b, reg, enableBudget);
+    auto enable = enables.of(next, 0, hw::getBitWidth(next.getType()), 0);
+    auto constant = enable.getDefiningOp<hw::ConstantOp>();
+    if (enables.exhausted()) {
+      auto diag = mlir::emitWarning(reg.getLoc())
+                  << "foldsim: the write enable of register ";
+      if (auto name =
+              reg.getDefiningOp()
+                  ? reg.getDefiningOp()->getAttrOfType<StringAttr>("name")
+                  : StringAttr())
+        diag << "'" << name.getValue() << "' ";
+      diag << "is not found within " << enableBudget
+           << " steps, so it is written every cycle (correct, more logic). "
+              "This is a foldsim bug; please report it with this design";
+      write = {false, {}, next};
+    } else if (constant && constant.getValue().isZero()) {
+      write = {true, {}, {}};
+    } else if (constant) {
+      write = {false, {}, next};
+    } else {
+      write = {false, enable, next};
+    }
+  }
+  if (listener)
+    return write;
+  b.setListener(nullptr);
+  // Built last, used first: erasing back to front frees each op's operands.
+  Operation *keep[] = {write.enable ? write.enable.getDefiningOp() : nullptr,
+                       write.data ? write.data.getDefiningOp() : nullptr};
+  for (auto *op : llvm::reverse(created.ops))
+    if (op->use_empty() && !llvm::is_contained(keep, op))
+      op->erase();
+  return write;
 }
 
 LogicalResult Threader::enableOnHostClock(ImplicitLocOpBuilder &b,
