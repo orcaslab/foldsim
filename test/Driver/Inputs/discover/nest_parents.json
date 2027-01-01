@@ -1,0 +1,83 @@
+{
+ "modules": {
+  "Top": {
+   "ops": 100,
+   "state": true,
+   "insts": [
+    [
+     "s0",
+     "Socket"
+    ],
+    [
+     "s1",
+     "Socket"
+    ],
+    [
+     "geom",
+     "Geom"
+    ]
+   ],
+   "ins": 4,
+   "outs": 4,
+   "mealy": 0
+  },
+  "Socket": {
+   "ops": 500,
+   "state": true,
+   "insts": [
+    [
+     "r0",
+     "Rcp"
+    ],
+    [
+     "r1",
+     "Rcp"
+    ],
+    [
+     "r2",
+     "Rcp"
+    ],
+    [
+     "p0",
+     "Pipe"
+    ],
+    [
+     "p1",
+     "Pipe"
+    ]
+   ],
+   "ins": 4,
+   "outs": 4,
+   "mealy": 0
+  },
+  "Geom": {
+   "ops": 300,
+   "state": true,
+   "insts": [
+    [
+     "r",
+     "Rcp"
+    ]
+   ],
+   "ins": 4,
+   "outs": 4,
+   "mealy": 0
+  },
+  "Rcp": {
+   "ops": 200,
+   "state": true,
+   "insts": [],
+   "ins": 4,
+   "outs": 4,
+   "mealy": 0
+  },
+  "Pipe": {
+   "ops": 200,
+   "state": true,
+   "insts": [],
+   "ins": 4,
+   "outs": 4,
+   "mealy": 0
+  }
+ }
+}

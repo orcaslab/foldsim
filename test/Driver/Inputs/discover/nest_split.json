@@ -1,0 +1,50 @@
+{
+ "modules": {
+  "Top": {
+   "ops": 100,
+   "state": true,
+   "insts": [
+    [
+     "w",
+     "Wrap"
+    ],
+    [
+     "p2",
+     "Pipe"
+    ],
+    [
+     "p3",
+     "Pipe"
+    ]
+   ],
+   "ins": 4,
+   "outs": 4,
+   "mealy": 0
+  },
+  "Wrap": {
+   "ops": 5000,
+   "state": true,
+   "insts": [
+    [
+     "p0",
+     "Pipe"
+    ],
+    [
+     "p1",
+     "Pipe"
+    ]
+   ],
+   "ins": 4,
+   "outs": 4,
+   "mealy": 0
+  },
+  "Pipe": {
+   "ops": 200,
+   "state": true,
+   "insts": [],
+   "ins": 4,
+   "outs": 4,
+   "mealy": 0
+  }
+ }
+}

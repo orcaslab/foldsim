@@ -33,7 +33,9 @@ import sys
 #    instance of the class around them (the top's: the design) and each of at
 #    least REUSE_MIN ops: compiled once instead of once per copy. Groups are
 #    taken outermost first, so a class's parts that it has once per instance
-#    stay in it (they are compiled once with it already).
+#    stay in it (they are compiled once with it already). All instances of a
+#    class are in instances of one class (or all in the top's unit): nest mode
+#    runs a class under one parent class.
 #  * Split classes. A unit (the top's own logic, or a class's own logic,
 #    without the classes inside it) should be within the bound, SPLIT_PARTS-th
 #    of the design's compiled logic (and at least SPLIT_MIN ops): the backend
@@ -354,15 +356,30 @@ def discover(design, top, exclude=(), reuse_min=REUSE_MIN, split_parts=SPLIT_PAR
         while p is not None and id(group_of(p)) not in chosen:
             p = p.parent
         return p
-    # 1. Shared classes, outermost first.
+
+    def parent_classes(g):
+        """The classes g's instances are in (the top's module for the top)."""
+        return sorted({group_of(enclosing(n) or root).mod for n in g.nodes})
+
+    def mixed(parents):
+        return (f"not a class: its instances are in {', '.join(parents)}; nest mode runs a class's "
+                f"instances under one parent class")
+    # 1. Shared classes, outermost first. Nest mode times a class's instances
+    # by those of the class around them, so all of them must be in instances
+    # of one class (or all in the top's unit).
     for g in sorted(groups.values(), key=lambda g: min(n.depth for n in g.nodes)):
         if not g.eligible or len(g.nodes) < 2 or g.size < reuse_min:
             continue
         around = {id(enclosing(n)) for n in g.nodes}
         per = len(g.nodes) / len(around)
-        if per >= 2:
-            chosen.add(id(g))
-            g.reason = f"shared: {len(g.nodes)} instances, {per:g} per enclosing instance"
+        if per < 2:
+            continue
+        parents = parent_classes(g)
+        if len(parents) > 1:
+            g.reason = mixed(parents)
+            continue
+        chosen.add(id(g))
+        g.reason = f"shared: {len(g.nodes)} instances, {per:g} per enclosing instance"
 
     # 2. Split classes.
     def unit_parts(rep):
@@ -456,6 +473,17 @@ def discover(design, top, exclude=(), reuse_min=REUSE_MIN, split_parts=SPLIT_PAR
         _, g, part, size, rep = best
         chosen.add(id(g))
         g.reason = f"split: {part} of {size} ops of {group_of(rep).mod}'s unit"
+
+    # A split class can come between some instances of a class and the top:
+    # such a class is dropped, and so on until every class has one parent class.
+    again = True
+    while again:
+        again = False
+        for g in groups.values():
+            if id(g) in chosen and len(parent_classes(g)) > 1:
+                chosen.discard(id(g))
+                g.reason = mixed(parent_classes(g))
+                again = True
 
     chosen = [g for g in groups.values() if id(g) in chosen]
     in_class = set()

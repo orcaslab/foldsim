@@ -1,0 +1,29 @@
+# Discovery keeps every class under one parent class, as nest mode requires
+# (compose: "the instances of ... have parents of different classes"). From
+# foldsim-discovery-stats reports written by hand (Inputs/discover/nest_*.json):
+#  - nest_parents: Socket, two instances, holds three Rcp and two Pipe; Geom,
+#    in the top, one more Rcp. Pipe, all its instances in Socket's, is a
+#    class; Rcp, six in Socket's and one in the top's unit, 7 per 3 enclosing
+#    instances, is not (Vortex: VX_fp_rcp in the sockets' ray-tracing cores
+#    and in the geometry setup).
+#  - nest_split: Pipe, two instances in Wrap and two in the top, is a class
+#    under the top until the even split cuts Wrap out of the top's unit;
+#    then it is not.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %S/Inputs/discover/nest_parents.json --top Top \
+# RUN:   --out %t/parents.json --reuse-min 1 --split-parts 0 | FileCheck %s --check-prefix=PARENTS
+# RUN: FileCheck %s --check-prefix=PJSON --input-file %t/parents.json
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %S/Inputs/discover/nest_split.json --top Top \
+# RUN:   --out %t/whole.json --reuse-min 1 --split-parts 0 | FileCheck %s --check-prefix=WHOLE
+# RUN: python3 %foldsim_tools/foldsim_discover.py --stats %S/Inputs/discover/nest_split.json --top Top \
+# RUN:   --out %t/split.json --reuse-min 1 --split-min 1 --split-policy even | FileCheck %s --check-prefix=SPLIT
+# RUN: FileCheck %s --check-prefix=SJSON --input-file %t/split.json
+# PARENTS: discover: 2 classes, nested: Socket Pipe
+# PJSON: "module": "Rcp",
+# PJSON: "class": "",
+# PJSON-NEXT: "reason": "not a class: its instances are in Socket, Top; nest mode runs a class's instances under one parent class",
+# WHOLE: discover: 1 classes: Pipe
+# SPLIT: discover: 1 classes: Wrap
+# SJSON: "module": "Pipe",
+# SJSON: "class": "",
+# SJSON-NEXT: "reason": "not a class: its instances are in Top, Wrap; nest mode runs a class's instances under one parent class",
