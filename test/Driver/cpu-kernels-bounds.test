@@ -1,0 +1,49 @@
+# The batched backend's emitted-C++ size/line guard and compile timeout:
+# - Generated C++ exceeding FOLDSIM_CPU_BATCH_MAX_CPP_LINES or
+#   FOLDSIM_CPU_BATCH_MAX_CPP_MB is declined before invoking clang++, without
+#   writing batch.nocache.
+# - A clang++ compile exceeding FOLDSIM_CPU_BATCH_COMPILE_TIMEOUT raises
+#   Transient in compile_and_check(), writes units/<k>/batch.nocache, avoids
+#   poisoning the persistent class cache, and falls back cleanly to m.o.
+# REQUIRES: arcilator, clang
+# RUN: rm -rf %t && mkdir -p %t && cd %S/Inputs/cpu
+# RUN: foldsim --srcs top.f --top Top --out %t/gen --static --models-only Inc Acc > %t/gen.log 2>&1
+
+# Emitted-C++ line guard declines before invoking clang++ (verified by sentinel wrapper).
+# RUN: printf '#!/bin/sh\necho "$*" >> %t/cxx_lines.log\nexec %clangxx "$@"\n' > %t/cxx_lines.sh && chmod +x %t/cxx_lines.sh
+# RUN: env FOLDSIM_CPU_CXX=%t/cxx_lines.sh FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_MAX_CPP_LINES=10 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/lines --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Acc 2>&1 | FileCheck %s --check-prefix=DECLINED
+# RUN: FileCheck %s --check-prefix=LINESLOG < %t/lines/units/1/batch.log
+# RUN: not grep -q "batch.cpp" %t/cxx_lines.log
+# RUN: not test -e %t/lines/units/1/batch.nocache
+# RUN: %clangxx -std=c++17 -I%t/lines tb.cpp %t/lines/engine.cpp %t/lines/units/*/*.o -o %t/tbl && %t/tbl | FileCheck %s
+
+# Emitted-C++ byte-size guard declines before invoking clang++.
+# RUN: env FOLDSIM_CPU_CXX=%t/cxx_lines.sh FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_MAX_CPP_MB=0.0001 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/mb --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --batch Acc 2>&1 | FileCheck %s --check-prefix=DECLINED
+# RUN: FileCheck %s --check-prefix=MBLOG < %t/mb/units/1/batch.log
+
+# Compile timeout raises Transient (not bare Unsupported), marks batch.nocache,
+# does not poison the class cache, and falls back to m.o.
+# RUN: printf '#!/bin/sh\ncase "$*" in *batch*.cpp*) sleep 3 ;; esac\nexec %clangxx "$@"\n' > %t/cxx_slow.sh && chmod +x %t/cxx_slow.sh
+# RUN: env FOLDSIM_CPU_CXX=%t/cxx_slow.sh FOLDSIM_CPU_BATCH_FORCE=1 FOLDSIM_CPU_BATCH_COMPILE_TIMEOUT=0.2 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/to --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --cache %t/tc --batch Acc 2>&1 | FileCheck %s --check-prefix=TIMEOUT
+# RUN: FileCheck %s --check-prefix=TOLOG < %t/to/units/1/batch.log
+# RUN: test -e %t/to/units/1/batch.nocache
+# RUN: %clangxx -std=c++17 -I%t/to tb.cpp %t/to/engine.cpp %t/to/units/*/*.o -o %t/tbto && %t/tbto | FileCheck %s
+# RUN: printf 'import json, os, sys\nsys.path.insert(0, "%foldsim_tools")\nimport foldsim_cpu_kernels as k\nos.environ["FOLDSIM_CPU_CXX"] = "%t/cxx_slow.sh"\nos.environ["FOLDSIM_CPU_BATCH_COMPILE_TIMEOUT"] = "0.2"\nu = k.Unit(open("%t/to/units/1/pre.mlir").read())\nst = json.load(open("%t/to/units/1/state.json"))[0]\ntry:\n    k.compile_and_check(u, "Acc", 1, 1, 5, "%t/to/units/1", st, "-O3", "x86-64", "_direct")\n    sys.exit("expected Transient")\nexcept k.Transient as e:\n    print("GOT_TRANSIENT:", type(e).__name__)\n' > %t/chk.py
+# RUN: python3 %t/chk.py | FileCheck %s --check-prefix=TRANSIENT
+# Next build with fast compiler retries and batches Acc (cache was not poisoned).
+# RUN: env FOLDSIM_CPU_BATCH_FORCE=1 python3 %foldsim_tools/foldsim_cpu.py --models %t/gen/models.mlir --top Top --out %t/to2 --circt-bin %arcilator_bin --jobs 2 --march x86-64 --activity 0 --cache %t/tc --batch Acc 2>&1 | FileCheck %s --check-prefix=RETRIED
+
+# DECLINED: Acc {{.*}} batch declined
+# LINESLOG: declined: Unsupported: {{[0-9]+}} lines of generated C++, over FOLDSIM_CPU_BATCH_MAX_CPP_LINES (10)
+# MBLOG: declined: Unsupported: {{[0-9.]+}} MB of generated C++, over FOLDSIM_CPU_BATCH_MAX_CPP_MB (0.0001)
+# TIMEOUT-DAG: Acc {{.*}} batch declined
+# TIMEOUT-DAG: class cache: {{[1-9][0-9]*}} results not kept
+# TOLOG: declined: Transient: compile timed out after 0.2 s
+# TRANSIENT: GOT_TRANSIENT: Transient
+# RETRIED-DAG: Acc {{.*}} batched (foldsim_cpu_kernels)
+# CHECK: c 2 y 0 z 10
+# CHECK-NEXT: c 3 y 0 z 31
+# CHECK-NEXT: c 4 y 18 z 48
+# CHECK-NEXT: c 5 y 50 z 92
+# CHECK-NEXT: c 6 y 123 z 168
+# CHECK-NEXT: c 7 y 13 z 239

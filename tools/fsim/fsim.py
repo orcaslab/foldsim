@@ -1004,9 +1004,9 @@ def main():
     b.add_argument('--march', default=os.environ.get('FOLDSIM_CPU_MARCH') or 'native',
                    help='the classes\' target CPU (default FOLDSIM_CPU_MARCH, else native; e.g. x86-64-v3 for a '
                         'class cache that machines of several CPUs share)')
-    b.add_argument('--batch-min', type=int, default=int(os.environ.get('FSIM_BATCH_MIN', '1')),
+    b.add_argument('--batch-min', type=int, default=int(os.environ.get('FSIM_BATCH_MIN', '2')),
                    help='batch every class of at least this many instances where the backend takes it '
-                        '(default 1: every class; 0: none)')
+                        '(default 2: multi-instance classes; 1: every class; 0: none)')
     b.add_argument('--activity', type=int, metavar='N',
                    default=int(os.environ.get('FSIM_ACTIVITY_REGION') or os.environ.get('FOLDSIM_CPU_ACTIVITY_REGION') or 150),
                    help='activity-driven evaluation inside each class (cpu_backend.md 2.4): its logic in regions '

@@ -112,6 +112,11 @@ MARGIN = float(os.environ.get('FOLDSIM_CPU_BATCH_MARGIN') or 0.5)
 MARGIN2 = float(os.environ.get('FOLDSIM_CPU_BATCH_MARGIN2') or 0.6)
 # A class larger than this (its pre.mlir, MB) is left to arcilator alone.
 MAX_MB = float(os.environ.get('FOLDSIM_CPU_BATCH_MAX_MB') or 16)
+# Generated C++ larger than this (MB or lines) or clang++ compiles taking longer
+# than COMPILE_TIMEOUT (s) are skipped/aborted before hanging large builds.
+MAX_CPP_MB = float(os.environ.get('FOLDSIM_CPU_BATCH_MAX_CPP_MB') or 4.2)
+MAX_CPP_LINES = int(os.environ.get('FOLDSIM_CPU_BATCH_MAX_CPP_LINES') or 85000)
+COMPILE_TIMEOUT = float(os.environ.get('FOLDSIM_CPU_BATCH_COMPILE_TIMEOUT') or 90)
 W64 = (1 << 64) - 1
 TOK = re.compile(r'%[\w$.\-]+(?:#\d+)?')
 RES_RE = re.compile(r'^(%[\w$.\-]+)(?::(\d+))? = (.*)$')
@@ -2061,26 +2066,53 @@ def cxx():
     raise Unsupported('no C++ compiler')
 
 
+def _env_float(name, default):
+    v = os.environ.get(name)
+    return float(v) if v not in (None, '') else default
+
+
+def _env_int(name, default):
+    v = os.environ.get(name)
+    return int(v) if v not in (None, '') else default
+
+
 def compile_and_check(u, name, unit, lanes, check_n, unit_dir, state, opt, march, tag):
     """One variant (a block of `lanes` instances): batch<tag>.cpp compiled and
     checked in lockstep against arcilator; (gen, object, timings (tick
     arcilator, tick batched, comb arcilator, comb batched), test output)."""
     g = Gen(u, unit, lanes)
     g.module_name = name
+    src = g.emit()
+    cpp_mb = len(src.encode()) / 2 ** 20
+    cpp_lines = src.count('\n')
+    max_cpp_mb = _env_float('FOLDSIM_CPU_BATCH_MAX_CPP_MB', MAX_CPP_MB)
+    max_cpp_lines = _env_int('FOLDSIM_CPU_BATCH_MAX_CPP_LINES', MAX_CPP_LINES)
+    if max_cpp_mb > 0 and cpp_mb > max_cpp_mb:
+        raise Unsupported(f'{cpp_mb:.1f} MB of generated C++, over FOLDSIM_CPU_BATCH_MAX_CPP_MB ({max_cpp_mb:g})')
+    if max_cpp_lines > 0 and cpp_lines > max_cpp_lines:
+        raise Unsupported(f'{cpp_lines} lines of generated C++, over FOLDSIM_CPU_BATCH_MAX_CPP_LINES ({max_cpp_lines})')
     cpp = os.path.join(unit_dir, f'batch{tag}.cpp')
-    open(cpp, 'w').write(g.emit())
+    open(cpp, 'w').write(src)
     obj = os.path.join(unit_dir, f'batch{tag}.o.tmp')
     flags = ['-std=c++17', '-O3' if opt in (None, '', '-O3') else opt, f'-march={march or "native"}',
              '-fPIC', '-fno-strict-aliasing', '-Wno-unused-variable']
-    r = subprocess.run([cxx()] + flags + ['-c', cpp, '-o', obj], capture_output=True, text=True)
+    timeout_v = _env_float('FOLDSIM_CPU_BATCH_COMPILE_TIMEOUT', COMPILE_TIMEOUT)
+    ctimeout = timeout_v if timeout_v > 0 else None
+    try:
+        r = subprocess.run([cxx()] + flags + ['-c', cpp, '-o', obj], capture_output=True, text=True, timeout=ctimeout)
+    except subprocess.TimeoutExpired as e:
+        raise Transient(f'compile timed out after {ctimeout:g} s (FOLDSIM_CPU_BATCH_COMPILE_TIMEOUT)') from e
     if r.returncode != 0:
         raise (Transient if transient(r) else Unsupported)('compile: ' + r.stderr[-2000:])
     csrc = os.path.join(unit_dir, f'batch{tag}_check.cpp')
     exe = os.path.join(unit_dir, f'batch{tag}_check')
     cycles = os.environ.get('FOLDSIM_CPU_BATCH_CHECK', '2000')
     open(csrc, 'w').write(check_source(g, unit, state, check_n, int(cycles)))
-    r = subprocess.run([cxx(), '-std=c++17', '-O1', '-fno-strict-aliasing', csrc, obj,
-                        os.path.join(unit_dir, 'm.o'), '-o', exe], capture_output=True, text=True)
+    try:
+        r = subprocess.run([cxx(), '-std=c++17', '-O1', '-fno-strict-aliasing', csrc, obj,
+                            os.path.join(unit_dir, 'm.o'), '-o', exe], capture_output=True, text=True, timeout=ctimeout)
+    except subprocess.TimeoutExpired as e:
+        raise Transient(f'check compile timed out after {ctimeout:g} s (FOLDSIM_CPU_BATCH_COMPILE_TIMEOUT)') from e
     if r.returncode != 0:
         raise (Transient if transient(r) else Unsupported)('check compile: ' + r.stderr[-2000:])
     r = subprocess.run([exe, cycles, os.environ.get('FOLDSIM_CPU_BATCH_TIME', '0')],
@@ -2211,6 +2243,8 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
         p = os.path.join(unit_dir, f)
         if os.path.exists(p):
             os.remove(p)
+    l1_dir = os.path.join(unit_dir, 'l1')
+    shutil.rmtree(l1_dir, ignore_errors=True)
     tmps = []
     try:
         mb = os.path.getsize(pre_mlir) / 2 ** 20
@@ -2226,17 +2260,20 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
         per_block = dict(zip(forms, p['per_block']))
         tried = []
         err = None
+        l1_err = None
 
         def form(lanes):   # the forms are independent (files of their own): built side by side
             tag = '' if lanes == forms[0] else f'_l{lanes}'
             try:
-                return compile_and_check(u, name, unit, lanes, p['check'], unit_dir, state, opt, march, tag) + (tag,), None
+                return compile_and_check(u, name, unit, lanes, p['check'], unit_dir, state, opt, march, tag) + (tag,), None, lanes
             except Unsupported as e:
-                return None, e
+                return None, e, lanes
         with cf.ThreadPoolExecutor(len(forms)) as ex:
-            for r, e in ex.map(form, forms):
+            for r, e, lanes in ex.map(form, forms):
                 if e is not None:
                     err = err or e
+                    if lanes == 1:
+                        l1_err = e
                     load = load or isinstance(e, Transient)
                     continue
                 tmps.append(r[1])
@@ -2292,19 +2329,45 @@ def build(name, unit, instances, unit_dir, pre_mlir, state_json, tool=None, opt=
             notes += '; ns per instance (log only): ' + '; '.join(
                 f'{x[0].lanes} lanes: ' + re.sub(r'\s+', ' ', x[3].replace('EXACT', '').replace('ns per instance: ', '')).strip()
                 for x in tried)
+        def write_batch(out_dir, gen_obj, obj_src, log_msg):
+            os.makedirs(out_dir, exist_ok=True)
+            os.replace(obj_src, os.path.join(out_dir, 'batch.o'))
+            # strided: with one lane a block, each instance's state is its own block
+            blk, mems, _ = gen_obj.block_layout()
+            json.dump({'module': name, 'granule': gen_obj.lanes, 'strided': gen_obj.lanes == 1,
+                       'ports': gen_obj.bport, 'mealy': gen_obj.mealy(), 'block_bytes': blk, 'mems': mems},
+                      open(os.path.join(out_dir, 'batch.json'), 'w'), indent=1)
+            open(os.path.join(out_dir, 'batch.log'), 'w').write(log_msg)
+
+        # Preserve a verified 1-lane artifact under units/<k>/l1/ so mt/ with
+        # caps_mt == 1 can reuse it via objcopy instead of recompiling.
+        if 1 in forms and g.lanes > 1:
+            x1 = next((x for x in tried if x[0].lanes == 1), None)
+            if x1 is not None:
+                size1 = per_instance(x1)
+                if os.environ.get('FOLDSIM_CPU_BATCH_FORCE') or size1 < (1 - MARGIN) * arc:
+                    l1_msg = (f'{name}: batched, 1 lanes a block, {len(u.ops)} ops, {len(u.regs)} registers, '
+                              f'{len(u.mems)} memories, {x1[0].rows} state rows; lockstep tests EXACT; '
+                              f'{notes} ({time.time() - t0:.1f} s)\n')
+                    write_batch(l1_dir, x1[0], x1[1], l1_msg)
+                elif not load:
+                    os.makedirs(l1_dir, exist_ok=True)
+                    open(os.path.join(l1_dir, 'batch.log'), 'w').write(
+                        f'{name}: declined: Unsupported: code per instance not {round(100 * MARGIN)} % '
+                        f'below arcilator\'s: {notes}\n')
+            elif l1_err is not None and not isinstance(l1_err, Transient):
+                os.makedirs(l1_dir, exist_ok=True)
+                open(os.path.join(l1_dir, 'batch.log'), 'w').write(
+                    f'{name}: declined: {type(l1_err).__name__}: {l1_err}\n')
+
         margin = MARGIN2 if g.lanes == 2 else MARGIN
         if not os.environ.get('FOLDSIM_CPU_BATCH_FORCE') and size >= (1 - margin) * arc:
             raise Unsupported(f'code per instance not {round(100 * margin)} % below arcilator\'s'
                               f'{" (2 lanes)" if g.lanes == 2 else ""}: {notes}')
-        os.replace(obj, os.path.join(unit_dir, 'batch.o'))
-        # strided: with one lane a block, each instance's state is its own block
-        blk, mems, _ = g.block_layout()
-        json.dump({'module': name, 'granule': g.lanes, 'strided': g.lanes == 1, 'ports': g.bport,
-                   'mealy': g.mealy(), 'block_bytes': blk, 'mems': mems},
-                  open(os.path.join(unit_dir, 'batch.json'), 'w'), indent=1)
-        open(log, 'w').write(f'{name}: batched, {g.lanes} lanes a block, {len(u.ops)} ops, {len(u.regs)} registers, '
-                             f'{len(u.mems)} memories, {g.rows} state rows; lockstep tests EXACT; '
-                             f'{notes} ({time.time() - t0:.1f} s)\n')
+        msg = (f'{name}: batched, {g.lanes} lanes a block, {len(u.ops)} ops, {len(u.regs)} registers, '
+               f'{len(u.mems)} memories, {g.rows} state rows; lockstep tests EXACT; '
+               f'{notes} ({time.time() - t0:.1f} s)\n')
+        write_batch(unit_dir, g, obj, msg)
         if load:
             open(os.path.join(unit_dir, 'batch.nocache'), 'w').write(f'{err}\n')
         return True
